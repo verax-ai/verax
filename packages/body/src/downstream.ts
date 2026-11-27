@@ -9,7 +9,7 @@ import { DISPLAY_ESCAPE_CLASS, effectDescriptor, samePublicKey, sha256Canonical,
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, LATEST_PROTOCOL_VERSION, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Principal, ToolCall, ToolResult } from "@verax-ai/proxy";
 
 export type DownstreamToolFn = (
@@ -39,8 +39,9 @@ export type DownstreamSpec = {
   headers?: Record<string, string>;
   /**
    * HTTP only. The operator wrote that this child may be called with no
-   * credential. Absent, an installed body refuses a child that has no
-   * `headers` or that answers an initialize without them.
+   * credential. Absent, a body that enforces the check refuses a child that
+   * has no `headers`, that answers an initialize without them, or whose
+   * probe cannot decide.
    */
   unauthenticated?: "acknowledged";
   timeoutMs?: number;
@@ -389,14 +390,42 @@ export function downstreamHasCredential(spec: DownstreamSpec): boolean {
   return Object.values(spec.headers).some((value) => value.trim() !== "");
 }
 
+/** What the headerless initialize came back as. Only 401 and 403 are `refused`. */
+export type HttpProbeOutcome = "answered" | "refused" | "undecided";
+
 /**
  * Installed attach refuses this HTTP child. An acknowledgement is the only
- * way past it. `answered` means the probe saw a JSON-RPC result with no
- * configured header on the request, or a 2xx whose outcome it could not decide.
+ * way past it. No header, or a JSON-RPC result (a 2xx the probe could not
+ * read counts the same way), is `downstream-http-credential-required`. Any
+ * other outcome is `downstream-http-credential-undecided`. A 401 or 403 with
+ * a header is not a finding.
  */
-export function httpCredentialBlocks(spec: DownstreamSpec, answered: boolean): boolean {
-  if (spec.url === undefined || spec.unauthenticated === "acknowledged") return false;
-  return !downstreamHasCredential(spec) || answered;
+export function httpCredentialFinding(
+  spec: DownstreamSpec,
+  outcome: HttpProbeOutcome,
+): { id: string; detail: string } | null {
+  if (spec.url === undefined || spec.unauthenticated === "acknowledged") return null;
+  const prefix = spec.prefix;
+  const required = `downstream-http-credential-required:${prefix}`;
+  const notSeen =
+    `child ${prefix} was not seen to refuse an initialize sent with no credential. ` +
+    "An agent that can reach it can call it with no decision record.";
+  if (!downstreamHasCredential(spec)) {
+    return {
+      id: required,
+      detail: outcome === "answered" ? notSeen : `child ${prefix} has no credential in headers.`,
+    };
+  }
+  if (outcome === "answered") return { id: required, detail: notSeen };
+  if (outcome === "undecided") {
+    return {
+      id: `downstream-http-credential-undecided:${prefix}`,
+      detail:
+        `child ${prefix}: the probe could not decide whether an initialize sent with no credential was refused. ` +
+        "An agent that can reach it can call it with no decision record.",
+    };
+  }
+  return null;
 }
 
 /**
@@ -409,24 +438,24 @@ export function httpCredentialIsLocal(input: { jwksFile?: string | null; install
 }
 
 const PROBE_BODY_CAP = 1024 * 1024;
+/** The initialize request's id. Only a message carrying this id is the probe's. */
+const PROBE_ID = 1;
 
-type ProbeCall = "answered" | "refused" | "undecided";
+type ProbeBodyCall = "answered" | "rpc-error" | "no-decision";
+type ProbeClass = "answered" | "rpc-error" | "ignore";
 
-/** A JSON-RPC result, including `"error": null`. An array is not a decision. */
-function classifyProbeValue(value: unknown): ProbeCall {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) return "undecided";
-  const msg = value as { error?: unknown };
+/**
+ * A JSON-RPC result for the probe's id, including `"error": null`. An error
+ * on that id is not a refusal. Any other id, or a value that is not an
+ * object, is ignored so the decision does not depend on neighbouring messages.
+ */
+function classifyProbeValue(value: unknown): ProbeClass {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return "ignore";
+  const msg = value as { id?: unknown; error?: unknown };
+  if (msg.id !== PROBE_ID) return "ignore";
   if ("result" in msg && msg.error == null) return "answered";
-  if ("error" in msg && msg.error != null) return "refused";
-  return "undecided";
-}
-
-function classifyProbePayload(payload: string): ProbeCall {
-  try {
-    return classifyProbeValue(JSON.parse(payload));
-  } catch {
-    return "undecided";
-  }
+  if ("error" in msg && msg.error != null) return "rpc-error";
+  return "ignore";
 }
 
 /** Index of the next LF or bare CR. A CRLF is one break. */
@@ -440,17 +469,17 @@ function lineBreak(text: string): { at: number; next: number } | null {
 }
 
 /**
- * Reads a 2xx until a JSON-RPC result or error is in hand. A result returns
- * immediately, including one whose stream stays open. Past the cap, on a
- * timeout, or when the bytes are not a JSON-RPC result or error, the outcome
- * is undecided and counts as answered: the child was not seen to refuse.
+ * Reads a 2xx until the message whose id is the probe's request. A result
+ * returns immediately, including one whose stream stays open. An error on
+ * that id is not a refusal. A message for another id is skipped, including
+ * when the next chunk has not arrived yet. Past the cap, on a timeout, or
+ * when that message never arrives, a 2xx counts as answered: the child was
+ * not seen to refuse.
  */
 class ProbeBody {
   private buf = "";
   private total = 0;
   private readonly decoder = new TextDecoder();
-  private refused = false;
-  private undecided = false;
   private readonly sse: boolean;
   private readonly max: number;
   constructor(sse: boolean, max: number) {
@@ -458,7 +487,7 @@ class ProbeBody {
     this.max = max;
   }
 
-  push(chunk: Uint8Array, eof: boolean): ProbeCall | "pending" {
+  push(chunk: Uint8Array, eof: boolean): ProbeBodyCall | "pending" {
     const room = this.max - this.total;
     if (room > 0 && chunk.byteLength > 0) {
       const slice = chunk.byteLength > room ? chunk.subarray(0, room) : chunk;
@@ -470,17 +499,19 @@ class ProbeBody {
     return this.sse ? this.scanSse(end) : this.scanJson(end);
   }
 
-  private scanJson(end: boolean): ProbeCall | "pending" {
+  private scanJson(end: boolean): ProbeBodyCall | "pending" {
     const trimmed = this.buf.trim();
-    if (trimmed === "") return end ? "undecided" : "pending";
+    if (trimmed === "") return end ? "no-decision" : "pending";
     try {
-      return classifyProbeValue(JSON.parse(trimmed));
+      const call = classifyProbeValue(JSON.parse(trimmed));
+      if (call === "answered" || call === "rpc-error") return call;
+      return "no-decision";
     } catch {
-      return end ? "undecided" : "pending";
+      return end ? "no-decision" : "pending";
     }
   }
 
-  private scanSse(end: boolean): ProbeCall | "pending" {
+  private scanSse(end: boolean): ProbeBodyCall | "pending" {
     const lines: string[] = [];
     let rest = this.buf;
     while (rest.length > 0) {
@@ -498,19 +529,20 @@ class ProbeBody {
       if (!line.startsWith("data:")) continue;
       const payload = line.slice(5).trim();
       if (payload === "" || payload === "[DONE]") continue;
-      const call = classifyProbePayload(payload);
-      if (call === "answered") return "answered";
-      if (call === "refused") this.refused = true;
-      else this.undecided = true;
+      let call: ProbeClass;
+      try {
+        call = classifyProbeValue(JSON.parse(payload));
+      } catch {
+        continue;
+      }
+      if (call === "answered" || call === "rpc-error") return call;
     }
-    if (this.refused && !this.undecided) return "refused";
-    if (end) return this.undecided || !this.refused ? "undecided" : "refused";
-    return "pending";
+    return end ? "no-decision" : "pending";
   }
 }
 
-async function readProbe(res: Response, max: number): Promise<boolean> {
-  if (res.body === null) return true;
+async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
+  if (res.body === null) return "no-decision";
   const sse = ((res.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase() === "text/event-stream";
   const reader = res.body.getReader();
   const probe = new ProbeBody(sse, max);
@@ -518,9 +550,8 @@ async function readProbe(res: Response, max: number): Promise<boolean> {
     while (true) {
       const { done, value } = await reader.read();
       const call = probe.push(value ?? new Uint8Array(), done);
-      if (call === "refused") return false;
-      if (call !== "pending") return true;
-      if (done) return true;
+      if (call !== "pending") return call;
+      if (done) return "no-decision";
     }
   } finally {
     await reader.cancel().catch(() => undefined);
@@ -528,13 +559,16 @@ async function readProbe(res: Response, max: number): Promise<boolean> {
 }
 
 /**
- * One `initialize`, and none of the operator's headers. A JSON-RPC result
- * means the child is reachable with no credential. A 2xx the probe cannot
- * decide counts the same way. Header values are not sent and are not written
+ * One `initialize`, and none of the operator's headers. The protocol version
+ * is the one the SDK sends on the real connection. A JSON-RPC result means
+ * the child is reachable with no credential. A 2xx the probe cannot read
+ * counts the same way. Only 401 and 403 are a refusal. Every other outcome
+ * (another status, a JSON-RPC error, a connection error, a timeout before
+ * the headers) is undecided. Header values are not sent and are not written
  * into an error.
  */
-export async function probeHttpDownstream(spec: DownstreamSpec): Promise<boolean> {
-  if (spec.url === undefined) return false;
+export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpProbeOutcome> {
+  if (spec.url === undefined) return "refused";
   const timeoutMs = spec.timeoutMs ?? 10_000;
   let res: Response;
   try {
@@ -548,27 +582,32 @@ export async function probeHttpDownstream(spec: DownstreamSpec): Promise<boolean
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: 1,
+        id: PROBE_ID,
         method: "initialize",
         params: {
-          protocolVersion: "2025-06-18",
+          protocolVersion: LATEST_PROTOCOL_VERSION,
           capabilities: {},
           clientInfo: { name: "verax-downstream-probe", version: "0.0.0" },
         },
       }),
     });
   } catch {
-    return false;
+    return "undecided";
   }
-  if (res.status === 401 || res.status === 403 || res.status < 200 || res.status >= 300) {
+  if (res.status === 401 || res.status === 403) {
     await res.body?.cancel().catch(() => undefined);
-    return false;
+    return "refused";
+  }
+  if (res.status < 200 || res.status >= 300) {
+    await res.body?.cancel().catch(() => undefined);
+    return "undecided";
   }
   try {
-    return await readProbe(res, PROBE_BODY_CAP);
+    const body = await readProbe(res, PROBE_BODY_CAP);
+    return body === "rpc-error" ? "undecided" : "answered";
   } catch {
-    // A 2xx that timed out or broke mid-body was not seen to refuse.
-    return true;
+    // A 2xx that timed out or broke after the headers was not seen to refuse.
+    return "answered";
   }
 }
 

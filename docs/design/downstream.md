@@ -49,24 +49,33 @@ and a `url` that is not `http:` or `https:` is `downstream-url-invalid`.
 body's token is not forwarded on either transport. An HTTP downstream must
 require a credential that only the Verax service holds, set in `headers`.
 On attach, and again from `verax doctor --env-file`, Verax sends one MCP
-`initialize` to that URL with no configured headers. The probe reads the
-answer as it arrives and stops at a JSON-RPC `result`; the stream does not
-have to end, `"error": null` is not an error, and an SSE line may end in a
-bare CR. A 2xx that times out, passes 1 MiB before a JSON-RPC result or
-error, or does not parse, is refused the same way: the child was not seen
-to refuse the call. An installed body refuses the child when it has no such
-header, or when the probe comes back that way
-(`downstream-http-credential-required:<prefix>`). `verax install` writes
-`VERAX_INSTALLED=1` into `verax.env`; that is the signal, not the JWKS file
-`verax init --local` also writes. The operator can attach it anyway only by
-writing `"unauthenticated": "acknowledged"` on that child. The
-acknowledgement is part of the pin: a manifest written by `verax downstream
-pin` records it, and a pin that does not match the document does not attach.
-`verax doctor --env-file <file>` loads that file the way `verax serve
---env-file` does. It fails for a child the probe does not see refuse, and
-warns for one that is acknowledged. Doctor does not open `verax.env` unless
-the flag names it. `verax init --local` does not write `VERAX_INSTALLED` and
-only warns, because local mode is not a boundary. The probe never sends the
+`initialize` to that URL with no configured headers. The probe sends the
+protocol version the real connection sends, reads the answer as it arrives,
+and counts only the JSON-RPC message whose `id` is that request. It stops
+at that message; the stream does not have to end, `"error": null` is not an
+error, and an SSE line may end in a bare CR. A message for another `id` is
+not the probe's. A JSON-RPC `result`, and a 2xx that times out after the
+headers, passes 1 MiB before that message, or does not parse, is
+`downstream-http-credential-required:<prefix>`: the child was not seen to
+refuse. Only 401 and 403 mean the child refused the probe. Every other
+outcome is `downstream-http-credential-undecided:<prefix>`: any other
+status, a JSON-RPC `error` inside a 2xx, a connection error, or a timeout
+before the headers. A body with no JWKS file refuses both; a body with a
+JWKS file refuses both when `VERAX_INSTALLED=1`. `verax install` writes
+that line into `verax.env`; a JWKS file alone is not the signal (`verax
+init --local` writes one and does not write the line). The operator can
+attach the child anyway only by writing `"unauthenticated": "acknowledged"`
+on that child. This is a breaking change: an existing HTTP downstream
+document that answers an initialize without its headers no longer attaches
+in such a body without the acknowledgement. The acknowledgement is part of
+the pin: a manifest written by `verax downstream pin` records it, and a pin
+that does not match the document does not attach. `verax doctor --env-file
+<file>` loads that file the way `verax serve --env-file` does. It fails
+when the probe sees a result or cannot decide, and warns for one that is
+acknowledged. Doctor does not open `verax.env` unless the flag names it.
+`verax init --local` does not write `VERAX_INSTALLED` and only warns,
+because local mode is not a boundary; at attach that warning is one line
+on stderr naming the child and the reason. The probe never sends the
 header values and never writes them into a finding. Verax can check that
 the downstream refuses an unauthenticated call; it cannot check where else
 the downstream's own credential is stored.
@@ -239,13 +248,17 @@ it does not provide a protection. The bound is known and open.
 
 An HTTP child the agent's account can also reach is the same kind of gap
 on the network: the agent calls that server itself and no decision record
-is written. An installed body (`VERAX_INSTALLED=1`, written by `verax
-install`) refuses one that has no credential in `headers`, or that the
-probe does not see refuse an initialize sent without those headers — a
-JSON-RPC `result` (`"error": null` included), or a 2xx that times out,
-passes 1 MiB, or does not parse — unless the document says
-`"unauthenticated": "acknowledged"`. `verax doctor --env-file` is how
-`verax.env` is read. Verax can check that the downstream refuses an
+is written. A body with no JWKS file, and a body with a JWKS file when
+`VERAX_INSTALLED=1` (written by `verax install`), refuses one that has no
+credential in `headers`, one whose probe sees a JSON-RPC `result`
+(`"error": null` included) or a 2xx that times out after the headers,
+passes 1 MiB, or does not parse (`downstream-http-credential-required`),
+or one the probe cannot decide (`downstream-http-credential-undecided`:
+any status other than 401 or 403, a JSON-RPC `error`, a connection error,
+or a timeout before the headers). Only 401 and 403 are the refusal that
+allows attach. The document must say `"unauthenticated": "acknowledged"`
+to attach anyway. `verax doctor --env-file` is how `verax.env` is read.
+Verax can check that the downstream refuses an
 unauthenticated call; it cannot check where else the downstream's own
 credential is stored.
 

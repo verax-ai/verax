@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server as HttpServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -17,6 +17,8 @@ import { parseDownstreamJson } from "../packages/body/src/downstream.ts";
 import { runDownstreamPin } from "../packages/body/src/downstream-pin.ts";
 import { loadEnvFile, runInitLocal } from "../packages/body/src/init-local.ts";
 import { listen } from "../packages/body/src/server.ts";
+import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
+
 import { startDevIssuer, type DevIssuer } from "./issuer-helper.ts";
 
 /**
@@ -28,6 +30,7 @@ import { startDevIssuer, type DevIssuer } from "./issuer-helper.ts";
 
 const SECRET = "downstream-credential-secret";
 const REASON = "downstream-http-credential-required:kb";
+const UNDECIDED = "downstream-http-credential-undecided:kb";
 
 const servers: HttpServer[] = [];
 const issuers: DevIssuer[] = [];
@@ -455,6 +458,252 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
       );
     });
   }
+
+  async function readJson(req: IncomingMessage): Promise<{
+    id?: unknown;
+    method?: string;
+    params?: { protocolVersion?: string; clientInfo?: { name?: string } };
+  }> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    try {
+      return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        id?: unknown;
+        method?: string;
+        params?: { protocolVersion?: string; clientInfo?: { name?: string } };
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  function answerMcp(res: ServerResponse, msg: { id?: unknown; method?: string }): void {
+    const method = String(msg.method ?? "");
+    if (method.startsWith("notifications/")) {
+      res.writeHead(202).end();
+      return;
+    }
+    const result =
+      method === "tools/list"
+        ? { tools: [{ name: "lookup", description: "looks up", inputSchema: { type: "object", properties: {} } }] }
+        : {
+            protocolVersion: LATEST_PROTOCOL_VERSION,
+            capabilities: { tools: {} },
+            serverInfo: { name: "child", version: "0" },
+          };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? 1, result }));
+  }
+
+  /**
+   * The probe is the request whose client name is `verax-downstream-probe`.
+   * A later attach, which the old probe treated as a refusal, gets a normal
+   * handshake so a missed probe would still open the child.
+   */
+  async function childWhereProbe(
+    onProbe: (
+      req: IncomingMessage,
+      res: ServerResponse,
+      msg: { id?: unknown; method?: string; params?: { protocolVersion?: string; clientInfo?: { name?: string } } },
+    ) => void | Promise<void>,
+  ): Promise<string> {
+    const server = createServer(async (req, res) => {
+      const msg = await readJson(req);
+      if (msg.params?.clientInfo?.name === "verax-downstream-probe") {
+        await onProbe(req, res, msg);
+        return;
+      }
+      answerMcp(res, msg);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    return `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+  }
+
+  async function doctorCli(file: string): Promise<{ code: number; out: string; err: string }> {
+    const stateDir = temp();
+    const envPath = join(stateDir, "verax.env");
+    writeFileSync(
+      envPath,
+      [
+        "VERAX_ISSUER=http://127.0.0.1:8790",
+        "VERAX_JWKS_URL=http://127.0.0.1:8790/.well-known/jwks.json",
+        "VERAX_AUDIENCE=http://127.0.0.1:8787",
+        `VERAX_STATE_DIR=${stateDir}`,
+        "VERAX_POLICY_FILE=policy.json",
+        `VERAX_DOWNSTREAM=${file}`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const out = { text: "" };
+    const err = { text: "" };
+    const code = await runCli(["doctor", "--env-file", envPath], {
+      elevated: () => false,
+      env: {},
+      stdout: { write: (s: string) => { out.text += s; } },
+      stderr: { write: (s: string) => { err.text += s; } },
+    });
+    return { code, out: out.text, err: err.text };
+  }
+
+  async function undecidedProblems(url: string): Promise<string[]> {
+    const doc = { prefix: "kb", url, headers: credentialHeaders, timeoutMs: 400 };
+    let attachError: unknown = "attached";
+    try {
+      await attach(doc);
+    } catch (err) {
+      attachError = err;
+    }
+    const file = writeDoc(temp(), doc);
+    const reported = await doctorCli(file);
+    const problems: string[] = [];
+    const attachText = attachError instanceof Error ? attachError.message : String(attachError);
+    if (!new RegExp(UNDECIDED).test(attachText)) problems.push(`attach: ${attachText}`);
+    const line = reported.out.split("\n").find((item) => item.includes(UNDECIDED));
+    if (reported.code === 0 || !line?.startsWith("fail\t")) {
+      const credential = reported.out
+        .split("\n")
+        .filter((item) => item.includes("downstream-http-"))
+        .join(" | ");
+      problems.push(`doctor ${reported.code}: ${credential || "(no downstream-http line)"}`);
+    }
+    if (reported.out.includes(SECRET) || reported.err.includes(SECRET)) problems.push("secret leaked");
+    return problems;
+  }
+
+  for (const status of [400, 503, 429, 404] as const) {
+    const title =
+      status === 400
+        ? "400 to the probe protocol version is undecided at attach, and doctor --env-file fails naming it"
+        : `${status} is undecided at attach, and doctor --env-file fails naming it`;
+    it(title, async () => {
+      const seen: string[] = [];
+      const url = await childWhereProbe((_req, res, msg) => {
+        seen.push(String(msg.params?.protocolVersion ?? ""));
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id ?? null,
+            error: { code: -32603, message: "no" },
+          }),
+        );
+      });
+      const problems = await undecidedProblems(url);
+      if (status === 400 && (seen.length === 0 || seen.some((version) => version !== LATEST_PROTOCOL_VERSION))) {
+        problems.push(`protocol ${JSON.stringify(seen)} != ${LATEST_PROTOCOL_VERSION}`);
+      }
+      assert.deepEqual(problems, []);
+    });
+  }
+
+  it("200 with a JSON-RPC error is undecided at attach, and doctor --env-file fails naming it", async () => {
+    const url = await childWhereProbe((_req, res, msg) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id ?? 1,
+          error: { code: -32602, message: "Unsupported protocol version" },
+        }),
+      );
+    });
+    assert.deepEqual(await undecidedProblems(url), []);
+  });
+
+  it("headers after the timeout are undecided at attach, and doctor --env-file fails naming it", async () => {
+    const url = await childWhereProbe(async (_req, res, msg) => {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 900);
+        res.on("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      try {
+        if (!res.writableEnded && !res.destroyed) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? 1, result: { ok: true } }));
+        }
+      } catch {
+        /* the probe already stopped */
+      }
+    });
+    assert.deepEqual(await undecidedProblems(url), []);
+  });
+
+  it("a cut socket is undecided at attach, and doctor --env-file fails naming it", async () => {
+    const url = await childWhereProbe((req) => {
+      req.socket.destroy();
+    });
+    assert.deepEqual(await undecidedProblems(url), []);
+  });
+
+  it("an SSE error for another id followed by the probe result counts as answered", async () => {
+    const url = await childWhereProbe((_req, res, msg) => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({ jsonrpc: "2.0", id: 99, error: { code: -32600, message: "other" } })}\n\n`,
+      );
+      setTimeout(() => {
+        try {
+          if (!res.writableEnded) {
+            res.end(
+              `data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? 1, result: { ok: true } })}\n\n`,
+            );
+          }
+        } catch {
+          /* probe left */
+        }
+      }, 200);
+    });
+    const doc = { prefix: "kb", url, headers: credentialHeaders, timeoutMs: 2000 };
+    let attachError: unknown = "attached";
+    try {
+      await attach(doc);
+    } catch (err) {
+      attachError = err;
+    }
+    const attachText = attachError instanceof Error ? attachError.message : String(attachError);
+    assert.match(attachText, new RegExp(REASON));
+    assert.equal(attachText.includes("downstream-http-credential-undecided"), false);
+  });
+
+  it("local mode writes one warning line naming the downstream and the reason", async () => {
+    const { url } = await mcpChild({ requireCredential: false, status: 401 });
+    const lines: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      lines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return original(chunk);
+    }) as typeof process.stderr.write;
+    let attachError: unknown = "attached";
+    try {
+      await attach({ prefix: "local", url }, { local: true });
+    } catch (err) {
+      attachError = err;
+    } finally {
+      process.stderr.write = original;
+    }
+    const warnings = lines
+      .join("")
+      .split("\n")
+      .filter((line) => line.includes("downstream-http-credential"));
+    assert.equal(attachError, "attached");
+    assert.deepEqual(warnings, ["verax-body: local: downstream-http-credential-required:local"]);
+  });
+
+  it("the probe protocol version equals the SDK version", async () => {
+    const seen: string[] = [];
+    const url = await childWhereProbe((_req, res, msg) => {
+      seen.push(String(msg.params?.protocolVersion ?? ""));
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+    });
+    await attach({ prefix: "kb", url, headers: credentialHeaders });
+    assert.deepEqual(seen, [LATEST_PROTOCOL_VERSION]);
+  });
 
   it("rejects an acknowledgement that is not exactly acknowledged, including on stdio", () => {
     assert.throws(

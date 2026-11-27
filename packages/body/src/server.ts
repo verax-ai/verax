@@ -35,7 +35,7 @@ import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
 import { createBodyServices, TOOL_NAMES } from "./wiring.ts";
 import {
-  httpCredentialBlocks,
+  httpCredentialFinding,
   httpCredentialIsLocal,
   openDownstream,
   parseDownstreamDocument,
@@ -397,12 +397,15 @@ async function attachDownstream(
     try {
       // The manifest sits beside the operator's document. An installed body
       // cannot write the state directory, so the pin is read from here.
-      // Local mode is not a boundary: the same probe only warns from doctor.
-      // `installed` is VERAX_INSTALLED, which `verax install` writes; a JWKS file is not that.
+      // Local mode is not a boundary: the same finding is one stderr line
+      // here and a doctor warning. `installed` is VERAX_INSTALLED, which
+      // `verax install` writes. A JWKS file without that line is local mode.
+      // A body with no JWKS file is not.
       if (spec.url !== undefined) {
-        const answered = await probeHttpDownstream(spec);
-        if (!opts.local && httpCredentialBlocks(spec, answered)) {
-          throw new Error(`downstream-http-credential-required:${spec.prefix}`);
+        const finding = httpCredentialFinding(spec, await probeHttpDownstream(spec));
+        if (finding) {
+          if (opts.local) process.stderr.write(`verax-body: ${spec.prefix}: ${finding.id}\n`);
+          else throw new Error(finding.id);
         }
       }
       sessions.push(await openDownstream(spec, { definitionsDir: dirname(file) }));

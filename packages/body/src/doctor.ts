@@ -6,7 +6,7 @@ import { readLogTail } from "./body-log.ts";
 import { indexCoverage, listPieceFiles } from "@verax-ai/proxy";
 import { loadConfig, isLoopbackHost } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
-import { httpCredentialBlocks, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
+import { httpCredentialFinding, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
 import { lockHolderAlive, lockState } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 import { pendingAnchors } from "./anchor-cli.ts";
@@ -316,11 +316,13 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
 
 /**
  * One initialize per HTTP child, with none of its headers. `verax doctor`
- * appends these to `runDoctor`. An acknowledged child is a warning. One
- * that answers with no credential fails, except in local mode, which only
- * warns. Local mode is a JWKS file without `VERAX_INSTALLED=1`, the line
- * `verax install` writes. A child that refuses the probe (401 or 403) and
- * carries a header adds nothing. Header values are not written here.
+ * appends these to `runDoctor`. An acknowledged child is a warning. A child
+ * with no credential, or one the probe saw answer, fails
+ * `downstream-http-credential-required`. Any other outcome except 401 and
+ * 403 fails `downstream-http-credential-undecided`. Local mode, a JWKS file
+ * without `VERAX_INSTALLED=1`, only warns. A body with no JWKS file is not
+ * local mode. A child that refuses the probe (401 or 403) and carries a
+ * header adds nothing. Header values are not written here.
  */
 export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promise<DoctorCheck[]> {
   const downstreamPath = env.VERAX_DOWNSTREAM?.trim() ?? "";
@@ -338,7 +340,7 @@ export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promis
   const checks: DoctorCheck[] = [];
   for (const spec of specs) {
     if (spec.url === undefined) continue;
-    const answered = await probeHttpDownstream(spec);
+    const outcome = await probeHttpDownstream(spec);
     if (spec.unauthenticated === "acknowledged") {
       checks.push({
         id: `downstream-http-unauthenticated:${spec.prefix}`,
@@ -347,13 +349,12 @@ export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promis
       });
       continue;
     }
-    if (!httpCredentialBlocks(spec, answered)) continue;
+    const finding = httpCredentialFinding(spec, outcome);
+    if (!finding) continue;
     checks.push({
-      id: `downstream-http-credential-required:${spec.prefix}`,
+      id: finding.id,
       level: local ? "warn" : "fail",
-      detail: answered
-        ? `child ${spec.prefix} was not seen to refuse an initialize sent with no credential. An agent that can reach it can call it with no decision record.`
-        : `child ${spec.prefix} has no credential in headers.`,
+      detail: finding.detail,
     });
   }
   return checks;
