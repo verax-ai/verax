@@ -391,61 +391,147 @@ export function downstreamHasCredential(spec: DownstreamSpec): boolean {
 
 /**
  * Installed attach refuses this HTTP child. An acknowledgement is the only
- * way past it. `answered` means the probe got a JSON-RPC result with no
- * configured header on the request.
+ * way past it. `answered` means the probe saw a JSON-RPC result with no
+ * configured header on the request, or a 2xx whose outcome it could not decide.
  */
 export function httpCredentialBlocks(spec: DownstreamSpec, answered: boolean): boolean {
   if (spec.url === undefined || spec.unauthenticated === "acknowledged") return false;
   return !downstreamHasCredential(spec) || answered;
 }
 
-const PROBE_BODY_CAP = 1024 * 1024;
-
-function mcpAnswered(text: string): boolean {
-  const payloads: string[] = [];
-  if (/(^|\n)data:/.test(text)) {
-    for (const line of text.split(/\r?\n/)) {
-      if (line.startsWith("data:")) payloads.push(line.slice(5).trim());
-    }
-  } else {
-    payloads.push(text.trim());
-  }
-  for (const payload of payloads) {
-    if (payload === "" || payload === "[DONE]") continue;
-    try {
-      const msg = JSON.parse(payload) as { result?: unknown; error?: unknown };
-      if (msg !== null && typeof msg === "object" && "result" in msg && msg.error === undefined) return true;
-    } catch {
-      /* not a JSON-RPC message */
-    }
-  }
-  return false;
+/**
+ * Local mode only warns. `verax install` sets `installed` (`VERAX_INSTALLED=1`
+ * in verax.env). A JWKS file without that flag is `verax init --local`, not an install.
+ */
+export function httpCredentialIsLocal(input: { jwksFile?: string | null; installed?: boolean }): boolean {
+  const file = typeof input.jwksFile === "string" ? input.jwksFile.trim() !== "" : Boolean(input.jwksFile);
+  return file && input.installed !== true;
 }
 
-async function readCapped(res: Response, max: number): Promise<string> {
-  if (res.body === null) return "";
-  const reader = res.body.getReader();
-  const parts: Uint8Array[] = [];
-  let total = 0;
+const PROBE_BODY_CAP = 1024 * 1024;
+
+type ProbeCall = "answered" | "refused" | "undecided";
+
+/** A JSON-RPC result, including `"error": null`. An array is not a decision. */
+function classifyProbeValue(value: unknown): ProbeCall {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return "undecided";
+  const msg = value as { error?: unknown };
+  if ("result" in msg && msg.error == null) return "answered";
+  if ("error" in msg && msg.error != null) return "refused";
+  return "undecided";
+}
+
+function classifyProbePayload(payload: string): ProbeCall {
   try {
-    while (total < max) {
+    return classifyProbeValue(JSON.parse(payload));
+  } catch {
+    return "undecided";
+  }
+}
+
+/** Index of the next LF or bare CR. A CRLF is one break. */
+function lineBreak(text: string): { at: number; next: number } | null {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 0x0a) return { at: i, next: i + 1 };
+    if (c === 0x0d) return { at: i, next: text.charCodeAt(i + 1) === 0x0a ? i + 2 : i + 1 };
+  }
+  return null;
+}
+
+/**
+ * Reads a 2xx until a JSON-RPC result or error is in hand. A result returns
+ * immediately, including one whose stream stays open. Past the cap, on a
+ * timeout, or when the bytes are not a JSON-RPC result or error, the outcome
+ * is undecided and counts as answered: the child was not seen to refuse.
+ */
+class ProbeBody {
+  private buf = "";
+  private total = 0;
+  private readonly decoder = new TextDecoder();
+  private refused = false;
+  private undecided = false;
+  private readonly sse: boolean;
+  private readonly max: number;
+  constructor(sse: boolean, max: number) {
+    this.sse = sse;
+    this.max = max;
+  }
+
+  push(chunk: Uint8Array, eof: boolean): ProbeCall | "pending" {
+    const room = this.max - this.total;
+    if (room > 0 && chunk.byteLength > 0) {
+      const slice = chunk.byteLength > room ? chunk.subarray(0, room) : chunk;
+      this.total += slice.byteLength;
+      this.buf += this.decoder.decode(slice, { stream: true });
+    }
+    const end = eof || this.total >= this.max;
+    if (end) this.buf += this.decoder.decode();
+    return this.sse ? this.scanSse(end) : this.scanJson(end);
+  }
+
+  private scanJson(end: boolean): ProbeCall | "pending" {
+    const trimmed = this.buf.trim();
+    if (trimmed === "") return end ? "undecided" : "pending";
+    try {
+      return classifyProbeValue(JSON.parse(trimmed));
+    } catch {
+      return end ? "undecided" : "pending";
+    }
+  }
+
+  private scanSse(end: boolean): ProbeCall | "pending" {
+    const lines: string[] = [];
+    let rest = this.buf;
+    while (rest.length > 0) {
+      const br = lineBreak(rest);
+      if (br === null) break;
+      lines.push(rest.slice(0, br.at));
+      rest = rest.slice(br.next);
+    }
+    if (end && rest.length > 0) {
+      lines.push(rest);
+      rest = "";
+    }
+    this.buf = rest;
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "" || payload === "[DONE]") continue;
+      const call = classifyProbePayload(payload);
+      if (call === "answered") return "answered";
+      if (call === "refused") this.refused = true;
+      else this.undecided = true;
+    }
+    if (this.refused && !this.undecided) return "refused";
+    if (end) return this.undecided || !this.refused ? "undecided" : "refused";
+    return "pending";
+  }
+}
+
+async function readProbe(res: Response, max: number): Promise<boolean> {
+  if (res.body === null) return true;
+  const sse = ((res.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase() === "text/event-stream";
+  const reader = res.body.getReader();
+  const probe = new ProbeBody(sse, max);
+  try {
+    while (true) {
       const { done, value } = await reader.read();
-      if (done || value === undefined) break;
-      const room = max - total;
-      parts.push(value.byteLength > room ? value.subarray(0, room) : value);
-      total += value.byteLength;
-      if (total >= max) break;
+      const call = probe.push(value ?? new Uint8Array(), done);
+      if (call === "refused") return false;
+      if (call !== "pending") return true;
+      if (done) return true;
     }
   } finally {
     await reader.cancel().catch(() => undefined);
   }
-  return Buffer.concat(parts).toString("utf8");
 }
 
 /**
  * One `initialize`, and none of the operator's headers. A JSON-RPC result
- * means the child is reachable with no credential. Header values are not
- * sent and are not written into an error.
+ * means the child is reachable with no credential. A 2xx the probe cannot
+ * decide counts the same way. Header values are not sent and are not written
+ * into an error.
  */
 export async function probeHttpDownstream(spec: DownstreamSpec): Promise<boolean> {
   if (spec.url === undefined) return false;
@@ -479,9 +565,10 @@ export async function probeHttpDownstream(spec: DownstreamSpec): Promise<boolean
     return false;
   }
   try {
-    return mcpAnswered(await readCapped(res, PROBE_BODY_CAP));
+    return await readProbe(res, PROBE_BODY_CAP);
   } catch {
-    return false;
+    // A 2xx that timed out or broke mid-body was not seen to refuse.
+    return true;
   }
 }
 

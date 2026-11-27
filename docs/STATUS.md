@@ -834,17 +834,23 @@ Guards: `auth-rs256-audience`.
 
 ## HTTP downstream credential — not in a release
 
-Not in the 0.8.2 matrix above. An installed body refuses an HTTP downstream
+Not in the 0.9.0 matrix above. An installed body refuses an HTTP downstream
 that has no credential in `headers`, or that answers one `initialize` sent
 with none of those headers (`downstream-http-credential-required:<prefix>`).
+The probe reads the stream as it arrives. A JSON-RPC `result` is enough
+(`"error": null` counts), and a 2xx that times out, passes 1 MiB before a
+JSON-RPC result or error, or does not parse, is refused the same way.
 `"unauthenticated": "acknowledged"` is the only way to attach it anyway, and
-that field is part of the pin. `verax doctor` fails for a child that answers
-with no credential and warns for an acknowledgement. `verax init --local`
-only warns.
+that field is part of the pin. `verax install` writes `VERAX_INSTALLED=1`
+into `verax.env`; that is what makes the check refuse. `verax doctor
+--env-file <file>` loads that file the way `verax serve --env-file` does,
+fails for a child the probe does not see refuse, and warns for an
+acknowledgement. Doctor does not open `verax.env` unless the flag names it.
+`verax init --local` does not write `VERAX_INSTALLED` and only warns.
 
 | Capability | Since | What it does | What it does not do | Guard |
 | --- | --- | --- | --- | --- |
-| HTTP downstream credential | not released | On attach and on `verax doctor`, one MCP `initialize` is sent to each HTTP child with no configured headers. An installed body refuses a child with no credential header, or one that returns a JSON-RPC result to that probe. An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. Local mode only warns. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. | `downstream-http-credential` |
+| HTTP downstream credential | not released | On attach and on `verax doctor --env-file`, one MCP `initialize` is sent to each HTTP child with no configured headers. The probe reads the stream as it arrives. An installed body (`VERAX_INSTALLED=1` in `verax.env`, written by `verax install`) refuses a child with no credential header, one that returns a JSON-RPC result (`"error": null` counts), or a 2xx the probe cannot decide (timeout, 1 MiB cap, or bytes that are not a JSON-RPC result or error). An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. `verax doctor --env-file` loads the file the way `verax serve --env-file` does and does not open `verax.env` on its own. Local mode (`verax init --local`) only warns. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. A non-empty header counts as a credential; the probe is what decides the call. | `downstream-http-credential` |
 
 ## Historical record
 

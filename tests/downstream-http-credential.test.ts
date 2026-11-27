@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server as HttpServer } from "node:http";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -10,9 +10,12 @@ import { canonical } from "@cedulon/core";
 import { sha256Canonical } from "@verax-ai/proxy";
 import { exportJWK, generateKeyPair } from "jose";
 
+import { runCli } from "../packages/body/src/cli.ts";
+import { loadConfig } from "../packages/body/src/config.ts";
 import { doctorExit, downstreamCredentialChecks, runDoctor, type DoctorCheck } from "../packages/body/src/doctor.ts";
 import { parseDownstreamJson } from "../packages/body/src/downstream.ts";
 import { runDownstreamPin } from "../packages/body/src/downstream-pin.ts";
+import { loadEnvFile, runInitLocal } from "../packages/body/src/init-local.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { startDevIssuer, type DevIssuer } from "./issuer-helper.ts";
 
@@ -155,6 +158,96 @@ const credentialHeaders = {
   "X-Child-Credential": SECRET,
 };
 
+/** Probe cap in `downstream.ts` is 1 MiB. The result sits past it. */
+const PAST_PROBE_CAP = 1024 * 1024 + 64;
+
+const RESULT = { jsonrpc: "2.0", id: 1, result: { ok: true } };
+
+/**
+ * The probe is the only request that sees `onProbe`. A later attach, which
+ * the old probe treated as "not answered", gets a normal MCP handshake.
+ */
+async function branchingChild(onProbe: (res: ServerResponse) => void): Promise<string> {
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    let name = "";
+    let method = "";
+    let id: unknown = 1;
+    try {
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        id?: unknown;
+        method?: string;
+        params?: { clientInfo?: { name?: string } };
+      };
+      name = msg.params?.clientInfo?.name ?? "";
+      method = String(msg.method ?? "");
+      id = msg.id ?? 1;
+    } catch {
+      /* not json */
+    }
+    if (name === "verax-downstream-probe") {
+      onProbe(res);
+      return;
+    }
+    if (method.startsWith("notifications/")) {
+      res.writeHead(202).end();
+      return;
+    }
+    const result =
+      method === "tools/list"
+        ? { tools: [{ name: "lookup", description: "looks up", inputSchema: { type: "object", properties: {} } }] }
+        : { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "child", version: "0" } };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+}
+
+function answeredCases(): Array<[string, (res: ServerResponse) => void]> {
+  return [
+    [
+      "a result then a stream held open past the timeout",
+      (res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write(JSON.stringify(RESULT));
+      },
+    ],
+    [
+      "a result after more than the size cap",
+      (res) => {
+        const pad = Buffer.alloc(PAST_PROBE_CAP, 0x20);
+        const tail = Buffer.from(JSON.stringify(RESULT));
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(Buffer.concat([pad, tail]));
+      },
+    ],
+    [
+      "an SSE result whose lines end in bare CR",
+      (res) => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.end(`event: message\rdata: ${JSON.stringify(RESULT)}\r\r`);
+      },
+    ],
+    [
+      "a result whose error is null",
+      (res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ...RESULT, error: null }));
+      },
+    ],
+    [
+      "an array body",
+      (res) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify([RESULT]));
+      },
+    ],
+  ];
+}
+
 describe("HTTP downstream credential", { timeout: 60_000 }, () => {
   it("installed attach refuses a child that answers with no headers, and doctor fails naming it", async () => {
     const { url, hits } = await mcpChild({ requireCredential: false, status: 401 });
@@ -294,6 +387,74 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     });
     assert.equal(hits, 0);
   });
+
+  /**
+   * The same arguments `verax install` passes to `runInitLocal`, then the
+   * file the service loads. A child that answers `initialize` with no
+   * credential must be refused here, and `doctor --env-file` must fail on
+   * that name. `VERAX_DOWNSTREAM` is only in the env file.
+   */
+  it("install's init path refuses a child that answers with no credential, and doctor --env-file fails naming it", async () => {
+    const { url } = await mcpChild({ requireCredential: false, status: 401 });
+    const stateDir = temp();
+    const code = await runInitLocal(
+      ["--local", stateDir, "--days", "30", "--port", "8791"],
+      { stdout: { write() {} }, stderr: { write() {} } },
+      { quiet: true, noOwnerGrant: true, installed: true },
+    );
+    assert.equal(code, 0);
+    const doc = join(stateDir, "downstream.json");
+    writeFileSync(doc, `${JSON.stringify({ prefix: "kb", url })}\n`, "utf8");
+    const envPath = join(stateDir, "verax.env");
+    appendFileSync(envPath, `VERAX_DOWNSTREAM=${doc}\n`);
+
+    const env: NodeJS.ProcessEnv = {};
+    const loadedFile = loadEnvFile(envPath, env);
+    assert.equal(loadedFile.ok, true);
+    const loaded = loadConfig(env);
+    assert.equal(loaded.ok, true);
+    if (!loaded.ok) return;
+    let attachError: unknown = "attached";
+    try {
+      bodies.push(await listen({ ...loaded.value, bindPort: 0 }));
+    } catch (err) {
+      attachError = err;
+    }
+
+    const out = { text: "" };
+    const err = { text: "" };
+    const doctorEnv: NodeJS.ProcessEnv = { ...process.env };
+    for (const key of Object.keys(doctorEnv)) {
+      if (key.toUpperCase().startsWith("VERAX_")) delete doctorEnv[key];
+    }
+    const doctorCode = await runCli(["doctor", "--env-file", envPath], {
+      elevated: () => false,
+      env: doctorEnv,
+      stdout: { write: (s: string) => (out.text += s) },
+      stderr: { write: (s: string) => (err.text += s) },
+    });
+    const problems: string[] = [];
+    const attachText = attachError instanceof Error ? attachError.message : String(attachError);
+    if (!new RegExp(REASON).test(attachText)) problems.push(`attach: ${attachText}`);
+    const doctorLine = out.text.split("\n").find((line) => line.includes(REASON));
+    if (!doctorLine?.startsWith("fail\t")) problems.push(`doctor ${doctorCode}: ${doctorLine ?? out.text}\n${err.text}`);
+    assert.deepEqual(problems, []);
+  });
+
+  for (const [name, onProbe] of answeredCases()) {
+    it(`${name} counts as answered and is refused at attach`, async () => {
+      const url = await branchingChild(onProbe);
+      await assert.rejects(
+        attach({
+          prefix: "kb",
+          url,
+          headers: { Authorization: `Bearer ${SECRET}` },
+          timeoutMs: 800,
+        }),
+        new RegExp(REASON),
+      );
+    });
+  }
 
   it("rejects an acknowledgement that is not exactly acknowledged, including on stdio", () => {
     assert.throws(

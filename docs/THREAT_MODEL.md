@@ -98,13 +98,19 @@ error at attach reached the terminal of `verax serve` as it was.
 
 An HTTP downstream the agent's account can also reach is a way around the
 gate: the agent calls that server itself and no decision record is written.
-An installed body refuses one that has no credential in `headers`, or that
-answers an initialize without those headers, unless the document says
-`"unauthenticated": "acknowledged"`. That acknowledgement is part of the
-child's pin. `verax doctor` fails when a child answers with no credential
-and warns when the acknowledgement is present. Local mode only warns.
-Verax can check that the downstream refuses an unauthenticated call; it
-cannot check where else the downstream's own credential is stored.
+An installed body (`verax install` writes `VERAX_INSTALLED=1` into
+`verax.env`) refuses one that has no credential in `headers`, or that the
+probe does not see refuse an initialize sent without those headers, unless
+the document says `"unauthenticated": "acknowledged"`. A JSON-RPC `result`
+counts, `"error": null` included, and so does a 2xx that times out, passes
+1 MiB, or does not parse. The stream is read as it arrives. That
+acknowledgement is part of the child's pin. `verax doctor --env-file` fails
+when a child is not seen to refuse, and warns when the acknowledgement is
+present. The flag loads the file the way `verax serve --env-file` does;
+doctor does not open `verax.env` on its own. Local mode (`verax init
+--local`) only warns. Verax can check that the downstream refuses an
+unauthenticated call; it cannot check where else the downstream's own
+credential is stored.
 
 ## the operator is honest but forgetful
 

@@ -369,11 +369,16 @@ true.
 - Doctor and heartbeat: `verax doctor` names what is missing or stale before
   the first call finds out.
 - Downstream HTTP: an HTTP downstream must require a credential that only
-  the Verax service holds, set in `headers`. Verax refuses one that answers
-  an initialize without that credential (`downstream-http-credential-required`).
-  The operator can attach it anyway only by writing `"unauthenticated":
-  "acknowledged"` on that child; the acknowledgement is part of the child's
-  pin, and `verax doctor` then warns. Local mode (`verax init --local`) only
+  the Verax service holds, set in `headers`. An installed body (`verax
+  install`, which writes `VERAX_INSTALLED=1` into `verax.env`) refuses one
+  that answers an initialize without that credential, or whose 2xx the probe
+  cannot decide (`downstream-http-credential-required`). The probe reads the
+  stream as it arrives; `"error": null` counts as a result. The operator can
+  attach it anyway only by writing `"unauthenticated": "acknowledged"` on
+  that child; the acknowledgement is part of the child's pin, and `verax
+  doctor --env-file` then warns. That flag loads the file the way `verax
+  serve --env-file` does; doctor does not open `verax.env` on its own. Local
+  mode (`verax init --local`) does not write `VERAX_INSTALLED` and only
   warns, because it is not a boundary. Verax can check that the downstream
   refuses an unauthenticated call; it cannot check where else the
   downstream's own credential is stored.

@@ -31,12 +31,13 @@ Bearer token the configured issuer did not sign.
 | `VERAX_ISSUER` | yes | Issuer the agent's token must carry. |
 | `VERAX_JWKS_URL` | one of | Where the body fetches the keys that verify that token. Set this or `VERAX_JWKS_FILE`, not both. |
 | `VERAX_JWKS_FILE` | one of | Path to a JWKS JSON file read once at start, instead of fetching `VERAX_JWKS_URL`. Accepted only with a loopback bind. |
+| `VERAX_INSTALLED` | no | `1` when `verax install` wrote `verax.env`. The HTTP credential check then refuses. Absent, a JWKS file is local mode and that check only warns. |
 | `VERAX_AUDIENCE` | yes | Audience the token must name, so a token minted for something else is refused. Use the MCP URL, for example `https://verax.example/mcp`: a 401 then names the resource metadata a client reads to find the issuer. Any other string works for tokens, but the 401 carries a plain `Bearer` challenge and `verax doctor` warns. |
 | `VERAX_STATE_DIR` | yes | Directory the ledger, keys and approvals live in. It stays on this machine. |
 | `VERAX_POLICY_FILE` | yes | Policy the gate applies. `@verax-ai/proxy` ships `policy/default.json`, which denies what it does not name. |
 | `VERAX_BIND` | no | `host:port` to listen on. Default `127.0.0.1:8787`; anything but loopback needs `VERAX_TLS_TERMINATED=1`. |
 | `VERAX_INVENTORY_FILE` | no | Roster document the body serves. The format is `@verax-ai/inventory`. |
-| `VERAX_DOWNSTREAM` | no | Path to a JSON document naming MCP servers to put behind this gate: one `{ prefix, command?, args?, cwd?, env?, url?, headers?, timeoutMs?, trust?, unauthenticated? }` or an array of them. Each child names exactly one way in — `command` to spawn it over stdio, or `url` to reach one already running over Streamable HTTP. An HTTP child must require a credential that only the Verax service holds, set in `headers`. An installed body refuses a child that has no such header, or that answers an initialize without those headers (`downstream-http-credential-required`), unless the document says `"unauthenticated": "acknowledged"`. That acknowledgement is part of the child's pin. `verax doctor` fails when the child answers with no credential and warns for the acknowledgement. `verax init --local` only warns. Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child requires `"trust": "same-user"` (it runs as the same user as the body and can read the signing keys); an HTTP child does not ask for that field and must not carry it. This is a breaking change: existing stdio documents do not open until the field is added. A path and not the JSON itself, because the document may name a key in `env` or `headers`. Their tools are served as `prefix.childName` and need an exact policy rule under that name; a named child that cannot be opened stops the body. |
+| `VERAX_DOWNSTREAM` | no | Path to a JSON document naming MCP servers to put behind this gate: one `{ prefix, command?, args?, cwd?, env?, url?, headers?, timeoutMs?, trust?, unauthenticated? }` or an array of them. Each child names exactly one way in — `command` to spawn it over stdio, or `url` to reach one already running over Streamable HTTP. An HTTP child must require a credential that only the Verax service holds, set in `headers`. An installed body (`verax install` writes `VERAX_INSTALLED=1` into `verax.env`) refuses a child that has no such header, or that the probe does not see refuse an initialize without those headers (`downstream-http-credential-required`), unless the document says `"unauthenticated": "acknowledged"`. The probe reads the stream as it arrives. A JSON-RPC `result` counts, `"error": null` included, and so does a 2xx that times out, passes 1 MiB, or does not parse. That acknowledgement is part of the child's pin. `verax doctor --env-file <file>` loads that file the way `verax serve --env-file` does, fails when the probe does not see a refusal, and warns for the acknowledgement. Doctor does not open `verax.env` unless the flag names it. `verax init --local` does not write `VERAX_INSTALLED` and only warns. Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child requires `"trust": "same-user"` (it runs as the same user as the body and can read the signing keys); an HTTP child does not ask for that field and must not carry it. This is a breaking change: existing stdio documents do not open until the field is added. A path and not the JSON itself, because the document may name a key in `env` or `headers`. Their tools are served as `prefix.childName` and need an exact policy rule under that name; a named child that cannot be opened stops the body. |
 
 The agent's token is a JWT signed with ES256, EdDSA or RS256 by a key in that JWKS. An RSA key must be at least 2048 bits; HS256 and other shared-secret algorithms are refused.
 It must carry `iss` (`VERAX_ISSUER`), `aud` (`VERAX_AUDIENCE`), `sub`, `iat`,
@@ -44,14 +45,16 @@ It must carry `iss` (`VERAX_ISSUER`), `aud` (`VERAX_AUDIENCE`), `sub`, `iat`,
 without `jti` is refused with 401, because a revocation names a token by its
 `jti`. Check that your issuer sets it on the tokens it gives agents.
 
-`verax doctor` names what is missing. A misconfigured body exits with code 78
-before it listens.
+`verax doctor` names what is missing. `verax doctor --env-file verax.env` reads
+the file an install wrote; without that flag a `VERAX_DOWNSTREAM` that lives
+only there is not checked. A misconfigured body exits with code 78 before it
+listens.
 
 ## Run
 
 ```sh
 verax            # serve MCP at http://127.0.0.1:8787/mcp
-verax doctor     # check the configuration this process would run with
+verax doctor --env-file verax.env   # same check, after loading that file
 ```
 
 Point an MCP client at `http://127.0.0.1:8787/mcp` with a Bearer token from

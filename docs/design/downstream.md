@@ -48,19 +48,28 @@ and a `url` that is not `http:` or `https:` is `downstream-url-invalid`.
 `headers` is the operator's, for a child that wants its own bearer; the
 body's token is not forwarded on either transport. An HTTP downstream must
 require a credential that only the Verax service holds, set in `headers`.
-On attach, and again from `verax doctor`, Verax sends one MCP `initialize`
-to that URL with no configured headers. An installed body (`verax install`)
-refuses the child when it has no such header, or when that probe gets a
-JSON-RPC result (`downstream-http-credential-required:<prefix>`). The
-operator can attach it anyway only by writing `"unauthenticated":
-"acknowledged"` on that child. The acknowledgement is part of the pin: a
-manifest written by `verax downstream pin` records it, and a pin that does
-not match the document does not attach. `verax doctor` fails for a child
-that answers with no credential, and warns for one that is acknowledged.
-`verax init --local` only warns, because local mode is not a boundary.
-The probe never sends the header values and never writes them into a
-finding. Verax can check that the downstream refuses an unauthenticated
-call; it cannot check where else the downstream's own credential is stored.
+On attach, and again from `verax doctor --env-file`, Verax sends one MCP
+`initialize` to that URL with no configured headers. The probe reads the
+answer as it arrives and stops at a JSON-RPC `result`; the stream does not
+have to end, `"error": null` is not an error, and an SSE line may end in a
+bare CR. A 2xx that times out, passes 1 MiB before a JSON-RPC result or
+error, or does not parse, is refused the same way: the child was not seen
+to refuse the call. An installed body refuses the child when it has no such
+header, or when the probe comes back that way
+(`downstream-http-credential-required:<prefix>`). `verax install` writes
+`VERAX_INSTALLED=1` into `verax.env`; that is the signal, not the JWKS file
+`verax init --local` also writes. The operator can attach it anyway only by
+writing `"unauthenticated": "acknowledged"` on that child. The
+acknowledgement is part of the pin: a manifest written by `verax downstream
+pin` records it, and a pin that does not match the document does not attach.
+`verax doctor --env-file <file>` loads that file the way `verax serve
+--env-file` does. It fails for a child the probe does not see refuse, and
+warns for one that is acknowledged. Doctor does not open `verax.env` unless
+the flag names it. `verax init --local` does not write `VERAX_INSTALLED` and
+only warns, because local mode is not a boundary. The probe never sends the
+header values and never writes them into a finding. Verax can check that
+the downstream refuses an unauthenticated call; it cannot check where else
+the downstream's own credential is stored.
 
 The live Conarium and
 Tugra servers are reachable only this way — and the local stdio Conarium
@@ -230,11 +239,15 @@ it does not provide a protection. The bound is known and open.
 
 An HTTP child the agent's account can also reach is the same kind of gap
 on the network: the agent calls that server itself and no decision record
-is written. An installed body refuses one that has no credential in
-`headers`, or that answers an initialize without those headers, unless the
-document says `"unauthenticated": "acknowledged"`. Verax can check that
-the downstream refuses an unauthenticated call; it cannot check where else
-the downstream's own credential is stored.
+is written. An installed body (`VERAX_INSTALLED=1`, written by `verax
+install`) refuses one that has no credential in `headers`, or that the
+probe does not see refuse an initialize sent without those headers — a
+JSON-RPC `result` (`"error": null` included), or a 2xx that times out,
+passes 1 MiB, or does not parse — unless the document says
+`"unauthenticated": "acknowledged"`. `verax doctor --env-file` is how
+`verax.env` is read. Verax can check that the downstream refuses an
+unauthenticated call; it cannot check where else the downstream's own
+credential is stored.
 
 **Why.** The threat model is a hostile brain, not a hostile
 operator. Egress exists to stop the brain picking a destination.

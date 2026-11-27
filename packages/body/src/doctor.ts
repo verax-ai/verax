@@ -6,7 +6,7 @@ import { readLogTail } from "./body-log.ts";
 import { indexCoverage, listPieceFiles } from "@verax-ai/proxy";
 import { loadConfig, isLoopbackHost } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
-import { httpCredentialBlocks, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
+import { httpCredentialBlocks, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
 import { lockHolderAlive, lockState } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 import { pendingAnchors } from "./anchor-cli.ts";
@@ -318,8 +318,9 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
  * One initialize per HTTP child, with none of its headers. `verax doctor`
  * appends these to `runDoctor`. An acknowledged child is a warning. One
  * that answers with no credential fails, except in local mode, which only
- * warns. A child that refuses the probe (401 or 403) and carries a header
- * adds nothing. Header values are not written here.
+ * warns. Local mode is a JWKS file without `VERAX_INSTALLED=1`, the line
+ * `verax install` writes. A child that refuses the probe (401 or 403) and
+ * carries a header adds nothing. Header values are not written here.
  */
 export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promise<DoctorCheck[]> {
   const downstreamPath = env.VERAX_DOWNSTREAM?.trim() ?? "";
@@ -330,7 +331,10 @@ export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promis
   } catch {
     return [];
   }
-  const local = Boolean(env.VERAX_JWKS_FILE?.trim());
+  const local = httpCredentialIsLocal({
+    jwksFile: env.VERAX_JWKS_FILE,
+    installed: env.VERAX_INSTALLED?.trim() === "1",
+  });
   const checks: DoctorCheck[] = [];
   for (const spec of specs) {
     if (spec.url === undefined) continue;
@@ -348,7 +352,7 @@ export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promis
       id: `downstream-http-credential-required:${spec.prefix}`,
       level: local ? "warn" : "fail",
       detail: answered
-        ? `child ${spec.prefix} answered an initialize with no credential. An agent that can reach it can call it with no decision record.`
+        ? `child ${spec.prefix} was not seen to refuse an initialize sent with no credential. An agent that can reach it can call it with no decision record.`
         : `child ${spec.prefix} has no credential in headers.`,
     });
   }

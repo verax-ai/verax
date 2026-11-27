@@ -51,12 +51,17 @@ No valid report yet.
 ## HTTP downstreams
 
 An HTTP downstream must require a credential that only the Verax service
-holds, set in `headers`. Verax refuses one that answers an initialize
-without that credential. The operator can record an exception with
-`"unauthenticated": "acknowledged"` on that child; an installed body then
-attaches it, and `verax doctor` warns. Local mode only warns. Verax can
-check that the downstream refuses an unauthenticated call; it cannot check
-where else the downstream's own credential is stored.
+holds, set in `headers`. An installed body (`verax install` writes
+`VERAX_INSTALLED=1` into `verax.env`) refuses one that answers an initialize
+without that credential, and a 2xx the probe cannot decide: the read times
+out, the body passes 1 MiB before a JSON-RPC result or error, or the bytes
+do not parse. `"error": null` counts as a result. The operator can record an
+exception with `"unauthenticated": "acknowledged"` on that child; an
+installed body then attaches it, and `verax doctor --env-file` warns. That
+flag loads the file the way `verax serve --env-file` does. Local mode
+(`verax init --local`, no `VERAX_INSTALLED`) only warns. Verax can check
+that the downstream refuses an unauthenticated call; it cannot check where
+else the downstream's own credential is stored.
 
 ## Supported versions
 

@@ -36,6 +36,7 @@ import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
 import { createBodyServices, TOOL_NAMES } from "./wiring.ts";
 import {
   httpCredentialBlocks,
+  httpCredentialIsLocal,
   openDownstream,
   parseDownstreamDocument,
   probeHttpDownstream,
@@ -397,6 +398,7 @@ async function attachDownstream(
       // The manifest sits beside the operator's document. An installed body
       // cannot write the state directory, so the pin is read from here.
       // Local mode is not a boundary: the same probe only warns from doctor.
+      // `installed` is VERAX_INSTALLED, which `verax install` writes; a JWKS file is not that.
       if (spec.url !== undefined) {
         const answered = await probeHttpDownstream(spec);
         if (!opts.local && httpCredentialBlocks(spec, answered)) {
@@ -454,7 +456,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.
   const { sessions, specs: downstreamSpecs } = await attachDownstream(config.downstreamFile ?? null, bodyPublicKeyPems, {
-    local: Boolean(config.jwksFile),
+    local: httpCredentialIsLocal(config),
   });
   const extraTools = sessions.flatMap((session) => session.tools);
   let services: ReturnType<typeof createBodyServices>;
