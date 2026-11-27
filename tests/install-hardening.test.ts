@@ -1,13 +1,15 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
 import {
   ELEVATED_LOADER_ENV,
+  codeDirFor,
   elevatedPreloadRefusal,
   installTreeRoot,
   installedServiceModuleRefusal,
@@ -15,8 +17,10 @@ import {
   parentModuleAclRefusal,
   planInstall,
   runInstall,
+  runUninstall,
   systemToolName,
   windowsParentModuleLockPaths,
+  windowsPowerShellScripts,
   type PlanOp,
 } from "../packages/body/src/install.ts";
 
@@ -136,6 +140,8 @@ describe("parent module directories", () => {
     const held = installedServiceModuleRefusal(entry, "win32", {
       exists: () => true,
       sddl: () => ({ status: 0, text: adminSddl }),
+      reparse: () => false,
+      empty: () => true,
     });
     assert.equal(held, null);
   });
@@ -307,14 +313,15 @@ describe("a pre-registered Verax Body task", () => {
 });
 
 describe("Linux code tree ownership", () => {
-  it("plans chown -R root:root and chmod -R go-w after npm and before the manifest", () => {
+  it("plans chown -R root:root and chmod -R u=rwX,go=rX after npm and before the manifest", () => {
     const plan = planInstall("linux", linuxEnv, linuxOpts);
     if (!plan.ok) throw new Error(plan.message);
     const npmAt = plan.ops.findIndex((op) => op.op === "argv" && op.argv.includes("install") && op.argv.includes("--prefix"));
     const chownAt = plan.ops.findIndex((op) => op.op === "argv" && op.argv.includes("-R") && op.argv.includes("root:root") && op.argv.includes(plan.codeDir));
-    const chmodAt = plan.ops.findIndex((op) => op.op === "argv" && op.argv.includes("-R") && op.argv.includes("go-w") && op.argv.includes(plan.codeDir));
+    const chmodAt = plan.ops.findIndex((op) => op.op === "argv" && op.argv.includes("-R") && op.argv.includes("u=rwX,go=rX") && op.argv.includes(plan.codeDir));
+    const findAt = plan.ops.findIndex((op) => op.op === "argv" && systemToolName(op.argv[0] ?? "") === "find" && op.argv.includes("/022"));
     const manifestAt = plan.ops.findIndex((op) => op.op === "manifest");
-    assert.ok(npmAt >= 0 && chownAt > npmAt && chmodAt === chownAt + 1 && manifestAt > chmodAt);
+    assert.ok(npmAt >= 0 && chownAt > npmAt && chmodAt === chownAt + 1 && findAt === chmodAt + 1 && manifestAt > findAt);
     const chown = plan.ops[chownAt];
     const mode = plan.ops[chmodAt];
     if (!chown || chown.op !== "argv" || !mode || mode.op !== "argv") throw new Error("missing ownership steps");
@@ -343,6 +350,10 @@ describe("elevated loader environment", () => {
       "LD_AUDIT",
       "DYLD_INSERT_LIBRARIES",
       "DYLD_LIBRARY_PATH",
+      "OPENSSL_CONF",
+      "OPENSSL_MODULES",
+      "OPENSSL_ENGINES",
+      "NODE_COMPILE_CACHE",
     ]);
     assert.match(elevatedPreloadRefusal({ NODE_OPTIONS: "--require /tmp/p.js" }, []) ?? "", /NODE_OPTIONS or a preload flag is set/);
     assert.match(elevatedPreloadRefusal({}, ["--require", "/tmp/p.js"]) ?? "", /preload flag/);
@@ -380,3 +391,375 @@ describe("elevated loader environment", () => {
     }
   });
 });
+
+const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
+const inheritOnlyWriteSddl = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;OICIIO;WD;;;BU)";
+const inheritOnlyReadSddl = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)(A;OICIIO;0x1200a9;;;BU)";
+const newLoaderNames = ["OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "NODE_COMPILE_CACHE"] as const;
+
+describe("install hardening c2", () => {
+  const serviceEntry = () => `${codeDirFor("win32")}\\node_modules\\@verax-ai\\body\\dist\\cli.js`;
+
+  it("grants the new service SID on a parent node_modules left by an earlier install", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-grant-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const grants: string[] = [];
+    try {
+      await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        moduleDirExists: () => true,
+        exec: (argv, stdin) => {
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const out: Record<string, string> = {};
+            for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+            return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes(".Sddl")) {
+            const matched = blob.match(/LiteralPath '([^']*)'/);
+            const target = (matched?.[1] ?? "").replace(/''/g, "'");
+            return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+          }
+          if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "icacls" && argv.some((arg) => arg.includes(":(OI)(CI)RX"))) {
+            grants.push(argv.join(" "));
+          }
+          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          if (argv.includes("--omit=dev")) return { status: 1, stdout: "", stderr: "npm failed\n" };
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: () => undefined } },
+      });
+      assert.ok(
+        grants.some((line) => /\\node_modules /i.test(line) && !/\\Verax\\node_modules /i.test(line) && line.includes("*S-1-5-21-1:(OI)(CI)RX")),
+        grants.join("\n"),
+      );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("rollback removes a parent node_modules this install created", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-roll-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const parent = join(programFiles, "node_modules");
+    mkdirSync(parent, { recursive: true });
+    try {
+      const code = await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        moduleDirExists: (dir) => dir.toLowerCase() === parent.toLowerCase(),
+        exec: (argv, stdin) => {
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const out: Record<string, string> = {};
+            for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+            return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes("CreateDirectory")) return { status: 0, stdout: `VERAX_PARENT_MODULE_CREATED:${parent}\n`, stderr: "" };
+          if (blob.includes(".Sddl")) {
+            const matched = blob.match(/LiteralPath '([^']*)'/);
+            const target = (matched?.[1] ?? "").replace(/''/g, "'");
+            return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+          }
+          if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          if (argv.includes("--omit=dev")) return { status: 1, stdout: "", stderr: "npm failed\n" };
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: () => undefined } },
+      });
+      assert.notEqual(code, 0);
+      assert.equal(existsAfter(parent), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("full uninstall removes an empty parent Verax created and drops the grant when it is not empty", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-uninst-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const emptyParent = join(programFiles, "node_modules");
+    const filledParent = join(root, "node_modules");
+    const planted = join(filledParent, "planted.js");
+    const removed: string[] = [];
+    mkdirSync(join(programData, "Verax"), { recursive: true });
+    mkdirSync(emptyParent, { recursive: true });
+    mkdirSync(filledParent, { recursive: true });
+    writeFileSync(planted, "x");
+    writeFileSync(
+      join(programData, "Verax", "install.json"),
+      `${JSON.stringify({ version: "0.3.0", codeDir: join(programFiles, "Verax"), parentModuleDirs: [emptyParent, filledParent], accountSid: "S-1-5-21-9" })}\n`,
+    );
+    try {
+      const code = await runUninstall(["uninstall"], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        exec: (argv) => {
+          if (systemToolName(argv[0] ?? "") === "icacls" && argv.includes("/remove:g")) {
+            removed.push(argv.join(" "));
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (systemToolName(argv[0] ?? "") === "schtasks") return { status: 1, stdout: "", stderr: "" };
+          if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
+          return { status: 1, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: () => undefined } },
+      });
+      assert.equal(code, 0);
+      assert.equal(existsAfter(emptyParent), false);
+      assert.equal(existsAfter(planted), true);
+      assert.ok(removed.some((line) => line.toLowerCase().includes(filledParent.toLowerCase()) && line.includes("*S-1-5-21-9")), removed.join("\n"));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an inheritable write ACE, including inherit-only, and a parent that is a reparse point or not empty", () => {
+    assert.match(parentModuleAclRefusal("C:\\node_modules", inheritOnlyWriteSddl) ?? "", /can be changed by a non-administrator/);
+    assert.equal(parentModuleAclRefusal("C:\\node_modules", inheritOnlyReadSddl), null);
+    const entry = serviceEntry();
+    const reparse = installedServiceModuleRefusal(entry, "win32", {
+      exists: () => true,
+      sddl: () => ({ status: 0, text: adminSddl }),
+      reparse: () => true,
+      empty: () => true,
+    });
+    assert.match(reparse ?? "", /is a reparse point/);
+    assert.match(reparse ?? "", /the service will not start/);
+    const filled = installedServiceModuleRefusal(entry, "win32", {
+      exists: () => true,
+      sddl: () => ({ status: 0, text: adminSddl }),
+      reparse: () => false,
+      empty: () => false,
+    });
+    assert.match(filled ?? "", /is not empty/);
+    const script = windowsPowerShellScripts().find((item) => item.id === "parent-module-lock")?.script ?? "";
+    assert.match(script, /SetAccessRuleProtection/);
+    assert.match(script, /DirectorySecurity/);
+  });
+
+  it("refuses install when a parent is a junction or not empty after it is locked", async () => {
+    for (const failure of ["is a reparse point", "is not empty"] as const) {
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-race-")));
+      const programData = join(root, "data");
+      const programFiles = join(root, "files");
+      const err: string[] = [];
+      try {
+        const code = await runInstall(["install", "--port", String(await freePort())], {
+          platform: "win32",
+          env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+          windowsMachineRoots: { programData, programFiles },
+          elevated: () => true,
+          codeProbe: () => false,
+          layout: winOpts,
+          moduleDirExists: () => false,
+          exec: (argv, stdin) => {
+            const blob = argv.join("\n");
+            if (stdin && stdin.startsWith("[")) {
+              const out: Record<string, string> = {};
+              for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+              return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+            }
+            if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+            if (blob.includes("FileAttributes") && blob.includes("ReparsePoint")) {
+              return { status: 1, stdout: "", stderr: `refusing: parent module directory C:\\node_modules is outside the install tree and ${failure}\n` };
+            }
+            if (blob.includes(".Sddl")) {
+              const matched = blob.match(/LiteralPath '([^']*)'/);
+              const target = (matched?.[1] ?? "").replace(/''/g, "'");
+              return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+            }
+            if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+            if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+            if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+            if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+            if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+            if (argv.includes("--omit=dev")) return { status: 1, stdout: "", stderr: "npm failed\n" };
+            return { status: 0, stdout: "", stderr: "" };
+          },
+          io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+        });
+        assert.equal(code, 78, err.join(""));
+        assert.match(err.join(""), new RegExp(failure));
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("does not check a user-level entry, and does check a mixed-separator path under the installed code directory", () => {
+    const userEntry = "C:\\Users\\operator\\AppData\\Roaming\\npm\\node_modules\\@verax-ai\\body\\dist\\cli.js";
+    const user = installedServiceModuleRefusal(userEntry, "win32", {
+      exists: () => true,
+      sddl: () => ({ status: 0, text: plantedSddl }),
+      serviceCodeDirs: [codeDirFor("win32")],
+    });
+    assert.equal(user, null);
+    const code = codeDirFor("win32");
+    const mixed = `${code}\\node_modules/@verax-ai/body\\dist/cli.js`;
+    assert.equal(installTreeRoot(mixed), null);
+    const checked = installedServiceModuleRefusal(mixed, "win32", {
+      exists: () => true,
+      sddl: () => ({ status: 0, text: plantedSddl }),
+      reparse: () => false,
+      empty: () => true,
+      serviceCodeDirs: [code],
+    });
+    assert.match(checked ?? "", /is not administrator-owned/);
+    assert.match(checked ?? "", /the service will not start/);
+  });
+
+  it("refuses a Verax Body task when the marker remains and the code directory does not", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-task-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const err: string[] = [];
+    mkdirSync(join(programData, "Verax"), { recursive: true });
+    writeFileSync(
+      join(programData, "Verax", "install.json"),
+      `${JSON.stringify({ version: "0.3.0", codeDir: join(programFiles, "Verax") })}\n`,
+    );
+    try {
+      const code = await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        exec: (argv, stdin) => {
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const out: Record<string, string> = {};
+            for (const file of JSON.parse(stdin) as string[]) out[file] = adminSddl;
+            return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "present\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      });
+      assert.equal(code, 78);
+      assert.match(err.join(""), /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a task query that is not exactly missing", async () => {
+    for (const taskStdout of ["PRESENT\n", "present\r\n#< CLIXML"]) {
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-query-")));
+      const programData = join(root, "data");
+      const programFiles = join(root, "files");
+      const err: string[] = [];
+      try {
+        const code = await runInstall(["install", "--port", String(await freePort())], {
+          platform: "win32",
+          env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+          windowsMachineRoots: { programData, programFiles },
+          elevated: () => true,
+          codeProbe: () => false,
+          layout: winOpts,
+          exec: (argv, stdin) => {
+            const blob = argv.join("\n");
+            if (stdin && stdin.startsWith("[")) {
+              const out: Record<string, string> = {};
+              for (const file of JSON.parse(stdin) as string[]) out[file] = adminSddl;
+              return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+            }
+            if (blob.includes("Schedule.Service")) return { status: 0, stdout: taskStdout, stderr: "" };
+            if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+            if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+            if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+            return { status: 0, stdout: "", stderr: "" };
+          },
+          io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+        });
+        assert.equal(code, 78, taskStdout);
+        assert.match(err.join(""), /scheduled task Verax Body could not be read/);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("refuses the new elevated loader variables and matches that list in the docs", () => {
+    for (const name of newLoaderNames) {
+      assert.ok(ELEVATED_LOADER_ENV.includes(name), name);
+      const reason = elevatedPreloadRefusal({ [name.toLowerCase()]: "C:\\agent\\value" }, []);
+      assert.match(reason ?? "", new RegExp(`refusing: ${name} is set`));
+    }
+    const docs = ["README.md", "docs/THREAT_MODEL.md", "docs/STATUS.md"].map((rel) => readFileSync(join(repoRoot, rel), "utf8"));
+    for (const name of ELEVATED_LOADER_ENV) {
+      for (const text of docs) assert.ok(text.includes(name), name);
+    }
+  });
+
+  it("tells POSIX operators to use a separate administrator session and a full npm path", () => {
+    const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
+    const threat = readFileSync(join(repoRoot, "docs/THREAT_MODEL.md"), "utf8");
+    assert.match(readme, /separate administrator session/);
+    assert.match(readme, /sudo \/usr\/bin\/node \/usr\/lib\/node_modules\/npm\/bin\/npm-cli\.js/);
+    assert.equal(readme.includes("the clean shell is the control"), false);
+    assert.match(readme, /extra measure/);
+    assert.match(threat, /separate administrator session/);
+    assert.equal(threat.includes("the clean shell is the control"), false);
+  });
+
+  it("plans chmod u=rwX,go=rX and a find read-back the service can read", () => {
+    const plan = planInstall("linux", linuxEnv, linuxOpts);
+    if (!plan.ok) throw new Error(plan.message);
+    const chmodAt = plan.ops.findIndex((op) => op.op === "argv" && op.argv.includes("u=rwX,go=rX") && op.argv.includes(plan.codeDir));
+    const findAt = plan.ops.findIndex((op) => op.op === "argv" && systemToolName(op.argv[0] ?? "") === "find" && op.argv.includes(plan.codeDir) && op.argv.includes("/022"));
+    const manifestAt = plan.ops.findIndex((op) => op.op === "manifest");
+    assert.ok(chmodAt > 0 && findAt > chmodAt && manifestAt > findAt);
+    const mode = plan.ops[chmodAt];
+    const found = plan.ops[findAt];
+    if (!mode || mode.op !== "argv" || !found || found.op !== "argv") throw new Error("missing linux code-tree steps");
+    assert.equal(systemToolName(mode.argv[0] ?? ""), "chmod");
+    assert.ok(found.argv.includes("!"));
+    assert.ok(found.argv.includes("-user"));
+    assert.ok(found.argv.includes("-perm"));
+    assert.ok(found.argv.includes("-print"));
+    assert.ok(found.argv.includes("-quit"));
+  });
+});
+
+function existsAfter(dir: string): boolean {
+  try {
+    return readFileSync(dir, "utf8") !== undefined || true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return false;
+    if (code === "EISDIR") return true;
+    return true;
+  }
+}

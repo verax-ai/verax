@@ -1677,13 +1677,52 @@ export function parentModuleAclRefusal(dir: string, sddlText: string | null): st
   if (windowsUserCanWrite(sddlText, { ancestor: false })) {
     return `refusing: parent module directory ${dir} is outside the install tree and can be changed by a non-administrator`;
   }
+  // An inheritable allow, including inherit-only, is not a write on this folder.
+  // It is a write on every child Node would load. windowsUserCanWrite skips inherit-only.
+  if (inheritableParentWrite(sddlText)) {
+    return `refusing: parent module directory ${dir} is outside the install tree and can be changed by a non-administrator`;
+  }
   return null;
 }
 
+/** OI or CI allow for anyone but Administrators, SYSTEM, and TrustedInstaller. Inherit-only counts. */
+function inheritableParentWrite(text: string): boolean {
+  const aces = parseSddlAces(text);
+  if (aces === null) return false;
+  for (const ace of aces) {
+    if (ace.type !== "A" || TRUSTED_WRITER_SIDS.has(ace.sid)) continue;
+    if (!ace.flags.has("OI") && !ace.flags.has("CI")) continue;
+    const parsed = sddlRightsMask(ace.rights);
+    if ("unknown" in parsed) return true;
+    if ((parsed.mask & OBJECT_WRITE_MASK) !== 0) return true;
+  }
+  return false;
+}
+
+/** Code directories whose parent `node_modules` the service start check owns. */
+function installedServiceCodeDirs(listed?: readonly string[]): string[] {
+  if (listed) return listed.map((dir) => path.win32.normalize(dir));
+  const dirs: string[] = [];
+  try {
+    dirs.push(path.win32.normalize(codeDirFor("win32")));
+  } catch {
+    // A machine root the installer would refuse is not this service's code directory.
+  }
+  try {
+    const marker = path.win32.join(path.win32.dirname(stateDirFor("win32")), "install.json");
+    const parsed = JSON.parse(readFileSync(marker, "utf8")) as { codeDir?: unknown };
+    if (typeof parsed.codeDir === "string" && parsed.codeDir.trim() !== "") dirs.push(path.win32.normalize(parsed.codeDir));
+  } catch {
+    // No marker, or a machine root that cannot be read.
+  }
+  return dirs;
+}
+
 /**
- * Installed Windows service only. A dev path, a test runner, and a missing directory return null
- * and do not read an ACL. A parent `node_modules` that exists and is not administrator-owned
- * refuses start. The install lock is what stops a write before this process imports modules.
+ * Installed Windows service only. A user-level npm install, a dev path, and a missing
+ * directory return null and do not read an ACL. The check runs only for an entry under
+ * the installed code directory. A parent `node_modules` that is a reparse point, is not
+ * empty, or is not administrator-owned refuses start.
  */
 export function installedServiceModuleRefusal(
   entry: string,
@@ -1691,18 +1730,32 @@ export function installedServiceModuleRefusal(
   opts?: {
     exists?: (dir: string) => boolean;
     sddl?: (dir: string) => SddlHit;
+    reparse?: (dir: string) => boolean;
+    empty?: (dir: string) => boolean;
+    serviceCodeDirs?: readonly string[];
   },
 ): string | null {
   if (platform !== "win32") return null;
-  const root = installTreeRoot(entry);
+  const normalized = path.win32.normalize(entry);
+  const codeDirs = installedServiceCodeDirs(opts?.serviceCodeDirs);
+  if (!codeDirs.some((dir) => isUnderOrEqual(normalized, dir, "win32"))) return null;
+  const root = installTreeRoot(normalized);
   if (root === null) return null;
   const exists = opts?.exists ?? existsSync;
   const sddl = opts?.sddl ?? ((dir: string) => readSddlBatch(defaultExec, [dir]).get(dir) ?? { status: 1, text: "" });
+  const reparse = opts?.reparse ?? windowsReparsePoint;
+  const empty = opts?.empty ?? directoryIsEmpty;
   for (const dir of parentModuleDirsOutside(root, "win32", exists)) {
     const hit = sddl(dir);
     const text = hit.status === 0 && hit.text.trim() !== "" ? hit.text : null;
     const reason = parentModuleAclRefusal(dir, text);
     if (reason) return `${reason}; the service will not start`;
+    if (reparse(dir)) {
+      return `refusing: parent module directory ${dir} is outside the install tree and is a reparse point; the service will not start`;
+    }
+    if (!empty(dir)) {
+      return `refusing: parent module directory ${dir} is outside the install tree and is not empty; the service will not start`;
+    }
   }
   return null;
 }
@@ -1725,37 +1778,68 @@ export function linuxCodeTreeRefusal(dir: string, statLine: string): string | nu
   return `refusing: ${dir} is not owned by root or is group- or other-writable after install`;
 }
 
-function linuxCodeTreeChmod(argv: readonly string[], codeDir: string): boolean {
-  return systemToolName(argv[0] ?? "") === "chmod"
-    && argv.includes("-R")
-    && argv.includes("go-w")
-    && argv.includes(codeDir);
+function linuxCodeTreeFind(argv: readonly string[], codeDir: string): boolean {
+  return systemToolName(argv[0] ?? "") === "find"
+    && argv.includes(codeDir)
+    && argv.includes("/022")
+    && argv.includes("-print")
+    && argv.includes("-quit");
 }
 
 const PARENT_MODULE_CREATED = "VERAX_PARENT_MODULE_CREATED:";
 
-function parentModuleCreateBody(dirs: readonly string[]): string {
+/** One PowerShell process for the parent-module create and confirm scripts. */
+function parentModulePowerShell(body: string): string[] {
+  return toolArgv("powershell", [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    powerShellScript(body),
+  ], "win32");
+}
+
+/**
+ * Create each missing folder with a protected DACL already in place.
+ * The inherited DACL of the drive root is never the folder's first ACL.
+ */
+function parentModuleCreateBody(dirs: readonly string[], sid: string): string {
   const list = dirs.map((dir) => psSingle(dir)).join(", ");
+  const sidLiteral = psSingle(sid);
   return [
+    `$sid = ${sidLiteral}`,
+    "$sec = New-Object System.Security.AccessControl.DirectorySecurity",
+    "$sec.SetAccessRuleProtection($true, $false)",
+    "$admin = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'",
+    "$system = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'",
+    "$svc = New-Object System.Security.Principal.SecurityIdentifier $sid",
+    "$inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'",
+    "$prop = [System.Security.AccessControl.PropagationFlags]::None",
+    "$allow = [System.Security.AccessControl.AccessControlType]::Allow",
+    "$full = [System.Security.AccessControl.FileSystemRights]::FullControl",
+    "$rx = [System.Security.AccessControl.FileSystemRights]'ReadAndExecute, Synchronize'",
+    "$sec.SetOwner($admin)",
+    "$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($admin, $full, $inherit, $prop, $allow)))",
+    "$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($system, $full, $inherit, $prop, $allow)))",
+    "$sec.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($svc, $rx, $inherit, $prop, $allow)))",
     `foreach ($p in @(${list})) {`,
     "if (-not [IO.Directory]::Exists($p)) {",
-    "[void][IO.Directory]::CreateDirectory($p)",
+    "[void][IO.Directory]::CreateDirectory($p, $sec)",
     `[Console]::Out.WriteLine(('${PARENT_MODULE_CREATED}' + $p))`,
-    "}",
-    "if ([IO.Directory]::GetFileSystemEntries($p).Length -ne 0) {",
-    "throw ('refusing: parent module directory ' + $p + ' is outside the install tree and is not empty')",
     "}",
     "}",
   ].join(" ");
 }
 
-function parentModuleCreateArgv(dirs: readonly string[]): string[] {
-  return toolArgv("powershell", [
-    "-NoProfile",
-    "-NonInteractive",
-    "-Command",
-    powerShellScript(parentModuleCreateBody(dirs)),
-  ], "win32");
+/** Reparse point or a file inside the folder. Both refuse; the folder is not deleted here. */
+function parentModuleConfirmBody(dirs: readonly string[]): string {
+  const list = dirs.map((dir) => psSingle(dir)).join(", ");
+  return [
+    `foreach ($p in @(${list})) {`,
+    "$attr = [IO.File]::GetAttributes($p)",
+    "if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('refusing: parent module directory ' + $p + ' is outside the install tree and is a reparse point') }",
+    "if ([IO.Directory]::GetFileSystemEntries($p).Length -ne 0) { throw ('refusing: parent module directory ' + $p + ' is outside the install tree and is not empty') }",
+    "}",
+  ].join(" ");
 }
 
 function createdParentModules(stdout: string, planned: readonly string[]): string[] {
@@ -1770,34 +1854,42 @@ function createdParentModules(stdout: string, planned: readonly string[]): strin
 }
 
 function removeCreatedParentModules(dirs: readonly string[]): void {
-  for (const dir of dirs) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // The refusal already names the directory.
-    }
+  for (const dir of dirs) discardCreatedParentModule(dir);
+}
+
+/** A junction is unlinked. A directory this run created is removed with its contents. */
+function discardCreatedParentModule(dir: string): void {
+  try {
+    if (lstatSync(dir).isSymbolicLink()) rmdirSync(dir);
+    else rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // The refusal already names the directory.
   }
 }
 
 /**
- * Create missing parent `node_modules` directories from the elevated script, not from mkdirSync,
- * then give them to Administrators and grant the service read-execute. A failed step deletes only
- * directories this step created, because a new directory on `C:\` inherits a DACL the agent can write.
+ * Give every parent `node_modules` to Administrators and grant the service read-execute,
+ * whether the folder already existed or this run creates it. A new folder is created with
+ * a protected security descriptor, then confirmed empty and not a reparse point before and
+ * after the ACL write. A failed step deletes only directories this step created.
  */
 function applyParentModuleLocks(
   paths: readonly string[],
   call: ToolExec,
   sid: string,
-): { error: string } | { ok: true } {
-  if (paths.length === 0) return { ok: true };
+): { error: string } | { ok: true; created: string[] } {
+  if (paths.length === 0) return { ok: true, created: [] };
   if (sid === "") return { error: "verax-svc has no SID\n" };
-  const ran = call(parentModuleCreateArgv(paths));
+  const existing = paths.filter((dir) => existsSync(dir));
+  if (existing.length > 0) {
+    const pre = call(parentModulePowerShell(parentModuleConfirmBody(existing)));
+    if (parentModuleScriptFailed(pre)) return { error: parentModuleScriptError(pre) };
+  }
+  const ran = call(parentModulePowerShell(parentModuleCreateBody(paths, sid)));
   const created = createdParentModules(ran.stdout ?? "", paths);
-  const failed = (ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "");
-  if (failed) {
+  if (parentModuleScriptFailed(ran)) {
     removeCreatedParentModules(created);
-    const detail = (ran.stderr || ran.stdout || "parent module directory was not created").trim();
-    return { error: detail.endsWith("\n") ? detail : `${detail}\n` };
+    return { error: parentModuleScriptError(ran) };
   }
   for (const dir of paths) {
     const owner = call(toolArgv("icacls", [dir, "/setowner", ADMINISTRATORS_SID], "win32"));
@@ -1817,7 +1909,21 @@ function applyParentModuleLocks(
       return { error: `${reason}\n` };
     }
   }
-  return { ok: true };
+  const post = call(parentModulePowerShell(parentModuleConfirmBody(paths)));
+  if (parentModuleScriptFailed(post)) {
+    removeCreatedParentModules(created);
+    return { error: parentModuleScriptError(post) };
+  }
+  return { ok: true, created };
+}
+
+function parentModuleScriptFailed(ran: ExecResult): boolean {
+  return (ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "");
+}
+
+function parentModuleScriptError(ran: ExecResult): string {
+  const detail = (ran.stderr || ran.stdout || "parent module directory was not confirmed").trim();
+  return detail.endsWith("\n") ? detail : `${detail}\n`;
 }
 
 /**
@@ -2398,7 +2504,7 @@ export type WindowsPowerShellScript = { id: string; script: string };
  * Call sites: readWindowsMachineRoots, windowsSddlArgv, windowsSddlBatchArgv,
  * powershellStdin (account create, account update, scheduled task), ownerModeLine,
  * the service SID lookup in execute, directoryOwnerSid, the ProfileImagePath lookup,
- * and windowsServiceSid. desktop.ts local account SIDs are a separate command.
+ * windowsServiceSid, and parentModulePowerShell (create and confirm). desktop.ts local account SIDs are a separate command.
  */
 export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
   const temp = "C:\\ProgramData\\Verax\\install-tmp";
@@ -2426,6 +2532,13 @@ export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
     {
       id: "parent-module-lock",
       script: powerShellScript(parentModuleCreateBody([
+        "C:\\node_modules",
+        "C:\\Program Files\\node_modules",
+      ], "S-1-5-21-1")),
+    },
+    {
+      id: "parent-module-confirm",
+      script: powerShellScript(parentModuleConfirmBody([
         "C:\\node_modules",
         "C:\\Program Files\\node_modules",
       ])),
@@ -2879,7 +2992,23 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
   if (platform === "linux") {
     ops.push(
       { op: "argv", argv: toolArgv("chown", ["-R", "root:root", paths.codeDir], "linux") },
-      { op: "argv", argv: toolArgv("chmod", ["-R", "go-w", paths.codeDir], "linux") },
+      { op: "argv", argv: toolArgv("chmod", ["-R", "u=rwX,go=rX", paths.codeDir], "linux") },
+      {
+        op: "argv",
+        argv: toolArgv("find", [
+          paths.codeDir,
+          "(",
+          "!",
+          "-user",
+          "root",
+          "-o",
+          "-perm",
+          "/022",
+          ")",
+          "-print",
+          "-quit",
+        ], "linux"),
+      },
     );
   }
   ops.push({ op: "manifest", dir: paths.codeDir });
@@ -4645,6 +4774,8 @@ type CreatedThisRun = {
   codeDir: boolean;
   stateDir: boolean;
   serviceFile: string;
+  /** Parent `node_modules` directories this run's create script printed. */
+  parentModules: string[];
 };
 
 function rememberCreatedAccount(created: CreatedThisRun, argv: readonly string[]): void {
@@ -4713,6 +4844,24 @@ function stampAccountSid(contents: string, sid: string): string {
   }
 }
 
+/** Parent `node_modules` folders this run created, so a later full uninstall can remove them. */
+function stampParentModuleDirs(contents: string, dirs: readonly string[]): string {
+  const kept = dirs.filter(parentModuleDirRecord);
+  if (kept.length === 0) return contents;
+  try {
+    const parsed = JSON.parse(contents) as Record<string, unknown>;
+    parsed.parentModuleDirs = kept;
+    return `${JSON.stringify(parsed, null, 2)}\n`;
+  } catch {
+    return contents;
+  }
+}
+
+/** An absolute Windows path with no `..`. Anything else is not a folder this install recorded. */
+function parentModuleDirRecord(dir: string): boolean {
+  return /^[A-Za-z]:\\/.test(dir) && !pathHasDotDot(dir);
+}
+
 /** Record the uid and gid this run's useradd produced. A later reinstall keeps ids already in the text. */
 function stampLinuxAccountIds(contents: string, created: CreatedThisRun): string {
   try {
@@ -4776,6 +4925,7 @@ function rollbackCreatedThisRun(
   if (created.darwinUser) best(toolArgv("dscl", [".", "-delete", `/Users/${DARWIN_USER}`], "darwin"));
   if (created.darwinGroup) best(toolArgv("dscl", [".", "-delete", `/Groups/${DARWIN_USER}`], "darwin"));
   if (created.winAccount) best(toolArgv("net", ["user", VERAX_SVC, "/delete"], "win32"));
+  for (const dir of created.parentModules) discardCreatedParentModule(dir);
   restoreInstallMarker(markerPrior, io);
   if (created.serviceFile !== "") removeRollbackPath(created.serviceFile, io);
   if (created.stateDir) removeRollbackPath(plan.stateDir, io);
@@ -4829,6 +4979,7 @@ async function execute(
     codeDir: false,
     stateDir: false,
     serviceFile: "",
+    parentModules: [],
   };
   let status = 0;
   const finish = (code: number): number => {
@@ -4882,6 +5033,7 @@ async function execute(
         io.stderr.write(applied.error.endsWith("\n") ? applied.error : `${applied.error}\n`);
         return finish(EX_CONFIG);
       }
+      created.parentModules.push(...applied.created);
       continue;
     }
     if (step.op === "argv") {
@@ -4986,13 +5138,9 @@ async function execute(
           return finish(1);
         }
       }
-      if (platform === "linux" && linuxCodeTreeChmod(resolved, plan.codeDir)) {
-        const entry = path.posix.join(plan.codeDir, "node_modules", "@verax-ai", "body", "dist", "cli.js");
-        for (const target of [plan.codeDir, entry]) {
-          const read = call(toolArgv("stat", ["-c", "%U|%a|%n", target], "linux"));
-          const reason = (read.status ?? 1) !== 0
-            ? linuxCodeTreeRefusal(target, "")
-            : linuxCodeTreeRefusal(target, read.stdout ?? "");
+      if (platform === "linux" && linuxCodeTreeFind(resolved, plan.codeDir)) {
+        if ((ran.status ?? 1) !== 0 || (ran.stdout ?? "").trim() !== "") {
+          const reason = linuxCodeTreeRefusal(plan.codeDir, "");
           if (reason) {
             io.stderr.write(reason.endsWith("\n") ? reason : `${reason}\n`);
             return finish(EX_CONFIG);
@@ -5018,6 +5166,7 @@ async function execute(
           markerPrior = { path: step.path, prior };
         }
         if (winSid !== "") contents = stampAccountSid(contents, winSid);
+        if (created.parentModules.length > 0) contents = stampParentModuleDirs(contents, created.parentModules);
         if (platform === "linux") contents = stampLinuxAccountIds(contents, created);
       }
       mkdirSync(path.dirname(step.path), { recursive: true });
@@ -5254,8 +5403,9 @@ function markerFlags(file: string): {
   accountUid?: number;
   accountGid?: number;
   accountSid?: string;
+  parentModuleDirs: string[];
 } {
-  const empty = { createdAccount: false, createdUser: false, createdGroup: false };
+  const empty = { createdAccount: false, createdUser: false, createdGroup: false, parentModuleDirs: [] as string[] };
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as {
       createdAccount?: unknown;
@@ -5264,14 +5414,19 @@ function markerFlags(file: string): {
       accountUid?: unknown;
       accountGid?: unknown;
       accountSid?: unknown;
+      parentModuleDirs?: unknown;
     };
     const uid = typeof parsed.accountUid === "number" && Number.isInteger(parsed.accountUid) ? parsed.accountUid : undefined;
     const gid = typeof parsed.accountGid === "number" && Number.isInteger(parsed.accountGid) ? parsed.accountGid : undefined;
     const sid = typeof parsed.accountSid === "string" && /^S-1-[0-9-]+$/i.test(parsed.accountSid) ? parsed.accountSid.toUpperCase() : undefined;
+    const parentModuleDirs = Array.isArray(parsed.parentModuleDirs)
+      ? parsed.parentModuleDirs.filter((dir): dir is string => typeof dir === "string" && parentModuleDirRecord(dir))
+      : [];
     return {
       createdAccount: parsed.createdAccount === true,
       createdUser: parsed.createdUser === true,
       createdGroup: parsed.createdGroup === true,
+      parentModuleDirs,
       ...(uid !== undefined ? { accountUid: uid } : {}),
       ...(gid !== undefined ? { accountGid: gid } : {}),
       ...(sid !== undefined ? { accountSid: sid } : {}),
@@ -5755,6 +5910,10 @@ export const ELEVATED_LOADER_ENV = [
   "LD_AUDIT",
   "DYLD_INSERT_LIBRARIES",
   "DYLD_LIBRARY_PATH",
+  "OPENSSL_CONF",
+  "OPENSSL_MODULES",
+  "OPENSSL_ENGINES",
+  "NODE_COMPILE_CACHE",
 ] as const;
 
 function envValue(env: NodeJS.ProcessEnv, name: string): string {
@@ -6291,7 +6450,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     }
     invokingIds = checked;
   }
-  if (platform === "win32" && !markerExists) {
+  if (platform === "win32" && !existsSync(codeDirFor("win32", plannedEnv, undefined, adopted))) {
     const task = windowsTaskState(exec);
     if (task === "present") {
       io.stderr.write(`refusing: scheduled task ${TASK_NAME} already exists and was not created by verax install\n`);
@@ -6303,9 +6462,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     }
   }
   const parentModuleLocks = platform === "win32"
-    ? windowsParentModuleLockPaths(codeDirFor("win32", plannedEnv, undefined, adopted)).filter(
-        (dir) => !(hooks.moduleDirExists ?? existsSync)(dir),
-      )
+    ? windowsParentModuleLockPaths(codeDirFor("win32", plannedEnv, undefined, adopted))
     : [];
   const packed = parsed.fromTarballs ? collectTarballs(parsed.fromTarballs, platform, exec, io, sddlPlan) : undefined;
   if (packed && "error" in packed) return packed.code;
@@ -6365,14 +6522,16 @@ function windowsTaskLookup(exec: ToolExec): ExecResult {
 }
 
 /**
- * `present` is the scheduler's own word. Any other zero-exit text is not a task:
- * test doubles answer with a SID or an ACL. A non-zero exit, or the PowerShell error mark, is unreadable.
+ * Only an exact single word `missing` or `present` is an answer.
+ * `PRESENT`, a SID, an ACL, and `present` followed by more text are unreadable.
  */
 function windowsTaskState(exec: ToolExec): "present" | "missing" | "unreadable" {
   const ran = windowsTaskLookup(exec);
   if ((ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "")) return "unreadable";
-  if ((ran.stdout ?? "").trim() === "present") return "present";
-  return "missing";
+  const lines = (ran.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
+  const word = lines.length === 1 ? lines[0] : "";
+  if (word === "missing" || word === "present") return word;
+  return "unreadable";
 }
 
 /** schtasks says "not found" in the display language. The scheduler's own error number is the same in all of them. */
@@ -6581,6 +6740,53 @@ function removeInstallPath(target: string, io: InstallIo, platform: NodeJS.Platf
   return null;
 }
 
+/** Folders the marker recorded that are still on this install's parent-module list. */
+function recordedParentModules(codeDir: string, recorded: readonly string[]): string[] {
+  const allowed = new Set(windowsParentModuleLockPaths(codeDir).map((dir) => dir.toLowerCase()));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of recorded) {
+    if (!parentModuleDirRecord(dir)) continue;
+    const key = dir.toLowerCase();
+    if (!allowed.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(dir);
+  }
+  return out;
+}
+
+/**
+ * Full uninstall of a parent `node_modules` this install created.
+ * An empty directory is removed. A junction is unlinked and its target is left.
+ * A directory that now holds files keeps those files and loses only the service grant.
+ */
+function releaseInstalledParentModule(dir: string, sid: string, exec: ToolExec, io: InstallIo): number | null {
+  let link = false;
+  try {
+    link = lstatSync(dir).isSymbolicLink();
+  } catch {
+    return null;
+  }
+  if (link || directoryIsEmpty(dir)) {
+    try {
+      rmdirSync(dir);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "remove failed";
+      io.stderr.write(`rm exit 1: ${message}\n`);
+      return 1;
+    }
+    return null;
+  }
+  if (sid === "") return null;
+  const argv = toolArgv("icacls", [dir, "/remove:g", `*${sid}`], "win32");
+  const ran = exec(argv);
+  if ((ran.status ?? 1) !== 0) {
+    reportToolFailure(io, argv, ran);
+    return ran.status ?? 1;
+  }
+  return null;
+}
+
 /**
  * Remove whatever is still installed. A clean machine prints `nothing to remove` and exits 0.
  * A real tool failure prints the tool, its exit code, and its stderr.
@@ -6600,6 +6806,7 @@ function executeUninstall(
     accountUid?: number;
     accountGid?: number;
     accountSid?: string;
+    parentModuleDirs?: readonly string[];
   },
 ): number {
   const lines: string[] = [];
@@ -6694,6 +6901,15 @@ function executeUninstall(
     if (tokenFailed !== null) {
       writeLines();
       return tokenFailed;
+    }
+  }
+  if (platform === "win32" && !opts.keepState) {
+    for (const dir of recordedParentModules(plan.codeDir, opts.parentModuleDirs ?? [])) {
+      const failed = releaseInstalledParentModule(dir, opts.accountSid ?? "", exec, io);
+      if (failed !== null) {
+        writeLines();
+        return failed;
+      }
     }
   }
   if (platform === "win32" && opts.removeWinAccount) {
@@ -6928,6 +7144,7 @@ export async function runUninstall(argv: readonly string[], hooks: InstallHooks 
     accountUid: flags.accountUid,
     accountGid: flags.accountGid,
     accountSid: flags.accountSid,
+    parentModuleDirs: flags.parentModuleDirs,
   });
 }
 

@@ -53,27 +53,37 @@ that user's environment variables and PowerShell profile, which the agent
 can set. Elevated install, approve, and uninstall refuse `NODE_OPTIONS`, a
 preload flag (`--require`, `-r`, `--import`, `--loader`, `--experimental-loader`),
 `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
-`LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, and `DYLD_LIBRARY_PATH` when one of those
+`LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `OPENSSL_CONF`,
+`OPENSSL_MODULES`, `OPENSSL_ENGINES`, and `NODE_COMPILE_CACHE` when one of those
 is still set. The check does not see a preload that already ran and then
 cleared its own name. On Windows start that other account's PowerShell with
 `-NoProfile` and clear `NODE_OPTIONS` (`Remove-Item Env:NODE_OPTIONS`). On
-Linux and macOS start a clean shell (`env -i HOME="$HOME" TERM="$TERM" bash
---noprofile --norc`) and sudo the full path of a root-owned Node, not `sudo
-node` and not `env node`.
+Linux and macOS use a separate administrator session: a local console, or
+ssh as an administrator, not a shell the agent's account controls. Sudo the
+full path of a root-owned Node, not `sudo node` and not `env node`. `env -i`
+is an extra measure, not the control.
 
-Install on Windows creates each missing parent `node_modules` on the
-resolution path as an empty directory owned by Administrators, with read and
-execute for the service account and no write for the agent, and reads that
-ACL back. The service refuses to start when such a directory exists and is
-not administrator-owned, or when a non-administrator can change it. A
-directory created after the process has already started is seen at the next
-start. On Linux the code tree is `chown -R root:root` and `chmod -R go-w`
-after npm, and install reads the owner and mode back, so the result does not
-depend on the installer's umask. A scheduled task named `Verax Body` with no
-install marker makes `verax install` refuse instead of registering over it.
-An administrator, or root, is outside this model: they can change the ACL,
-the task, the unit, or the launch daemon. An elevated terminal the operator
-leaves open for the agent is also outside it.
+Install on Windows applies an administrator owner, a service read-execute
+grant, and an ACL read-back to each parent `node_modules` on the resolution
+path, whether that folder already existed or this install creates it. A
+folder this install creates is born with a protected security descriptor
+(Administrators and SYSTEM full control, the service read and execute, no
+inherited access), and install refuses it when it is a reparse point or is
+not empty after that lock. The service refuses to start when such a directory
+is a reparse point, is not empty, is not administrator-owned, or a
+non-administrator can change it, including through an inheritable allow. That
+start check applies only to an entry under the installed service code
+directory, so a person's own `npm install -g` is left alone. A directory
+created after the process has already started is seen at the next start. On
+Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after
+npm. Install reads it back with `find`, so nothing is owned by someone other
+than root or is group- or other-writable, and the mode is explicit so a 077
+umask does not leave the tree unreadable to the service. A scheduled task
+named `Verax Body` is refused when the code directory does not exist yet,
+marker or no marker, instead of being registered over. An administrator, or
+root, is outside this model: they can change the ACL, the task, the unit, or
+the launch daemon. An elevated terminal the operator leaves open for the
+agent is also outside it.
 
 Outside the model means Verax does not prevent what they do. They can read
 the keys, stop the body and the witness, and rewrite or delete the state

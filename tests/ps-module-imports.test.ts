@@ -87,6 +87,7 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "account-update": "Set-LocalUser",
   "scheduled-task": "Register-ScheduledTask",
   "parent-module-lock": null,
+  "parent-module-confirm": null,
   "desktop-local-account-sids": null,
 };
 
