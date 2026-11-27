@@ -1,5 +1,5 @@
 import { isProxyHalted } from "./process-halt.ts";
-import { signDecisionRecord } from "@cedulon/core";
+import { decisionRecordHash, signDecisionRecord } from "@cedulon/core";
 import type { DecisionKind } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
 import {
@@ -33,7 +33,17 @@ import {
 import { argumentDepth, gateDataClasses, MAX_ARGUMENT_DEPTH, scanCallMeta } from "./data-classes.ts";
 import { gateResultClasses, gateThrownError } from "./result-classes.ts";
 import { terminalText } from "./policy.ts";
+import {
+  applyTaintClearFile,
+  createTaintMemory,
+  loadTaintFromLedger,
+  noteTaintReturn,
+  sessionIdOf,
+  taintSourceOf,
+  type TaintSource,
+} from "./session-taint.ts";
 import { spokenReason } from "./spoken-reason.ts";
+import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
 import type { DecisionInputRow, DecisionInputs, Ledger, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
 import { isTextContent } from "./types.ts";
@@ -255,6 +265,8 @@ export function createProxy(deps: ProxyDeps) {
   const controlMemory = createControlMemory();
   const revokeMemory = createRevokeMemory();
   const operatorRemovalMemory = createOperatorRemovalMemory();
+  const taintMemory = createTaintMemory();
+  const signedHashByRef = new Map<string, string>();
   let controlSyncReported = false;
   if (stateDir === null) {
     process.stderr.write("verax-proxy: halt and disk limits are inactive without a ledger directory\n");
@@ -273,8 +285,8 @@ export function createProxy(deps: ProxyDeps) {
   }): Promise<void> {
     const inputsHash = sha256Canonical(opts.inputs);
     await inputsLog.append(opts.ref, opts.inputs);
-    await deps.ledger.appendDecisionChained((prevRecordHash) =>
-      signDecisionRecord(
+    await deps.ledger.appendDecisionChained((prevRecordHash) => {
+      const signed = signDecisionRecord(
         {
           decider: opts.decider ?? "verax-proxy",
           subject: opts.subject,
@@ -296,8 +308,10 @@ export function createProxy(deps: ProxyDeps) {
         },
         deps.recordSigner.privateKeyPem,
         deps.recordSigner.publicKeyPem,
-      ),
-    );
+      );
+      signedHashByRef.set(opts.ref, decisionRecordHash(signed));
+      return signed;
+    });
     if (opts.inputs.approver?.resolves) {
       const kind =
         opts.reasonCode === "expired" ? "expired" : opts.decision === "allow" ? "allow" : null;
@@ -379,12 +393,65 @@ export function createProxy(deps: ProxyDeps) {
     return denied("halted", allowRef);
   }
 
+  function sessionTool(name: string): boolean {
+    const labels = resolveToolLabels({
+      tool: name,
+      policyLabels: deps.policy.toolLabels,
+      documentLabels: deps.downstreamLabels,
+      downstreamTools: deps.downstreamTools,
+      unlabelledDownstream: deps.policy.unlabelledDownstream,
+    });
+    return labels.readsUntrusted || labels.egress;
+  }
+
+  async function syncSessionTaint(): Promise<void> {
+    // Only a labelled call replays taint. A full decisions() read on every
+    // memory.get would be a second read beside the control sync, which is
+    // counted as one for a run of ordinary calls.
+    if (!taintMemory.loaded) {
+      try {
+        await loadTaintFromLedger({ ledger: deps.ledger, inputsLog, memory: taintMemory });
+        taintMemory.loaded = true;
+        taintMemory.replayFailed = false;
+      } catch {
+        // A ledger that cannot be parsed is already fail-closed on the rate
+        // and halt paths. Do not throw out of the call, and do not mark the
+        // replay loaded: the next labelled call tries again.
+        taintMemory.replayFailed = true;
+      }
+    }
+    if (stateDir === null || taintMemory.replayFailed) return;
+    await applyTaintClearFile({
+      stateDir,
+      now: deps.now,
+      nonce: deps.nonce,
+      policyHash: deps.policy.hash,
+      recordSigner: deps.recordSigner,
+      inputsLog,
+      ledger: deps.ledger,
+      memory: taintMemory,
+    });
+  }
+
+  async function noteReturnedTaint(ref: string, mark: { session: string; readsUntrusted: true } | null): Promise<void> {
+    if (!mark) return;
+    let sourceRecordId = signedHashByRef.get(ref);
+    if (!sourceRecordId) {
+      // An approved retry's allow was signed in approvePending, not writeRecord.
+      const rec = (await deps.ledger.decisions()).find((d) => d.claims.ref === ref);
+      if (!rec) return;
+      sourceRecordId = decisionRecordHash(rec);
+    }
+    noteTaintReturn(taintMemory, mark.session, { sourceRecordId, sourceRef: ref });
+  }
+
   async function runInner(
     call: ToolCall,
     principal: Principal,
     ref: string,
     effectRecorded: { ok: boolean },
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
+    taintMark: { session: string; readsUntrusted: true } | null,
   ): Promise<ToolResult> {
     const dispatchedName = call.name;
     const dispatchedArgs = deepFreeze(structuredClone(call.arguments));
@@ -415,6 +482,7 @@ export function createProxy(deps: ProxyDeps) {
       } catch (writeErr) {
         throw writeErr;
       }
+      await noteReturnedTaint(ref, taintMark);
       // Without result classes the tool's own error leaves, untouched and not awaited.
       if (!deps.policy.resultClasses && !deps.policy.media) throw err;
       const gated = await gateThrownError(err, dispatchedName, ref, resultHash, principal, {
@@ -447,6 +515,7 @@ export function createProxy(deps: ProxyDeps) {
       // stays false) and a restart answers outcome-unknown instead of running again.
       return effectUnrecorded(ref);
     }
+    await noteReturnedTaint(ref, taintMark);
     return gateResultClasses(normalResult, dispatchedName, ref, resultHash, principal, {
       policy: deps.policy,
       nonce: deps.nonce,
@@ -572,13 +641,14 @@ export function createProxy(deps: ProxyDeps) {
     allowRef: string,
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
+    taintMark: { session: string; readsUntrusted: true } | null,
   ): AdmissionPlan {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts).
     if (stateDir !== null) markStarted(stateDir, flightKey, dispatchedCall.name);
     const effectRecorded = { ok: false };
-    const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound);
+    const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
     inFlight.set(flightKey, work);
     return { kind: "run", work, key: flightKey, replayRef: allowRef, effectRecorded };
   }
@@ -767,6 +837,7 @@ export function createProxy(deps: ProxyDeps) {
       const plan = await admission.enqueue(async (): Promise<AdmissionPlan> => {
         // A halt that landed while this call waited must be on the chain before the deny.
         if (stateDir) await syncControlRecords();
+        if (sessionTool(dispatched.name)) await syncSessionTaint();
         // A call that waited here behind another admission reads the halt flag again.
         {
           const halted = await denyIfHalted();
@@ -1047,7 +1118,11 @@ export function createProxy(deps: ProxyDeps) {
                     result: await recordHaltedAfterAllow(allow.ref, toRun, principal),
                   };
                 }
-                return launchInner(toRun, principal, allow.ref, scopedRef, boundRows);
+                const taintMark =
+                  bound?.session && bound.toolLabels?.readsUntrusted === true
+                    ? { session: bound.session, readsUntrusted: true as const }
+                    : null;
+                return launchInner(toRun, principal, allow.ref, scopedRef, boundRows, taintMark);
               }
               return { kind: "done", result: deferred(given) };
             }
@@ -1139,6 +1214,54 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
+        const session = sessionIdOf(principal.jti);
+        const labels = resolveToolLabels({
+          tool: dispatched.name,
+          policyLabels: deps.policy.toolLabels,
+          documentLabels: deps.downstreamLabels,
+          downstreamTools: deps.downstreamTools,
+          unlabelledDownstream: deps.policy.unlabelledDownstream,
+        });
+        if (session && (labels.readsUntrusted || labels.egress)) {
+          recordInputs = {
+            ...recordInputs,
+            session,
+            toolLabels: {
+              ...(labels.readsUntrusted ? { readsUntrusted: true as const } : {}),
+              ...(labels.egress ? { egress: true as const } : {}),
+            },
+          };
+        }
+        // An egress call in a tainted session is held, unless the policy says deny.
+        // A call the policy already refused stays refused. A call it already holds
+        // stays held, and the record still names the source.
+        if (session && labels.egress && taintMemory.replayFailed && decision === "allow") {
+          decision = deps.policy.sessionTaint === "deny" ? "deny" : "defer";
+          reasonCode = "taint-unreadable";
+        }
+        let tainted: TaintSource | null = null;
+        if (session && labels.egress && !taintMemory.replayFailed && (decision === "allow" || decision === "defer")) {
+          tainted = taintSourceOf(taintMemory, session);
+          if (tainted) {
+            const rule = deps.policy.rule(verdict.rule);
+            recordInputs = {
+              ...recordInputs,
+              sessionTaint: {
+                sourceRecordId: tainted.sourceRecordId,
+                sourceRef: tainted.sourceRef,
+                rule: verdict.rule,
+                ruleText: rule?.text ?? null,
+              },
+            };
+            if (deps.policy.sessionTaint === "deny") {
+              decision = "deny";
+              reasonCode = "session-tainted";
+            } else if (decision === "allow") {
+              decision = "defer";
+              reasonCode = "session-tainted";
+            }
+          }
+        }
         const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
         // What the brain is told: its own `_ref`, so a retry carries the same key back.
         const shown = typeof given === "string" ? given : ref;
@@ -1190,7 +1313,9 @@ export function createProxy(deps: ProxyDeps) {
         if (stateDir && isProxyHalted(stateDir)) {
           return { kind: "done", result: await recordHaltedAfterAllow(ref, forwarded, principal) };
         }
-        return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs);
+        const taintMark =
+          session && labels.readsUntrusted ? { session, readsUntrusted: true as const } : null;
+        return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
       });
 
       if (plan.kind === "done") return plan.result;

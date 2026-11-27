@@ -307,7 +307,11 @@ function noteReauth(map: Map<string, string>, row: DecisionIndexRow): void {
 
 function noteCounted(times: number[], row: DecisionIndexRow): void {
   // A halt or resume is not a tool call. Counting it would spend the rate budget on the switch.
-  if (row.reasonCode === "operator-halt" || row.reasonCode === "operator-resume") return;
+  // A halt, a resume, or a session-taint clear is not a tool call. Counting it
+  // would spend the rate budget on the operator's command.
+  if (row.reasonCode === "operator-halt" || row.reasonCode === "operator-resume" || row.reasonCode === "taint-cleared") {
+    return;
+  }
   if (row.decision === "allow" || row.decision === "defer") times.push(row.timestampMs);
 }
 

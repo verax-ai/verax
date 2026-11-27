@@ -148,7 +148,8 @@ export const TOOL_META = [
     description:
       "Reads this tenant's inbox, the messages placed for it in the body's state directory on this machine, and returns them as a JSON array in arrival order, oldest first. " +
       "Use it to see what has arrived before deciding what to answer. " +
-      "Takes no arguments; read-only; the call is recorded like every other. An empty or absent inbox answers [].",
+      "Takes no arguments; read-only; the call is recorded like every other. An empty or absent inbox answers []. " +
+      "After this call returns, this token's session is tainted: a later message.send or spend is held for an operator until the operator clears the taint.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -163,6 +164,7 @@ export const TOOL_META = [
       "Like every call it passes the policy gate and leaves a signed decision record. " +
       "The gate reads the host after the last '@' in to and allows it only when it is on the policy's egress allow-list; otherwise the call is refused with denied:egress-blocked, or denied:egress-host-missing when no host can be read. " +
       "A policy rule in approve mode holds the call for an operator instead and answers deferred:approval-required:<ref>. " +
+      "If this token's session is tainted, the call is held for an operator even when this rule would allow it. " +
       "Returns {queued: true, ref}, where ref is the decision reference for audit.explain.",
     inputSchema: {
       type: "object",
@@ -186,7 +188,8 @@ export const TOOL_META = [
       "Use it before any payment so that amount, currency, payee and reference are checked against the policy: the one currency the policy names, a cap per call, a payee list and a daily limit. " +
       "A call outside those bounds is refused with a signed deny naming the bound: denied:spend-cap, denied:spend-payee, denied:spend-currency or denied:spend-daily. " +
       "A call within them is held for an operator on this machine and answers deferred:approval-required:<ref>; once that ref is approved (verax approve, or the panel), resending the same call with the same _ref answers allowed:<ref>, and the authorization is recorded as {authorized: true, ref, amountMinor, currency, payee, reference}. " +
-      "Without a spend rule in the policy every call answers denied:spend-not-wired.",
+      "Without a spend rule in the policy every call answers denied:spend-not-wired. " +
+      "If this token's session is tainted, the hold still names the call that tainted it.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -428,6 +431,20 @@ function definitionsForStart(
   return downstream;
 }
 
+/** Prefixed names the downstream document labelled, including an empty list. */
+function downstreamLabelArgs(
+  specs: readonly DownstreamSpec[],
+): { downstreamLabels?: Record<string, readonly ("reads-untrusted" | "egress")[]> } {
+  const downstreamLabels: Record<string, readonly ("reads-untrusted" | "egress")[]> = {};
+  for (const spec of specs) {
+    if (!spec.labels) continue;
+    for (const [child, labels] of Object.entries(spec.labels)) {
+      downstreamLabels[`${spec.prefix}.${child}`] = labels;
+    }
+  }
+  return Object.keys(downstreamLabels).length > 0 ? { downstreamLabels } : {};
+}
+
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
   const keysDir = resolveKeysDir(config.stateDir, config.keysDir);
@@ -457,6 +474,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
       ...(config.alarmWebhookUrl ? { alarmWebhookUrl: config.alarmWebhookUrl } : {}),
       ...(config.alarmRetryMs !== undefined ? { alarmRetryMs: config.alarmRetryMs } : {}),
       ...(extraTools.length > 0 ? { extraTools } : {}),
+      ...downstreamLabelArgs(downstreamSpecs),
     });
   } catch (err) {
     await closeAll(sessions);
@@ -509,6 +527,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
             ...(typeof bag.iss === "string" ? { iss: bag.iss } : {}),
             ...(typeof bag.tenant === "string" ? { tenant: bag.tenant } : {}),
             ...(typeof bag.org === "string" ? { org: bag.org } : {}),
+            ...(typeof bag.jti === "string" ? { jti: bag.jti } : {}),
           },
         );
       } catch (err) {
@@ -847,6 +866,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
                     ...(verified.principal.iss ? { iss: verified.principal.iss } : {}),
                     ...(verified.principal.tenant ? { tenant: verified.principal.tenant } : {}),
                     ...(verified.principal.org ? { org: verified.principal.org } : {}),
+                    ...(typeof verified.payload.jti === "string" ? { jti: verified.payload.jti } : {}),
                   },
                 },
               }),

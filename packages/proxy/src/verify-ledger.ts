@@ -90,8 +90,10 @@
  *
  * Control records are a further statement. An allow whose subject is
  * `verax.halt` opens a halt window; an allow whose subject is `verax.resume`
- * closes it. An allow whose subject does not start with `verax.` while a
- * window is open is `allow-while-halted <ref>` and `ok` is false. A deny
+ * closes it. An allow whose subject is `verax.taint-clear` is the operator
+ * clearing a session taint: it does not open or close a window, and it is
+ * not `allow-while-halted`. Any other allow while a window is open is
+ * `allow-while-halted <ref>` and `ok` is false. A deny
  * whose reason is `halted` and which sits outside every window is the
  * warning `halted-deny-without-halt-record <ref>` and does not change `ok`.
  * A ledger with no control record says so, and that sentence is not a violation.
@@ -1249,13 +1251,16 @@ function controlStatement(records: readonly SignedDecisionRecord[]): {
     const decision = record.claims?.decision;
     const reason = record.claims?.reasonCode;
     const ref = typeof record.claims?.ref === "string" ? record.claims.ref : "?";
-    // Only the two control subjects, with the control effect class, open or
-    // close a window. Any other allow inside one is a violation, including a
-    // downstream tool whose prefix happens to be "verax".
+    // Halt and resume open or close a window. A taint clear is a control
+    // allow and is not a tool that ran during the halt. Any other allow
+    // inside a window is a violation, including a downstream tool whose
+    // prefix happens to be "verax".
     const control = record.claims?.effectClass === "verax.control";
     const halt = control && decision === "allow" && subject === "verax.halt";
     const resume = control && decision === "allow" && subject === "verax.resume";
-    if (halt || resume) controlRecords += 1;
+    const taintClear = control && decision === "allow" && subject === "verax.taint-clear";
+    if (halt || resume || taintClear) controlRecords += 1;
+    if (taintClear) continue;
     if (halt) {
       if (!open) windows += 1;
       open = true;

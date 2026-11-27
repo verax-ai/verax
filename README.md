@@ -339,6 +339,14 @@ The policy decides which of these a token's scopes may call;
 | `message.send` | Writes to the outbox; reaches only hosts the policy allow-lists. |
 | `spend` | Authorizes a payment and records it, under a cap, a payee list and a daily limit from the policy; held for an operator when the policy says so. The body does not move money. |
 
+## Session taint
+
+One session is the JWT `jti` the body already requires. After `message.read` returns, a later `message.send` or `spend` on that same token is held for an operator, even when the rule would allow the send. `spend` was already held; the record then also names the call that tainted the session. `verax taint clear <stateDir> --session <jti>` clears it. The body signs that clear on its next sync. A tool call cannot clear it. `verax explain <stateDir> <ref>` prints the source and the rule for a held or denied egress call.
+
+`memory.get`, `memory.put` and `audit.explain` do not taint a session and are not egress. A downstream tool nobody labelled is treated as both, and `verax doctor` names it. The operator can label a tool in the policy (`toolLabels`) or in the downstream document (`labels`), including an empty list.
+
+This follows sessions Verax can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. The design is [docs/design/session-taint.md](docs/design/session-taint.md).
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in

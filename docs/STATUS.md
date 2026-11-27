@@ -832,6 +832,14 @@ The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
 
+## Session taint — not released
+
+One session is one JWT `jti`. After a call labelled `reads-untrusted` returns, an egress call in that session is held for an operator. The default labels are `message.read` (`reads-untrusted`), `message.send` and `spend` (`egress`); `memory.get`, `memory.put` and `audit.explain` have neither. An unlabelled downstream tool is both, unless the policy says `unlabelledDownstream: "neither"` or names the tool. `verax doctor` lists the unlabelled ones. The held or denied decision's inputs name the record id of the call that tainted the session. `verax explain` prints that source and the rule. `verax taint clear` appends a line the body signs on its next sync; a tool call cannot clear it.
+
+Taint follows sessions this body can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. An egress call decided before the untrusted call returns is not held. A new `jti` starts clean. Restarting the process does not.
+
+Guard: `session-taint`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

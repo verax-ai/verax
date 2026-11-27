@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
-import { indexCoverage, listPieceFiles } from "@verax-ai/proxy";
+import { indexCoverage, listPieceFiles, loadPolicy, unlabelledDownstreamNames } from "@verax-ai/proxy";
 import { loadConfig, isLoopbackHost } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
 import { parseDownstreamDocument } from "./downstream.ts";
@@ -299,6 +299,31 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
             detail: `child ${spec.prefix} fetches a package with no version. A version is a name for the code, not proof of its integrity.`,
           });
         }
+      }
+      let policyLabels: Readonly<Record<string, readonly ("reads-untrusted" | "egress")[]>> = {};
+      let unlabelledMode: "both" | "neither" = "both";
+      const policyPath = env.VERAX_POLICY_FILE?.trim() ?? "";
+      if (policyPath !== "") {
+        try {
+          const policy = loadPolicy(JSON.parse(readFileSync(policyPath, "utf8")));
+          policyLabels = policy.toolLabels;
+          unlabelledMode = policy.unlabelledDownstream;
+        } catch {
+          // A policy this process cannot read is already a failed start. Doctor
+          // does not invent labels for it.
+        }
+      }
+      for (const name of unlabelledDownstreamNames(specs, policyLabels)) {
+        const prefixOnly = !name.includes(".");
+        const detail =
+          unlabelledMode === "neither"
+            ? prefixOnly
+              ? `${name} has no tool list, so a tool it does not label is unlabelled. The policy says an unlabelled downstream tool is neither reads-untrusted nor egress.`
+              : `${name} has no reads-untrusted or egress label in the downstream document or the policy`
+            : prefixOnly
+              ? `${name} has no tool list, so a tool it does not label is unlabelled and is treated as reads-untrusted and egress`
+              : `${name} has no label in the downstream document or the policy, so it is treated as reads-untrusted and egress`;
+        checks.push({ id: `downstream-unlabelled:${name}`, level: "warn", detail });
       }
     } catch (err) {
       checks.push({
