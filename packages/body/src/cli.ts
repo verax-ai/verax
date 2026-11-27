@@ -71,7 +71,7 @@ Usage: verax <command> [options]
   policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>
                        re-evaluate recorded decisions under a policy that is not
                        switched on. Writes nothing and runs no tool.
-                       Exit 0 when nothing changes, 1 when a decision changes,
+                       Exit 0 when no rehearsed decision changes, 1 when a decision changes,
                        2 on usage or a read error.
   anchor <stateDir> --service <url>
                        register each checkpoint's hash with a transparency service

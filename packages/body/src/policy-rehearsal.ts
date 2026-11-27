@@ -26,6 +26,13 @@ export const ARGUMENT_REASON = "the rule reads arguments the record does not kee
 const TEXT_REASON = "the policy reads argument text the record does not keep";
 const COUNTER_REASON = "the policy's rate or daily limit depends on counters the record does not keep";
 const DISK_REASON = "the policy's disk limit depends on free space the record does not keep";
+const DEPTH_REASON = "the policy's data-class depth check depends on arguments the record does not keep";
+const TIME_REASON = "the record's timestamp is outside ±8.64e15";
+
+/** `Date` throws outside this. A record past it is not rehearsable. */
+const TIME_LIMIT_MS = 8.64e15;
+
+const RULES_WITHOUT_AN_ID = new Set(["no-rule", "spend-not-wired", "inputs-required"]);
 
 const POLICY_REASONS = new Set([
   "allow",
@@ -139,13 +146,6 @@ function outsidePolicy(reason: string): string {
   return "the record's reason is not a policy decision, and a rehearsal does not guess what produced it";
 }
 
-function setsDiskLimit(raw: unknown): boolean {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
-  const limits = (raw as { limits?: unknown }).limits;
-  if (limits === null || typeof limits !== "object" || Array.isArray(limits)) return false;
-  return Object.prototype.hasOwnProperty.call(limits, "diskFreeBytes");
-}
-
 function argumentTextMatters(policy: Policy, tool: string): boolean {
   const cfg = policy.dataClasses;
   if (!cfg) return false;
@@ -197,10 +197,31 @@ function verdictOf(
     if (loaded.policy.limits.ratePerMinute !== undefined || loaded.policy.limits.dailyMax !== undefined) {
       return { ok: false, reason: COUNTER_REASON };
     }
-    if (setsDiskLimit(loaded.raw)) return { ok: false, reason: DISK_REASON };
     if (argumentTextMatters(loaded.policy, tool)) return { ok: false, reason: TEXT_REASON };
+    // The proxy refuses arguments deeper than 64 whenever data classes are
+    // named, including when every selection is allow. The record does not
+    // keep those arguments, so an allow or a hold is not reproduced.
+    if (loaded.policy.dataClasses !== undefined) return { ok: false, reason: DEPTH_REASON };
   }
   return { ok: true, verdict: found };
+}
+
+function oldRuleOf(snapshot: Loaded, tool: string, reasonCode: string): string | null {
+  if (RULES_WITHOUT_AN_ID.has(reasonCode)) return null;
+  const raw = snapshot.raw;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rules = (raw as { rules?: unknown }).rules;
+  if (!Array.isArray(rules)) return null;
+  let found: string | null = null;
+  for (const rule of rules) {
+    if (rule === null || typeof rule !== "object" || Array.isArray(rule)) continue;
+    const rec = rule as { id?: unknown; tool?: unknown };
+    if (rec.tool !== tool) continue;
+    if (typeof rec.id !== "string" || rec.id === "") return null;
+    if (found !== null) return null;
+    found = rec.id;
+  }
+  return found;
 }
 
 function brainOf(inputs: Record<string, unknown> | undefined): string | undefined {
@@ -376,9 +397,8 @@ function loadSnapshot(stateDir: string, hash: unknown): Loaded | null {
 }
 
 function timeOf(ts: number | null): string | null {
-  if (ts === null) return null;
-  const iso = new Date(ts).toISOString();
-  return iso === "Invalid Date" ? null : iso;
+  if (ts === null || Math.abs(ts) > TIME_LIMIT_MS) return null;
+  return new Date(ts).toISOString();
 }
 
 function sortedCounts(counts: Map<string, number>): Record<string, number> {
@@ -387,9 +407,9 @@ function sortedCounts(counts: Map<string, number>): Record<string, number> {
   return out;
 }
 
-export function rehearsePolicy(stateDir: string, policy: Policy, raw: unknown, opts: RehearseOptions = {}): RehearsalReport {
+export function rehearsePolicy(stateDir: string, policy: Policy, opts: RehearseOptions = {}): RehearsalReport {
   const ledger = readLedger(stateDir);
-  const next: Loaded = { policy, raw };
+  const next: Loaded = { policy, raw: null };
   const snapshots = new Map<string, Loaded | null>();
   const changed: RehearsalChange[] = [];
   const skipped: RehearsalSkip[] = [];
@@ -425,6 +445,10 @@ export function rehearsePolicy(stateDir: string, policy: Policy, raw: unknown, o
 
     if (ts === null) {
       skip("the record has no timestamp");
+      continue;
+    }
+    if (Math.abs(ts) > TIME_LIMIT_MS) {
+      skip(TIME_REASON);
       continue;
     }
     if (typeof claims.ref !== "string" || claims.ref === "") {
@@ -472,14 +496,16 @@ export function rehearsePolicy(stateDir: string, policy: Policy, raw: unknown, o
       skip(rehearsed.reason);
       continue;
     }
-    let oldRule: string | null = null;
     const prior = snapshotFor(claims.policyHash);
-    if (prior) {
-      const again = verdictOf(prior, claims.subject, principal, inputs.inputs);
-      if (again.ok && again.verdict.decision === recordedDecision && again.verdict.reasonCode === recordedReason) {
-        oldRule = again.verdict.rule;
-      }
+    if (
+      prior &&
+      (rehearsed.verdict.decision === "allow" || rehearsed.verdict.decision === "defer") &&
+      next.policy.limits.diskFreeBytes > prior.policy.limits.diskFreeBytes
+    ) {
+      skip(DISK_REASON);
+      continue;
     }
+    const oldRule = prior ? oldRuleOf(prior, claims.subject, recordedReason) : null;
     const from = word(recordedDecision);
     const to = word(rehearsed.verdict.decision);
     if (from === to) {

@@ -17,9 +17,12 @@ const USAGE = `usage: verax policy rehearse --policy <file> [--since <duration>]
   <stateDir>        ledger directory. Nothing in it is written. No tool runs.
 
 held is the ledger's defer. A decision that stays allow, deny or held is
-unchanged, including when the rule id differs. A decision whose rule needs
-an argument, a counter, free space or argument text the record does not
-keep is not rehearsable: it is not counted as unchanged or as changed.
+unchanged, including when the rule id differs. A decision the rehearsal
+cannot reproduce is not rehearsable: it is not counted as unchanged or as
+changed. That includes a rule that needs an argument, a counter, free
+space or argument text the record does not keep, a data-class policy
+whose depth check reads arguments the record does not keep, a higher disk
+limit than the recorded policy, and a timestamp outside ±8.64e15.
 
 Exit 0 when no rehearsed decision changes. Decisions that cannot be
 rehearsed are counted on their own and do not change this exit code.
@@ -128,31 +131,32 @@ export function runPolicy(argv: readonly string[], stdout: Io, stderr: Io, now: 
   }
   if (policyPath === undefined || stateDir === undefined) return usage(stderr);
 
-  let raw: unknown;
+  let text: string;
   try {
-    raw = JSON.parse(readFileSync(policyPath, "utf8")) as unknown;
-  } catch (err) {
-    const message = err instanceof SyntaxError ? err.message : "cannot read policy file";
-    return fail(stderr, message);
+    text = readFileSync(policyPath, "utf8");
+  } catch {
+    return fail(stderr, "cannot read policy file");
   }
   let policy: Policy;
   try {
-    policy = loadPolicy(raw);
+    policy = loadPolicy(text);
   } catch (err) {
-    return fail(stderr, err instanceof Error ? err.message : "policy cannot be read");
+    if (err instanceof SyntaxError) return fail(stderr, err.message);
+    return fail(stderr, err instanceof Error && err.message !== "" ? err.message : "policy cannot be read");
   }
 
   try {
     let notBeforeMs: number | undefined;
     if (since !== undefined) notBeforeMs = now() - parseSince(since);
-    const report = rehearsePolicy(stateDir, policy, raw, {
+    const report = rehearsePolicy(stateDir, policy, {
       ...(notBeforeMs !== undefined ? { notBeforeMs } : {}),
       ...(brain !== undefined ? { brain } : {}),
     });
     stdout.write(renderRehearsal(report, json));
     return report.changed.length > 0 ? 1 : 0;
   } catch (err) {
-    if (err instanceof PolicyRehearsalError) return fail(stderr, err.message);
-    throw err;
+    const message = err instanceof Error && err.message !== "" ? err.message : "rehearsal failed";
+    const line = message.split(/\r?\n/, 1)[0];
+    return fail(stderr, line === undefined || line === "" ? "rehearsal failed" : line);
   }
 }

@@ -835,7 +835,7 @@ Guards: `auth-rs256-audience`.
 
 | Capability | Since | What it does | What it does not do | Guard |
 | --- | --- | --- | --- | --- |
-| Policy rehearsal | not released | `verax policy rehearse --policy <file>` reads the ledger and re-evaluates each recorded decision under that policy. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does, 2 on usage or a read error. `held` is the ledger's defer. A rule that needs an argument, a counter, free space or text the record does not keep is counted as not rehearsable. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
+| Policy rehearsal | not released | `verax policy rehearse --policy <file>` reads the ledger and re-evaluates each recorded decision under that policy. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does, 2 on usage or a read error. `held` is the ledger's defer. A decision the rehearsal cannot reproduce is counted as not rehearsable, never as changed or unchanged: a rule that needs an argument, a counter, free space or text the record does not keep; a data-class policy, because arguments deeper than 64 are refused and the record does not keep them; a higher disk limit than the recorded policy; or a timestamp outside ±8.64e15. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
 
 ## Historical record
 

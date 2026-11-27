@@ -5,9 +5,10 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, it } from "node:test";
 
-import { loadPolicy, sha256Canonical, terminalText } from "@verax-ai/proxy";
+import { createProxy, FileLedger, loadPolicy, sha256Canonical, terminalText } from "@verax-ai/proxy";
 
 import { runCli } from "../packages/body/src/cli.ts";
+import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 
 const basePolicy = {
   version: 1,
@@ -57,6 +58,69 @@ const spendPolicy = {
 };
 
 const ARGUMENT_REASON = "the rule reads arguments the record does not keep";
+const DISK_REASON = "the policy's disk limit depends on free space the record does not keep";
+const DEPTH_REASON = "the policy's data-class depth check depends on arguments the record does not keep";
+const TIME_REASON = "the record's timestamp is outside ±8.64e15";
+
+const denyAllPolicy = {
+  version: 1,
+  default: "deny",
+  rules: [] as [],
+};
+
+const ratePolicy = {
+  version: 1,
+  default: "deny",
+  limits: { ratePerMinute: 1000 },
+  rules: [
+    { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs the read scope." },
+  ],
+};
+
+const egressPolicy = {
+  version: 1,
+  default: "deny",
+  egress: ["mail.example"],
+  rules: [
+    {
+      id: "message-send",
+      tool: "message.send",
+      requires: ["verax:act"],
+      text: "Sending a message needs the act scope.",
+      egress: true,
+    },
+  ],
+};
+
+const tightDiskPolicy = {
+  version: 1,
+  default: "deny",
+  limits: { diskFreeBytes: 1 },
+  rules: [
+    { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs the read scope." },
+  ],
+};
+
+const looseDiskPolicy = {
+  version: 1,
+  default: "deny",
+  limits: { diskFreeBytes: 134_217_728 },
+  rules: [
+    { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs the read scope." },
+  ],
+};
+
+function nestedArguments(levels: number): Record<string, unknown> {
+  let value: unknown = "leaf";
+  for (let i = 0; i < levels; i += 1) value = { n: value };
+  return value as Record<string, unknown>;
+}
+
+function nestedJson(levels: number): string {
+  let text = "0";
+  for (let i = 0; i < levels; i += 1) text = `{"n":${text}}`;
+  return text;
+}
 
 type Row = {
   id: string;
@@ -401,6 +465,304 @@ describe("verax policy rehearse", () => {
       assert.equal(treeDigest(dir), before);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not call a 70-deep allow unchanged when the new policy names data classes", async () => {
+    const recorded = {
+      version: 1,
+      default: "deny",
+      rules: [
+        { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs the read scope." },
+      ],
+    };
+    const next = {
+      version: 2,
+      default: "deny",
+      dataClasses: { email: "allow" },
+      rules: recorded.rules,
+    };
+    const deepArgs = nestedArguments(70);
+    const principal = { brain: "brain-1", scopes: new Set(["verax:read"]) };
+    const dir = tempDir();
+    const signers = loadOrCreateSigners(dir);
+    const ledger = new FileLedger(dir);
+    try {
+      let clock = Date.UTC(2026, 10, 27, 12, 0, 0);
+      let n = 0;
+      const proxy = createProxy({
+        policy: loadPolicy(recorded),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => clock++,
+        nonce: () => `n${n++}`,
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const deep = await proxy.call({ name: "memory.get", arguments: deepArgs }, principal);
+      const shallow = await proxy.call({ name: "memory.get", arguments: { id: "item" } }, principal);
+      assert.equal(deep.content[0]?.text, "ok");
+      assert.equal(shallow.content[0]?.text, "ok");
+      const decisions = await ledger.decisions();
+      assert.equal(decisions.length, 2);
+      assert.deepEqual(
+        decisions.map((row) => row.claims.reasonCode),
+        ["allow", "allow"],
+      );
+    } finally {
+      ledger.close();
+    }
+
+    const denyDir = tempDir();
+    const denyLedger = new FileLedger(denyDir);
+    try {
+      const denyProxy = createProxy({
+        policy: loadPolicy(next),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger: denyLedger,
+        now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+        nonce: () => "deep-v2",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const refused = await denyProxy.call({ name: "memory.get", arguments: deepArgs }, principal);
+      assert.match(refused.content[0]?.text ?? "", /^denied:data-class-unscanned:/);
+    } finally {
+      denyLedger.close();
+      rmSync(denyDir, { recursive: true, force: true });
+    }
+
+    try {
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(next)}\n`);
+      const before = treeDigest(dir);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      assert.equal(treeDigest(dir), before);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { reason: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [DEPTH_REASON]: 2 });
+      assert.equal(report.skipped.length, 2);
+      assert.deepEqual(
+        report.skipped.map((row) => row.reason),
+        [DEPTH_REASON, DEPTH_REASON],
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names the recorded rule when the old policy had a rate limit", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, ratePolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(denyAllPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 1, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        changed: { from: string; rule: string | null; to: string; newRule: string | null; tool: string }[];
+      };
+      assert.equal(report.changed.length, 1);
+      assert.equal(report.changed[0]!.tool, "memory.get");
+      assert.equal(report.changed[0]!.from, "allow");
+      assert.equal(report.changed[0]!.rule, "memory-get");
+      assert.equal(report.changed[0]!.to, "deny");
+      assert.equal(report.changed[0]!.newRule, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names the recorded rule for a spend record the new policy denies", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, spendPolicy, [
+        {
+          id: "spend-1",
+          tool: "spend",
+          brain: "brain-1",
+          scopes: ["verax:spend"],
+          at,
+          decision: "defer",
+          reason: "approval-required",
+        },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(denyAllPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 1, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        changed: { from: string; rule: string | null; to: string; newRule: string | null; tool: string }[];
+      };
+      assert.equal(report.changed.length, 1);
+      assert.equal(report.changed[0]!.tool, "spend");
+      assert.equal(report.changed[0]!.from, "held");
+      assert.equal(report.changed[0]!.rule, "spend-cap");
+      assert.equal(report.changed[0]!.to, "deny");
+      assert.equal(report.changed[0]!.newRule, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names the recorded rule for an egress record the new policy denies", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, egressPolicy, [
+        { id: "send-1", tool: "message.send", brain: "brain-1", scopes: ["verax:act"], at },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(denyAllPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 1, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        changed: { from: string; rule: string | null; to: string; newRule: string | null; tool: string }[];
+      };
+      assert.equal(report.changed.length, 1);
+      assert.equal(report.changed[0]!.tool, "message.send");
+      assert.equal(report.changed[0]!.from, "allow");
+      assert.equal(report.changed[0]!.rule, "message-send");
+      assert.equal(report.changed[0]!.to, "deny");
+      assert.equal(report.changed[0]!.newRule, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts a timestamp outside ±8.64e15 as not rehearsable and does not throw", async () => {
+    const dir = tempDir();
+    try {
+      writeState(dir, basePolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at: 1e16 },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(denyAllPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      assert.equal(ran.stderr, "");
+      assert.doesNotMatch(ran.stdout, /RangeError|Invalid time value|    at /);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changed: unknown[];
+        notRehearsable: Record<string, number>;
+        skipped: { id: string; time: string | null; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [TIME_REASON]: 1 });
+      assert.equal(report.skipped.length, 1);
+      assert.equal(report.skipped[0]!.id, "get-1");
+      assert.equal(report.skipped[0]!.time, null);
+      assert.equal(report.skipped[0]!.reason, TIME_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("exits 2 with one line when an inputs row is nested 6000 levels", async () => {
+    const dir = tempDir();
+    try {
+      writeState(dir, basePolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at: 1 },
+      ]);
+      const nest = nestedJson(6000);
+      writeFileSync(
+        join(dir, "inputs.jsonl"),
+        `{"ref":"get-1","inputs":{"principal":{"brain":"brain-1","scopes":["verax:read"]},"inputs":[],"nest":${nest}}}\n`,
+      );
+      const policyFile = join(dir, "same.json");
+      writeFileSync(policyFile, `${JSON.stringify(basePolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, dir]);
+      assert.equal(ran.status, 2, ran.stdout);
+      assert.equal(ran.stdout, "");
+      assert.equal(ran.stderr, "Maximum call stack size exceeded\n");
+      assert.equal(ran.stderr.trim().split(/\r?\n/).length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a policy file with a duplicate rules key", async () => {
+    const dir = tempDir();
+    try {
+      writeState(dir, basePolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at: 1 },
+      ]);
+      const policyFile = join(dir, "dup.json");
+      writeFileSync(
+        policyFile,
+        `{"version":1,"default":"deny","rules":[],"rules":${JSON.stringify(basePolicy.rules)}}\n`,
+      );
+      const before = treeDigest(dir);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, dir]);
+      assert.equal(ran.status, 2, ran.stdout);
+      assert.equal(ran.stdout, "");
+      assert.match(ran.stderr, /json-duplicate-key/);
+      assert.equal(treeDigest(dir), before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an allow as not rehearsable when the new disk limit is higher", async () => {
+    const dir = tempDir();
+    try {
+      assert.equal(loadPolicy(tightDiskPolicy).limits.diskFreeBytes, 1);
+      assert.equal(loadPolicy(basePolicy).limits.diskFreeBytes, 67_108_864);
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, tightDiskPolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(basePolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [DISK_REASON]: 1 });
+      assert.equal(report.skipped[0]!.id, "get-1");
+      assert.equal(report.skipped[0]!.reason, DISK_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const looser = tempDir();
+    try {
+      writeState(looser, looseDiskPolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at: Date.UTC(2026, 10, 27, 12, 0, 0) },
+      ]);
+      const policyFile = join(looser, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(basePolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", looser]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as { unchanged: number; skipped: unknown[]; changed: unknown[] };
+      assert.equal(report.unchanged, 1);
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.skipped, []);
+    } finally {
+      rmSync(looser, { recursive: true, force: true });
     }
   });
 });
