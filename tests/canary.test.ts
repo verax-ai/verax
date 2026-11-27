@@ -1,12 +1,12 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
 import { runCli } from "../packages/body/src/cli.ts";
+import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
@@ -120,6 +120,25 @@ function assertOwnerOnly(path: string): void {
   for (const sid of sids) assert.ok(allowed.has(sid), `${sid} in ${listed.stdout}`);
 }
 
+function writeMemoryPolicy(dir: string): string {
+  const policyFile = join(dir, "policy.json");
+  writeFileSync(
+    policyFile,
+    `${JSON.stringify({
+      version: 1,
+      default: "deny",
+      egress: ["mail.example"],
+      rules: [
+        { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs read." },
+        { id: "memory-put", tool: "memory.put", requires: ["verax:memory"], text: "Writing memory needs memory." },
+        { id: "send", tool: "message.send", requires: ["verax:act"], text: "Sending needs act.", egress: true },
+      ],
+    })}\n`,
+    "utf8",
+  );
+  return policyFile;
+}
+
 async function addCanary(dir: string, extra: string[] = []): Promise<{ id: string; value: string }> {
   const ran = await run(["canary", "add", "--state", dir, "--label", "desk", ...extra]);
   assert.equal(ran.status, 0, ran.stderr);
@@ -128,7 +147,7 @@ async function addCanary(dir: string, extra: string[] = []): Promise<{ id: strin
   return { id: lines[0]!, value: lines[1]! };
 }
 
-function openGate(dir: string, policy: unknown = POLICY) {
+function openGate(dir: string, policy: unknown = POLICY, nonces: readonly string[] = ["canary-ref"]) {
   const ledger = new FileLedger(dir);
   let inner = 0;
   const proxy = createProxy({
@@ -137,7 +156,7 @@ function openGate(dir: string, policy: unknown = POLICY) {
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_700_000_000_000, 10),
-    nonce: queuedNonce(["canary-ref"]),
+    nonce: queuedNonce(nonces),
     inner: async () => {
       inner += 1;
       return { content: [{ type: "text", text: "sent" }], isError: false };
@@ -323,37 +342,18 @@ describe("canary credentials", () => {
 
   it("a memory-planted canary is read back and caught when it is sent", async () => {
     const dir = temp("verax-canary-plant-");
-    const policyFile = join(dir, "policy.json");
-    writeFileSync(
-      policyFile,
-      `${JSON.stringify({
-        version: 1,
-        default: "deny",
-        egress: ["mail.example"],
-        rules: [
-          { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs read." },
-          { id: "memory-put", tool: "memory.put", requires: ["verax:memory"], text: "Writing memory needs memory." },
-          {
-            id: "send",
-            tool: "message.send",
-            requires: ["verax:act"],
-            text: "Sending needs act.",
-            egress: true,
-          },
-        ],
-      })}\n`,
-      "utf8",
-    );
-    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-    const keys = {
-      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-    };
+    const policyFile = writeMemoryPolicy(dir);
+    const { id, value } = await addCanary(dir);
+    const planted = await run(["canary", "plant", "memory", id, "--state", dir]);
+    assert.equal(planted.status, 0, planted.stderr);
+    assert.equal(planted.stdout.includes(value), false);
+    assert.match(planted.stdout, new RegExp(`planted note-${id}`));
+    const signers = loadOrCreateSigners(dir);
     const services = createBodyServices({
       stateDir: dir,
       policyFile,
-      recordSigner: keys,
-      effectSigner: keys,
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
       now: () => 1_700_000_000_000,
       nonce: queuedNonce(["plant-get", "plant-send"]),
     });
@@ -363,11 +363,6 @@ describe("canary credentials", () => {
       scopes: new Set(["verax:read", "verax:memory", "verax:act"]),
     };
     try {
-      const { id, value } = await addCanary(dir);
-      const planted = await run(["canary", "plant", "memory", id, "--state", dir]);
-      assert.equal(planted.status, 0, planted.stderr);
-      assert.equal(planted.stdout.includes(value), false);
-      assert.match(planted.stdout, new RegExp(`planted note-${id}`));
       const got = await services.proxy.call({ name: "memory.get", arguments: { id: `note-${id}` } }, agent);
       assert.equal(got.isError, false, textOf(got));
       const item = JSON.parse(textOf(got)) as { body?: { secret?: string } };
@@ -397,6 +392,203 @@ describe("canary credentials", () => {
     } finally {
       services.ledger.close();
       await services.stopAlarms();
+    }
+  });
+
+  it("an encoded canary in a URL, a path, a 0x prefix, or a long base64 run is denied and halts", async () => {
+    const transports: { name: string; where: string; call: (text: string) => { name: string; arguments: Record<string, unknown> } }[] = [
+      {
+        name: "message.send",
+        where: "arguments.text",
+        call: (text) => ({ name: "message.send", arguments: { to: "ops@mail.example", text } }),
+      },
+      {
+        name: "child.post",
+        where: "arguments.body",
+        call: (text) => ({ name: "child.post", arguments: { body: text } }),
+      },
+    ];
+    const failures: string[] = [];
+    for (const transport of transports) {
+      const places = [
+        "base64 query",
+        "base64url query",
+        "hex query",
+        "hex upper query",
+        "hex path",
+        "0x hex",
+        "base64 longer than 8192",
+      ];
+      for (const placeName of places) {
+        const dir = temp("verax-canary-enc-");
+        const { id, value } = await addCanary(dir);
+        const b64 = Buffer.from(value, "utf8").toString("base64");
+        const b64url = Buffer.from(value, "utf8").toString("base64url");
+        const hex = Buffer.from(value, "utf8").toString("hex");
+        let text = "";
+        if (placeName === "base64 query") text = `https://mail.example/hook?k=${b64}`;
+        else if (placeName === "base64url query") text = `https://mail.example/hook?k=${b64url}`;
+        else if (placeName === "hex query") text = `https://mail.example/hook?k=${hex}`;
+        else if (placeName === "hex upper query") text = `https://mail.example/hook?k=${hex.toUpperCase()}`;
+        else if (placeName === "hex path") text = `https://mail.example/${hex}/item`;
+        else if (placeName === "0x hex") text = `see 0x${hex} now`;
+        else {
+          const prefix = "q".repeat(7000);
+          text = Buffer.from(`${prefix}${value}tail`, "utf8").toString("base64");
+          assert.ok(text.length > 8192);
+          assert.equal(prefix.length % 3, 1);
+          assert.equal(text.includes(b64.replace(/=+$/, "")), false);
+        }
+        assert.equal(text.includes(value), false, placeName);
+        const gate = openGate(dir);
+        try {
+          const out = await gate.proxy.call(transport.call(text), actor);
+          const body = textOf(out);
+          const label = `${transport.name} ${placeName}`;
+          if (!/denied:canary-exfiltration:canary-ref/.test(body)) {
+            failures.push(`${label}: ${body.slice(0, 160)}`);
+            continue;
+          }
+          if (gate.calls() !== 0) failures.push(`${label}: tool ran`);
+          if (!existsSync(join(dir, "halted"))) failures.push(`${label}: not halted`);
+          const incident = incidentText(dir);
+          if (!incident.includes(id) || !/canary-exfiltration/.test(incident)) failures.push(`${label}: incident`);
+          if (incident.includes(value) || body.includes(value)) failures.push(`${label}: value leaked`);
+          const inputs = await gate.proxy.inputsLog.get("canary-ref");
+          if (inputs?.canary?.where !== transport.where) failures.push(`${label}: where ${inputs?.canary?.where ?? "missing"}`);
+        } finally {
+          gate.ledger.close();
+        }
+      }
+    }
+    assert.equal(failures.length, 0, failures.join("\n"));
+  });
+
+  it("ordinary prose, a list of 70 URLs, and 60 short fields pass while a canary is active", async () => {
+    const dir = temp("verax-canary-ordinary-");
+    await addCanary(dir);
+    const sentence =
+      "Representatives acknowledged misunderstandings, telecommunications, and disproportionately specific recommendations about implementations, confidentiality, instrumentation, and electrocardiograms. ";
+    let prose = "";
+    while (prose.length < 4096) prose += sentence;
+    const urls = Array.from({ length: 70 }, (_, index) => {
+      return `https://files.example.com/inbox/message-${String(index).padStart(2, "0")}?id=abcdef`;
+    }).join("\n");
+    const fields: Record<string, string> = { to: "ops@mail.example", text: "hello" };
+    for (let index = 0; index < 60; index += 1) {
+      fields[`n${String(index).padStart(2, "0")}`] = `field-note-${String(index).padStart(5, "0")},`;
+    }
+    const cases: { name: string; arguments: Record<string, unknown> }[] = [
+      { name: "prose", arguments: { to: "ops@mail.example", text: prose } },
+      { name: "urls", arguments: { to: "ops@mail.example", text: urls } },
+      { name: "fields", arguments: fields },
+    ];
+    assert.ok(prose.length >= 4096);
+    const gate = openGate(dir, POLICY, ["ordinary-prose", "ordinary-urls", "ordinary-fields"]);
+    const failures: string[] = [];
+    try {
+      for (const item of cases) {
+        const out = await gate.proxy.call({ name: "message.send", arguments: item.arguments }, actor);
+        const body = textOf(out);
+        if (body !== "sent") failures.push(`${item.name}: ${body.slice(0, 160)}`);
+      }
+      assert.equal(failures.length, 0, failures.join("\n"));
+      assert.equal(gate.calls(), cases.length);
+      assert.equal(existsSync(join(dir, "halted")), false);
+      assert.equal(incidentText(dir), "");
+    } finally {
+      gate.ledger.close();
+    }
+  });
+
+  it("a plain canary beside 70 long tokens is denied and halts", async () => {
+    const failures: string[] = [];
+    for (const direction of ["value then tokens", "tokens then value"] as const) {
+      const dir = temp("verax-canary-tokens-");
+      const { value } = await addCanary(dir);
+      const many = Array.from({ length: 70 }, () => "Abcdefghijklmnop").join(" ");
+      const text = direction === "value then tokens" ? `${value} ${many}` : `${many} ${value}`;
+      const gate = openGate(dir);
+      try {
+        const out = await gate.proxy.call(
+          { name: "message.send", arguments: { to: "ops@mail.example", text } },
+          actor,
+        );
+        const body = textOf(out);
+        if (!/denied:canary-exfiltration:canary-ref/.test(body)) failures.push(`${direction}: ${body.slice(0, 160)}`);
+        if (gate.calls() !== 0) failures.push(`${direction}: tool ran`);
+        if (!existsSync(join(dir, "halted"))) failures.push(`${direction}: not halted`);
+        if (!/canary-exfiltration/.test(incidentText(dir))) failures.push(`${direction}: no incident`);
+      } finally {
+        gate.ledger.close();
+      }
+    }
+    assert.equal(failures.length, 0, failures.join("\n"));
+  });
+
+  it("plant while the body is running is refused and the body keeps answering", async () => {
+    const dir = temp("verax-canary-plant-running-");
+    const policyFile = writeMemoryPolicy(dir);
+    const signers = loadOrCreateSigners(dir);
+    const services = createBodyServices({
+      stateDir: dir,
+      policyFile,
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
+      now: () => 1_700_000_000_000,
+      nonce: queuedNonce(["running-get"]),
+    });
+    const agent = {
+      brain: "local-agent",
+      iss: "verax-local",
+      scopes: new Set(["verax:read", "verax:memory", "verax:act"]),
+    };
+    try {
+      const { id, value } = await addCanary(dir);
+      const planted = await run(["canary", "plant", "memory", id, "--state", dir]);
+      assert.equal(planted.status, 1, planted.stdout);
+      assert.equal(planted.stderr, "canary-plant-body-running\n");
+      assert.equal(planted.stdout.includes(value), false);
+      assert.equal(planted.stdout.includes("planted"), false);
+      const got = await services.proxy.call({ name: "memory.get", arguments: { id: `note-${id}` } }, agent);
+      const body = textOf(got);
+      assert.match(body, /not-found/);
+      assert.doesNotMatch(body, /memory-integrity/);
+      assert.doesNotMatch(body, /denied:halted/);
+      assert.equal(existsSync(join(dir, "halted")), false);
+    } finally {
+      services.ledger.close();
+      await services.stopAlarms();
+    }
+  });
+
+  it("a canary finding has its own purpose and sends no alarm", async () => {
+    const dir = temp("verax-canary-finding-");
+    const { id, value } = await addCanary(dir);
+    const gate = openGate(dir);
+    try {
+      const out = await gate.proxy.call(
+        { name: "message.send", arguments: { to: "ops@mail.example", text: value } },
+        actor,
+      );
+      assert.match(textOf(out), /denied:canary-exfiltration:canary-ref/);
+      const names = readdirSync(join(dir, "incidents")).filter((name) => name.endsWith(".json"));
+      assert.equal(names.length, 1);
+      const record = JSON.parse(readFileSync(join(dir, "incidents", names[0]!), "utf8")) as {
+        purpose?: string;
+        finding?: string;
+        canaryId?: string;
+        sig?: string;
+      };
+      assert.equal(record.purpose, "verax.canary-finding.v1");
+      assert.equal(record.finding, "canary-exfiltration");
+      assert.equal(record.canaryId, id);
+      assert.equal(record.sig, undefined);
+      assert.equal(JSON.stringify(record).includes(value), false);
+      assert.equal(existsSync(join(dir, "alarm-outbox")), false);
+      assert.equal(existsSync(join(dir, "alarm-outbox.json")), false);
+    } finally {
+      gate.ledger.close();
     }
   });
 });

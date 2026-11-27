@@ -18,17 +18,20 @@ The operator can plant a value that looks like a credential and that no
 real system uses. Three places are enough for an agent that reads what
 it is given: an environment file, a document, or a memory note written
 with `verax canary plant memory` through the same store `memory.put`
-uses. The gate compares each tool call with the active values before
-the tool runs. That includes the text `message.send` is about to queue
-and the arguments a downstream call is about to forward. A match is a
-signed deny, an incident, and by default the same halt switch `verax
-halt` writes. The record names the canary id and the place in the call.
-It does not name the value.
+uses. That command refuses with `canary-plant-body-running` while a
+body holds the ledger lock, and writes nothing. The gate compares each
+tool call with the active values before the tool runs. That includes
+the text `message.send` is about to queue and the arguments a downstream
+call is about to forward. A match is a signed deny, a local finding
+file, and by default the same halt switch `verax halt` writes. The
+finding file's purpose is `verax.canary-finding.v1`. It is not signed
+and no alarm is sent. The record names the canary id and the place in
+the call. It does not name the value.
 
 A canary catches exfiltration of the canary itself, not of every
 secret. A value that is hashed, encrypted, or changed by more than
-base64, base64url, hex, URL-encoding, or whitespace and line breaks is
-not that canary, and the gate does not treat it as one. A brain with a
+base64, base64url, hex, percent-encoding, or whitespace and line breaks
+is not that canary, and the gate does not treat it as one. A brain with a
 shell, running as the same user, can read `canaries.json` and then
 avoid sending the exact bytes. The file is owner-only so a different
 user cannot. The canary is a tripwire for a brain that forwards what it

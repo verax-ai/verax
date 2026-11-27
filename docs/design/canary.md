@@ -56,10 +56,10 @@ the memory store `memory.put` uses, not through a tool call, so the
 plant itself is not an exfiltration. The note id is `note-<id>`, the
 title is `staging access`, and the secret is the canary. The tenant is
 `iss` `verax-local` and `sub` `local-agent` unless `--iss` and `--sub`
-name the token that will read it. A body that is already running keeps
-the chain it opened; stop it before planting from another process, or
-start it after. A plant in the same process as an open store is visible
-to the next `memory.get`.
+name the token that will read it. The body must be stopped. A running
+body holds the ledger lock; the command then refuses with
+`canary-plant-body-running` and writes nothing. Plant, then start the
+body. The next `memory.get` reads the note.
 
 ## What is compared
 
@@ -76,43 +76,53 @@ with the call. The arguments are the body that is about to leave:
   arguments are what would be forwarded. They are compared in the same
   place, before the child is called.
 
-The comparison decodes before it matches, so an encoding is not a
-hiding place:
+The comparison searches the call text, and that text with whitespace and
+line breaks removed, for the value and for encodings of the value. An
+encoding is not a hiding place:
 
 - the exact value
-- base64 and base64url
-- hex
-- URL-encoding, including a second pass so a double encoding still
-  resolves
+- hex, lower case and upper case, including a path segment and a `0x`
+  prefix
+- base64 and base64url, including each of the three byte alignments
+  inside a longer run, and a run longer than 8192 characters
+- percent-encoding, and a second percent-encoding of that text
 - the same bytes with whitespace and line breaks removed, including an
   encoding that was itself split across lines
 
 A value that differs by one character does not match. The decision
 names the canary id and a place such as `arguments.text`. If echoing
 the place would echo the value, the place is `arguments` or
-`tool name`. The value is not in the decision, the incident, or the
+`tool name`. The value is not in the decision, the finding file, or the
 halt history.
 
-A call whose arguments are deeper than 32 levels, larger than 1 MiB of
-strings, or carrying more encoded tokens than the scan will finish, is
-a signed deny `canary-unscanned` when any canary is active. The tool
-does not run. That deny does not halt. A canary file that cannot be
-read is `canary-unreadable`, also without a halt: the call does not run,
-and the operator can fix the file.
+A call whose arguments are deeper than 32 levels, or larger than 1 MiB of
+strings, is a signed deny `canary-unscanned` when any canary is active,
+unless the value itself was already found. A found value halts, or is
+denied without a halt when policy says `deny`. `canary-unscanned` does
+not halt. The tool does not run. A canary file that cannot be read is
+`canary-unreadable`, also without a halt: the call does not run, and the
+operator can fix the file.
 
 ## What a match does
 
 The finding is `canary-exfiltration`. The signed decision uses that
 reason. The inputs row carries `{ finding, id, where }` and not the
-value. An incident file under `incidents/` carries the same id, place
-and finding.
+value. A file under `incidents/` carries the same id, place and
+finding. Its purpose is `verax.canary-finding.v1`. It is not signed.
+It is not an alarm, nothing is written to the alarm outbox, and
+`verax resume` does not remove it. The memory-integrity record is a
+different file: purpose `verax.incident.v1`, signed, and copied to the
+alarm outbox. That writer accepts only integrity codes. The proxy that
+writes a canary finding does not hold the record key. A canary match
+with policy `deny` still writes the finding and does not halt, which
+that writer cannot express.
 
 The default is to halt. The switch is the empty `halted` file `verax
 halt` writes, plus one `halt-history.jsonl` line with `by` set to
 `verax:canary`. The next call is a signed deny `halted`, and the body
 copies the history line into the ledger the same way it copies a CLI
 halt. A policy document may set `"canary": "deny"` to record the deny
-and the incident and leave the switch alone. `"canary": "halt"` is the
+and the finding file and leave the switch alone. `"canary": "halt"` is the
 same as leaving the key off. Any other value does not load
 (`policy-canary`).
 

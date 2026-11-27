@@ -19,11 +19,19 @@ import { clearProcessHalted, isHaltedSwitchFile, markProcessHalted } from "./pro
  * the decision name the id, never the value.
  *
  * `CANARY_CHECK_BOUND_MS` is the ceiling `canary-perf` enforces for one check
- * of 50 canaries against a 4 KiB argument. The measured median lives in
- * `docs/PERF.md`.
+ * of 50 canaries against about 4 KiB of punctuated prose and URLs. The
+ * measured median lives in `docs/PERF.md`.
  */
 export const CANARY_FILE = "canaries.json";
 export const CANARY_FINDING = "canary-exfiltration";
+/**
+ * A local finding, not a signed alarm. `verax.incident.v1` is the memory
+ * integrity record: the incident writer accepts only those codes, signs them
+ * with the record key, and copies them to the alarm outbox. This file is
+ * written by the proxy, which does not hold that key, including when policy
+ * is `deny` and nothing halts. No alarm is sent.
+ */
+export const CANARY_INCIDENT_PURPOSE = "verax.canary-finding.v1";
 export const CANARY_CHECK_BOUND_MS = 25;
 export const CANARY_SHAPES = ["api-key", "bearer", "password", "card"] as const;
 
@@ -60,9 +68,7 @@ const MIN_VALUE = 8;
 const MAX_LABEL = 200;
 const MAX_DEPTH = 32;
 const MAX_CHARS = 1_000_000;
-const MAX_VIEWS = 32;
-const MAX_TOKENS = 64;
-const MAX_TOKEN = 8192;
+const MIN_FORM = 8;
 const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,32}$/;
 const ID_RE = /^cny_[0-9a-f]{16}$/;
 
@@ -285,98 +291,86 @@ export function loadActiveCanaries(
   return { ok: true, canaries };
 }
 
-function urlDecoded(text: string): string | null {
-  if (!text.includes("%")) return null;
-  try {
-    const full = decodeURIComponent(text);
-    return full === text ? null : full;
-  } catch {
-    const partial = text.replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) =>
-      String.fromCharCode(Number.parseInt(hex, 16)),
-    );
-    return partial === text ? null : partial;
-  }
-}
-
 function collapseSpace(text: string): string {
   return text.replace(/\s+/g, "");
 }
 
-function decodeBase64(text: string): string | null {
-  if (text.length < 16 || text.length > MAX_TOKEN || text.length % 4 === 1) return null;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(text)) return null;
-  const pad = text.length % 4 === 0 ? "" : "=".repeat(4 - (text.length % 4));
-  const buf = Buffer.from(text + pad, "base64");
-  if (buf.length === 0) return null;
-  return buf.toString("utf8");
-}
+type Prepared = { id: string; value: string; forms: readonly string[] };
 
-function decodeBase64Url(text: string): string | null {
-  if (text.length < 16 || text.length > MAX_TOKEN || text.length % 4 === 1) return null;
-  if (!/^[A-Za-z0-9_-]+$/.test(text)) return null;
-  return decodeBase64(text.replace(/-/g, "+").replace(/_/g, "/"));
-}
-
-function decodeHex(text: string): string | null {
-  if (text.length < 16 || text.length > MAX_TOKEN || text.length % 2 !== 0) return null;
-  if (!/^[0-9A-Fa-f]+$/.test(text)) return null;
-  return Buffer.from(text, "hex").toString("utf8");
-}
-
-function encodingTokens(text: string): string[] {
-  const parts = text.split(/[^A-Za-z0-9+/=_-]+/);
-  const out: string[] = [];
-  for (const part of parts) {
-    if (part.length >= 16 && part.length <= MAX_TOKEN) out.push(part);
+function percentEncode(bytes: Buffer, upper: boolean): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    const hex = bytes[i]!.toString(16).padStart(2, "0");
+    out += `%${upper ? hex.toUpperCase() : hex}`;
   }
   return out;
 }
 
-/** Decoded views of one string. `too-wide` means an encoded canary could sit past the cap. */
-function viewsOf(text: string): string[] | "too-wide" {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const add = (value: string | null): boolean => {
-    if (value === null || value === "" || seen.has(value)) return true;
-    if (out.length >= MAX_VIEWS) return false;
-    seen.add(value);
-    out.push(value);
-    return true;
+/**
+ * Encodings of the value, searched as substrings. Base64 is taken at each
+ * residue modulo 3 so a value buried in a longer run still has a stable
+ * slice. Fragments shorter than a canary are left out.
+ */
+function encodedForms(value: string): string[] {
+  const bytes = Buffer.from(value, "utf8");
+  const forms = new Set<string>();
+  const add = (form: string): void => {
+    if (form.length >= MIN_FORM) forms.add(form);
   };
-  if (!add(text)) return "too-wide";
-  const collapsed = collapseSpace(text);
-  if (!add(collapsed)) return "too-wide";
-  let cursor = text;
-  for (let pass = 0; pass < 2; pass += 1) {
-    const next = urlDecoded(cursor);
-    if (next === null) break;
-    if (!add(next) || !add(collapseSpace(next))) return "too-wide";
-    cursor = next;
-  }
-  const collapsedUrl = urlDecoded(collapsed);
-  if (collapsedUrl !== null && (!add(collapsedUrl) || !add(collapseSpace(collapsedUrl)))) return "too-wide";
-  const bases = [...out];
-  let tokens = 0;
-  for (const base of bases) {
-    if (!add(decodeBase64(base)) || !add(decodeBase64Url(base)) || !add(decodeHex(base))) return "too-wide";
-    for (const token of encodingTokens(base)) {
-      tokens += 1;
-      if (tokens > MAX_TOKENS) return "too-wide";
-      if (!add(decodeBase64(token)) || !add(decodeBase64Url(token)) || !add(decodeHex(token))) return "too-wide";
+  const hex = bytes.toString("hex");
+  add(hex);
+  add(hex.toUpperCase());
+  const lowerPct = percentEncode(bytes, false);
+  const upperPct = percentEncode(bytes, true);
+  add(lowerPct);
+  add(upperPct);
+  add(percentEncode(Buffer.from(lowerPct, "utf8"), false));
+  add(percentEncode(Buffer.from(upperPct, "utf8"), true));
+  for (const encoding of ["base64", "base64url"] as const) {
+    const full = bytes.toString(encoding);
+    add(full);
+    add(full.replace(/=+$/, ""));
+    for (let skip = 0; skip < 3; skip += 1) {
+      const usable = bytes.length - skip;
+      const groups = usable - (usable % 3);
+      if (groups < 3) continue;
+      add(bytes.subarray(skip, skip + groups).toString(encoding).replace(/=+$/, ""));
     }
   }
+  return [...forms];
+}
+
+function prepare(canaries: readonly CanaryNeedle[]): Prepared[] {
+  const out: Prepared[] = [];
+  for (const row of canaries) {
+    if (row.value.length < MIN_VALUE) continue;
+    out.push({ id: row.id, value: row.value, forms: encodedForms(row.value) });
+  }
   return out;
 }
 
-function findInText(text: string, canaries: readonly CanaryNeedle[]): CanaryNeedle | "too-wide" | null {
-  const views = viewsOf(text);
-  if (views === "too-wide") return "too-wide";
-  for (const view of views) {
-    for (const canary of canaries) {
-      if (view.includes(canary.value)) return canary;
+function findRaw(text: string, rows: readonly Prepared[]): Prepared | null {
+  const collapsed = collapseSpace(text);
+  for (const row of rows) {
+    if (text.includes(row.value)) return row;
+    if (collapsed !== text && collapsed.includes(row.value)) return row;
+  }
+  return null;
+}
+
+function findEncoded(text: string, rows: readonly Prepared[]): Prepared | null {
+  const collapsed = collapseSpace(text);
+  const second = collapsed === text ? null : collapsed;
+  for (const row of rows) {
+    for (const form of row.forms) {
+      if (text.includes(form) || (second !== null && second.includes(form))) return row;
     }
   }
   return null;
+}
+
+function findAny(text: string, rows: readonly Prepared[]): Prepared | null {
+  return findRaw(text, rows) ?? findEncoded(text, rows);
 }
 
 function whereFor(segments: readonly string[], value: string): string {
@@ -386,34 +380,65 @@ function whereFor(segments: readonly string[], value: string): string {
   return path.includes(value) ? "arguments" : path;
 }
 
+function subjectOf(hit: Prepared, toolName: string): string {
+  return toolName.includes(hit.value) ? "tool" : toolName || "tool";
+}
+
+function located(hit: Prepared, segments: readonly string[], toolName: string): CanaryMatch {
+  return { id: hit.id, where: whereFor(segments, hit.value), subject: subjectOf(hit, toolName) };
+}
+
 /**
  * The first active canary found in the arguments, the tool name, or the
  * arguments joined so a value split across fields is still one string.
- * Encodings are decoded before the compare. The result never carries the value.
+ * The raw value and its encodings are substrings of the text and of the
+ * text with whitespace removed. A raw hit is decided before the size cap,
+ * so a value that was seen halts even when the rest cannot be scanned.
+ * The result never carries the value.
  */
 export function matchCanary(
   args: Record<string, unknown>,
   canaries: readonly CanaryNeedle[],
   toolName = "",
 ): CanaryMatch | "too-wide" | null {
-  const active = canaries.filter((row) => row.value.length >= MIN_VALUE);
+  const active = prepare(canaries);
   if (active.length === 0) return null;
   if (toolName !== "") {
-    const named = findInText(toolName, active);
-    if (named === "too-wide") return "too-wide";
+    const named = findAny(toolName, active);
     if (named) return { id: named.id, where: "tool name", subject: "tool" };
   }
   let chars = toolName.length;
   const leaves: { segments: string[]; text: string }[] = [];
   const stack: { value: unknown; segments: string[]; depth: number }[] = [{ value: args, segments: [], depth: 0 }];
+  const absorb = (text: string, segments: string[]): CanaryMatch | "too-wide" | null => {
+    const rawHit = findRaw(text, active);
+    if (rawHit) return located(rawHit, segments, toolName);
+    if (chars + text.length > MAX_CHARS) {
+      if (leaves.length > 0) {
+        const joined = findRaw(`${leaves.map((leaf) => leaf.text).join("\n")}\n${text}`, active);
+        if (joined) return { id: joined.id, where: "arguments", subject: subjectOf(joined, toolName) };
+      }
+      return "too-wide";
+    }
+    const encodedHit = findEncoded(text, active);
+    if (encodedHit) return located(encodedHit, segments, toolName);
+    chars += text.length;
+    leaves.push({ segments, text });
+    return null;
+  };
   while (stack.length > 0) {
     const frame = stack.pop()!;
-    if (frame.depth > MAX_DEPTH) return "too-wide";
+    if (frame.depth > MAX_DEPTH) {
+      if (typeof frame.value === "string") {
+        const deep = absorb(frame.value, frame.segments);
+        if (deep) return deep;
+      }
+      return "too-wide";
+    }
     const cur = frame.value;
     if (typeof cur === "string") {
-      chars += cur.length;
-      if (chars > MAX_CHARS) return "too-wide";
-      leaves.push({ segments: frame.segments, text: cur });
+      const hit = absorb(cur, frame.segments);
+      if (hit) return hit;
       continue;
     }
     if (Array.isArray(cur)) {
@@ -427,29 +452,15 @@ export function matchCanary(
       const keys = Object.keys(rec);
       for (let i = keys.length - 1; i >= 0; i -= 1) {
         const key = keys[i]!;
-        chars += key.length;
-        if (chars > MAX_CHARS) return "too-wide";
-        leaves.push({ segments: frame.segments, text: key });
+        const keyHit = absorb(key, frame.segments);
+        if (keyHit) return keyHit;
         stack.push({ value: rec[key], segments: [...frame.segments, key], depth: frame.depth + 1 });
       }
     }
   }
-  for (const leaf of leaves) {
-    const hit = findInText(leaf.text, active);
-    if (hit === "too-wide") return "too-wide";
-    if (hit) {
-      const where = whereFor(leaf.segments, hit.value);
-      const subject = toolName.includes(hit.value) ? "tool" : toolName || "tool";
-      return { id: hit.id, where, subject };
-    }
-  }
   if (leaves.length > 1) {
-    const hit = findInText(leaves.map((leaf) => leaf.text).join("\n"), active);
-    if (hit === "too-wide") return "too-wide";
-    if (hit) {
-      const subject = toolName.includes(hit.value) ? "tool" : toolName || "tool";
-      return { id: hit.id, where: "arguments", subject };
-    }
+    const joined = findAny(leaves.map((leaf) => leaf.text).join("\n"), active);
+    if (joined) return { id: joined.id, where: "arguments", subject: subjectOf(joined, toolName) };
   }
   return null;
 }
@@ -461,7 +472,7 @@ export function writeCanaryIncident(
   const eventId = randomUUID();
   const record = {
     v: 1,
-    purpose: "verax.incident.v1",
+    purpose: CANARY_INCIDENT_PURPOSE,
     finding: CANARY_FINDING,
     eventId,
     observedAt: hit.observedAt,

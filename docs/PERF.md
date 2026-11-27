@@ -62,10 +62,13 @@ produces them any more.
 ## Canary check
 
 `canary-perf` times `matchCanary` with 50 active canaries and an argument
-of about 4 KiB, one unrelated base64 token included, after 20 warmup
-calls, and takes the median of 50 calls. That is the time the gate adds
-before the tool runs. The ledger write is not part of the figure.
+of about 4 KiB of punctuated prose and URLs, one unrelated base64 token
+included, after 20 warmup calls, and takes the median of 50 calls. That
+is the time the gate adds before the tool runs. The ledger write is not
+part of the figure.
 
-Measured on this machine (Windows, Node 24): median 0.129 ms.
+Measured on this machine (Windows, Node 24.22.1), three isolated runs:
+medians 1.424 ms, 1.427 ms and 1.434 ms. A run in the same process as the
+ledger cost test printed 2.133 ms. The bound below is the gate.
 
 The test fails when the median exceeds 25 ms (`CANARY_CHECK_BOUND_MS`).

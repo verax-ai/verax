@@ -1,15 +1,17 @@
 import { chmodSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { tenantKey, type Principal } from "@verax-ai/proxy";
 import {
   CANARY_FILE,
   CANARY_SHAPES,
+  FileLedger,
   activeCanaryValue,
   addCanary,
   CanaryStoreError,
   listCanaries,
   retireCanary,
+  tenantKey,
   type CanaryShape,
+  type Principal,
 } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "./config.ts";
 import { restrictToOwnerWin32 } from "./install.ts";
@@ -180,29 +182,44 @@ export async function runCanary(
       stderr.write("canary-not-found\n");
       return 1;
     }
-    const memoryId = `note-${id}`;
-    const principal: Principal = {
-      brain: parsed.sub ?? "local-agent",
-      iss: parsed.iss ?? "verax-local",
-      scopes: new Set(["verax:read", "verax:memory", "verax:act"]),
-    };
-    const store = storeForPlant(state);
-    const written = await store.put({
-      tenantKey: tenantKey(principal),
-      id: memoryId,
-      body: { title: "staging access", secret: value },
-      source: { uri: "note://staging-access", retrievedAtMs: 0 },
-      validFromMs: 0,
-      validUntilMs: 4_102_444_800_000,
-      putRef: `plant-${id}`,
-      quotaBytes: memoryQuotaBytes(),
-    });
-    if (!written.ok) {
-      stderr.write(`canary-plant-failed: ${written.error}\n`);
-      return 1;
+    let held: FileLedger;
+    try {
+      held = new FileLedger(state);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.startsWith("ledger-locked")) {
+        stderr.write("canary-plant-body-running\n");
+        return 1;
+      }
+      throw err;
     }
-    stdout.write(`planted ${memoryId}\n`);
-    return 0;
+    try {
+      const memoryId = `note-${id}`;
+      const principal: Principal = {
+        brain: parsed.sub ?? "local-agent",
+        iss: parsed.iss ?? "verax-local",
+        scopes: new Set(["verax:read", "verax:memory", "verax:act"]),
+      };
+      const store = storeForPlant(state);
+      const written = await store.put({
+        tenantKey: tenantKey(principal),
+        id: memoryId,
+        body: { title: "staging access", secret: value },
+        source: { uri: "note://staging-access", retrievedAtMs: 0 },
+        validFromMs: 0,
+        validUntilMs: 4_102_444_800_000,
+        putRef: `plant-${id}`,
+        quotaBytes: memoryQuotaBytes(),
+      });
+      if (!written.ok) {
+        stderr.write(`canary-plant-failed: ${written.error}\n`);
+        return 1;
+      }
+      stdout.write(`planted ${memoryId}\n`);
+      return 0;
+    } finally {
+      held.close();
+    }
   } catch (err) {
     if (err instanceof CanaryStoreError) {
       stderr.write(`${err.message}\n`);

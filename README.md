@@ -400,10 +400,17 @@ trust and is not independent evidence if both ledger and watcher vanish.
 owner-only under the state directory. Put that value where an agent
 would look: an environment file, a document it can read, or
 `verax canary plant memory <id>`, which writes an ordinary memory note.
+The body must be stopped. If it is running, the command refuses with
+`canary-plant-body-running` and writes nothing.
 Before a tool runs, a call that carries the value, or the same value in
-base64, base64url, hex, URL-encoding, or split across whitespace, is a
-signed deny and, unless policy sets `canary` to `deny`, a halt.
-`verax canary list` shows ids, labels and times, never the values.
+base64 or base64url (including inside a longer run), hex in either case
+(a query value, a path segment, or a `0x` prefix), percent-encoding, or
+split across whitespace, is a signed deny and, unless policy sets
+`canary` to `deny`, a halt. Ordinary text that does not carry the value
+is allowed. `verax canary list` shows ids, labels and times, never the
+values. A file under `incidents/` records the canary id and the place.
+Its purpose is `verax.canary-finding.v1`. It is not signed and no alarm
+is sent.
 
 A canary catches exfiltration of the canary itself, not of every secret.
 
