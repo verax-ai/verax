@@ -895,6 +895,11 @@ export type PlanOpts = {
   darwinRoot?: { exists: boolean; symlink: boolean };
   /** uid and gid of SUDO_USER, already checked against `id` and SUDO_UID/SUDO_GID. */
   invokingIds?: { uid: number; gid: number };
+  /**
+   * Missing Windows parent `node_modules` directories to create empty and lock.
+   * Absent on the default plan, so a plan that does not pass it is unchanged.
+   */
+  parentModuleLocks?: readonly string[];
 };
 
 export type PlanOp =
@@ -903,6 +908,7 @@ export type PlanOp =
   | { op: "argv"; argv: string[]; optional?: boolean; rollbackDir?: string; stdin?: string; env?: NodeJS.ProcessEnv; cwd?: string }
   | { op: "write"; path: string; contents: string; mode?: number; exclusive?: boolean }
   | { op: "lock-root"; path: string; create: boolean }
+  | { op: "lock-parent-modules"; paths: string[] }
   | { op: "init"; stateDir: string; port: number; days: number; force: boolean; noOwnerGrant: boolean; operatorDoor?: string }
   | { op: "user-token"; tokenDir: string; tokenPath: string; uid: number; gid: number }
   | { op: "place-token"; path: string }
@@ -1609,6 +1615,211 @@ export function moduleSearchDirs(
   return out;
 }
 
+function pathKey(dir: string, platform: InstallPlatform): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  return p.normalize(dir).replace(/[\\/]+$/, "").toLowerCase();
+}
+
+function isUnderOrEqual(dir: string, root: string, platform: InstallPlatform): boolean {
+  const left = pathKey(dir, platform);
+  const right = pathKey(root, platform);
+  if (left === right) return true;
+  const sep = platform === "win32" ? "\\" : "/";
+  return left.startsWith(`${right}${sep}`);
+}
+
+/**
+ * Install tree of a published body entry, or null when this process is not that layout.
+ * `C:\Program Files\Verax\node_modules\@verax-ai\body\dist\cli.js` yields `C:\Program Files\Verax`.
+ * A checkout or a test runner does not contain that segment, so service start leaves it alone.
+ */
+export function installTreeRoot(entry: string): string | null {
+  const slash = entry.includes("\\") ? "\\" : "/";
+  const marker = `${slash}node_modules${slash}@verax-ai${slash}body`;
+  const at = entry.toLowerCase().lastIndexOf(marker.toLowerCase());
+  if (at < 0) return null;
+  const rest = entry.slice(at + marker.length);
+  if (rest !== "" && !rest.startsWith(slash)) return null;
+  return entry.slice(0, at);
+}
+
+/**
+ * `node_modules` directories Node would search above `codeRoot`.
+ * The install's own `codeRoot\node_modules` is not one of them.
+ */
+export function parentModuleDirsOutside(
+  codeRoot: string,
+  platform: InstallPlatform,
+  exists: (dir: string) => boolean,
+): string[] {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const entry = p.join(codeRoot, "node_modules", "@verax-ai", "body", "dist", "cli.js");
+  return moduleSearchDirs(entry, platform, exists).filter((dir) => !isUnderOrEqual(p.dirname(dir), codeRoot, platform));
+}
+
+/** Parent `node_modules` directories on the Windows resolution path, existing or not. */
+export function windowsParentModuleLockPaths(codeDir: string): string[] {
+  return parentModuleDirsOutside(codeDir, "win32", () => true);
+}
+
+/**
+ * A parent `node_modules` the service must not load from.
+ * Owner is judged before write, so a standard-user owner is named as such.
+ * Null text means the ACL could not be read.
+ */
+export function parentModuleAclRefusal(dir: string, sddlText: string | null): string | null {
+  if (sddlText === null || sddlText.trim() === "") {
+    return `refusing: parent module directory ${dir} is outside the install tree and its ACL could not be read`;
+  }
+  if (!adminOrSystem(sddlOwner(sddlText) ?? "")) {
+    return `refusing: parent module directory ${dir} is outside the install tree and is not administrator-owned`;
+  }
+  if (windowsUserCanWrite(sddlText, { ancestor: false })) {
+    return `refusing: parent module directory ${dir} is outside the install tree and can be changed by a non-administrator`;
+  }
+  return null;
+}
+
+/**
+ * Installed Windows service only. A dev path, a test runner, and a missing directory return null
+ * and do not read an ACL. A parent `node_modules` that exists and is not administrator-owned
+ * refuses start. The install lock is what stops a write before this process imports modules.
+ */
+export function installedServiceModuleRefusal(
+  entry: string,
+  platform: NodeJS.Platform,
+  opts?: {
+    exists?: (dir: string) => boolean;
+    sddl?: (dir: string) => SddlHit;
+  },
+): string | null {
+  if (platform !== "win32") return null;
+  const root = installTreeRoot(entry);
+  if (root === null) return null;
+  const exists = opts?.exists ?? existsSync;
+  const sddl = opts?.sddl ?? ((dir: string) => readSddlBatch(defaultExec, [dir]).get(dir) ?? { status: 1, text: "" });
+  for (const dir of parentModuleDirsOutside(root, "win32", exists)) {
+    const hit = sddl(dir);
+    const text = hit.status === 0 && hit.text.trim() !== "" ? hit.text : null;
+    const reason = parentModuleAclRefusal(dir, text);
+    if (reason) return `${reason}; the service will not start`;
+  }
+  return null;
+}
+
+/** `stat -c %U|%a|%n` line. Null when the line is not that shape. */
+export function linuxStatOwnerMode(statLine: string): { owner: string; mode: number } | null {
+  const text = statLine.trim();
+  const first = text.indexOf("|");
+  const second = first < 0 ? -1 : text.indexOf("|", first + 1);
+  if (first < 0 || second < 0) return null;
+  const raw = text.slice(first + 1, second);
+  if (!/^[0-7]+$/.test(raw)) return null;
+  return { owner: text.slice(0, first), mode: Number.parseInt(raw, 8) };
+}
+
+/** Pass when the code tree is owned by root and is not group- or other-writable. */
+export function linuxCodeTreeRefusal(dir: string, statLine: string): string | null {
+  const parsed = linuxStatOwnerMode(statLine);
+  if (parsed && parsed.owner === "root" && (parsed.mode & 0o022) === 0) return null;
+  return `refusing: ${dir} is not owned by root or is group- or other-writable after install`;
+}
+
+function linuxCodeTreeChmod(argv: readonly string[], codeDir: string): boolean {
+  return systemToolName(argv[0] ?? "") === "chmod"
+    && argv.includes("-R")
+    && argv.includes("go-w")
+    && argv.includes(codeDir);
+}
+
+const PARENT_MODULE_CREATED = "VERAX_PARENT_MODULE_CREATED:";
+
+function parentModuleCreateBody(dirs: readonly string[]): string {
+  const list = dirs.map((dir) => psSingle(dir)).join(", ");
+  return [
+    `foreach ($p in @(${list})) {`,
+    "if (-not [IO.Directory]::Exists($p)) {",
+    "[void][IO.Directory]::CreateDirectory($p)",
+    `[Console]::Out.WriteLine(('${PARENT_MODULE_CREATED}' + $p))`,
+    "}",
+    "if ([IO.Directory]::GetFileSystemEntries($p).Length -ne 0) {",
+    "throw ('refusing: parent module directory ' + $p + ' is outside the install tree and is not empty')",
+    "}",
+    "}",
+  ].join(" ");
+}
+
+function parentModuleCreateArgv(dirs: readonly string[]): string[] {
+  return toolArgv("powershell", [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    powerShellScript(parentModuleCreateBody(dirs)),
+  ], "win32");
+}
+
+function createdParentModules(stdout: string, planned: readonly string[]): string[] {
+  const wanted = new Set(planned.map((dir) => dir.toLowerCase()));
+  const out: string[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.startsWith(PARENT_MODULE_CREATED)) continue;
+    const dir = line.slice(PARENT_MODULE_CREATED.length);
+    if (wanted.has(dir.toLowerCase())) out.push(dir);
+  }
+  return out;
+}
+
+function removeCreatedParentModules(dirs: readonly string[]): void {
+  for (const dir of dirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // The refusal already names the directory.
+    }
+  }
+}
+
+/**
+ * Create missing parent `node_modules` directories from the elevated script, not from mkdirSync,
+ * then give them to Administrators and grant the service read-execute. A failed step deletes only
+ * directories this step created, because a new directory on `C:\` inherits a DACL the agent can write.
+ */
+function applyParentModuleLocks(
+  paths: readonly string[],
+  call: ToolExec,
+  sid: string,
+): { error: string } | { ok: true } {
+  if (paths.length === 0) return { ok: true };
+  if (sid === "") return { error: "verax-svc has no SID\n" };
+  const ran = call(parentModuleCreateArgv(paths));
+  const created = createdParentModules(ran.stdout ?? "", paths);
+  const failed = (ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "");
+  if (failed) {
+    removeCreatedParentModules(created);
+    const detail = (ran.stderr || ran.stdout || "parent module directory was not created").trim();
+    return { error: detail.endsWith("\n") ? detail : `${detail}\n` };
+  }
+  for (const dir of paths) {
+    const owner = call(toolArgv("icacls", [dir, "/setowner", ADMINISTRATORS_SID], "win32"));
+    const grant = call(toolArgv("icacls", windowsDirGrantArgs(dir, `*${sid}`, "RX"), "win32"));
+    if ((owner.status ?? 1) !== 0 || (grant.status ?? 1) !== 0) {
+      removeCreatedParentModules(created);
+      const detail = (owner.stderr || owner.stdout || grant.stderr || grant.stdout || "icacls failed").trim();
+      return { error: `icacls failed: ${detail}\n` };
+    }
+    const read = call(windowsSddlArgv(dir));
+    const blob = `${read.stdout ?? ""}\n${read.stderr ?? ""}`;
+    const reason = (read.status ?? 1) !== 0
+      ? parentModuleAclRefusal(dir, null)
+      : parentModuleAclRefusal(dir, blob);
+    if (reason) {
+      removeCreatedParentModules(created);
+      return { error: `${reason}\n` };
+    }
+  }
+  return { ok: true };
+}
+
 /**
  * Another user can rename or replace this entry.
  * An ancestor with the sticky bit is kept: only its owner can rename a child (mode 1777, the way `/tmp` works).
@@ -2165,8 +2376,8 @@ function directoryOwnerSidCommand(dir: string): string {
   );
 }
 
-/** Prints `missing` only for ERROR_FILE_NOT_FOUND (0x80070002). Access denied is 0x80070005 and stays an error. */
-const WINDOWS_TASK_LOOKUP_COMMAND = `$c = New-Object -ComObject Schedule.Service; $c.Connect(); try { [void]$c.GetFolder('\\').GetTask('${TASK_NAME}') } catch { if ($_.Exception.HResult -eq -2147024894) { [Console]::Out.Write('missing') } else { throw } }`;
+/** Prints `present` when the task exists, and `missing` only for ERROR_FILE_NOT_FOUND (0x80070002). Access denied is 0x80070005 and stays an error. */
+const WINDOWS_TASK_LOOKUP_COMMAND = `$c = New-Object -ComObject Schedule.Service; $c.Connect(); try { [void]$c.GetFolder('\\').GetTask('${TASK_NAME}'); [Console]::Out.Write('present') } catch { if ($_.Exception.HResult -eq -2147024894) { [Console]::Out.Write('missing') } else { throw } }`;
 
 const WINDOWS_SERVICE_SID_COMMAND = psPrefixed(
   ["Microsoft.PowerShell.LocalAccounts"],
@@ -2211,6 +2422,13 @@ export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
         "C:\\ProgramData\\Verax\\state\\body.env",
         "C:\\ProgramData\\Verax\\state\\body.log",
       )),
+    },
+    {
+      id: "parent-module-lock",
+      script: powerShellScript(parentModuleCreateBody([
+        "C:\\node_modules",
+        "C:\\Program Files\\node_modules",
+      ])),
     },
   ];
 }
@@ -2640,6 +2858,8 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
   ops.push({ op: "mkdir", path: paths.codeDir, mode: 0o755 });
   if (platform === "win32") {
     ops.push(setOwner(paths.codeDir), grantService(paths.codeDir, "RX"), resetInherit(paths.codeDir));
+    const locks = opts.parentModuleLocks ?? [];
+    if (locks.length > 0) ops.push({ op: "lock-parent-modules", paths: [...locks] });
   }
   ops.push(
     { op: "write", path: npmFiles.userconfig, contents: "", mode: 0o600, exclusive: true },
@@ -2654,6 +2874,12 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
       { op: "argv", argv: toolArgv("chown", ["-R", "root:wheel", fixed.darwinRoot], "darwin") },
       { op: "argv", argv: toolArgv("chmod", ["-R", "go-w", fixed.darwinRoot], "darwin") },
       { op: "argv", argv: toolArgv("chmod", ["0755", fixed.darwinRoot, paths.codeDir], "darwin") },
+    );
+  }
+  if (platform === "linux") {
+    ops.push(
+      { op: "argv", argv: toolArgv("chown", ["-R", "root:root", paths.codeDir], "linux") },
+      { op: "argv", argv: toolArgv("chmod", ["-R", "go-w", paths.codeDir], "linux") },
     );
   }
   ops.push({ op: "manifest", dir: paths.codeDir });
@@ -4649,6 +4875,15 @@ async function execute(
       if (step.create) createdParents.push(step.path);
       continue;
     }
+    if (step.op === "lock-parent-modules") {
+      const sid = winSid !== "" ? winSid : (windowsServiceSid(call) ?? "");
+      const applied = applyParentModuleLocks(step.paths, call, sid);
+      if ("error" in applied) {
+        io.stderr.write(applied.error.endsWith("\n") ? applied.error : `${applied.error}\n`);
+        return finish(EX_CONFIG);
+      }
+      continue;
+    }
     if (step.op === "argv") {
       const resolved = serviceArgv(step.argv);
       if ("error" in resolved) {
@@ -4749,6 +4984,19 @@ async function execute(
           if (step.rollbackDir) rmSync(step.rollbackDir, { recursive: true, force: true });
           io.stderr.write(`${problem}\n`);
           return finish(1);
+        }
+      }
+      if (platform === "linux" && linuxCodeTreeChmod(resolved, plan.codeDir)) {
+        const entry = path.posix.join(plan.codeDir, "node_modules", "@verax-ai", "body", "dist", "cli.js");
+        for (const target of [plan.codeDir, entry]) {
+          const read = call(toolArgv("stat", ["-c", "%U|%a|%n", target], "linux"));
+          const reason = (read.status ?? 1) !== 0
+            ? linuxCodeTreeRefusal(target, "")
+            : linuxCodeTreeRefusal(target, read.stdout ?? "");
+          if (reason) {
+            io.stderr.write(reason.endsWith("\n") ? reason : `${reason}\n`);
+            return finish(EX_CONFIG);
+          }
         }
       }
       rememberCreatedAccount(created, resolved);
@@ -5493,18 +5741,47 @@ function codeDirsWritable(dirs: readonly string[], platform: InstallPlatform, ex
 const PRELOAD_FLAGS = new Set(["--require", "-r", "--import", "--loader", "--experimental-loader"]);
 
 /**
+ * Loader and module-path variables an elevated verax refuses.
+ * Same set the desktop child drops, without `VERAX_DEV_TOKEN`.
+ * Compared case-insensitively: on Windows `node_options` is `NODE_OPTIONS`.
+ * A preload that already ran can clear these before this function reads them.
+ */
+export const ELEVATED_LOADER_ENV = [
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "NODE_REPL_EXTERNAL_MODULE",
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+] as const;
+
+function envValue(env: NodeJS.ProcessEnv, name: string): string {
+  const direct = env[name];
+  if (typeof direct === "string") return direct;
+  const key = Object.keys(env).find((item) => item.toUpperCase() === name);
+  return key === undefined ? "" : (env[key] ?? "");
+}
+
+/**
  * Code which already ran can hide itself: a preload can clear `NODE_OPTIONS` and
  * `execArgv` before this function reads them. This catches only what is still set.
  */
 export function elevatedPreloadRefusal(env: NodeJS.ProcessEnv, execArgv: readonly string[]): string | null {
-  const options = env.NODE_OPTIONS ?? "";
+  const options = envValue(env, "NODE_OPTIONS");
   const flagged = execArgv.some((arg) => PRELOAD_FLAGS.has((arg.split("=", 1)[0] ?? arg)));
   if (options.trim() !== "" || flagged) {
     return "refusing: NODE_OPTIONS or a preload flag is set; an elevated verax runs with none";
   }
-  // NODE_PATH adds the caller's directories to the module search list of an elevated process.
-  if ((env.NODE_PATH ?? "").trim() !== "") {
-    return "refusing: NODE_PATH is set; an elevated verax resolves modules only from its own install";
+  for (const name of ELEVATED_LOADER_ENV) {
+    if (name === "NODE_OPTIONS") continue;
+    if (envValue(env, name).trim() === "") continue;
+    // NODE_PATH adds the caller's directories to the module search list of an elevated process.
+    if (name === "NODE_PATH") {
+      return "refusing: NODE_PATH is set; an elevated verax resolves modules only from its own install";
+    }
+    return `refusing: ${name} is set; an elevated verax does not take loaders from the caller's environment`;
   }
   return null;
 }
@@ -6014,6 +6291,22 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     }
     invokingIds = checked;
   }
+  if (platform === "win32" && !markerExists) {
+    const task = windowsTaskState(exec);
+    if (task === "present") {
+      io.stderr.write(`refusing: scheduled task ${TASK_NAME} already exists and was not created by verax install\n`);
+      return EX_CONFIG;
+    }
+    if (task === "unreadable") {
+      io.stderr.write(`refusing: scheduled task ${TASK_NAME} could not be read\n`);
+      return EX_CONFIG;
+    }
+  }
+  const parentModuleLocks = platform === "win32"
+    ? windowsParentModuleLockPaths(codeDirFor("win32", plannedEnv, undefined, adopted)).filter(
+        (dir) => !(hooks.moduleDirExists ?? existsSync)(dir),
+      )
+    : [];
   const packed = parsed.fromTarballs ? collectTarballs(parsed.fromTarballs, platform, exec, io, sddlPlan) : undefined;
   if (packed && "error" in packed) return packed.code;
   const plan = planInstall(platform as InstallPlatform, plannedEnv, {
@@ -6040,6 +6333,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     darwinState,
     darwinRoot,
     invokingIds,
+    parentModuleLocks,
     ancestorStat: hooks.ancestorStat,
     windowsMachineRoots: adopted,
     ...(packed && !("error" in packed)
@@ -6066,9 +6360,24 @@ function toolAlreadyAbsent(ran: ExecResult): boolean {
   return /cannot find the file specified|does not exist|could not be found|could not find|no such file|not found|not loaded|isn't loaded|is not loaded|helpmsg 2221/.test(text);
 }
 
+function windowsTaskLookup(exec: ToolExec): ExecResult {
+  return exec(toolArgv("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_TASK_LOOKUP_COMMAND], "win32"));
+}
+
+/**
+ * `present` is the scheduler's own word. Any other zero-exit text is not a task:
+ * test doubles answer with a SID or an ACL. A non-zero exit, or the PowerShell error mark, is unreadable.
+ */
+function windowsTaskState(exec: ToolExec): "present" | "missing" | "unreadable" {
+  const ran = windowsTaskLookup(exec);
+  if ((ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "")) return "unreadable";
+  if ((ran.stdout ?? "").trim() === "present") return "present";
+  return "missing";
+}
+
 /** schtasks says "not found" in the display language. The scheduler's own error number is the same in all of them. */
 function windowsTaskMissing(exec: ToolExec): boolean {
-  const ran = exec(toolArgv("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_TASK_LOOKUP_COMMAND], "win32"));
+  const ran = windowsTaskLookup(exec);
   return (ran.status ?? 1) === 0 && (ran.stdout ?? "").trim() === "missing";
 }
 
@@ -6724,6 +7033,8 @@ export function liveInstalledChecks(
   }
   const owner = exec(toolArgv("stat", ["-c", "%U", stateDir], "linux"));
   const enabled = exec(toolArgv("systemctl", ["is-enabled", "verax"], "linux"));
+  const codeStat = exec(toolArgv("stat", ["-c", "%U|%a|%n", codeDir], "linux"));
+  const codeParsed = (codeStat.status ?? 1) === 0 ? linuxStatOwnerMode(codeStat.stdout ?? "") : null;
   return installedBoundaryChecks({
     codeDir,
     stateDir,
@@ -6731,6 +7042,8 @@ export function liveInstalledChecks(
     hashOf: (rel) => hashUnder(codeDir, rel),
     mode,
     owner: (owner.stdout ?? "").trim() || undefined,
+    codeOwner: codeParsed?.owner ?? "unreadable",
+    ...(codeParsed ? { codeMode: codeParsed.mode } : {}),
     installSource: markerSource(path.posix.join(codeDir, "install.json")),
     autostart: enabled.status === 0 || existsSync("/etc/systemd/system/verax.service"),
   });

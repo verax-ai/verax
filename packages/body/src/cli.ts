@@ -11,7 +11,7 @@ import { runDemo } from "./demo.ts";
 import { doctorBodyLog, doctorExit, runDoctor } from "./doctor.ts";
 import { runDownstreamPin } from "./downstream-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
-import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
+import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, installedServiceModuleRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
 import { runHalt, runResume } from "./halt.ts";
 import { main } from "./main.ts";
 import { runOperator } from "./operator-cli.ts";
@@ -105,6 +105,11 @@ export type CliHooks = {
   env?: NodeJS.ProcessEnv;
   stdout?: { write(s: string): unknown };
   stderr?: { write(s: string): unknown };
+  /**
+   * Installed Windows service: a parent node_modules outside the install tree.
+   * When set, replaces the check of `process.argv[1]`. A sentence refuses start.
+   */
+  serviceParentModules?: () => string | null;
 };
 
 /**
@@ -200,7 +205,7 @@ export async function runCli(argv: string[], hooks: CliHooks = {}): Promise<numb
       );
       return 78;
     }
-    return await dispatchCli(argv, stdout, stderr, env);
+    return await dispatchCli(argv, stdout, stderr, env, hooks.serviceParentModules);
   } finally {
     clearCliCodeCheckPassed();
   }
@@ -248,11 +253,17 @@ async function runDownstreamCli(
   return runDownstreamPin({ file, prefix }, { out: (s) => stdout.write(s), ask: readTerminalLine });
 }
 
+function serviceParentModuleLine(override?: () => string | null): string | null {
+  if (override) return override();
+  return installedServiceModuleRefusal(process.argv[1] ?? "", process.platform);
+}
+
 async function dispatchCli(
   argv: string[],
   stdout: { write(s: string): unknown },
   stderr: { write(s: string): unknown },
   env: NodeJS.ProcessEnv,
+  serviceParentModules?: () => string | null,
 ): Promise<number> {
   if (argv[0] === "demo") {
     return runDemo(argv, env, {
@@ -318,6 +329,11 @@ async function dispatchCli(
     return runUninstall(argv);
   }
   if (argv[0] === "serve") {
+    const blocked = serviceParentModuleLine(serviceParentModules);
+    if (blocked) {
+      stderr.write(`${terminalText(blocked)}\n`);
+      return 78;
+    }
     const logFlag = argv.indexOf("--log-file");
     if (logFlag !== -1) {
       const logPath = argv[logFlag + 1];
@@ -431,6 +447,11 @@ async function dispatchCli(
     stderr.write(`unknown option: ${terminalText(head)}\n`);
     stderr.write(HELP);
     return 64;
+  }
+  const blocked = serviceParentModuleLine(serviceParentModules);
+  if (blocked) {
+    stderr.write(`${terminalText(blocked)}\n`);
+    return 78;
   }
   await main();
   // main() returns once the server is listening. The open socket keeps the

@@ -219,6 +219,13 @@ function sddlStdout(argv: readonly string[], stdin?: string): string | null {
   return `${winServiceAcl(target)}\n`;
 }
 
+/** `stat -c %U|%a|%n` after Linux `chmod -R go-w`. Other stat forms keep the caller's answer. */
+function codeTreeStat(argv: readonly string[]): ExecResult | null {
+  if (systemToolName(argv[0] ?? "") !== "stat") return null;
+  if (!argv.some((arg) => arg.includes("%a"))) return null;
+  return { status: 0, stdout: `root|755|${argv[argv.length - 1] ?? ""}\n`, stderr: "" };
+}
+
 function stageRegistryInstall(argv: readonly string[], version: string): void {
   if (!argv.includes("install") || !argv.includes("--prefix")) return;
   const codeDir = argv[argv.indexOf("--prefix") + 1];
@@ -492,6 +499,8 @@ describe("verax install plan", () => {
           if (tool === "ps") return { status: 0, stdout: "system_u:system_r:init_t:s0\n", stderr: "" };
           if (tool === "systemctl" && argv.includes("MainPID")) return { status: 0, stdout: "4242\n", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           stageRegistryInstall(argv, "0.3.0");
           return { status: 0, stdout: "", stderr: "" };
         },
@@ -559,6 +568,8 @@ describe("verax install plan", () => {
       if (tool === "getent" && argv[1] === "group") {
         return { status: group ? 0 : 2, stdout: group ? "verax:x:999:\n" : "", stderr: group ? "" : "getent: group verax does not exist\n" };
       }
+      const held = codeTreeStat(argv);
+      if (held) return held;
       if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
       stageRegistryInstall(argv, "0.3.0");
       return { status: 0, stdout: "", stderr: "" };
@@ -727,6 +738,8 @@ describe("verax install plan", () => {
           if (tool === "getenforce") return { status: 0, stdout: "Enforcing\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:bin_t:s0\n", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
           stageRegistryInstall(argv, "0.3.0");
           return { status: 0, stdout: "", stderr: "" };
@@ -780,6 +793,8 @@ describe("verax install plan", () => {
           if (tool === "getenforce") return { status: 0, stdout: "Permissive\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:lib_t:s0\n", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
           stageRegistryInstall(argv, "0.3.0");
           return { status: 0, stdout: "", stderr: "" };
@@ -1335,6 +1350,8 @@ describe("verax install plan", () => {
           if (tool === "dscl" && argv.includes("-read")) return { status: 1, stdout: "", stderr: "" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (tool === "icacls" && argv.length === 2) return { status: 0, stdout: winServiceAcl(argv[1] ?? ""), stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           stageRegistryInstall(argv, layout.bodyVersion);
           return { status: 0, stdout: "", stderr: "" };
         },

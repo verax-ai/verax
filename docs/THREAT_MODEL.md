@@ -50,10 +50,28 @@ is named for it, or the panel. An elevated CLI `approve` stays as a
 fallback and has to be run from a separate administrator account, not the
 agent's own account elevated, because a same-user elevated shell inherits
 that user's environment variables and PowerShell profile, which the agent
-can set. Clear `NODE_OPTIONS` in that shell (`Remove-Item Env:NODE_OPTIONS`).
-The code check does not see a preload that already ran. Start that other
-account's copy from a PowerShell opened with `-NoProfile` (Run as
-administrator). An administrator, or root, is outside this model: they can change the ACL,
+can set. Elevated install, approve, and uninstall refuse `NODE_OPTIONS`, a
+preload flag (`--require`, `-r`, `--import`, `--loader`, `--experimental-loader`),
+`NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
+`LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, and `DYLD_LIBRARY_PATH` when one of those
+is still set. The check does not see a preload that already ran and then
+cleared its own name. On Windows start that other account's PowerShell with
+`-NoProfile` and clear `NODE_OPTIONS` (`Remove-Item Env:NODE_OPTIONS`). On
+Linux and macOS start a clean shell (`env -i HOME="$HOME" TERM="$TERM" bash
+--noprofile --norc`) and sudo the full path of a root-owned Node, not `sudo
+node` and not `env node`.
+
+Install on Windows creates each missing parent `node_modules` on the
+resolution path as an empty directory owned by Administrators, with read and
+execute for the service account and no write for the agent, and reads that
+ACL back. The service refuses to start when such a directory exists and is
+not administrator-owned, or when a non-administrator can change it. A
+directory created after the process has already started is seen at the next
+start. On Linux the code tree is `chown -R root:root` and `chmod -R go-w`
+after npm, and install reads the owner and mode back, so the result does not
+depend on the installer's umask. A scheduled task named `Verax Body` with no
+install marker makes `verax install` refuse instead of registering over it.
+An administrator, or root, is outside this model: they can change the ACL,
 the task, the unit, or the launch daemon. An elevated terminal the operator
 leaves open for the agent is also outside it.
 

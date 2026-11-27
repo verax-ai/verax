@@ -86,6 +86,7 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "account-create": "New-LocalUser",
   "account-update": "Set-LocalUser",
   "scheduled-task": "Register-ScheduledTask",
+  "parent-module-lock": null,
   "desktop-local-account-sids": null,
 };
 
@@ -217,9 +218,9 @@ describe("PowerShell module imports", () => {
     const desktop = readFileSync(join(root, "desktop.ts"), "utf8");
     // readWindowsMachineRoots, windowsSddlArgv, windowsSddlBatchArgv, powershellStdin,
     // ownerModeLine, execute service SID, directoryOwnerSid, ProfileImagePath, windowsServiceSid,
-    // windowsTaskMissing, windowsFileOwner, and desktop localAccountSids. A new call site has to join
-    // windowsPowerShellScripts.
-    assert.equal(powershellToolCalls(install), 11, install);
+    // windowsTaskLookup, windowsFileOwner, parentModuleCreateArgv, and desktop localAccountSids.
+    // A new call site has to join windowsPowerShellScripts.
+    assert.equal(powershellToolCalls(install), 12, install);
     assert.equal(powershellToolCalls(desktop), 1, desktop);
   });
 });
