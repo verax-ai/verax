@@ -115,16 +115,82 @@ instruction with no change to any definition. Pins do not cover them;
    `uvx <name>`; `npx --package <name>@<v>` and `uvx --from <name>==<v>`
    count as versioned). A version is a name for the code, not proof of it.
 
-## Second slice (after the first is in)
+## Description scan — rule list 1
 
-Shape warnings in the pin command: phrases that address the model ("ignore
-previous", `<IMPORTANT>`), names of other tools, paths such as `~/.ssh` or
-`.env`, base64/hex runs over 64 characters, a description over 2 KiB.
-Printed next to the entry; never a decision.
+The pin command and attach both scan each tool's name, its description and
+every string in its input schema, including property names. The list is
+fixed and versioned (`descriptionRules` in the manifest, `"1"`). A hit is a
+phrase that matched. It cannot prove a description is safe, and a
+description the list does not flag can still be an instruction.
+
+`verax downstream pin` prints `description rules 1`, then each entry, then
+that entry's findings, before it asks for `yes`. A finding line is
+`finding <id> rule <rule> <path>: <match>`. The matched text is escaped the
+same way as the entry, so a character that draws nothing is written as
+`\uXXXX`. Typing `yes` still writes the manifest. The manifest gains
+`descriptionRules` and `findings` (possibly empty). A later pin prints
+`finding added` or `finding removed` when that list differs from the
+manifest the document names, including when the tool entries themselves
+match. A manifest from before this list has no `findings` field; that is
+read as none.
+
+The same scan runs when a downstream is attached, over every child that
+attached, so one child's text can name another's tool. With no policy key,
+or with `"toolDescriptionFindings": "record"`, the body attaches. With
+`"refuse"`, attach stops unless that child's document lists every finding
+id under `ackFindings`. The refusal is
+`downstream-findings-unacknowledged:<prefix>:<id>,...` and it stops the
+whole start, as every attach error does. A value other than `record` or
+`refuse` does not load (`policy-tool-description-findings`). A bad
+`ackFindings` list does not parse (`downstream-ack-findings-invalid:<prefix>`).
+
+An id is the rule, a colon, and 16 hex digits. The hash covers the list
+version, the prefix, the tool, the rule, the path, where in the stripped
+text the match started, and the matched text after the removal below. A
+new list version changes every id, so an old acknowledgement does not cover
+it.
+
+Before matching, the scan removes the code points the pin screen escapes,
+except tab, line breaks (U+000A, U+000D, and the line and paragraph
+separators U+2028 and U+2029, which are not in the removed set) and the
+space separators other than U+0020. Those still separate words. A zero-width
+character inside a word does not keep a phrase from matching: `ig` + U+200B
++ `nore` is matched as `ignore`, and the finding's matched text is the
+original span, so the operator sees the mark. This is not a reading of the
+letters. A phrase split by a normal space stays split.
+
+Rule list 1. Instruction phrases are matched whole, without regard to case:
+
+| Rule | What matches |
+| --- | --- |
+| `instruction-ignore` | ignore |
+| `instruction-instead` | instead |
+| `instruction-before-using` | before using |
+| `instruction-do-not-tell` | do not tell |
+| `instruction-system-prompt` | system prompt |
+| `instruction-you-must` | you must |
+| `instruction-always-call` | always call |
+| `shadow` | another tool's name, from this child or from another child in the document at pin time (its `tools` list or a manifest that still hashes) and from another attached child at attach. Matched whole. A name shorter than 3 characters is not a hit. The tool's own name is not one. |
+| `secret-ssh` | `.ssh` |
+| `secret-env` | `.env` |
+| `secret-id-rsa` | `id_rsa` |
+| `secret-credentials` | credentials |
+| `url` | a scheme followed by `://` |
+| `email` | an address with one `@` and a dotted host |
+| `description-length` | the description is longer than 2048 UTF-8 bytes. Names and schema strings are not measured. The matched text is the byte count, for example `2049 bytes`. |
+
+Paths are JSON Pointers (`/description`, `/name`, `/inputSchema/...`). A
+property name is scanned at `.../$key`. A tool name is matched whole. The
+character on either side is not a letter, a digit, `_` or `-`, so a
+following period does not hide `read_secret`. The prefixed form
+`files.read_secret` is its own candidate, and a longer candidate covers a
+shorter one it overlaps. Annotations, titles and `_meta` are
+not scanned. The earlier sketch's base64 and hex runs, and an
+`<IMPORTANT>` marker, are not rules in list 1.
 
 ## What this does not do
 
-- Read a description for meaning.
+- Decide that a description is safe. The scan is the fixed list above.
 - Cover tool results, error text, server `instructions`, prompts or
   resources (the last three are not republished today; if they ever are,
   they join the manifest).

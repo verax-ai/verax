@@ -832,6 +832,15 @@ The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
 
+## Tool description scan — not in a release
+
+The matrix above is 0.9.0. This section is the tree after that release. It
+is not on npm.
+
+| Capability | Since | What it does | What it does not do | Guard |
+| --- | --- | --- | --- | --- |
+| Tool description scan | not released | When `verax downstream pin` lists a child, and again when a downstream attaches, the body scans each tool's name, description and every string in its input schema against rule list 1 (`docs/design/tool-pinning.md`). The list flags phrases that address the model (`ignore`, `instead`, `before using`, `do not tell`, `system prompt`, `you must`, `always call`), another tool's name from this child or another attached child, `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address, and a description longer than 2048 UTF-8 bytes. Characters the pin screen escapes are removed before the match, except tab, line breaks and space separators, so a zero-width mark inside a word does not hide a phrase; the finding keeps the original span and the pin prints it escaped. Findings and `descriptionRules` (`"1"`) are written into the pin manifest, and a later pin prints a finding the named manifest did not have. `"toolDescriptionFindings": "refuse"` on the policy stops the attach unless the child's `ackFindings` lists every finding id. Absent, or `record`, the body attaches. | Prove a description is safe. The list is fixed: other words for the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not scanned. A name shorter than 3 characters is not a shadow hit. It does not refuse unless the operator sets `refuse`. | `tool-description-scan` |
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

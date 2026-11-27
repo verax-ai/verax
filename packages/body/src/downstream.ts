@@ -56,6 +56,12 @@ export type DownstreamSpec = {
    * comparing definitions.
    */
   pins?: string;
+  /**
+   * Finding ids from the description scan. Read when the policy's
+   * `toolDescriptionFindings` is `refuse`: a finding whose id is not listed
+   * stops the attach.
+   */
+  ackFindings?: string[];
 };
 
 export type DownstreamTool = {
@@ -256,6 +262,17 @@ export function parseDownstreamJson(raw: string, bodyPublicKeyPems: readonly str
       throw new Error(`downstream-pins-invalid:${spec.prefix}`);
     }
     spec.pins = rec.pins;
+  }
+  if (rec.ackFindings !== undefined) {
+    const ids = rec.ackFindings;
+    if (
+      !Array.isArray(ids) ||
+      ids.some((id) => typeof id !== "string" || id === "") ||
+      new Set(ids).size !== ids.length
+    ) {
+      throw new Error(`downstream-ack-findings-invalid:${spec.prefix}`);
+    }
+    spec.ackFindings = [...(ids as string[])];
   }
   assertStdioTrusted(spec);
   return spec;

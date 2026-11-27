@@ -104,6 +104,12 @@ export type Policy = {
   media?: MediaConfig;
   /** Document `scanCharCap`. Results read it even when no `dataClasses` key is set. */
   scanCharCap?: number;
+  /**
+   * What attach does with tool-description findings. Absent and `record`
+   * attach. `refuse` attaches only when the downstream document lists every
+   * finding id.
+   */
+  toolDescriptionFindings?: "record" | "refuse";
 };
 
 export type WitnessClass = "self" | "same-org" | "third-party" | "regulated";

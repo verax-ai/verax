@@ -18,6 +18,7 @@ import {
   explain,
   LedgerDenyUnrecorded,
   loadApprovalsFromDir,
+  loadPolicy,
   terminalText,
   type ApprovalRow,
   type LedgerCounts,
@@ -41,6 +42,7 @@ import {
   type DownstreamSpec,
   type DownstreamTool,
 } from "./downstream.ts";
+import { unacknowledgedToolFindings } from "./tool-description-scan.ts";
 
 // What a brain reads before it calls. Each description says what the tool is
 // for, what it does and does not do, what the gate may answer, and what comes
@@ -371,6 +373,20 @@ function downstreamPublic(
 }
 
 /**
+ * A policy file that does not load fails where the body is built, as it does
+ * today. Only a file that loads can ask to refuse, so a broken file is not
+ * read here as a refusal.
+ */
+function toolDescriptionFindingsMode(policyFile: string): "record" | "refuse" {
+  try {
+    const loaded = loadPolicy(readFileSync(policyFile, "utf8"));
+    return loaded.toolDescriptionFindings === "refuse" ? "refuse" : "record";
+  } catch {
+    return "record";
+  }
+}
+
+/**
  * Opens every child the document names. One child that refuses to attach
  * closes the ones already open and throws: a half-attached body would serve a
  * tool list its operator never wrote.
@@ -378,6 +394,7 @@ function downstreamPublic(
 async function attachDownstream(
   file: string | null,
   bodyPublicKeyPems: readonly string[],
+  findingsMode: "record" | "refuse",
 ): Promise<{ sessions: DownstreamSession[]; specs: DownstreamSpec[] }> {
   if (file === null || file.trim() === "") return { sessions: [], specs: [] };
   let text: string;
@@ -399,6 +416,16 @@ async function attachDownstream(
       const detail = err instanceof Error ? err.message : "attach-failed";
       throw new Error(`downstream-attach-failed:${spec.prefix}:${detail}`);
     }
+  }
+  // The scan sees every attached tool, so a description on one child can name
+  // a tool published by another. Record mode still scans; only refuse stops
+  // the start, and only for an id the child's document does not list.
+  const missing = unacknowledgedToolFindings(specs, sessions);
+  if (findingsMode === "refuse" && missing !== null) {
+    await closeAll(sessions);
+    throw new Error(
+      `downstream-attach-failed:${missing.prefix}:downstream-findings-unacknowledged:${missing.prefix}:${missing.ids.join(",")}`,
+    );
   }
   return { sessions, specs };
 }
@@ -443,7 +470,12 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // The children are attached before the door opens. A named document the body
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.
-  const { sessions, specs: downstreamSpecs } = await attachDownstream(config.downstreamFile ?? null, bodyPublicKeyPems);
+  const findingsMode = config.downstreamFile ? toolDescriptionFindingsMode(config.policyFile) : "record";
+  const { sessions, specs: downstreamSpecs } = await attachDownstream(
+    config.downstreamFile ?? null,
+    bodyPublicKeyPems,
+    findingsMode,
+  );
   const extraTools = sessions.flatMap((session) => session.tools);
   let services: ReturnType<typeof createBodyServices>;
   try {

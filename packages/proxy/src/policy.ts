@@ -59,6 +59,8 @@ export type PolicyDocument = {
   localTools?: readonly string[];
   fileTypes?: { block: readonly string[] };
   scanCharCap?: number;
+  /** Absent and `record` attach a child that has description findings. `refuse` does not, until each id is acknowledged. */
+  toolDescriptionFindings?: "record" | "refuse";
   rules: PolicyRule[];
 };
 
@@ -107,7 +109,16 @@ export const HOST_EXTRACTORS: Record<string, (args: Record<string, unknown>) => 
 
 const DEFAULT_APPROVAL_TTL_MS = 86_400_000;
 
-const DOCUMENT_KEYS = new Set(["version", "default", "rules", "egress", "approvalTtlMs", "limits", "requireInputs"]);
+const DOCUMENT_KEYS = new Set([
+  "version",
+  "default",
+  "rules",
+  "egress",
+  "approvalTtlMs",
+  "limits",
+  "requireInputs",
+  "toolDescriptionFindings",
+]);
 const DOCUMENT_KEYS_V2 = new Set([
   ...DOCUMENT_KEYS,
   "dataClasses",
@@ -394,6 +405,12 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
     }
     document.requireInputs = true;
   }
+  if (rec.toolDescriptionFindings !== undefined) {
+    if (rec.toolDescriptionFindings !== "record" && rec.toolDescriptionFindings !== "refuse") {
+      throw new Error("policy-tool-description-findings");
+    }
+    document.toolDescriptionFindings = rec.toolDescriptionFindings;
+  }
   if (version === 2) {
     if (rec.dataClasses !== undefined) {
       document.dataClasses = parseDataClassMap(rec.dataClasses);
@@ -608,6 +625,9 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     approvalTtlMs: document.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
     limits,
     ...(document.requireInputs ? { requireInputs: true as const } : {}),
+    ...(document.toolDescriptionFindings !== undefined
+      ? { toolDescriptionFindings: document.toolDescriptionFindings }
+      : {}),
     ...(document.version === 2
       ? {
           ...(document.dataClasses !== undefined ||
