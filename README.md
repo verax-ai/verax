@@ -339,6 +339,31 @@ The policy decides which of these a token's scopes may call;
 | `message.send` | Writes to the outbox; reaches only hosts the policy allow-lists. |
 | `spend` | Authorizes a payment and records it, under a cap, a payee list and a daily limit from the policy; held for an operator when the policy says so. The body does not move money. |
 
+## Model pin
+
+A brain may name its model on the inventory roster. `id` is the model
+identifier. When the weights are a file on this machine, `weights` is
+that path. `verax model pin --file <roster> --brain <id>` hashes the
+file, shows the digest, the size and the path, and writes a
+content-addressed manifest beside the roster only after the operator
+types `yes`. The roster is not edited. The operator copies the printed
+`"pin": "sha256:..."` line onto that brain. A hosted model has no
+weights file, so the pin records the identifier only.
+
+Verax hashes a pinned weights file when it starts, and again when the
+file's size or modification time changes. It does not hash the file on
+every decision while both are unchanged. If the bytes no longer match
+the pin, Verax writes the finding `model-weights-changed:<brain>` and
+an incident, and refuses that brain's decisions until the operator pins
+again. A mismatch already present at start stops the start, as
+`downstream-definition-changed` does.
+
+`verax verify` and `verax explain` show the identifier, the digest or
+`none`, and whether the digest was measured or only declared. A ledger
+written before this field still verifies.
+
+For a hosted model Verax records the operator's declaration and cannot see which weights answered.
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in

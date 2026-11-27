@@ -8,6 +8,7 @@ import { lookupResolvedBy } from "./ledger.ts";
 import { loadCheckpoints } from "./checkpoints.ts";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
 import type { ExplainOpts, ExplainPair, ExplainResult, ExplainWarning, InputsLog, Ledger, LedgerEffect } from "./types.ts";
+import { decisionModelFrom } from "./model-record.ts";
 import { resultRecordIsMismatch } from "./verify-ledger.ts";
 
 async function pairFor(
@@ -224,6 +225,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         (await inputsLog.get(record.claims.ref)))
       : await inputsLog.get(record.claims.ref);
   const resultOf = typeof inputsDoc?.resultOf === "string" ? inputsDoc.resultOf : undefined;
+  const model = decisionModelFrom(inputsDoc);
   const effect =
     effects.find((e) => e.row.ref === (resultOf ?? ref) && e.row.effectClass !== "duplicate-effect") ?? null;
   const userExtract = opts?.extract;
@@ -413,6 +415,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   }
   return {
     record,
+    ...(model ? { model } : {}),
     effect,
     pair: await pairFor(ledger, decisions, record, inputsLog, approvals),
     witnessClass,

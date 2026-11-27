@@ -249,6 +249,7 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
     policyHash: deferRecord.claims.policyHash,
     ...(gated.signature ? { signature: gated.signature } : {}),
     approvals,
+    ...(services.modelIdentity ? { modelIdentity: services.modelIdentity } : {}),
     budgetGuard: createApprovalBudgetGuard({
       policy: services.policy,
       approvals,

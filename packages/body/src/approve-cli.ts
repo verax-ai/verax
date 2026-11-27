@@ -20,6 +20,7 @@ import { EX_CONFIG } from "./config.ts";
 import { heldSpend, type HeldSpend } from "./held-spend.ts";
 import { cliCodeCheckPassedAlready, defaultElevated, directoryAccess, elevatedCommandCodeRefusal, elevatedStateDirRefusal, readWindowsMachineRoots, stateDirFor, SystemToolError, unreadableSentence, windowsProgramDataRefusal, type ToolExec, type WindowsMachineRoots } from "./install.ts";
 import { loadOrCreateSigners } from "./keys.ts";
+import { modelIdentityFromState } from "./model-pin.ts";
 
 function policyFromSnapshot(stateDir: string, policyHash: string): Policy | null {
   const snap = join(stateDir, "policies", `${policyHash}.json`);
@@ -334,6 +335,7 @@ export async function runApprove(
       writeErr("approve-policy-missing\n");
       return 1;
     }
+    const modelIdentity = modelIdentityFromState(stateDir, env);
     const result = await approvePending({
       ledger,
       recordSigner: signers.recordSigner,
@@ -344,6 +346,7 @@ export async function runApprove(
       via,
       policyHash: defer.claims.policyHash,
       approvals,
+      ...(modelIdentity ? { modelIdentity } : {}),
       ...(policy
         ? { budgetGuard: createApprovalBudgetGuard({ policy, approvals, now: () => Date.now(), ledger }) }
         : {}),

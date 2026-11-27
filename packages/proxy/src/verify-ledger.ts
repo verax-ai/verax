@@ -118,6 +118,7 @@ import {
   type SignedCheckpoint,
 } from "@cedulon/checkpoint";
 import { canonical, decisionRecordHash, findDecisionRecordChainBreak, verifyDecisionRecord } from "@cedulon/core";
+import { decisionModelFrom } from "./model-record.ts";
 import type { SignedDecisionRecord } from "@cedulon/core";
 import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
@@ -181,6 +182,11 @@ export type VerifyResult = {
   control: VerifyControl;
   /** Inputs rows checked against each record's signed `inputsHash`. */
   inputs: VerifyInputs;
+  /**
+   * Model fields on inputs rows whose hash the record signed. Omitted when
+   * none carry one, so a ledger from before the field still has the same result.
+   */
+  models?: { ref: string; id: string; digest: string | null; source: "measured" | "declared" }[];
   /** Transparency Service receipts for checkpoints, when the ledger holds any. */
   anchors: VerifyAnchors;
   problems: string[];
@@ -1181,6 +1187,46 @@ function inputsStatement(
   return { line, matched, missing, mismatched };
 }
 
+/** Models on the inputs row each record's `inputsHash` names. Rows are not reused. */
+function modelsFromInputs(
+  paths: readonly string[],
+  records: readonly SignedDecisionRecord[],
+): NonNullable<VerifyResult["models"]> {
+  const rowsByRef = new Map<string, { hash: string; model: NonNullable<VerifyResult["models"]>[number] }[]>();
+  for (const path of paths) {
+    for (const row of readJsonl(path, [])) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      const { ref, inputs } = row as { ref?: unknown; inputs?: unknown };
+      if (typeof ref !== "string" || inputs === undefined) continue;
+      const model = decisionModelFrom(inputs);
+      if (!model) continue;
+      let hash: string;
+      try {
+        hash = sha256Canonical(inputs);
+      } catch {
+        continue;
+      }
+      const list = rowsByRef.get(ref) ?? [];
+      list.push({ hash, model: { ref, ...model } });
+      rowsByRef.set(ref, list);
+    }
+  }
+  const models: NonNullable<VerifyResult["models"]> = [];
+  for (const rec of records) {
+    const ref = rec.claims.ref;
+    const expected = rec.claims.inputsHash;
+    if (typeof ref !== "string" || typeof expected !== "string") continue;
+    const rows = rowsByRef.get(ref);
+    if (!rows) continue;
+    const at = rows.findIndex((row) => row.hash === expected);
+    if (at < 0) continue;
+    const hit = rows[at]!;
+    rows.splice(at, 1);
+    models.push(hit.model);
+  }
+  return models;
+}
+
 /**
  * What a checkpoint counted is fixed by its head. The witness counts the
  * records whose time falls in `[startMs, endMs)` and names the last of them
@@ -1705,6 +1751,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
 
   const ok =
     problems.length === 0 && signaturesInvalid === 0 && chainBreakAt === null && effectsOrphaned === 0;
+  const models = modelsFromInputs(files.inputs, records);
 
   return {
     ok,
@@ -1730,5 +1777,6 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     problems,
     attestedDecisions: attested,
     attestedCheckpoints: tailed.attestedRows,
+    ...(models.length > 0 ? { models } : {}),
   };
 }

@@ -246,9 +246,25 @@ export type ApprovalSignature = {
   rpId: string;
 };
 
+/**
+ * The model a brain's decision was made under. `digest` is the SHA-256 of a
+ * local weights file Verax hashed, or null when the operator only named a
+ * hosted model. `source` is `measured` only when Verax hashed the file.
+ */
+export type DecisionModel = {
+  id: string;
+  digest: string | null;
+  source: "measured" | "declared";
+};
+
+/** What the body knows about one brain's model at the moment of a decision. */
+export type ModelIdentity = DecisionModel & { refusal: string | null };
+
 export type DecisionInputs = {
   principal: { brain: string; scopes: string[]; iss?: string; tenant?: string; org?: string };
   inputs: DecisionInputRow[];
+  /** Present only when the roster declares a model for this brain. */
+  model?: DecisionModel;
   approver?: {
     id: string;
     via: ApprovalChannel | "proxy";
@@ -302,6 +318,11 @@ export type ProxyDeps = {
   resolveInput?: (id: string, principal?: Principal) => Promise<ResolvedInput | null>;
   /** True when the call names another tenant's memory id or decision ref. */
   checkTenantMismatch?: (call: ToolCall, principal: Principal) => Promise<boolean>;
+  /**
+   * Roster lookup for the brain on this call. Absent, decisions are written
+   * exactly as before. A refusal is a signed deny; the tool does not run.
+   */
+  modelIdentity?: (brain: string) => Promise<ModelIdentity | null>;
 };
 
 export type ExplainFinding = {
@@ -343,6 +364,8 @@ export type ExplainPair = {
 
 export type ExplainResult = {
   record: SignedDecisionRecord;
+  /** The model on the inputs row this record's `inputsHash` names, when it has one. */
+  model?: DecisionModel;
   effect: LedgerEffect | null;
   pair?: ExplainPair;
   finding: ExplainFinding;

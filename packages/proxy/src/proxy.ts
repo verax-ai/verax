@@ -35,7 +35,7 @@ import { gateResultClasses, gateThrownError } from "./result-classes.ts";
 import { terminalText } from "./policy.ts";
 import { spokenReason } from "./spoken-reason.ts";
 import { tenantKey } from "./tenant.ts";
-import type { DecisionInputRow, DecisionInputs, Ledger, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
+import type { DecisionInputRow, DecisionInputs, DecisionModel, Ledger, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
 import { isTextContent } from "./types.ts";
 
 function scopedClaimsRef(principal: Principal, raw: string): string {
@@ -260,6 +260,14 @@ export function createProxy(deps: ProxyDeps) {
     process.stderr.write("verax-proxy: halt and disk limits are inactive without a ledger directory\n");
   }
 
+  async function stampModel(inputs: DecisionInputs): Promise<DecisionInputs> {
+    if (!deps.modelIdentity || inputs.model !== undefined) return inputs;
+    const view = await deps.modelIdentity(inputs.principal.brain);
+    if (!view) return inputs;
+    const model: DecisionModel = { id: view.id, digest: view.digest, source: view.source };
+    return { ...inputs, model };
+  }
+
   async function writeRecord(opts: {
     decision: DecisionKind;
     reasonCode: string;
@@ -271,8 +279,9 @@ export function createProxy(deps: ProxyDeps) {
     timestampMs: number;
     decider?: string;
   }): Promise<void> {
-    const inputsHash = sha256Canonical(opts.inputs);
-    await inputsLog.append(opts.ref, opts.inputs);
+    const inputs = await stampModel(opts.inputs);
+    const inputsHash = sha256Canonical(inputs);
+    await inputsLog.append(opts.ref, inputs);
     await deps.ledger.appendDecisionChained((prevRecordHash) =>
       signDecisionRecord(
         {
@@ -706,6 +715,7 @@ export function createProxy(deps: ProxyDeps) {
               approvals,
               inputsLog,
               budgetGuard,
+              ...(deps.modelIdentity ? { modelIdentity: deps.modelIdentity } : {}),
             });
           });
         }
@@ -744,9 +754,30 @@ export function createProxy(deps: ProxyDeps) {
         });
         return denied("halted", ref);
       }
+      async function denyIfModelChanged(inputs: DecisionInputs): Promise<ToolResult | null> {
+        if (!deps.modelIdentity) return null;
+        const view = await deps.modelIdentity(principal.brain);
+        if (!view?.refusal) return null;
+        const ref = deps.nonce();
+        await writeRecord({
+          decision: "deny",
+          reasonCode: view.refusal,
+          ref,
+          requestHash,
+          inputs,
+          effectHash: null,
+          subject: call.name,
+          timestampMs,
+        });
+        return denied(view.refusal, ref);
+      }
       {
         const halted = await denyIfHalted();
         if (halted) return halted;
+      }
+      {
+        const refused = await denyIfModelChanged(preMetaInputs);
+        if (refused) return refused;
       }
       if (stateDir && diskProbe.freeBytes(stateDir) < deps.policy.limits.diskFreeBytes) {
         const ref = deps.nonce();
@@ -771,6 +802,10 @@ export function createProxy(deps: ProxyDeps) {
         {
           const halted = await denyIfHalted();
           if (halted) return { kind: "done", result: halted };
+        }
+        {
+          const refused = await denyIfModelChanged(preMetaInputs);
+          if (refused) return { kind: "done", result: refused };
         }
         if (tooDeep) {
           const reasonCode = "data-class-unscanned";

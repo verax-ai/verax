@@ -20,6 +20,7 @@ import { readFileSync } from "node:fs";
 
 import { terminalLines, terminalText, verifyLedger, type VerifyResult } from "@verax-ai/proxy";
 import { verifyApprovalSignatures, type ApprovalSignatureReport } from "./approval-signature.ts";
+import { escapeOperatorLine } from "./downstream-pin.ts";
 import { verifyControlSignatures, type ControlSignatureReport } from "./control-signature.ts";
 import { directoryAccess, unreadableSentence } from "./install.ts";
 import { readStartSummary, startLines, type StartSummary } from "./heartbeat.ts";
@@ -345,6 +346,10 @@ export function renderVerify(
   lines.push(r.index.line);
   lines.push(r.effectCompleteness);
   lines.push(r.inputs.line);
+  for (const model of r.models ?? []) {
+    const digest = model.digest === null ? "none" : model.digest;
+    lines.push(escapeOperatorLine(`model ${model.ref} ${model.id} digest ${digest} ${model.source}`));
+  }
   if (r.tail.checkpoint) {
     const head = r.tail.checkpoint.chainHeadHash ?? "(no head hash)";
     const holds =

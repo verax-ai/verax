@@ -33,6 +33,7 @@ import { agentsWindow } from "./agents.ts";
 import { copyDefinition } from "./definitions.ts";
 import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
+import { createModelGate, type ModelGate } from "./model-pin.ts";
 import { createBodyServices, TOOL_NAMES } from "./wiring.ts";
 import {
   openDownstream,
@@ -430,6 +431,17 @@ function definitionsForStart(
 
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
+  // A weights file that no longer matches its pin is the same kind of refusal
+  // as downstream-definition-changed: a named error, and listen does not open.
+  // The incident is written before the throw. A file that changes after a
+  // clean start is refused on the next decision, without hashing while the
+  // size and modification time are unchanged.
+  const inventoryFile = config.inventoryFile?.trim() ?? "";
+  let modelGate: ModelGate | undefined;
+  if (inventoryFile !== "") {
+    modelGate = createModelGate({ inventoryFile, stateDir: config.stateDir });
+    await modelGate.assertStart();
+  }
   const keysDir = resolveKeysDir(config.stateDir, config.keysDir);
   const signers = loadOrCreateSigners(config.stateDir, keysDir);
   const bodyPublicKeyPems = [signers.recordSigner.publicKeyPem, signers.effectSigner.publicKeyPem];
@@ -457,6 +469,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
       ...(config.alarmWebhookUrl ? { alarmWebhookUrl: config.alarmWebhookUrl } : {}),
       ...(config.alarmRetryMs !== undefined ? { alarmRetryMs: config.alarmRetryMs } : {}),
       ...(extraTools.length > 0 ? { extraTools } : {}),
+      ...(modelGate ? { modelGate } : {}),
     });
   } catch (err) {
     await closeAll(sessions);

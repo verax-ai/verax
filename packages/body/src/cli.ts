@@ -10,6 +10,8 @@ import { bodyVersion } from "./body-version.ts";
 import { runDemo } from "./demo.ts";
 import { doctorBodyLog, doctorExit, runDoctor } from "./doctor.ts";
 import { runDownstreamPin } from "./downstream-pin.ts";
+import { runExplain } from "./explain-cli.ts";
+import { runModelPin } from "./model-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
 import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
 import { runHalt, runResume } from "./halt.ts";
@@ -49,6 +51,13 @@ Usage: verax <command> [options]
   downstream pin --file <file> --prefix <prefix>
                        list that child's tools once and, after a typed yes,
                        write a manifest beside the document. The document is not edited.
+  model pin --file <file> --brain <id>
+                       hash that brain's weights file, or record a hosted
+                       model by its identifier, and after a typed yes write
+                       a manifest beside the roster. The roster is not edited.
+  explain <stateDir> <ref>
+                       read one decision: its model identifier, the digest
+                       or none, and whether that digest was measured
   demo [--keep]        run a loopback body against a temporary ledger and print what it recorded
        [--with-conarium]  also fetch Conarium with npx, attach it as a child, and put a masked read through the gate
   approve <args>       approve a waiting request from this machine.
@@ -118,10 +127,12 @@ const ANSWERED_BY_HELP = new Set([
   "desktop",
   "doctor",
   "downstream",
+  "explain",
   "halt",
   "init",
   "install",
   "memory",
+  "model",
   "operator",
   "reconcile",
   "resume",
@@ -246,6 +257,30 @@ async function runDownstreamCli(
     return 78;
   }
   return runDownstreamPin({ file, prefix }, { out: (s) => stdout.write(s), ask: readTerminalLine });
+}
+
+/** `verax model pin` reads one line from a terminal. A pipe is not a person typing yes. */
+async function runModelCli(
+  argv: string[],
+  stdout: { write(s: string): unknown },
+  stderr: { write(s: string): unknown },
+): Promise<number> {
+  const usage = "verax model pin --file <file> --brain <id>\n";
+  if (argv[0] !== "pin") {
+    stderr.write(usage);
+    return 64;
+  }
+  const file = option(argv.slice(1), "--file");
+  const brain = option(argv.slice(1), "--brain");
+  if (file === null || brain === null) {
+    stderr.write(usage);
+    return 64;
+  }
+  if (!process.stdin.isTTY) {
+    stderr.write("refusing: model pin reads the confirmation from a terminal\n");
+    return 78;
+  }
+  return runModelPin({ file, brain }, { out: (s) => stdout.write(s), ask: readTerminalLine });
 }
 
 async function dispatchCli(
@@ -403,6 +438,12 @@ async function dispatchCli(
   }
   if (argv[0] === "downstream") {
     return runDownstreamCli(argv.slice(1), stdout, stderr);
+  }
+  if (argv[0] === "model") {
+    return runModelCli(argv.slice(1), stdout, stderr);
+  }
+  if (argv[0] === "explain") {
+    return runExplain(argv.slice(1), (s) => stdout.write(s));
   }
   if (argv[0] === "witness") {
     const stateDir = argv[1];
