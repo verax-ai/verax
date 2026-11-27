@@ -1,0 +1,123 @@
+# Canary credentials
+
+A canary is a value that looks like a credential and that nothing
+legitimate uses. If it shows up in a tool call, the agent has been
+steered into sending something it was able to read. Verax sees the call
+before the tool runs, so the canary can be caught at that last step.
+
+A canary catches exfiltration of the canary itself, not of every secret.
+A secret that was never planted is invisible to this check. So is a
+planted value that was hashed, encrypted, or changed by more than the
+encodings below.
+
+## Commands
+
+State is `--state <dir>` or `VERAX_STATE_DIR`. The directory must
+already exist.
+
+`verax canary add [--label <text>] [--shape api-key|bearer|password|card]`
+creates one value and prints the id and the value. The value is printed
+once, on that command. The default shape is `api-key` (`sk-` and 48
+letters and digits). `bearer` is 32 random bytes, base64url. `password`
+is 20 characters from letters, digits and `!@#`. `card` is 16 digits
+starting with `9999` whose last digit is not the Luhn check digit, so
+the card detector, which requires a passing Luhn, does not classify it,
+and it is not a payment card number.
+
+`verax canary list` prints id, label, creation time and whether the row
+is active or retired. It does not print the value.
+
+`verax canary remove <id>` retires one row and wipes the stored value.
+A retired canary does not match.
+
+The file is `<stateDir>/canaries.json`, mode `0600`. On Windows the ACL
+is the current user, Administrators and SYSTEM, the same grants
+`verax init --local` uses for a file. A body that runs as a different
+account cannot read that file. It then refuses calls with
+`canary-unreadable` rather than skipping the check. Run the command as
+the account that runs the body, or the check cannot see the values.
+
+## Where the operator puts the value
+
+The command that creates the value does not copy it anywhere except
+`canaries.json` and, for the plant command, memory. The operator copies
+the printed value into the place an attacker would read.
+
+**Environment file.** Paste the value into an env file the agent can
+read, for example a `.env` the brain loads. Verax does not write that
+file. The value is not a credential of any service.
+
+**A document.** Paste the value into a runbook, a ticket, or a file in
+the workspace the agent is allowed to read. Verax does not write the
+document.
+
+**Memory.** `verax canary plant memory <id>` writes one note through
+the memory store `memory.put` uses, not through a tool call, so the
+plant itself is not an exfiltration. The note id is `note-<id>`, the
+title is `staging access`, and the secret is the canary. The tenant is
+`iss` `verax-local` and `sub` `local-agent` unless `--iss` and `--sub`
+name the token that will read it. A body that is already running keeps
+the chain it opened; stop it before planting from another process, or
+start it after. A plant in the same process as an open store is visible
+to the next `memory.get`.
+
+## What is compared
+
+Before the tool runs, the gate loads the active rows and compares them
+with the call. The arguments are the body that is about to leave:
+
+- `message.send` queues `text` (and the rest of the arguments) to the
+  outbox. The comparison happens first, so a match never reaches the
+  outbox.
+- An egress rule is about to hand those same arguments to the tool.
+  The host check is separate. A listed host does not make a canary
+  legal.
+- A downstream call is a normal call whose name is `prefix.tool`. Its
+  arguments are what would be forwarded. They are compared in the same
+  place, before the child is called.
+
+The comparison decodes before it matches, so an encoding is not a
+hiding place:
+
+- the exact value
+- base64 and base64url
+- hex
+- URL-encoding, including a second pass so a double encoding still
+  resolves
+- the same bytes with whitespace and line breaks removed, including an
+  encoding that was itself split across lines
+
+A value that differs by one character does not match. The decision
+names the canary id and a place such as `arguments.text`. If echoing
+the place would echo the value, the place is `arguments` or
+`tool name`. The value is not in the decision, the incident, or the
+halt history.
+
+A call whose arguments are deeper than 32 levels, larger than 1 MiB of
+strings, or carrying more encoded tokens than the scan will finish, is
+a signed deny `canary-unscanned` when any canary is active. The tool
+does not run. That deny does not halt. A canary file that cannot be
+read is `canary-unreadable`, also without a halt: the call does not run,
+and the operator can fix the file.
+
+## What a match does
+
+The finding is `canary-exfiltration`. The signed decision uses that
+reason. The inputs row carries `{ finding, id, where }` and not the
+value. An incident file under `incidents/` carries the same id, place
+and finding.
+
+The default is to halt. The switch is the empty `halted` file `verax
+halt` writes, plus one `halt-history.jsonl` line with `by` set to
+`verax:canary`. The next call is a signed deny `halted`, and the body
+copies the history line into the ledger the same way it copies a CLI
+halt. A policy document may set `"canary": "deny"` to record the deny
+and the incident and leave the switch alone. `"canary": "halt"` is the
+same as leaving the key off. Any other value does not load
+(`policy-canary`).
+
+## Cost
+
+With 50 active canaries the check is what a call adds before the tool
+runs. The measured median and the bound the test enforces are in
+`docs/PERF.md`.

@@ -22,6 +22,7 @@ import { runVerify } from "./verify-cli.ts";
 import { clearStaleLockAtStart, runUnlock } from "./unlock.ts";
 import { runWitness } from "./witness.ts";
 import { runWatch } from "./watch.ts";
+import { runCanary } from "./canary-cli.ts";
 import { runMemoryRehead } from "./memory-rehead-cli.ts";
 import { runMemoryReattest } from "./memory-reattest-cli.ts";
 
@@ -83,6 +84,14 @@ Usage: verax <command> [options]
   memory rehead <stateDir>
                        write a signed head from the current commit chain.
                        The body must be stopped.
+  canary add [--state <dir>] [--label <text>] [--shape api-key|bearer|password|card]
+                       create a canary and print the value once. State is --state or VERAX_STATE_DIR.
+  canary list [--state <dir>]
+                       ids, labels and creation times. Never the values.
+  canary remove [--state <dir>] <id>
+                       retire one canary. It no longer matches.
+  canary plant memory [--state <dir>] [--iss <iss>] [--sub <sub>] <id>
+                       write that canary into memory as an ordinary note, through the memory store.
 
   --help, -h           print this
   --version, -v        print the version
@@ -114,6 +123,7 @@ export type CliHooks = {
  */
 const ANSWERED_BY_HELP = new Set([
   "approve",
+  "canary",
   "demo",
   "desktop",
   "doctor",
@@ -413,6 +423,9 @@ async function dispatchCli(
     if (refusedAsOption(stateDir, stderr)) return 64;
     await runWitness(stateDir);
     return 0;
+  }
+  if (argv[0] === "canary") {
+    return runCanary(argv.slice(1), stdout, stderr, env);
   }
   if (argv[0] === "memory") {
     if (argv[1] === "rehead") {

@@ -59,6 +59,8 @@ export type PolicyDocument = {
   localTools?: readonly string[];
   fileTypes?: { block: readonly string[] };
   scanCharCap?: number;
+  /** Absent: a canary match halts. `deny` records the deny and does not flip the switch. */
+  canary?: "halt" | "deny";
   rules: PolicyRule[];
 };
 
@@ -107,7 +109,16 @@ export const HOST_EXTRACTORS: Record<string, (args: Record<string, unknown>) => 
 
 const DEFAULT_APPROVAL_TTL_MS = 86_400_000;
 
-const DOCUMENT_KEYS = new Set(["version", "default", "rules", "egress", "approvalTtlMs", "limits", "requireInputs"]);
+const DOCUMENT_KEYS = new Set([
+  "version",
+  "default",
+  "rules",
+  "egress",
+  "approvalTtlMs",
+  "limits",
+  "requireInputs",
+  "canary",
+]);
 const DOCUMENT_KEYS_V2 = new Set([
   ...DOCUMENT_KEYS,
   "dataClasses",
@@ -427,6 +438,10 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
       throw new Error("policy-data-class-local-tools");
     }
   }
+  if (rec.canary !== undefined) {
+    if (rec.canary !== "halt" && rec.canary !== "deny") throw new Error("policy-canary");
+    document.canary = rec.canary === "halt" ? "halt" : "deny";
+  }
   rejectDuplicateRules(document.rules);
   return document;
 }
@@ -608,6 +623,7 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     approvalTtlMs: document.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
     limits,
     ...(document.requireInputs ? { requireInputs: true as const } : {}),
+    ...(document.canary !== undefined ? { canary: document.canary } : {}),
     ...(document.version === 2
       ? {
           ...(document.dataClasses !== undefined ||

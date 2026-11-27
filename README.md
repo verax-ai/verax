@@ -394,6 +394,19 @@ one JSON line per silence episode and recovery, polling at `max-silence/3`.
 Run it where the operator chooses; a same-host watcher shares that host's
 trust and is not independent evidence if both ledger and watcher vanish.
 
+### Canary
+
+`verax canary add` prints a fake credential once and stores it
+owner-only under the state directory. Put that value where an agent
+would look: an environment file, a document it can read, or
+`verax canary plant memory <id>`, which writes an ordinary memory note.
+Before a tool runs, a call that carries the value, or the same value in
+base64, base64url, hex, URL-encoding, or split across whitespace, is a
+signed deny and, unless policy sets `canary` to `deny`, a halt.
+`verax canary list` shows ids, labels and times, never the values.
+
+A canary catches exfiltration of the canary itself, not of every secret.
+
 ## Connect a client
 
 The body listens on `http://127.0.0.1:8787/mcp` by default. A client

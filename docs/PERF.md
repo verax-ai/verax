@@ -58,3 +58,14 @@ Its software GL baselines were `win32/swiftshader/local` p95 73.6 over 282
 frames and `linux/swiftshader/gha-Linux` p95 1043.5 over 10 frames, both from
 5 September 2026. Both keys were removed rather than reinterpreted: no run
 produces them any more.
+
+## Canary check
+
+`canary-perf` times `matchCanary` with 50 active canaries and an argument
+of about 4 KiB, one unrelated base64 token included, after 20 warmup
+calls, and takes the median of 50 calls. That is the time the gate adds
+before the tool runs. The ledger write is not part of the figure.
+
+Measured on this machine (Windows, Node 24): median 0.129 ms.
+
+The test fails when the median exceeds 25 ms (`CANARY_CHECK_BOUND_MS`).

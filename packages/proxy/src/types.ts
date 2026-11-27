@@ -104,6 +104,8 @@ export type Policy = {
   media?: MediaConfig;
   /** Document `scanCharCap`. Results read it even when no `dataClasses` key is set. */
   scanCharCap?: number;
+  /** Absent means a canary match halts the body. `deny` records the deny and leaves the switch alone. */
+  canary?: "halt" | "deny";
 };
 
 export type WitnessClass = "self" | "same-org" | "third-party" | "regulated";
@@ -269,6 +271,8 @@ export type DecisionInputs = {
     withheld: Record<string, number>;
     returnedHash: string;
   };
+  /** A canary match. The id and the place in the call, never the value. */
+  canary?: { finding: "canary-exfiltration"; id: string; where: string };
 };
 
 /** How an operator's approval reached the ledger: a person at `verax approve`, a non-interactive `--from-script` run, or the body's `/api/approve`. */
