@@ -35,8 +35,10 @@ import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
 import { createBodyServices, TOOL_NAMES } from "./wiring.ts";
 import {
+  httpCredentialBlocks,
   openDownstream,
   parseDownstreamDocument,
+  probeHttpDownstream,
   type DownstreamSession,
   type DownstreamSpec,
   type DownstreamTool,
@@ -378,6 +380,7 @@ function downstreamPublic(
 async function attachDownstream(
   file: string | null,
   bodyPublicKeyPems: readonly string[],
+  opts: { local: boolean },
 ): Promise<{ sessions: DownstreamSession[]; specs: DownstreamSpec[] }> {
   if (file === null || file.trim() === "") return { sessions: [], specs: [] };
   let text: string;
@@ -393,6 +396,13 @@ async function attachDownstream(
     try {
       // The manifest sits beside the operator's document. An installed body
       // cannot write the state directory, so the pin is read from here.
+      // Local mode is not a boundary: the same probe only warns from doctor.
+      if (spec.url !== undefined) {
+        const answered = await probeHttpDownstream(spec);
+        if (!opts.local && httpCredentialBlocks(spec, answered)) {
+          throw new Error(`downstream-http-credential-required:${spec.prefix}`);
+        }
+      }
       sessions.push(await openDownstream(spec, { definitionsDir: dirname(file) }));
     } catch (err) {
       await closeAll(sessions);
@@ -443,7 +453,9 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // The children are attached before the door opens. A named document the body
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.
-  const { sessions, specs: downstreamSpecs } = await attachDownstream(config.downstreamFile ?? null, bodyPublicKeyPems);
+  const { sessions, specs: downstreamSpecs } = await attachDownstream(config.downstreamFile ?? null, bodyPublicKeyPems, {
+    local: Boolean(config.jwksFile),
+  });
   const extraTools = sessions.flatMap((session) => session.tools);
   let services: ReturnType<typeof createBodyServices>;
   try {

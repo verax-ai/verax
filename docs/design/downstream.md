@@ -38,7 +38,7 @@ transport, and only `src/downstream.ts` may import it.
 
 **Decision (spike, extended 19 Sep).** One child, described in a JSON
 document as `{ prefix, command?, args?, cwd?, env?, url?, headers?,
-timeoutMs?, trust? }`. `trust` is required on stdio and must be
+timeoutMs?, trust?, unauthenticated? }`. `trust` is required on stdio and must be
 `"same-user"`; it is forbidden on HTTP. Existing stdio documents do not
 open until that field is added — a breaking change. Exactly one way in:
 `command` spawns the child over stdio, `url` speaks Streamable HTTP to
@@ -46,7 +46,23 @@ one already running. Both is
 `downstream-transport-ambiguous`, neither is `downstream-transport-missing`,
 and a `url` that is not `http:` or `https:` is `downstream-url-invalid`.
 `headers` is the operator's, for a child that wants its own bearer; the
-body's token is not forwarded on either transport. The live Conarium and
+body's token is not forwarded on either transport. An HTTP downstream must
+require a credential that only the Verax service holds, set in `headers`.
+On attach, and again from `verax doctor`, Verax sends one MCP `initialize`
+to that URL with no configured headers. An installed body (`verax install`)
+refuses the child when it has no such header, or when that probe gets a
+JSON-RPC result (`downstream-http-credential-required:<prefix>`). The
+operator can attach it anyway only by writing `"unauthenticated":
+"acknowledged"` on that child. The acknowledgement is part of the pin: a
+manifest written by `verax downstream pin` records it, and a pin that does
+not match the document does not attach. `verax doctor` fails for a child
+that answers with no credential, and warns for one that is acknowledged.
+`verax init --local` only warns, because local mode is not a boundary.
+The probe never sends the header values and never writes them into a
+finding. Verax can check that the downstream refuses an unauthenticated
+call; it cannot check where else the downstream's own credential is stored.
+
+The live Conarium and
 Tugra servers are reachable only this way — and the local stdio Conarium
 holds a single-writer audit lock that a spawned copy would collide with,
 so HTTP is the transport that made the first real attach possible. The child is spawned by the body. The body's
@@ -211,6 +227,14 @@ An untrusted child should be reached over HTTP, ideally on a
 separate machine or under a separate operating-system user. This
 moves the decision from a paragraph onto a line the operator wrote;
 it does not provide a protection. The bound is known and open.
+
+An HTTP child the agent's account can also reach is the same kind of gap
+on the network: the agent calls that server itself and no decision record
+is written. An installed body refuses one that has no credential in
+`headers`, or that answers an initialize without those headers, unless the
+document says `"unauthenticated": "acknowledged"`. Verax can check that
+the downstream refuses an unauthenticated call; it cannot check where else
+the downstream's own credential is stored.
 
 **Why.** The threat model is a hostile brain, not a hostile
 operator. Egress exists to stop the brain picking a destination.

@@ -37,6 +37,12 @@ export type DownstreamSpec = {
   url?: string;
   /** HTTP: headers the operator sends to the child, such as its own bearer. */
   headers?: Record<string, string>;
+  /**
+   * HTTP only. The operator wrote that this child may be called with no
+   * credential. Absent, an installed body refuses a child that has no
+   * `headers` or that answers an initialize without them.
+   */
+  unauthenticated?: "acknowledged";
   timeoutMs?: number;
   /**
    * stdio only. The operator wrote that this child runs as the same user
@@ -257,6 +263,13 @@ export function parseDownstreamJson(raw: string, bodyPublicKeyPems: readonly str
     }
     spec.pins = rec.pins;
   }
+  if (rec.unauthenticated !== undefined) {
+    // The value is not echoed: a document can put anything in this field.
+    if (spec.url === undefined || rec.unauthenticated !== "acknowledged") {
+      throw new Error(`downstream-unauthenticated-invalid:${spec.prefix}`);
+    }
+    spec.unauthenticated = "acknowledged";
+  }
   assertStdioTrusted(spec);
   return spec;
 }
@@ -370,6 +383,108 @@ function collectStderr(stderr: Readable, chunks: Buffer[]): void {
  * document — the body's own bearer is never forwarded, for the same
  * confused-deputy reason the stdio child does not inherit `VERAX_*`.
  */
+/** A non-empty header value is the credential the probe must not send. */
+export function downstreamHasCredential(spec: DownstreamSpec): boolean {
+  if (spec.headers === undefined) return false;
+  return Object.values(spec.headers).some((value) => value.trim() !== "");
+}
+
+/**
+ * Installed attach refuses this HTTP child. An acknowledgement is the only
+ * way past it. `answered` means the probe got a JSON-RPC result with no
+ * configured header on the request.
+ */
+export function httpCredentialBlocks(spec: DownstreamSpec, answered: boolean): boolean {
+  if (spec.url === undefined || spec.unauthenticated === "acknowledged") return false;
+  return !downstreamHasCredential(spec) || answered;
+}
+
+const PROBE_BODY_CAP = 1024 * 1024;
+
+function mcpAnswered(text: string): boolean {
+  const payloads: string[] = [];
+  if (/(^|\n)data:/.test(text)) {
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith("data:")) payloads.push(line.slice(5).trim());
+    }
+  } else {
+    payloads.push(text.trim());
+  }
+  for (const payload of payloads) {
+    if (payload === "" || payload === "[DONE]") continue;
+    try {
+      const msg = JSON.parse(payload) as { result?: unknown; error?: unknown };
+      if (msg !== null && typeof msg === "object" && "result" in msg && msg.error === undefined) return true;
+    } catch {
+      /* not a JSON-RPC message */
+    }
+  }
+  return false;
+}
+
+async function readCapped(res: Response, max: number): Promise<string> {
+  if (res.body === null) return "";
+  const reader = res.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < max) {
+      const { done, value } = await reader.read();
+      if (done || value === undefined) break;
+      const room = max - total;
+      parts.push(value.byteLength > room ? value.subarray(0, room) : value);
+      total += value.byteLength;
+      if (total >= max) break;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return Buffer.concat(parts).toString("utf8");
+}
+
+/**
+ * One `initialize`, and none of the operator's headers. A JSON-RPC result
+ * means the child is reachable with no credential. Header values are not
+ * sent and are not written into an error.
+ */
+export async function probeHttpDownstream(spec: DownstreamSpec): Promise<boolean> {
+  if (spec.url === undefined) return false;
+  const timeoutMs = spec.timeoutMs ?? 10_000;
+  let res: Response;
+  try {
+    res = await fetch(spec.url, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        accept: "application/json, text/event-stream",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "verax-downstream-probe", version: "0.0.0" },
+        },
+      }),
+    });
+  } catch {
+    return false;
+  }
+  if (res.status === 401 || res.status === 403 || res.status < 200 || res.status >= 300) {
+    await res.body?.cancel().catch(() => undefined);
+    return false;
+  }
+  try {
+    return mcpAnswered(await readCapped(res, PROBE_BODY_CAP));
+  } catch {
+    return false;
+  }
+}
+
 function httpTransport(spec: DownstreamSpec, overflow: Overflow): StreamableHTTPClientTransport {
   if (spec.url === undefined) throw new Error("downstream-url-invalid");
   return new StreamableHTTPClientTransport(new URL(spec.url), {
@@ -474,6 +589,7 @@ type PinnedManifest = {
   prefix: unknown;
   selected: unknown;
   tools: Record<string, unknown>;
+  unauthenticated: "acknowledged" | null;
 };
 
 function manifestInvalid(prefix: string): never {
@@ -506,7 +622,12 @@ function readPinnedManifest(prefix: string, pins: string, definitionsDir: string
   const rec = parsed as Record<string, unknown>;
   if (rec.v !== 1) manifestInvalid(prefix);
   if (rec.tools === null || typeof rec.tools !== "object" || Array.isArray(rec.tools)) manifestInvalid(prefix);
-  return { prefix: rec.prefix, selected: rec.selected, tools: rec.tools as Record<string, unknown> };
+  let unauthenticated: "acknowledged" | null = null;
+  if (rec.unauthenticated !== undefined && rec.unauthenticated !== null) {
+    if (rec.unauthenticated !== "acknowledged") manifestInvalid(prefix);
+    unauthenticated = "acknowledged";
+  }
+  return { prefix: rec.prefix, selected: rec.selected, tools: rec.tools as Record<string, unknown>, unauthenticated };
 }
 
 /** Both absent (no `tools`, and `selected` null or missing) is the same selection. */
@@ -815,7 +936,11 @@ export async function openDownstream(
   if (spec.pins !== undefined) {
     try {
       const manifest = readPinnedManifest(spec.prefix, spec.pins, opts?.definitionsDir);
-      if (manifest.prefix !== spec.prefix || !sameSelection(spec.tools, manifest.selected)) {
+      if (
+        manifest.prefix !== spec.prefix ||
+        !sameSelection(spec.tools, manifest.selected) ||
+        manifest.unauthenticated !== (spec.unauthenticated ?? null)
+      ) {
         throw new Error(`downstream-manifest-mismatch:${spec.prefix}`);
       }
       assertPinnedDefinitions(spec, offered, manifest.tools);

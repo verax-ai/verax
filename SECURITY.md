@@ -48,6 +48,16 @@ you once the issue is confirmed.
 
 No valid report yet.
 
+## HTTP downstreams
+
+An HTTP downstream must require a credential that only the Verax service
+holds, set in `headers`. Verax refuses one that answers an initialize
+without that credential. The operator can record an exception with
+`"unauthenticated": "acknowledged"` on that child; an installed body then
+attaches it, and `verax doctor` warns. Local mode only warns. Verax can
+check that the downstream refuses an unauthenticated call; it cannot check
+where else the downstream's own credential is stored.
+
 ## Supported versions
 
 A security fix is published in the latest release.

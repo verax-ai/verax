@@ -832,6 +832,20 @@ The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
 
+## HTTP downstream credential — not in a release
+
+Not in the 0.8.2 matrix above. An installed body refuses an HTTP downstream
+that has no credential in `headers`, or that answers one `initialize` sent
+with none of those headers (`downstream-http-credential-required:<prefix>`).
+`"unauthenticated": "acknowledged"` is the only way to attach it anyway, and
+that field is part of the pin. `verax doctor` fails for a child that answers
+with no credential and warns for an acknowledgement. `verax init --local`
+only warns.
+
+| Capability | Since | What it does | What it does not do | Guard |
+| --- | --- | --- | --- | --- |
+| HTTP downstream credential | not released | On attach and on `verax doctor`, one MCP `initialize` is sent to each HTTP child with no configured headers. An installed body refuses a child with no credential header, or one that returns a JSON-RPC result to that probe. An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. Local mode only warns. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. | `downstream-http-credential` |
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

@@ -96,6 +96,16 @@ terminal (an error when it attaches, the pin listing) is written with
 controls and the characters that draw nothing as escapes; in 0.5.1 an
 error at attach reached the terminal of `verax serve` as it was.
 
+An HTTP downstream the agent's account can also reach is a way around the
+gate: the agent calls that server itself and no decision record is written.
+An installed body refuses one that has no credential in `headers`, or that
+answers an initialize without those headers, unless the document says
+`"unauthenticated": "acknowledged"`. That acknowledgement is part of the
+child's pin. `verax doctor` fails when a child answers with no credential
+and warns when the acknowledgement is present. Local mode only warns.
+Verax can check that the downstream refuses an unauthenticated call; it
+cannot check where else the downstream's own credential is stored.
+
 ## the operator is honest but forgetful
 
 The person who wrote the policy text is not assumed malicious. They are

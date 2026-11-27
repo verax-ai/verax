@@ -122,7 +122,7 @@ async function withBody(
 describe("downstream over HTTP", { timeout: 60_000 }, () => {
   it("attaches a child named by url and publishes its tool under the prefix", async () => {
     const url = await cocukBaslat();
-    await withBody({ prefix: "kb", url }, async ({ mcp, token }) => {
+    await withBody({ prefix: "kb", url, unauthenticated: "acknowledged" }, async ({ mcp, token }) => {
       const listed = await rpc(mcp, await token(), "tools/list", {});
       const tools = ((listed?.result as { tools?: { name: string; description?: string }[] })?.tools ?? []);
       const names = tools.map((t) => t.name);
@@ -133,7 +133,7 @@ describe("downstream over HTTP", { timeout: 60_000 }, () => {
 
   it("forwards a call through the gate and records it under the prefixed name", async () => {
     const url = await cocukBaslat();
-    await withBody({ prefix: "kb", url }, async ({ mcp, stateDir, token }) => {
+    await withBody({ prefix: "kb", url, unauthenticated: "acknowledged" }, async ({ mcp, stateDir, token }) => {
       const called = await rpc(mcp, await token(), "tools/call", {
         name: "kb.lookup",
         arguments: { q: "fatura-2026-09" },

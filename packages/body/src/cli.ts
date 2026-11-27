@@ -8,7 +8,7 @@ import { runApprove } from "./approve-cli.ts";
 import { attachBodyLog } from "./body-log.ts";
 import { bodyVersion } from "./body-version.ts";
 import { runDemo } from "./demo.ts";
-import { doctorBodyLog, doctorExit, runDoctor } from "./doctor.ts";
+import { doctorBodyLog, doctorExit, downstreamCredentialChecks, runDoctor } from "./doctor.ts";
 import { runDownstreamPin } from "./downstream-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
 import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
@@ -370,6 +370,7 @@ async function dispatchCli(
     const nodeLabel = process.platform === "linux" ? linuxNodeLabelCheck() : null;
     const checks = [
       ...runDoctor(env, process.argv),
+      ...(await downstreamCredentialChecks(env)),
       ...liveInstalledChecks(),
       ...(process.platform === "linux" ? [linuxSelinuxCheck()] : []),
       ...(nodeLabel ? [nodeLabel] : []),

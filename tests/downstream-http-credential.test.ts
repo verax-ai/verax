@@ -1,0 +1,311 @@
+import { strict as assert } from "node:assert";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server as HttpServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
+import type { Server } from "node:http";
+
+import { canonical } from "@cedulon/core";
+import { sha256Canonical } from "@verax-ai/proxy";
+import { exportJWK, generateKeyPair } from "jose";
+
+import { doctorExit, downstreamCredentialChecks, runDoctor, type DoctorCheck } from "../packages/body/src/doctor.ts";
+import { parseDownstreamJson } from "../packages/body/src/downstream.ts";
+import { runDownstreamPin } from "../packages/body/src/downstream-pin.ts";
+import { listen } from "../packages/body/src/server.ts";
+import { startDevIssuer, type DevIssuer } from "./issuer-helper.ts";
+
+/**
+ * An HTTP downstream the agent's account can call by itself is not a gate.
+ * Installed attach refuses one that has no credential, or that answers an
+ * initialize without the credential in `headers`. The probe that decides
+ * that carries none of those headers.
+ */
+
+const SECRET = "downstream-credential-secret";
+const REASON = "downstream-http-credential-required:kb";
+
+const servers: HttpServer[] = [];
+const issuers: DevIssuer[] = [];
+const bodies: Server[] = [];
+const dirs: string[] = [];
+
+after(async () => {
+  for (const body of bodies) {
+    if (body.listening) await new Promise<void>((resolve) => body.close(() => resolve()));
+  }
+  for (const server of servers) await new Promise<void>((resolve) => server.close(() => resolve()));
+  for (const issuer of issuers) await issuer.close().catch(() => undefined);
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+});
+
+type Hit = { method: string; names: string[]; raw: string };
+
+async function mcpChild(opts: { requireCredential: boolean; status: 401 | 403 }): Promise<{ url: string; hits: Hit[] }> {
+  const hits: Hit[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    let msg: { id?: unknown; method?: string } = {};
+    try {
+      msg = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as typeof msg;
+    } catch {
+      /* not json */
+    }
+    const names = Object.keys(req.headers);
+    hits.push({ method: String(msg.method ?? ""), names, raw: JSON.stringify(req.headers) });
+    const allowed =
+      !opts.requireCredential ||
+      (req.headers.authorization === `Bearer ${SECRET}` && req.headers["x-child-credential"] === SECRET);
+    if (!allowed) {
+      res.writeHead(opts.status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    const method = String(msg.method ?? "");
+    if (method.startsWith("notifications/")) {
+      res.writeHead(202).end();
+      return;
+    }
+    const result =
+      method === "tools/list"
+        ? {
+            tools: [
+              {
+                name: "lookup",
+                description: "looks up",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          }
+        : {
+            protocolVersion: "2025-06-18",
+            capabilities: { tools: {} },
+            serverInfo: { name: "child", version: "0" },
+          };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? 1, result }));
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`, hits };
+}
+
+function temp(): string {
+  const dir = mkdtempSync(join(tmpdir(), "verax-http-cred-"));
+  dirs.push(dir);
+  return dir;
+}
+
+function writeDoc(dir: string, doc: unknown): string {
+  const file = join(dir, "downstream.json");
+  writeFileSync(file, `${JSON.stringify(doc)}\n`, "utf8");
+  return file;
+}
+
+async function doctor(file: string, extra: NodeJS.ProcessEnv = {}): Promise<DoctorCheck[]> {
+  const env: NodeJS.ProcessEnv = {
+    VERAX_ISSUER: "http://127.0.0.1:8790",
+    VERAX_JWKS_URL: "http://127.0.0.1:8790/.well-known/jwks.json",
+    VERAX_AUDIENCE: "http://127.0.0.1:8787",
+    VERAX_STATE_DIR: temp(),
+    VERAX_POLICY_FILE: "policy.json",
+    VERAX_DOWNSTREAM: file,
+    ...extra,
+  };
+  if (extra.VERAX_JWKS_FILE !== undefined) delete env.VERAX_JWKS_URL;
+  return [...runDoctor(env, ["node", "cli.ts", "doctor"]), ...(await downstreamCredentialChecks(env))];
+}
+
+async function attach(doc: unknown, opts: { local?: boolean; file?: string } = {}): Promise<void> {
+  const stateDir = temp();
+  const policyFile = join(stateDir, "policy.json");
+  writeFileSync(policyFile, `${JSON.stringify({ version: 1, default: "deny", rules: [] })}\n`, "utf8");
+  const downstreamFile = opts.file ?? join(stateDir, "downstream.json");
+  if (opts.file === undefined) writeFileSync(downstreamFile, `${JSON.stringify(doc)}\n`, "utf8");
+  const audience = "http://127.0.0.1/verax-test";
+  let jwksFile: string | undefined;
+  if (opts.local) {
+    const { publicKey } = await generateKeyPair("ES256", { extractable: true });
+    const jwk = await exportJWK(publicKey);
+    jwksFile = join(stateDir, "jwks.json");
+    writeFileSync(jwksFile, JSON.stringify({ keys: [{ ...jwk, kid: "local-cred", alg: "ES256", use: "sig" }] }));
+  } else {
+    issuers.push(await startDevIssuer(0, audience));
+  }
+  const issuer = issuers[issuers.length - 1];
+  const server = await listen({
+    issuer: opts.local ? "http://127.0.0.1:8790" : issuer!.issuer,
+    jwksUrl: opts.local ? "" : issuer!.jwksUrl,
+    ...(jwksFile ? { jwksFile } : {}),
+    audience,
+    stateDir,
+    bindHost: "127.0.0.1",
+    bindPort: 0,
+    policyFile,
+    tlsTerminated: false,
+    downstreamFile,
+  });
+  bodies.push(server);
+}
+
+const credentialHeaders = {
+  Authorization: `Bearer ${SECRET}`,
+  "X-Child-Credential": SECRET,
+};
+
+describe("HTTP downstream credential", { timeout: 60_000 }, () => {
+  it("installed attach refuses a child that answers with no headers, and doctor fails naming it", async () => {
+    const { url, hits } = await mcpChild({ requireCredential: false, status: 401 });
+    const file = writeDoc(temp(), { prefix: "kb", url });
+    await assert.rejects(attach({ prefix: "kb", url }), new RegExp(REASON));
+    assert.ok(hits.some((hit) => hit.method === "initialize"), JSON.stringify(hits));
+    const checks = await doctor(file);
+    const finding = checks.find((check) => check.id === REASON);
+    assert.equal(finding?.level, "fail");
+    assert.match(finding?.detail ?? "", /\bkb\b/);
+    assert.equal((finding?.detail ?? "").includes(url), false);
+    assert.equal(doctorExit(checks), 1);
+  });
+
+  it("the same child, acknowledged, attaches; doctor warns; the pin records the acknowledgement", async () => {
+    const { url } = await mcpChild({ requireCredential: false, status: 401 });
+    const dir = temp();
+    const file = writeDoc(dir, { prefix: "kb", url, unauthenticated: "acknowledged" });
+    await attach({ prefix: "kb", url, unauthenticated: "acknowledged" });
+    const checks = await doctor(file);
+    const finding = checks.find((check) => check.id === "downstream-http-unauthenticated:kb");
+    assert.equal(finding?.level, "warn");
+    assert.equal(
+      checks.some((check) => check.id === REASON),
+      false,
+    );
+    assert.equal(doctorExit(checks), 0);
+
+    const lines: string[] = [];
+    const code = await runDownstreamPin(
+      { file, prefix: "kb" },
+      { out: (line) => lines.push(line), ask: async () => "yes" },
+    );
+    assert.equal(code, 0, lines.join(""));
+    const written = readdirSync(join(dir, "definitions"));
+    assert.equal(written.length, 1);
+    const text = readFileSync(join(dir, "definitions", written[0]!), "utf8");
+    const manifest = JSON.parse(text) as { unauthenticated?: string };
+    assert.equal(manifest.unauthenticated, "acknowledged");
+    assert.equal(written[0], `${sha256Canonical(JSON.parse(text))}.json`);
+    const without = JSON.parse(text) as Record<string, unknown>;
+    delete without.unauthenticated;
+    assert.notEqual(sha256Canonical(JSON.parse(text)), sha256Canonical(without));
+    assert.equal(text, canonical(JSON.parse(text)));
+
+    const pinned = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+    pinned.pins = `sha256:${written[0]!.replace(/\.json$/, "")}`;
+    writeFileSync(file, `${JSON.stringify(pinned)}\n`, "utf8");
+    await attach(pinned, { file });
+
+    const bare = sha256Canonical(without);
+    writeFileSync(join(dir, "definitions", `${bare}.json`), canonical(without), "utf8");
+    pinned.unauthenticated = "acknowledged";
+    pinned.pins = `sha256:${bare}`;
+    writeFileSync(file, `${JSON.stringify(pinned)}\n`, "utf8");
+    await assert.rejects(attach(pinned, { file }), /downstream-manifest-mismatch:kb/);
+  });
+
+  for (const status of [401, 403] as const) {
+    it(`a child that answers ${status} without its headers and with them attaches, and doctor is clean`, async () => {
+      const { url, hits } = await mcpChild({ requireCredential: true, status });
+      const doc = { prefix: "kb", url, headers: credentialHeaders };
+      const file = writeDoc(temp(), doc);
+      await attach(doc);
+      const bare = hits.filter((hit) => !hit.raw.includes(SECRET));
+      const authed = hits.filter((hit) => hit.raw.includes(SECRET));
+      assert.ok(bare.some((hit) => hit.method === "initialize"), JSON.stringify(hits));
+      assert.ok(bare.every((hit) => !hit.names.includes("authorization")), JSON.stringify(bare));
+      assert.ok(bare.every((hit) => !hit.names.includes("x-child-credential")), JSON.stringify(bare));
+      assert.ok(authed.length >= 1, JSON.stringify(hits));
+      const checks = await doctor(file);
+      const credential = checks.filter(
+        (check) => check.id.startsWith("downstream-http-credential") || check.id.startsWith("downstream-http-unauthenticated"),
+      );
+      assert.deepEqual(credential, []);
+      assert.equal(JSON.stringify(checks).includes(SECRET), false);
+      assert.equal(doctorExit(checks), 0);
+    });
+  }
+
+  it("local mode only warns, and still attaches", async () => {
+    const { url } = await mcpChild({ requireCredential: false, status: 401 });
+    const file = writeDoc(temp(), { prefix: "kb", url });
+    const jwksDir = temp();
+    const { publicKey } = await generateKeyPair("ES256", { extractable: true });
+    const jwk = await exportJWK(publicKey);
+    const jwksFile = join(jwksDir, "jwks.json");
+    writeFileSync(jwksFile, JSON.stringify({ keys: [{ ...jwk, kid: "local-cred", alg: "ES256", use: "sig" }] }));
+    await attach({ prefix: "kb", url }, { local: true });
+    const checks = await doctor(file, { VERAX_JWKS_FILE: jwksFile });
+    const finding = checks.find((check) => check.id === REASON);
+    assert.equal(finding?.level, "warn");
+    assert.equal(doctorExit(checks), 0);
+  });
+
+  it("the probe carries no Authorization and no other configured header", async () => {
+    const { url, hits } = await mcpChild({ requireCredential: false, status: 401 });
+    await assert.rejects(attach({ prefix: "kb", url, headers: credentialHeaders }), new RegExp(REASON));
+    assert.ok(hits.length >= 1);
+    assert.ok(hits.every((hit) => !hit.raw.includes(SECRET)), JSON.stringify(hits));
+    assert.ok(hits.every((hit) => !hit.names.includes("authorization")));
+    assert.ok(hits.every((hit) => !hit.names.includes("x-child-credential")));
+    assert.ok(hits.some((hit) => hit.method === "initialize"));
+  });
+
+  it("a stdio child is not probed and still attaches", async () => {
+    let hits = 0;
+    const trap = createServer((_req, res) => {
+      hits += 1;
+      res.writeHead(200).end();
+    });
+    servers.push(trap);
+    await new Promise<void>((resolve) => trap.listen(0, "127.0.0.1", () => resolve()));
+    const dir = temp();
+    const marker = join(dir, "ran");
+    const script = join(dir, "mark.mjs");
+    writeFileSync(script, `import { writeFileSync } from "node:fs"; writeFileSync(process.argv[2], "ran\\n");\n`, "utf8");
+    const file = writeDoc(dir, {
+      prefix: "echo",
+      command: process.execPath,
+      args: [script, marker],
+      trust: "same-user",
+    });
+    const checks = await doctor(file);
+    assert.equal(
+      checks.some((check) => check.id.startsWith("downstream-http-")),
+      false,
+    );
+    assert.equal(existsSync(marker), false);
+    assert.equal(hits, 0);
+    const fixture = join(import.meta.dirname, "fixtures", "downstream-echo.mjs");
+    await attach({
+      prefix: "echo",
+      command: process.execPath,
+      args: [fixture],
+      trust: "same-user",
+    });
+    assert.equal(hits, 0);
+  });
+
+  it("rejects an acknowledgement that is not exactly acknowledged, including on stdio", () => {
+    assert.throws(
+      () => parseDownstreamJson(JSON.stringify({ prefix: "kb", url: "http://127.0.0.1/mcp", unauthenticated: "yes" })),
+      /downstream-unauthenticated-invalid:kb/,
+    );
+    assert.throws(
+      () =>
+        parseDownstreamJson(
+          JSON.stringify({ prefix: "kb", command: "node", trust: "same-user", unauthenticated: "acknowledged" }),
+        ),
+      /downstream-unauthenticated-invalid:kb/,
+    );
+  });
+});
