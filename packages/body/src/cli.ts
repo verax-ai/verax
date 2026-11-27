@@ -24,6 +24,7 @@ import { runWitness } from "./witness.ts";
 import { runWatch } from "./watch.ts";
 import { runMemoryRehead } from "./memory-rehead-cli.ts";
 import { runMemoryReattest } from "./memory-reattest-cli.ts";
+import { runPolicy } from "./policy-cli.ts";
 
 const HELP = `verax - the body an agent asks before it acts, and the ledger it answers from.
 
@@ -67,6 +68,11 @@ Usage: verax <command> [options]
   report <stateDir> --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--out <file.html>] [--json]
                        period counts from the ledger offline: decisions, approvals,
                        checkpoints, and the same verification verdict as verify
+  policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>
+                       re-evaluate recorded decisions under a policy that is not
+                       switched on. Writes nothing and runs no tool.
+                       Exit 0 when nothing changes, 1 when a decision changes,
+                       2 on usage or a read error.
   anchor <stateDir> --service <url>
                        register each checkpoint's hash with a transparency service
                        someone else runs and keep its receipt for verify --anchor-key
@@ -419,6 +425,9 @@ async function dispatchCli(
       return runMemoryRehead(argv.slice(1), stdout, stderr, env);
     }
     return runMemoryReattest(argv.slice(1), stdout, stderr, env);
+  }
+  if (argv[0] === "policy") {
+    return runPolicy(argv.slice(1), stdout, stderr);
   }
   const head = argv[0];
   if (head !== undefined && !head.startsWith("--")) {

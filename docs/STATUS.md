@@ -831,6 +831,11 @@ challenge, no metadata document is served, and `verax doctor` warns
 The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
+## Policy rehearsal — not released
+
+| Capability | Since | What it does | What it does not do | Guard |
+| --- | --- | --- | --- | --- |
+| Policy rehearsal | not released | `verax policy rehearse --policy <file>` reads the ledger and re-evaluates each recorded decision under that policy. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does, 2 on usage or a read error. `held` is the ledger's defer. A rule that needs an argument, a counter, free space or text the record does not keep is counted as not rehearsable. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
 
 ## Historical record
 

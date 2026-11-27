@@ -307,6 +307,21 @@ at `vectors-v1` with verifiers of their own and posted the results:
 A matching run shows that another verifier reads these encodings and reaches
 the same verdict at the same stage. It is not an independent audit of the body.
 
+## Rehearse a policy before switching it on
+
+`verax policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>`
+reads the ledger and re-evaluates each recorded decision under that policy.
+It writes nothing and runs no tool. The table lists how many decisions stay
+the same and how many move, for example allow to deny or allow to held
+(`held` is the ledger's defer). A decision whose rule needs an argument, a
+counter, free space or text the record does not keep is counted as not
+rehearsable, never as changed or unchanged. Exit 0 when nothing changes,
+1 when a decision changes, and 2 on usage or a read error.
+
+A rehearsal shows what the recorded calls would get. It says nothing about
+calls that were never made. The detail is in
+[docs/design/policy-rehearsal.md](docs/design/policy-rehearsal.md).
+
 ## Install
 
 ```sh
