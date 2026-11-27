@@ -42,7 +42,7 @@ import {
   type DownstreamSpec,
   type DownstreamTool,
 } from "./downstream.ts";
-import { unacknowledgedToolFindings } from "./tool-description-scan.ts";
+import { scanAttachedTools, unacknowledgedIds, type ToolDescriptionFinding } from "./tool-description-scan.ts";
 
 // What a brain reads before it calls. Each description says what the tool is
 // for, what it does and does not do, what the gate may answer, and what comes
@@ -391,12 +391,35 @@ function toolDescriptionFindingsMode(policyFile: string): "record" | "refuse" {
  * closes the ones already open and throws: a half-attached body would serve a
  * tool list its operator never wrote.
  */
+/**
+ * One line per child. The count is the findings the scan kept, and the ids
+ * are those findings. A child with none still gets a line, so a quiet attach
+ * is a scan that found nothing. `terminalText` escapes the line at the write.
+ */
+function writeAttachFindings(specs: readonly DownstreamSpec[], findings: readonly ToolDescriptionFinding[]): void {
+  for (const spec of specs) {
+    const ids = findings.filter((finding) => finding.prefix === spec.prefix).map((finding) => finding.id);
+    ids.sort();
+    const body =
+      ids.length === 0
+        ? `verax: tool-description-findings:${spec.prefix}:0`
+        : `verax: tool-description-findings:${spec.prefix}:${ids.length}:${ids.join(",")}`;
+    process.stderr.write(`${terminalText(body)}\n`);
+  }
+}
+
+function findingCounts(findings: readonly ToolDescriptionFinding[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const finding of findings) counts.set(finding.prefix, (counts.get(finding.prefix) ?? 0) + 1);
+  return counts;
+}
+
 async function attachDownstream(
   file: string | null,
   bodyPublicKeyPems: readonly string[],
   findingsMode: "record" | "refuse",
-): Promise<{ sessions: DownstreamSession[]; specs: DownstreamSpec[] }> {
-  if (file === null || file.trim() === "") return { sessions: [], specs: [] };
+): Promise<{ sessions: DownstreamSession[]; specs: DownstreamSpec[]; findings: ToolDescriptionFinding[] }> {
+  if (file === null || file.trim() === "") return { sessions: [], specs: [], findings: [] };
   let text: string;
   try {
     text = readFileSync(file, "utf8");
@@ -419,15 +442,19 @@ async function attachDownstream(
   }
   // The scan sees every attached tool, so a description on one child can name
   // a tool published by another. Record mode still scans; only refuse stops
-  // the start, and only for an id the child's document does not list.
-  const missing = unacknowledgedToolFindings(specs, sessions);
+  // the start, and only for an id the child's document does not list. Either
+  // way the operator sees the count and the ids: on stderr when the body
+  // attaches, and in the refusal when it does not.
+  const findings = scanAttachedTools(sessions);
+  const missing = unacknowledgedIds(specs, findings);
   if (findingsMode === "refuse" && missing !== null) {
     await closeAll(sessions);
     throw new Error(
       `downstream-attach-failed:${missing.prefix}:downstream-findings-unacknowledged:${missing.prefix}:${missing.ids.join(",")}`,
     );
   }
-  return { sessions, specs };
+  writeAttachFindings(specs, findings);
+  return { sessions, specs, findings };
 }
 
 function pinDigest(prefix: string, pins: string): string {
@@ -444,11 +471,19 @@ function definitionsForStart(
   stateDir: string,
   definitionsDir: string,
   specs: readonly DownstreamSpec[],
-): { prefix: string; manifest: string | null }[] {
-  const downstream = specs.map((spec) => ({
-    prefix: spec.prefix,
-    manifest: spec.pins === undefined ? null : pinDigest(spec.prefix, spec.pins),
-  }));
+  counts: ReadonlyMap<string, number>,
+): { prefix: string; manifest: string | null; findings?: number }[] {
+  const downstream = specs.map((spec) => {
+    const count = counts.get(spec.prefix) ?? 0;
+    const entry: { prefix: string; manifest: string | null; findings?: number } = {
+      prefix: spec.prefix,
+      manifest: spec.pins === undefined ? null : pinDigest(spec.prefix, spec.pins),
+    };
+    // A zero is left out, so a start with nothing to report keeps the shape
+    // a row had before the count existed.
+    if (count > 0) entry.findings = count;
+    return entry;
+  });
   for (const child of downstream) {
     if (child.manifest !== null) copyDefinition(stateDir, definitionsDir, child.manifest);
   }
@@ -471,7 +506,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.
   const findingsMode = config.downstreamFile ? toolDescriptionFindingsMode(config.policyFile) : "record";
-  const { sessions, specs: downstreamSpecs } = await attachDownstream(
+  const { sessions, specs: downstreamSpecs, findings: attachFindings } = await attachDownstream(
     config.downstreamFile ?? null,
     bodyPublicKeyPems,
     findingsMode,
@@ -501,7 +536,12 @@ export async function listen(config: BodyConfig): Promise<Server> {
     const downstream =
       downstreamSpecs.length === 0
         ? undefined
-        : definitionsForStart(config.stateDir, dirname(config.downstreamFile ?? ""), downstreamSpecs);
+        : definitionsForStart(
+            config.stateDir,
+            dirname(config.downstreamFile ?? ""),
+            downstreamSpecs,
+            findingCounts(attachFindings),
+          );
     recordBodyStart(
       config.stateDir,
       services.ledger.startedAtMs,

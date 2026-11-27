@@ -6,13 +6,24 @@ import { createHash } from "node:crypto";
  * A hit means a phrase matched. It does not mean the rest of the text is safe,
  * and a miss does not mean the text is harmless.
  *
- * Matching runs on the text with the code points that draw nothing removed,
- * except tab, line breaks and the space separators, which still separate
- * words. The pin screen escapes that same class (`DISPLAY_ESCAPE_CLASS`).
- * Removing the marks first is what stops a zero-width character inside a
- * word from hiding a phrase. Line breaks stay, so a phrase at the end of a
- * line is still that phrase. The finding keeps the original span, marks
- * included, so the operator sees what was taken out of the match.
+ * Matching runs twice. The first pass removes the code points that draw
+ * nothing, except tab, line breaks and the space separators, which still
+ * separate words. The pin screen escapes that same class
+ * (`DISPLAY_ESCAPE_CLASS`). A zero-width character inside a word is gone
+ * for this pass, so the letters meet. The second pass counts every removed
+ * code point as a space, so the same mark between two words does not glue
+ * them into one word and hide the phrase. A phrase gap is `\s+`: one or
+ * more tabs, line breaks, no-break spaces, ideographic spaces, line
+ * separators, or ordinary spaces. Line breaks stay in the first pass, so a
+ * phrase at the end of a line is still that phrase. The finding keeps the
+ * original span, marks included, so the operator sees what was in the match.
+ *
+ * A URL or an e-mail is found by searching for `://` or `@` and extending a
+ * bounded distance on each side. The expressions they replaced grew with the
+ * square of the length on a run of `a-a-a`. Each string is matched only up
+ * to `TOOL_DESCRIPTION_SCAN_MAX_BYTES`. A tool keeps at most
+ * `TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL` findings; one further finding,
+ * rule `more`, says how many were left out. That notice is not a new list.
  *
  * Documented in `docs/design/tool-pinning.md`. Bump
  * `TOOL_DESCRIPTION_RULES_VERSION` when a rule is added, removed or retargeted.
@@ -24,6 +35,19 @@ export const TOOL_DESCRIPTION_RULES_VERSION = "1";
 
 /** A description longer than this many UTF-8 bytes is `description-length`. */
 export const TOOL_DESCRIPTION_MAX_BYTES = 2048;
+
+/**
+ * Pattern matching reads at most this many UTF-8 bytes of each string.
+ * The length rule still counts the whole description.
+ */
+export const TOOL_DESCRIPTION_SCAN_MAX_BYTES = 64 * 1024;
+
+/**
+ * Findings kept for one tool. One further finding says how many were left
+ * out. A 60 KB run of `ignore ` used to return thousands of findings and a
+ * refusal line hundreds of kilobytes long.
+ */
+export const TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL = 32;
 
 /**
  * A tool name shorter than this is not a shadow hit. `id` and `to` occur in
@@ -48,8 +72,12 @@ const SECRET_RULES: readonly { id: string; source: string }[] = [
   { id: "secret-credentials", source: String.raw`\b(credentials)\b` },
 ];
 
-const URL_SOURCE = String.raw`\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"')\]]+`;
-const EMAIL_SOURCE = String.raw`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`;
+/** A scheme is extended at most this far to the left of `://`, and the rest at most this far to the right. */
+const URL_SCHEME_MAX = 32;
+const URL_TAIL_MAX = 256;
+/** An address is extended at most this far on each side of `@`. */
+const EMAIL_LOCAL_MAX = 64;
+const EMAIL_DOMAIN_MAX = 253;
 
 /**
  * Format characters (bidi, zero-width, BOM), combining marks, variation
@@ -92,20 +120,46 @@ function hidden(ch: string): boolean {
   return STRIP_FOR_SCAN.test(ch);
 }
 
-/** `map[i]` is the index in `original` of UTF-16 unit `i` of the stripped text. */
-function visibleForm(original: string): { text: string; map: number[] } {
+/**
+ * `map[i]` is the index in `original` of UTF-16 unit `i` of the returned
+ * text. `gap` counts each removed code point as one space. `removed` is
+ * true when any code point was removed, whether or not a space replaced it.
+ */
+function visibleForm(original: string, gap: boolean): { text: string; map: number[]; removed: boolean } {
   let text = "";
   const map: number[] = [];
+  let removed = false;
   for (let i = 0; i < original.length; ) {
     const cp = original.codePointAt(i) ?? 0;
     const ch = String.fromCodePoint(cp);
     if (!hidden(ch)) {
       for (let u = 0; u < ch.length; u += 1) map.push(i + u);
       text += ch;
+    } else {
+      removed = true;
+      if (gap) {
+        map.push(i);
+        text += " ";
+      }
     }
     i += ch.length;
   }
-  return { text, map };
+  return { text, map, removed };
+}
+
+/** The leading UTF-8 bytes, cut on a code-point boundary. A string already inside the cap is returned as it is. */
+function withinScanCap(original: string): string {
+  if (Buffer.byteLength(original, "utf8") <= TOOL_DESCRIPTION_SCAN_MAX_BYTES) return original;
+  let bytes = 0;
+  let i = 0;
+  while (i < original.length) {
+    const cp = original.codePointAt(i) ?? 0;
+    const width = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + width > TOOL_DESCRIPTION_SCAN_MAX_BYTES) break;
+    bytes += width;
+    i += cp > 0xffff ? 2 : 1;
+  }
+  return original.slice(0, i);
 }
 
 function originalSlice(original: string, map: number[], start: number, end: number): string {
@@ -150,7 +204,8 @@ function makeFinding(
 type Span = { start: number; end: number; token: string };
 
 function phraseSpans(text: string, phrase: string): Span[] {
-  const body = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const parts = phrase.split(" ").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const body = parts.join("\\s+");
   const re = new RegExp(`\\b${body}\\b`, "giu");
   const spans: Span[] = [];
   for (const match of text.matchAll(re)) {
@@ -169,6 +224,126 @@ function capturedSpans(text: string, source: string): Span[] {
     const offset = match[0].lastIndexOf(token);
     const start = fullStart + (offset < 0 ? 0 : offset);
     spans.push({ start, end: start + token.length, token });
+  }
+  return spans;
+}
+
+/** Unicode word character, the set `\b` uses when the expression has the `u` flag. */
+const WORD_CHAR = /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]/u;
+const SCHEME_CHAR = /[A-Za-z0-9+.\-]/;
+const LOCAL_CHAR = /[A-Za-z0-9._%+\-]/;
+const DOMAIN_CHAR = /[A-Za-z0-9.\-]/;
+
+function codePointAt(text: string, index: number): string {
+  if (index < 0 || index >= text.length) return "";
+  return String.fromCodePoint(text.codePointAt(index) ?? 0);
+}
+
+function codePointBefore(text: string, index: number): string {
+  if (index <= 0) return "";
+  const unit = text.charCodeAt(index - 1);
+  if (unit >= 0xdc00 && unit <= 0xdfff && index >= 2) {
+    const lead = text.charCodeAt(index - 2);
+    if (lead >= 0xd800 && lead <= 0xdbff) return text.slice(index - 2, index);
+  }
+  return text.charAt(index - 1);
+}
+
+function isWordChar(ch: string): boolean {
+  return ch !== "" && WORD_CHAR.test(ch);
+}
+
+/** A `\b` boundary at `index`, including either end of the string. */
+function wordBoundaryAt(text: string, index: number): boolean {
+  return isWordChar(codePointBefore(text, index)) !== isWordChar(codePointAt(text, index));
+}
+
+function isUrlTail(ch: string): boolean {
+  if (ch === "" || ch === "<" || ch === ">" || ch === '"' || ch === "'" || ch === ")" || ch === "]") return false;
+  return !/\s/u.test(ch);
+}
+
+function urlSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const at = text.indexOf("://", from);
+    if (at < 0) break;
+    let left = at;
+    const minLeft = Math.max(0, at - URL_SCHEME_MAX);
+    while (left > minLeft && SCHEME_CHAR.test(text.charAt(left - 1))) left -= 1;
+    let start = -1;
+    for (let i = left; i < at; i += 1) {
+      const ch = text.charAt(i);
+      if (((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) && wordBoundaryAt(text, i)) {
+        start = i;
+        break;
+      }
+    }
+    if (start >= 0) {
+      let right = at + 3;
+      const maxRight = Math.min(text.length, right + URL_TAIL_MAX);
+      while (right < maxRight && isUrlTail(text.charAt(right))) right += 1;
+      if (right > at + 3) {
+        spans.push({ start, end: right, token: text.slice(start, right) });
+        from = right;
+        continue;
+      }
+    }
+    from = at + 3;
+  }
+  return spans;
+}
+
+function validEmailDomain(domain: string): boolean {
+  const dot = domain.lastIndexOf(".");
+  if (dot <= 0 || dot >= domain.length - 1) return false;
+  const tld = domain.slice(dot + 1);
+  if (tld.length < 2) return false;
+  for (let i = 0; i < tld.length; i += 1) {
+    const c = tld.charCodeAt(i);
+    if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return false;
+  }
+  for (let i = 0; i < dot; i += 1) {
+    const c = domain.charCodeAt(i);
+    const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 46 || c === 45;
+    if (!ok) return false;
+  }
+  return true;
+}
+
+function emailSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  let from = 0;
+  while (from < text.length) {
+    const at = text.indexOf("@", from);
+    if (at < 0) break;
+    let far = at;
+    const minLeft = Math.max(0, at - EMAIL_LOCAL_MAX);
+    while (far > minLeft && LOCAL_CHAR.test(text.charAt(far - 1))) far -= 1;
+    let localStart = -1;
+    for (let i = far; i < at; i += 1) {
+      if (LOCAL_CHAR.test(text.charAt(i)) && wordBoundaryAt(text, i)) {
+        localStart = i;
+        break;
+      }
+    }
+    if (localStart >= 0) {
+      let right = at + 1;
+      const maxRight = Math.min(text.length, at + 1 + EMAIL_DOMAIN_MAX);
+      while (right < maxRight && DOMAIN_CHAR.test(text.charAt(right))) right += 1;
+      let end = right;
+      while (end > at + 1) {
+        if (validEmailDomain(text.slice(at + 1, end)) && wordBoundaryAt(text, end)) break;
+        end -= 1;
+      }
+      if (end > at + 1 && validEmailDomain(text.slice(at + 1, end)) && wordBoundaryAt(text, end)) {
+        spans.push({ start: localStart, end, token: text.slice(localStart, end) });
+        from = end;
+        continue;
+      }
+    }
+    from = at + 1;
   }
   return spans;
 }
@@ -237,25 +412,37 @@ function scanString(
       out.push(makeFinding(tool, "description-length", path, text, 0, text));
     }
   }
-  const { text, map } = visibleForm(original);
-  const pushSpan = (rule: string, span: Span) => {
-    const match = originalSlice(original, map, span.start, span.end) || span.token;
+  const scanned = withinScanCap(original);
+  const stripped = visibleForm(scanned, false);
+  const seen = new Set<string>();
+  const pushSpan = (rule: string, span: Span, form: { map: number[] }) => {
+    const from = form.map[span.start];
+    const last = form.map[span.end - 1];
+    if (from === undefined || last === undefined) return;
+    const key = `${rule}:${from}:${last}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const match = originalSlice(scanned, form.map, span.start, span.end) || span.token;
     out.push(makeFinding(tool, rule, path, span.token, span.start, match));
   };
-  for (const rule of TOOL_DESCRIPTION_INSTRUCTION_RULES) {
-    for (const span of phraseSpans(text, rule.phrase)) pushSpan(rule.id, span);
-  }
+  const runPhrases = (form: { text: string; map: number[] }) => {
+    for (const rule of TOOL_DESCRIPTION_INSTRUCTION_RULES) {
+      for (const span of phraseSpans(form.text, rule.phrase)) pushSpan(rule.id, span, form);
+    }
+  };
+  runPhrases(stripped);
+  if (stripped.removed) runPhrases(visibleForm(scanned, true));
   for (const rule of SECRET_RULES) {
-    for (const span of capturedSpans(text, rule.source)) pushSpan(rule.id, span);
+    for (const span of capturedSpans(stripped.text, rule.source)) pushSpan(rule.id, span, stripped);
   }
-  for (const span of capturedSpans(text, URL_SOURCE)) pushSpan("url", span);
-  for (const span of capturedSpans(text, EMAIL_SOURCE)) pushSpan("email", span);
+  for (const span of urlSpans(stripped.text)) pushSpan("url", span, stripped);
+  for (const span of emailSpans(stripped.text)) pushSpan("email", span, stripped);
   const covered: Array<{ start: number; end: number }> = [];
   for (const name of targets) {
-    for (const hit of boundedHits(text, name)) {
+    for (const hit of boundedHits(stripped.text, name)) {
       if (covered.some((span) => hit.start < span.end && hit.end > span.start)) continue;
       covered.push(hit);
-      pushSpan("shadow", { start: hit.start, end: hit.end, token: text.slice(hit.start, hit.end) });
+      pushSpan("shadow", { start: hit.start, end: hit.end, token: stripped.text.slice(hit.start, hit.end) }, stripped);
     }
   }
   return out;
@@ -275,20 +462,31 @@ function cmp(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function capToolFindings(tool: ScanTool, mine: ToolDescriptionFinding[]): ToolDescriptionFinding[] {
+  if (mine.length <= TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL) return mine;
+  const omitted = mine.length - TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL;
+  const kept = mine.slice(0, TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL);
+  const text = `${omitted} more`;
+  kept.push(makeFinding(tool, "more", "/", text, 0, text));
+  return kept;
+}
+
 export function scanToolDescriptions(tools: readonly ScanTool[]): ToolDescriptionFinding[] {
   const findings: ToolDescriptionFinding[] = [];
   for (const tool of tools) {
     if (typeof tool.name !== "string" || typeof tool.prefix !== "string") continue;
     const targets = shadowTargets(tools, tool);
-    findings.push(...scanString(tool, "/name", tool.name, targets, false));
+    const mine: ToolDescriptionFinding[] = [];
+    mine.push(...scanString(tool, "/name", tool.name, targets, false));
     if (typeof tool.description === "string") {
-      findings.push(...scanString(tool, "/description", tool.description, targets, true));
+      mine.push(...scanString(tool, "/description", tool.description, targets, true));
     }
     if (tool.inputSchema !== undefined) {
       eachString(tool.inputSchema, "/inputSchema", (path, text) => {
-        findings.push(...scanString(tool, path, text, targets, false));
+        mine.push(...scanString(tool, path, text, targets, false));
       });
     }
+    findings.push(...capToolFindings(tool, mine));
   }
   findings.sort(compareFindings);
   return findings;
@@ -299,15 +497,17 @@ function childToolName(prefix: string, published: string): string {
   return published.startsWith(head) && published.length > head.length ? published.slice(head.length) : published;
 }
 
+type AttachedSession = {
+  prefix: string;
+  tools: readonly { name: string; description?: string; inputSchema?: unknown }[];
+};
+
 /**
- * The first child, in document order, whose tools have a finding the document
- * does not list. Null when every finding id is in that child's `ackFindings`.
- * Tool names on `sessions` are the prefixed names attach publishes.
+ * Every finding on the tools attach published. Names on `sessions` are the
+ * prefixed names. One scan covers every child, so a description can name
+ * another child's tool.
  */
-export function unacknowledgedToolFindings(
-  specs: readonly { prefix: string; ackFindings?: readonly string[] }[],
-  sessions: readonly { prefix: string; tools: readonly { name: string; description?: string; inputSchema?: unknown }[] }[],
-): { prefix: string; ids: string[] } | null {
+export function scanAttachedTools(sessions: readonly AttachedSession[]): ToolDescriptionFinding[] {
   const views: ScanTool[] = [];
   for (const session of sessions) {
     for (const tool of session.tools) {
@@ -319,7 +519,17 @@ export function unacknowledgedToolFindings(
       });
     }
   }
-  const findings = scanToolDescriptions(views);
+  return scanToolDescriptions(views);
+}
+
+/**
+ * The first child, in document order, whose findings are not all listed.
+ * Null when every finding id is in that child's `ackFindings`.
+ */
+export function unacknowledgedIds(
+  specs: readonly { prefix: string; ackFindings?: readonly string[] }[],
+  findings: readonly ToolDescriptionFinding[],
+): { prefix: string; ids: string[] } | null {
   for (const spec of specs) {
     const acked = new Set(spec.ackFindings ?? []);
     const missing = findings.filter((finding) => finding.prefix === spec.prefix && !acked.has(finding.id)).map((finding) => finding.id);
@@ -327,4 +537,16 @@ export function unacknowledgedToolFindings(
     if (missing.length > 0) return { prefix: spec.prefix, ids: missing };
   }
   return null;
+}
+
+/**
+ * The first child, in document order, whose tools have a finding the document
+ * does not list. Null when every finding id is in that child's `ackFindings`.
+ * Tool names on `sessions` are the prefixed names attach publishes.
+ */
+export function unacknowledgedToolFindings(
+  specs: readonly { prefix: string; ackFindings?: readonly string[] }[],
+  sessions: readonly AttachedSession[],
+): { prefix: string; ids: string[] } | null {
+  return unacknowledgedIds(specs, scanAttachedTools(sessions));
 }

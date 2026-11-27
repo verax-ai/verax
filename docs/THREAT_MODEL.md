@@ -96,7 +96,9 @@ before `yes`, with the rule and the matched text escaped, and stored on the
 manifest with the list version. A later pin shows a finding that was not in
 that manifest. The policy key `toolDescriptionFindings` set to `refuse`
 stops the attach until the child's `ackFindings` names every finding id.
-Absent, or `record`, the body still attaches. The list cannot prove a
+Absent, or `record`, the body still attaches. It writes the finding count
+and the ids to stderr, one line per child, and the start row records that
+count when it is not zero. The list cannot prove a
 description is safe. Tool results and error text are not pinned and reach
 the brain on every call, and the scan does not read them. Text a child sends that reaches the operator's
 terminal (an error when it attaches, the pin listing) is written with

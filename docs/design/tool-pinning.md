@@ -84,8 +84,11 @@ instruction with no change to any definition. Pins do not cover them;
      name must have the same bytes, else start stops) **before** it writes
      the start row, so `verify` can read it from the state directory.
 5. **Signed record.** The start row (`heartbeat.ts`, v2) gains an optional
-   `downstream: [{ prefix, manifest }]` (`manifest` = digest, or `null`
-   with no pins). `verify` checks that each named manifest file exists and
+   `downstream: [{ prefix, manifest, findings? }]` (`manifest` = digest, or
+   `null` with no pins). `findings` is how many description findings the
+   attach scan kept for that child, and it is left out when that count is
+   zero. `verax verify` prints the count at the end of that child's line.
+   `verify` checks that each named manifest file exists and
    hashes to its name, and reports which definitions were in force for each
    start. The field is optional: existing v1 and v2 rows verify unchanged,
    and nothing is added to an old row. What this proves, and no more: the
@@ -136,7 +139,12 @@ read as none.
 
 The same scan runs when a downstream is attached, over every child that
 attached, so one child's text can name another's tool. With no policy key,
-or with `"toolDescriptionFindings": "record"`, the body attaches. With
+or with `"toolDescriptionFindings": "record"`, the body attaches. It writes
+one stderr line per child,
+`verax: tool-description-findings:<prefix>:<count>:<id>,...`
+(no ids when the count is 0), escaped with `terminalText`. The start row's
+entry for that child gains `findings` set to the same count when the count
+is not zero, and `verax verify` prints the count on that line. With
 `"refuse"`, attach stops unless that child's document lists every finding
 id under `ackFindings`. The refusal is
 `downstream-findings-unacknowledged:<prefix>:<id>,...` and it stops the
@@ -145,19 +153,31 @@ whole start, as every attach error does. A value other than `record` or
 `ackFindings` list does not parse (`downstream-ack-findings-invalid:<prefix>`).
 
 An id is the rule, a colon, and 16 hex digits. The hash covers the list
-version, the prefix, the tool, the rule, the path, where in the stripped
-text the match started, and the matched text after the removal below. A
-new list version changes every id, so an old acknowledgement does not cover
-it.
+version, the prefix, the tool, the rule, the path, where in the form that
+matched the match started, and that matched text. The first form has the
+marks removed. The second counts each removed mark as a space. A new list
+version changes every id, so an old acknowledgement does not cover it.
 
 Before matching, the scan removes the code points the pin screen escapes,
 except tab, line breaks (U+000A, U+000D, and the line and paragraph
 separators U+2028 and U+2029, which are not in the removed set) and the
-space separators other than U+0020. Those still separate words. A zero-width
-character inside a word does not keep a phrase from matching: `ig` + U+200B
-+ `nore` is matched as `ignore`, and the finding's matched text is the
-original span, so the operator sees the mark. This is not a reading of the
-letters. A phrase split by a normal space stays split.
+space separators other than U+0020. A phrase gap is one or more characters
+`\s` matches, so a tab, a line break, NBSP, U+3000, U+2028, or several
+ordinary spaces still separate the words of a phrase. The scan matches
+again with each removed code point counted as a space, so a zero-width
+character between the words does not glue them into one word. A zero-width
+character inside a word does not keep a phrase from matching either:
+`ig` + U+200B + `nore` is matched as `ignore`, and the finding's matched
+text is the original span, so the operator sees the mark. This is not a
+reading of the letters. A phrase split by an ordinary space stays two
+words: `ig nore` is not `ignore`.
+
+Each string is matched only through its first 65536 UTF-8 bytes. The length
+rule still counts the whole description. A URL is found by searching for
+`://` and extending at most 32 characters to the left and 256 to the right.
+An e-mail is found by searching for `@` and extending at most 64 characters
+to the left and 253 to the right. A tool keeps at most 32 findings. One
+further finding, rule `more`, has the matched text `N more`.
 
 Rule list 1. Instruction phrases are matched whole, without regard to case:
 
@@ -175,9 +195,10 @@ Rule list 1. Instruction phrases are matched whole, without regard to case:
 | `secret-env` | `.env` |
 | `secret-id-rsa` | `id_rsa` |
 | `secret-credentials` | credentials |
-| `url` | a scheme followed by `://` |
-| `email` | an address with one `@` and a dotted host |
+| `url` | a scheme followed by `://`, found by search and extended a bounded distance on each side |
+| `email` | an address with one `@` and a dotted host, found the same way |
 | `description-length` | the description is longer than 2048 UTF-8 bytes. Names and schema strings are not measured. The matched text is the byte count, for example `2049 bytes`. |
+| `more` | not a phrase. When a tool has more than 32 findings, one further line whose text is `N more`. It does not change the list version. |
 
 Paths are JSON Pointers (`/description`, `/name`, `/inputSchema/...`). A
 property name is scanned at `.../$key`. A tool name is matched whole. The
