@@ -46,7 +46,9 @@ export async function runExplain(argv: readonly string[], write: (s: string) => 
       }),
     } as unknown as Ledger;
     const result = await explain(ledger, ref);
-    if (result.model) {
+    if (result.modelUnverified) {
+      write("model unverified\n");
+    } else if (result.model) {
       const digest = result.model.digest === null ? "none" : result.model.digest;
       write(`${escapeOperatorLine(`model ${result.model.id} digest ${digest} ${result.model.source}`)}\n`);
     } else {

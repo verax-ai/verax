@@ -263,7 +263,7 @@ export function createProxy(deps: ProxyDeps) {
   async function stampModel(inputs: DecisionInputs): Promise<DecisionInputs> {
     if (!deps.modelIdentity || inputs.model !== undefined) return inputs;
     const view = await deps.modelIdentity(inputs.principal.brain);
-    if (!view) return inputs;
+    if (!view || view.refusal?.startsWith("model-roster-invalid")) return inputs;
     const model: DecisionModel = { id: view.id, digest: view.digest, source: view.source };
     return { ...inputs, model };
   }

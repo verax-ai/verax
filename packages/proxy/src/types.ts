@@ -247,9 +247,12 @@ export type ApprovalSignature = {
 };
 
 /**
- * The model a brain's decision was made under. `digest` is the SHA-256 of a
- * local weights file Verax hashed, or null when the operator only named a
- * hosted model. `source` is `measured` only when Verax hashed the file.
+ * The model a brain's decision was made under. `digest` is the SHA-256 of
+ * the bytes Verax hashed for this decision, or null when it did not hash a
+ * file. It is never a pinned digest Verax did not compute. `source` is
+ * `measured` only when `digest` is that hash. A hosted model, an unpinned
+ * file, and a weights file that could not be hashed are `declared` with
+ * `digest` null.
  */
 export type DecisionModel = {
   id: string;
@@ -364,8 +367,13 @@ export type ExplainPair = {
 
 export type ExplainResult = {
   record: SignedDecisionRecord;
-  /** The model on the inputs row this record's `inputsHash` names, when it has one. */
+  /** The model on the inputs row this record's `inputsHash` names, when that row matches. */
   model?: DecisionModel;
+  /**
+   * An inputs row for this ref carries a model, and no row matches the signed
+   * `inputsHash`. The model on the unmatched row is not this record's.
+   */
+  modelUnverified?: boolean;
   effect: LedgerEffect | null;
   pair?: ExplainPair;
   finding: ExplainFinding;

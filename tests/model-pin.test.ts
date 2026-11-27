@@ -4,8 +4,9 @@
 // stays ASCII, the same way the downstream pin tests do.
 
 import { strict as assert } from "node:assert";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify as verifySig } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -13,10 +14,13 @@ import { fileURLToPath } from "node:url";
 
 import { canonical } from "@cedulon/core";
 import { parseInventory } from "../packages/inventory/src/index.ts";
+import { runDoctor } from "../packages/body/src/doctor.ts";
 import { escapeOperatorLine } from "../packages/body/src/downstream-pin.ts";
 import { runExplain } from "../packages/body/src/explain-cli.ts";
 import { createModelGate, hashWeightsFile, runModelPin, type ModelGate } from "../packages/body/src/model-pin.ts";
-import { renderVerify } from "../packages/body/src/verify-cli.ts";
+import { listen } from "../packages/body/src/server.ts";
+import { renderVerify, runVerify } from "../packages/body/src/verify-cli.ts";
+import { startDevIssuer } from "./issuer-helper.ts";
 import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, MemoryLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
@@ -26,7 +30,9 @@ import { verifyLedger } from "../packages/proxy/src/verify-ledger.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER, tickingNow } from "../packages/proxy/tests/helpers.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const policy = loadPolicy(readFileSync(join(root, "packages", "proxy", "policy", "default.json"), "utf8"));
+const policyFile = join(root, "packages", "proxy", "policy", "default.json");
+const policy = loadPolicy(readFileSync(policyFile, "utf8"));
+const audience = "http://127.0.0.1/verax-model-pin";
 const samplePath = join(root, "packages", "inventory", "tests", "fixtures", "inventory-sample.json");
 const golden = join(root, "packages", "proxy", "tests", "fixtures", "ledger-golden");
 const ESC = String.fromCharCode(0x1b);
@@ -104,6 +110,73 @@ async function pin(file: string, brain: string, answer: string): Promise<{ code:
   const lines: string[] = [];
   const code = await runModelPin({ file, brain }, { out: (s) => lines.push(s), ask: async () => answer });
   return { code, text: lines.join("") };
+}
+
+function breakOneJsonCharacter(file: string): void {
+  const text = readFileSync(file, "utf8");
+  const at = text.indexOf(":");
+  assert.ok(at > 0);
+  writeFileSync(file, `${text.slice(0, at)};${text.slice(at + 1)}`);
+}
+
+async function closeServer(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((err) => (err ? reject(err) : resolve()));
+  });
+}
+
+/** Start must throw. A start that opens is closed, then the assertion fails. */
+async function assertStartRefused(inventoryFile: string, stateDir: string, pattern: RegExp): Promise<void> {
+  const issuer = await startDevIssuer(0, audience);
+  let server: Server | undefined;
+  try {
+    server = await listen({
+      issuer: issuer.issuer,
+      jwksUrl: issuer.jwksUrl,
+      audience,
+      stateDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+      policyFile,
+      tlsTerminated: false,
+      inventoryFile,
+    });
+    assert.fail(`listen opened on ${inventoryFile}`);
+  } catch (err) {
+    if (err instanceof assert.AssertionError) throw err;
+    assert.match(err instanceof Error ? err.message : String(err), pattern);
+  } finally {
+    if (server) await closeServer(server);
+    await issuer.close();
+  }
+}
+
+async function alarmCatcher(): Promise<{ url: string; posts: unknown[]; close(): Promise<void> }> {
+  const posts: unknown[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      try {
+        posts.push(JSON.parse(raw) as unknown);
+      } catch {
+        posts.push(raw);
+      }
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  return {
+    url: `http://127.0.0.1:${port}/alarm`,
+    posts,
+    close: () =>
+      new Promise((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
 }
 
 function openProxy(
@@ -293,7 +366,12 @@ describe("model pin", () => {
     assert.equal(accepted.code, 0);
     applyPin(file, "brain-1", printedPin(accepted.text));
     const stateDir = temp();
-    const gate = createModelGate({ inventoryFile: file, stateDir });
+    const gate = createModelGate({
+      inventoryFile: file,
+      stateDir,
+      publicKeyPem: RECORD_SIGNER.publicKeyPem,
+      privateKeyPem: RECORD_SIGNER.privateKeyPem,
+    });
     await gate.assertStart();
     writeFileSync(weights, "hellp");
 
@@ -304,15 +382,24 @@ describe("model pin", () => {
     const names = readdirSync(incidentDir);
     assert.equal(names.length, 1);
     const incident = JSON.parse(readFileSync(join(incidentDir, names[0]!), "utf8")) as {
-      purpose: string;
-      triggerCode: string;
-      enforcementState: string;
-      finding: string;
+      payload: {
+        purpose: string;
+        triggerCode: string;
+        enforcementState: string;
+        finding: string;
+        scopeKind: string;
+        measured: string;
+      };
+      sig: string;
     };
-    assert.equal(incident.purpose, "verax.incident.v1");
-    assert.equal(incident.triggerCode, "model-weights-changed");
-    assert.equal(incident.enforcementState, "refused");
-    assert.equal(incident.finding, "model-weights-changed:brain-1");
+    assert.equal(incident.payload.purpose, "verax.model-incident.v1");
+    assert.equal(typeof incident.sig, "string");
+    assert.ok(incident.sig.length > 0);
+    assert.equal(incident.payload.triggerCode, "model-weights-changed");
+    assert.equal(incident.payload.scopeKind, "brain");
+    assert.equal(incident.payload.enforcementState, "refused");
+    assert.equal(incident.payload.finding, "model-weights-changed:brain-1");
+    assert.equal(incident.payload.measured, createHash("sha256").update("hellp").digest("hex"));
 
     let ran = 0;
     const ledger = new MemoryLedger();
@@ -328,7 +415,7 @@ describe("model pin", () => {
     assert.equal(decisions[0]?.claims.reasonCode, "model-weights-changed:brain-1");
     const inputs = await decisionInputs(ledger);
     assert.equal(inputs.model?.source, "measured");
-    assert.equal(inputs.model?.digest, createHash("sha256").update("hello").digest("hex"));
+    assert.equal(inputs.model?.digest, createHash("sha256").update("hellp").digest("hex"));
   });
 
   it("hashes at start and when size or mtime changes, and refuses only that brain", async () => {
@@ -346,6 +433,8 @@ describe("model pin", () => {
     const gate = createModelGate({
       inventoryFile: file,
       stateDir,
+      publicKeyPem: RECORD_SIGNER.publicKeyPem,
+      privateKeyPem: RECORD_SIGNER.privateKeyPem,
       hashFile: async (path) => {
         hashes += 1;
         return hashWeightsFile(path);
@@ -432,5 +521,186 @@ describe("model pin", () => {
     const old = await verifyLedger(oldDir);
     assert.equal(old.ok, true, JSON.stringify(old.problems));
     assert.equal("models" in old, false);
+  });
+
+  it("a one-character JSON error in the roster stops start with model-roster-invalid", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1" })]);
+    breakOneJsonCharacter(file);
+    await assertStartRefused(file, temp(), /model-roster-invalid/);
+  });
+
+  it("an invalid state on another agent stops start with model-roster-invalid", async () => {
+    const dir = temp();
+    const other = agent("brain-2");
+    other.state = "not-a-state";
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" }), other]);
+    await assertStartRefused(file, temp(), /model-roster-invalid/);
+  });
+
+  it("a missing roster starts as before", async () => {
+    const stateDir = temp();
+    const issuer = await startDevIssuer(0, audience);
+    const server = await listen({
+      issuer: issuer.issuer,
+      jwksUrl: issuer.jwksUrl,
+      audience,
+      stateDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+      policyFile,
+      tlsTerminated: false,
+      inventoryFile: join(stateDir, "absent-roster.json"),
+    });
+    try {
+      assert.equal(typeof (server.address() as { port: number }).port, "number");
+    } finally {
+      await closeServer(server);
+      await issuer.close();
+    }
+  });
+
+  it("a roster that cannot be reread after start refuses with model-roster-invalid", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1" })]);
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    const before = await gate.identity("brain-1");
+    assert.deepEqual(before, { id: "local-1", digest: null, source: "declared", refusal: null });
+    breakOneJsonCharacter(file);
+    const after = await gate.identity("brain-1");
+    assert.match(after?.refusal ?? "", /model-roster-invalid/);
+    assert.notEqual(after, null);
+  });
+
+  it("a startup weights mismatch is a signed incident the webhook receives and verify and doctor show", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    assert.equal(accepted.code, 0);
+    applyPin(file, "brain-1", printedPin(accepted.text));
+    writeFileSync(weights, "hellp");
+    const stateDir = temp();
+    const hook = await alarmCatcher();
+    const issuer = await startDevIssuer(0, audience);
+    try {
+      await assert.rejects(
+        () =>
+          listen({
+            issuer: issuer.issuer,
+            jwksUrl: issuer.jwksUrl,
+            audience,
+            stateDir,
+            bindHost: "127.0.0.1",
+            bindPort: 0,
+            policyFile,
+            tlsTerminated: false,
+            inventoryFile: file,
+            alarmWebhookUrl: hook.url,
+          }),
+        /model-weights-changed:brain-1/,
+      );
+      assert.equal(hook.posts.length, 1, JSON.stringify(hook.posts));
+      const envelope = hook.posts[0] as { payload?: Record<string, unknown>; sig?: string };
+      assert.equal(typeof envelope.sig, "string");
+      assert.ok(envelope.sig && envelope.sig.length > 0);
+      assert.equal(envelope.payload?.purpose, "verax.model-incident.v1");
+      assert.equal(envelope.payload?.triggerCode, "model-weights-changed");
+      assert.equal(envelope.payload?.brain, "brain-1");
+      assert.equal(envelope.payload?.scopeKind, "brain");
+      assert.equal(envelope.payload?.enforcementState, "refused");
+      const pem = readFileSync(join(stateDir, "keys", "record.public.pem"), "utf8");
+      assert.equal(
+        verifySig(
+          null,
+          Buffer.from(canonical(envelope.payload), "utf8"),
+          createPublicKey(pem),
+          Buffer.from(envelope.sig!, "base64"),
+        ),
+        true,
+      );
+      let shown = "";
+      await runVerify([stateDir], (line) => {
+        shown += `${line}\n`;
+      });
+      assert.match(shown, /model-incident/);
+      assert.match(shown, /model-weights-changed/);
+      assert.match(shown, /signature verifies/);
+      const checks = runDoctor(
+        {
+          VERAX_STATE_DIR: stateDir,
+          VERAX_ISSUER: issuer.issuer,
+          VERAX_JWKS_URL: issuer.jwksUrl,
+          VERAX_AUDIENCE: audience,
+          VERAX_POLICY_FILE: policyFile,
+        },
+        [],
+      );
+      const incident = checks.find((check) => check.id.startsWith("model-incident"));
+      assert.ok(incident, checks.map((check) => check.id).join(","));
+      assert.match(incident.detail, /model-weights-changed/);
+      assert.match(incident.detail, /signature verifies/);
+    } finally {
+      await hook.close();
+      await issuer.close();
+    }
+  });
+
+  it("a deleted weights file does not record the pinned digest as measured", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    applyPin(file, "brain-1", printedPin(accepted.text));
+    const pinned = createHash("sha256").update("hello").digest("hex");
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    rmSync(weights);
+    const ledger = new MemoryLedger();
+    const proxy = openProxy(ledger, (brain) => gate.identity(brain));
+    const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
+    assert.equal(result.isError, true);
+    const inputs = await decisionInputs(ledger);
+    assert.equal(inputs.model?.id, "local-1");
+    assert.equal(inputs.model?.digest, null);
+    assert.notEqual(inputs.model?.source, "measured");
+    assert.notEqual(inputs.model?.digest, pinned);
+  });
+
+  it("explain prints model unverified when the inputs model id is edited after signing", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const id = "measured-local";
+    const file = writeRoster(dir, [agent("brain-1", { id, weights: "w.bin" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    applyPin(file, "brain-1", printedPin(accepted.text));
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    const ledgerDir = temp();
+    const ledger = new FileLedger(ledgerDir);
+    ledgers.push(ledger);
+    const proxy = openProxy(ledger, (brain) => gate.identity(brain));
+    const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
+    assert.equal(result.isError, false);
+    const decisions = await ledger.decisions();
+    const ref = decisions[0]?.claims.ref;
+    assert.equal(typeof ref, "string");
+    ledger.close();
+    const inputsPath = join(ledgerDir, "inputs.jsonl");
+    const raw = readFileSync(inputsPath, "utf8");
+    const edited = raw.replaceAll(id, "EVIL-MODEL");
+    assert.notEqual(edited, raw);
+    writeFileSync(inputsPath, edited);
+    let explained = "";
+    const code = await runExplain([ledgerDir, ref!], (line) => {
+      explained += line;
+    });
+    assert.equal(code, 0, explained);
+    assert.match(explained, /^model unverified\n/);
+    assert.equal(explained.includes("EVIL-MODEL"), false, explained);
   });
 });

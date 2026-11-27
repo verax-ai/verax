@@ -832,6 +832,61 @@ The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
 
+## Model incident
+
+Not in the 0.9.0 matrix. A pinned weights file that does not match its
+pin, or a pin manifest that does not match the roster, writes
+`<stateDir>/model-incidents/<eventId>.json`. The file stays after the
+alarm is delivered. `verax verify` and `verax doctor` read it.
+
+This is not a `verax.incident.v1` record. That purpose stays a global
+memory-integrity halt: `scopeKind` `global`, `enforcementState`
+`halted`, an integrity `triggerCode`, and `keyId`. A model incident does
+not write `<stateDir>/halted` and does not stop other brains.
+
+The file is an envelope `{ payload, sig }`. `sig` is ed25519 over
+`canonical(payload)`, the record private key, the same construction the
+alarm outbox already uses. `payload` fields:
+
+| Field | Value |
+| --- | --- |
+| `v` | `1` |
+| `purpose` | `verax.model-incident.v1` |
+| `eventId` | UUID |
+| `observedAt` | milliseconds |
+| `triggerCode` | `model-weights-changed` or `model-pin-invalid` |
+| `brain` | the roster id |
+| `scopeKind` | `brain` |
+| `enforcementState` | `refused` |
+| `keyId` | SHA-256 of the record public key SPKI DER, first 16 hex characters |
+| `finding` | `model-weights-changed:<brain>` or `model-pin-invalid:<brain>` |
+| `pinned` | the pinned weights digest, or `pin` when the manifest itself is not usable |
+| `measured` | the SHA-256 Verax computed for this check, or null when it could not hash the file |
+
+The envelope does not carry the weights path, memory contents, or a tool
+argument. When `alarmWebhookUrl` is set, the same envelope is written to
+`alarm-outbox` and posted to that webhook. A 2xx removes the outbox
+copy. The file under `model-incidents` stays. `verax verify` prints one
+line per incident and says whether the signature verifies under the
+record public key (`keys/record.public.pem`, or `VERAX_KEYS_DIR` when
+that is set). `verax doctor` does the same as a `model-incident:<eventId>`
+check.
+
+A decision's model `digest` is a hash Verax computed for that decision,
+or null. `source` is `measured` only for that hash. A missing weights
+file is not stored as the pinned digest with `measured`.
+
+A roster path that names no file is still no model declaration. A file
+that is present and unreadable, not JSON, or rejected by the roster
+parser (including another brain's `state`) stops start with
+`model-roster-invalid`.
+
+`verax explain` shows a model only from the inputs row whose canonical
+hash is the decision's signed `inputsHash`. A row changed after signing
+is `model unverified`.
+
+Guards: `model-pin`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

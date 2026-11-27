@@ -431,19 +431,26 @@ function definitionsForStart(
 
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
-  // A weights file that no longer matches its pin is the same kind of refusal
-  // as downstream-definition-changed: a named error, and listen does not open.
-  // The incident is written before the throw. A file that changes after a
-  // clean start is refused on the next decision, without hashing while the
-  // size and modification time are unchanged.
+  // Keys first: a weights mismatch signs its incident with the record key
+  // and posts it, when a webhook is configured, before the throw. Listen
+  // does not open. A file that changes after a clean start is refused on
+  // the next decision, without hashing while the size and modification time
+  // are unchanged. A roster that is missing is no declaration. A roster
+  // that exists and cannot be parsed throws model-roster-invalid.
+  const keysDir = resolveKeysDir(config.stateDir, config.keysDir);
+  const signers = loadOrCreateSigners(config.stateDir, keysDir);
   const inventoryFile = config.inventoryFile?.trim() ?? "";
   let modelGate: ModelGate | undefined;
   if (inventoryFile !== "") {
-    modelGate = createModelGate({ inventoryFile, stateDir: config.stateDir });
+    modelGate = createModelGate({
+      inventoryFile,
+      stateDir: config.stateDir,
+      publicKeyPem: signers.recordSigner.publicKeyPem,
+      privateKeyPem: signers.recordSigner.privateKeyPem,
+      ...(config.alarmWebhookUrl ? { alarmWebhookUrl: config.alarmWebhookUrl } : {}),
+    });
     await modelGate.assertStart();
   }
-  const keysDir = resolveKeysDir(config.stateDir, config.keysDir);
-  const signers = loadOrCreateSigners(config.stateDir, keysDir);
   const bodyPublicKeyPems = [signers.recordSigner.publicKeyPem, signers.effectSigner.publicKeyPem];
   if (config.downstreamFile) {
     try {

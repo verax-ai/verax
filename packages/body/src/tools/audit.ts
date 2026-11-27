@@ -53,6 +53,7 @@ export async function auditExplain(
         text: JSON.stringify({
           record: result.record.claims,
           ...(result.model ? { model: result.model } : {}),
+          ...(result.modelUnverified ? { modelUnverified: true } : {}),
           effect: result.effect,
           finding: result.finding,
           witnessClass: result.witnessClass,

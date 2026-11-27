@@ -510,11 +510,14 @@ async function approvePendingUnlocked(opts: {
   const view = opts.modelIdentity ? await opts.modelIdentity(brain) : null;
   if (view?.refusal) {
     const denyRef = opts.nonce();
+    const refusedModel = view.refusal.startsWith("model-roster-invalid")
+      ? undefined
+      : { id: view.id, digest: view.digest, source: view.source };
     const refused: DecisionInputs = {
       principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
       inputs: prior?.inputs ?? [],
       approver: approverInputs(opts),
-      model: { id: view.id, digest: view.digest, source: view.source },
+      ...(refusedModel ? { model: refusedModel } : {}),
     };
     const refusedHash = sha256Canonical(refused);
     await inputsLog.append(denyRef, refused);

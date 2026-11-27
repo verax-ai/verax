@@ -12,6 +12,8 @@ import { readLockFile } from "./unlock.ts";
 import { pendingAnchors } from "./anchor-cli.ts";
 import { readWitnessListen } from "./witness.ts";
 import { pathIsInsideDir, resolveKeysDir } from "./keys.ts";
+import { escapeOperatorLine } from "./downstream-pin.ts";
+import { readModelIncidents } from "./model-incident.ts";
 
 export type DoctorLevel = "ok" | "warn" | "fail";
 
@@ -156,6 +158,7 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
       }
     }
     checks.push(...evidenceChecks(stateDir, env));
+    checks.push(...modelIncidentChecks(stateDir, env.VERAX_KEYS_DIR));
     checks.push(...anchorChecks(stateDir, env));
     const custody = keyCustodyCheck(
       stateDir,
@@ -663,6 +666,30 @@ function lastAnchorFailure(stateDir: string): string {
     // No status file: no attempt yet.
   }
   return "";
+}
+
+function modelIncidentChecks(stateDir: string, keysDir: string | undefined): DoctorCheck[] {
+  let rows;
+  try {
+    rows = readModelIncidents(stateDir, keysDir);
+  } catch {
+    return [{ id: "model-incident", level: "fail", detail: "model-incidents could not be read" }];
+  }
+  return rows.map((row) => {
+    if (row.signature === "verifies" && row.payload) {
+      return {
+        id: `model-incident:${row.payload.eventId}`,
+        level: "warn",
+        detail: escapeOperatorLine(
+          `model-incident ${row.payload.triggerCode} brain ${row.payload.brain} signature verifies`,
+        ),
+      };
+    }
+    const detail = row.payload
+      ? `model-incident ${row.eventId} signature does not verify`
+      : `model-incident ${row.eventId} could not be read`;
+    return { id: `model-incident:${row.eventId}`, level: "fail", detail: escapeOperatorLine(detail) };
+  });
 }
 
 function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[] {

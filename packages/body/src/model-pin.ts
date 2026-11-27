@@ -1,10 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { createReadStream, chmodSync, mkdirSync, readFileSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
 import { sha256Canonical } from "@verax-ai/proxy";
 import { escapeOperatorLine } from "./downstream-pin.ts";
+import { raiseModelIncident } from "./model-incident.ts";
 
 /**
  * `verax model pin` hashes one brain's weights file, shows the digest, the
@@ -15,12 +16,18 @@ import { escapeOperatorLine } from "./downstream-pin.ts";
  * A pinned local file is hashed when Verax starts and again when its size
  * or modification time changes. A decision does not hash the file while
  * both are unchanged. A mismatch is the finding `model-weights-changed:<brain>`
- * and an incident, and that brain's decisions are refused until the operator
- * pins again. That is the same fail-closed shape as `downstream-definition-changed`:
- * a named error, and the changed thing is not treated as the pinned thing.
+ * and a signed `verax.model-incident.v1` envelope. That purpose is not
+ * `verax.incident.v1`: the body does not halt, and other brains keep running.
+ * The envelope uses the record key. When an alarm webhook is configured, the
+ * same envelope is posted through the alarm outbox before a bad start returns.
  * The refusal is that brain's signed deny. A mismatch already present at
  * start throws, so listen does not open, the way a changed downstream tool
  * stops attach.
+ *
+ * A missing roster file is no declaration. A roster file that exists and
+ * cannot be read, is not JSON, or does not parse — including another brain's
+ * `state` — stops start with `model-roster-invalid`. A later read that fails
+ * the same way refuses the call instead of recording it with no model.
  *
  * A hosted model has no weights file. The pin records the identifier only.
  * Verax cannot measure a hosted model.
@@ -80,15 +87,29 @@ function resolvedWeights(inventoryFile: string, declared: string): string {
   return isAbsolute(declared) ? declared : join(dirname(inventoryFile), declared);
 }
 
-function readRoster(inventoryFile: string): Inventory | null {
+type RosterRead =
+  | { status: "missing" }
+  | { status: "invalid"; reason: string }
+  | { status: "ok"; value: Inventory };
+
+/** A missing file is no declaration. Anything else that cannot be parsed is invalid. */
+function readRoster(inventoryFile: string): RosterRead {
+  let text: string;
+  try {
+    text = readFileSync(inventoryFile, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
+    return { status: "invalid", reason: "unreadable" };
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(inventoryFile, "utf8")) as unknown;
+    raw = JSON.parse(text) as unknown;
   } catch {
-    return null;
+    return { status: "invalid", reason: "json" };
   }
   const parsed = parseInventory(raw);
-  return parsed.ok ? parsed.value : null;
+  if (!parsed.ok) return { status: "invalid", reason: parsed.reason };
+  return { status: "ok", value: parsed.value };
 }
 
 function manifestPath(inventoryFile: string, digest: string): string {
@@ -268,19 +289,18 @@ export function createModelGate(opts: {
   stateDir: string;
   now?: () => number;
   hashFile?: (file: string) => Promise<string>;
+  publicKeyPem?: string;
+  privateKeyPem?: string;
+  alarmWebhookUrl?: string;
 }): ModelGate {
   const now = opts.now ?? (() => Date.now());
   const hashFile = opts.hashFile ?? hashWeightsFile;
   const cache = new Map<string, FileCache>();
   const noted = new Set<string>();
   let force = false;
-  let roster: Inventory | null | undefined;
 
-  function loadRoster(): Inventory | null {
-    const doc = readRoster(opts.inventoryFile);
-    if (doc) roster = doc;
-    else if (roster === undefined) roster = null;
-    return roster ?? null;
+  function loadRoster(): RosterRead {
+    return readRoster(opts.inventoryFile);
   }
 
   function writePointer(): void {
@@ -289,31 +309,37 @@ export function createModelGate(opts: {
     writeFileSync(join(opts.stateDir, POINTER), `${opts.inventoryFile}\n`, { encoding: "utf8", mode: 0o600 });
   }
 
-  function note(brain: string, code: string, pinned: string, got: string): void {
-    const key = `${brain}\0${code}\0${pinned}\0${got}`;
+  async function note(brain: string, code: string, pinned: string, measured: string | null): Promise<void> {
+    const key = `${brain}\0${code}\0${pinned}\0${measured ?? ""}`;
     if (noted.has(key)) return;
     noted.add(key);
     const atMs = now();
-    mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
-    appendFileSync(join(opts.stateDir, "model-findings.jsonl"), `${JSON.stringify({ code, brain, atMs })}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    const eventId = randomUUID();
-    const incident = {
-      v: 1,
-      purpose: "verax.incident.v1",
-      eventId,
-      observedAt: atMs,
-      triggerCode: code.startsWith("model-pin-invalid:") ? "model-pin-invalid" : "model-weights-changed",
-      brain,
-      scopeKind: "brain",
-      enforcementState: "refused",
-      finding: code,
-    };
-    const dir = join(opts.stateDir, "model-incidents");
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(dir, `${eventId}.json`), `${JSON.stringify(incident)}\n`, { encoding: "utf8", mode: 0o600 });
+    try {
+      mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+      appendFileSync(join(opts.stateDir, "model-findings.jsonl"), `${JSON.stringify({ code, brain, atMs })}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+    } catch (err) {
+      const text = err instanceof Error && err.message !== "" ? err.message : "model-finding-failed";
+      process.stderr.write(`verax: model-incident: ${text.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`);
+    }
+    try {
+      await raiseModelIncident({
+        stateDir: opts.stateDir,
+        brain,
+        code,
+        pinned,
+        measured,
+        now: atMs,
+        ...(opts.publicKeyPem ? { publicKeyPem: opts.publicKeyPem } : {}),
+        ...(opts.privateKeyPem ? { privateKeyPem: opts.privateKeyPem } : {}),
+        ...(opts.alarmWebhookUrl ? { alarmWebhookUrl: opts.alarmWebhookUrl } : {}),
+      });
+    } catch (err) {
+      const text = err instanceof Error && err.message !== "" ? err.message : "model-incident-failed";
+      process.stderr.write(`verax: model-incident: ${text.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`);
+    }
   }
 
   async function currentDigest(resolved: string): Promise<string> {
@@ -337,29 +363,36 @@ export function createModelGate(opts: {
     return { id: model.id, digest: null, source: "declared", refusal: null };
   }
 
+  function rosterRefusal(reason: string): string {
+    return `model-roster-invalid:${reason}`;
+  }
+
   async function identity(brain: string): Promise<ModelView | null> {
     const doc = loadRoster();
-    if (!doc) return null;
-    const agent = doc.agents.find((item) => item.id === brain);
+    if (doc.status === "missing") return null;
+    if (doc.status === "invalid") {
+      return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
+    }
+    const agent = doc.value.agents.find((item) => item.id === brain);
     if (agent?.model === undefined) return null;
     const model = agent.model;
     if (model.pin === undefined) return declaredView(model);
     const loaded = readManifest(opts.inventoryFile, model.pin);
     const invalid = `model-pin-invalid:${brain}`;
     if (!loaded.ok || loaded.manifest.brain !== brain || loaded.manifest.model !== model.id) {
-      note(brain, invalid, "pin", "invalid");
+      await note(brain, invalid, "pin", null);
       return { id: model.id, digest: null, source: "declared", refusal: invalid };
     }
     if (model.weights === undefined) {
       if (loaded.manifest.measured !== false || loaded.manifest.weights !== null) {
-        note(brain, invalid, "pin", "shape");
+        await note(brain, invalid, "pin", null);
         return { id: model.id, digest: null, source: "declared", refusal: invalid };
       }
       return declaredView(model);
     }
     const pinned = loaded.manifest.weights;
     if (loaded.manifest.measured !== true || pinned === null || pinned.path !== model.weights) {
-      note(brain, invalid, "pin", "shape");
+      await note(brain, invalid, "pin", null);
       return { id: model.id, digest: null, source: "declared", refusal: invalid };
     }
     const changed = `model-weights-changed:${brain}`;
@@ -367,12 +400,12 @@ export function createModelGate(opts: {
     try {
       measured = await currentDigest(resolvedWeights(opts.inventoryFile, model.weights));
     } catch {
-      note(brain, changed, pinned.sha256, "unreadable");
-      return { id: model.id, digest: pinned.sha256, source: "measured", refusal: changed };
+      await note(brain, changed, pinned.sha256, null);
+      return { id: model.id, digest: null, source: "declared", refusal: changed };
     }
     if (measured !== pinned.sha256) {
-      note(brain, changed, pinned.sha256, measured);
-      return { id: model.id, digest: pinned.sha256, source: "measured", refusal: changed };
+      await note(brain, changed, pinned.sha256, measured);
+      return { id: model.id, digest: measured, source: "measured", refusal: changed };
     }
     return { id: model.id, digest: measured, source: "measured", refusal: null };
   }
@@ -383,9 +416,10 @@ export function createModelGate(opts: {
       force = true;
       try {
         const doc = loadRoster();
-        if (!doc) return;
+        if (doc.status === "missing") return;
+        if (doc.status === "invalid") throw new Error(rosterRefusal(doc.reason));
         const findings: string[] = [];
-        for (const agent of doc.agents) {
+        for (const agent of doc.value.agents) {
           if (agent.model?.pin === undefined) continue;
           const view = await identity(agent.id);
           if (view?.refusal) findings.push(view.refusal);
@@ -414,6 +448,11 @@ export function modelIdentityFromState(
     }
   }
   if (inventoryFile === "" || inventoryFile.includes("\n") || inventoryFile.includes("\r")) return undefined;
-  const gate = createModelGate({ inventoryFile, stateDir });
+  const alarmWebhookUrl = env.VERAX_ALARM_WEBHOOK_URL?.trim() ?? "";
+  const gate = createModelGate({
+    inventoryFile,
+    stateDir,
+    ...(alarmWebhookUrl !== "" ? { alarmWebhookUrl } : {}),
+  });
   return (brain) => gate.identity(brain);
 }
