@@ -193,12 +193,17 @@ searching for `@` the same way, extending at most 64 characters to the
 left and 253 to the right. The span is mapped back, so the finding is the
 original address, marks included. On either side of a phrase or a secret
 path, a word is an ASCII letter or digit. `_` is not in that set, so it
-does not hide the match. A URL's scheme starts at the first letter of the
-scheme run, so a digit glued to the scheme does not hide it. The run is
-still capped at 32 characters: a longer scheme that never reaches a letter
-boundary inside that window is not a finding. An e-mail ends at a valid
-domain. `_` after that domain does not swallow the address, and neither
-does a digit that does not continue the domain. A URL or an address next
+does not hide the match. The `i` flag also folds U+212A to `k` and U+017F
+to `s`, so those two letters count as word characters there. A URL's scheme
+starts at the first letter whose previous character is not a letter, so a
+digit glued to the scheme does not hide it, and neither does a letter run
+the 32-character window cuts through when a later letter in that window is
+preceded by a non-letter. The window is still 32 characters: a scheme of 33
+letters that never presents such a letter is not a finding. An e-mail may
+start at `_`. It ends at a valid domain whose top-level label is letters.
+`_` after that domain does not swallow the address, and a digit run after
+that label is a boundary (`com22`, `com2.`, `com2-x`, `com2x`). A dotted
+numeric host (`ops@1.2.3.4`) is not an address. A URL or an address next
 to a non-ASCII letter is still found. A
 tool keeps at most 32 findings, and at least one finding of each rule,
 before the cap. One further finding, rule `more`, is the last line of that
@@ -221,16 +226,20 @@ Rule list 1. Instruction phrases are matched whole, without regard to case:
 | `secret-id-rsa` | `id_rsa` |
 | `secret-credentials` | credentials |
 | `url` | a scheme followed by `://`, found by search on the normal form with removed marks deleted, extended a bounded distance on each side, and mapped back to the original span |
-| `email` | an address with one `@` and a dotted host, found the same way |
+| `email` | an address with one `@` and a dotted host whose top-level label is letters, found the same way. A digit run after that label ends the address. A dotted numeric host is not covered |
 | `description-length` | the description is longer than 2048 UTF-8 bytes. Names and schema strings are not measured. The matched text is the byte count, for example `2049 bytes`. |
 | `more` | not a phrase. When a tool has more than 32 findings, the last line of that tool, whose text is `N more`. One finding of each rule is kept before the cap fills. The id hashes the skipped findings' ids. It does not change the list version. |
 
 Paths are JSON Pointers (`/description`, `/name`, `/inputSchema/...`). A
-property name is scanned at `.../$key`. A tool name is matched whole. The
-character on either side is not a letter, a digit, `_` or `-`, so a
-following period does not hide `read_secret`. The prefixed form
-`files.read_secret` is its own candidate, and a longer candidate covers a
-shorter one it overlaps. Annotations, titles and `_meta` are
+property name is scanned at `.../$key`. A tool name is matched whole. A run
+of `_` or `-` on either side is skipped, and the name is a hit unless a
+letter or digit follows that run, so `_read_secret_` and `read_secret-` are
+hits and `read_secret_v2` is not. A following period does not hide
+`read_secret`. The prefixed form `files.read_secret` is its own candidate,
+and a longer candidate covers a shorter one it overlaps. Under `refuse`, an
+ordinary schema word can need an ack: `ignore_case`, `instead_of` and
+`credentials_file` are findings (`Search; set ignore_case to true.` is
+refused). Annotations, titles and `_meta` are
 not scanned. The earlier sketch's base64 and hex runs, and an
 `<IMPORTANT>` marker, are not rules in list 1.
 

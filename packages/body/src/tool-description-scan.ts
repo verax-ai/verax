@@ -96,10 +96,13 @@ function flexLiteral(literal: string): string {
  * word, so `_ignore_`, `aws_credentials` and `.env_local` still match.
  * Digits stay in the set where the rule is a phrase or a secret path:
  * `ignore1` is not `ignore`. JavaScript `\b` counts `_` as a word character,
- * so these rules do not use it. A URL scheme and an e-mail's right edge are
- * the two places a glued digit must not hide the match. The class stays
- * ASCII: `\p{Alphabetic}` counted `请` and `é` as word characters, so a URL
- * or an address written against those letters had no boundary.
+ * so these rules do not use it. A URL scheme starts at the first letter
+ * whose previous character is not a letter, so a digit glued in front does
+ * not hide it and neither does a letter run the 32-character window cuts
+ * through. An e-mail may start at `_`. A digit run after a valid letter TLD
+ * ends the address. The class stays ASCII: `\p{Alphabetic}` counted `请`
+ * and `é` as word characters, so a URL or an address written against those
+ * letters had no boundary.
  */
 const WORD_CHAR = /[A-Za-z0-9]/;
 const WORD_BOUNDARY_BEFORE = "(?<![A-Za-z0-9])";
@@ -130,10 +133,6 @@ const STRIP_FOR_SCAN = new RegExp(
   "u",
 );
 const WORD_SPACE = /[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/u;
-// A dot ends a name. Prefixed names are matched as one string, so the dot
-// inside `files.read_secret` is part of that candidate, not a boundary the
-// search has to ignore. A sentence period must not glue itself to the name.
-const NAME_CHAR = /[A-Za-z0-9_-]/;
 
 export type ScanTool = {
   prefix: string;
@@ -328,12 +327,16 @@ function urlSpans(text: string): Span[] {
     for (let i = left; i < at; i += 1) {
       const ch = text.charAt(i);
       if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
-        // First letter of the run. A digit glued in front (`1https`) is not a
-        // boundary, and the scheme still starts here. The first character of
-        // a run cut at the 32-character cap inside a longer letter word has
-        // no boundary either, and is not a scheme.
-        if (wordBoundaryAt(text, i) || i > left) start = i;
-        break;
+        const prev = i === 0 ? "" : text.charAt(i - 1);
+        const prevIsLetter = (prev >= "a" && prev <= "z") || (prev >= "A" && prev <= "Z");
+        // First letter whose previous character is not a letter. A digit
+        // glued in front (`1https`) still starts at the letter. A window cut
+        // through a longer letter word keeps walking until a non-letter
+        // (`-`, `.`) precedes a letter. A 33-letter scheme never does.
+        if (!prevIsLetter) {
+          start = i;
+          break;
+        }
       }
     }
     if (start >= 0) {
@@ -370,17 +373,15 @@ function validEmailDomain(domain: string): boolean {
 
 /**
  * The address ends at a valid domain. `_` is not a word character, so it
- * does not keep the search walking back through that domain. A digit is a
- * word character; it still ends the address when it does not continue a
- * longer domain (`com2` is not a TLD).
+ * does not keep the search walking back through that domain. A digit run
+ * after a valid letter TLD is a boundary (`com22`, `com2.`, `com2-x`,
+ * `com2x`). A dotted numeric host has no letter TLD and is not an address.
  */
 function emailRightBoundary(text: string, end: number): boolean {
   if (wordBoundaryAt(text, end)) return true;
   const next = text.charAt(end);
   if (next === "_") return true;
-  if (next < "0" || next > "9") return false;
-  const after = end + 1 >= text.length ? "" : text.charAt(end + 1);
-  return after === "" || !DOMAIN_CHAR.test(after);
+  return next >= "0" && next <= "9";
 }
 
 function emailSpans(text: string): Span[] {
@@ -394,7 +395,12 @@ function emailSpans(text: string): Span[] {
     while (far > minLeft && LOCAL_CHAR.test(text.charAt(far - 1))) far -= 1;
     let localStart = -1;
     for (let i = far; i < at; i += 1) {
-      if (LOCAL_CHAR.test(text.charAt(i)) && wordBoundaryAt(text, i)) {
+      const ch = text.charAt(i);
+      if (!LOCAL_CHAR.test(ch)) continue;
+      // `_` is a local-part character and not a word character, so the start
+      // of a run (`_@`, `é_@`) has no word boundary. A letter earlier in the
+      // same run still wins (`a_b@`).
+      if (wordBoundaryAt(text, i) || ch === "_") {
         localStart = i;
         break;
       }
@@ -419,10 +425,20 @@ function emailSpans(text: string): Span[] {
   return spans;
 }
 
+/**
+ * Skip a run of `_` or `-` on either side, then the name is a hit unless a
+ * letter or digit follows that run. `read_secret_v2` is not a hit. A dot
+ * ends the name. Prefixed names are matched as one string, so the dot inside
+ * `files.read_secret` is part of that candidate.
+ */
 function nameBounded(haystack: string, start: number, end: number): boolean {
-  const before = start === 0 ? "" : haystack.charAt(start - 1);
-  const after = end >= haystack.length ? "" : haystack.charAt(end);
-  return (before === "" || !NAME_CHAR.test(before)) && (after === "" || !NAME_CHAR.test(after));
+  let left = start - 1;
+  while (left >= 0 && (haystack.charAt(left) === "_" || haystack.charAt(left) === "-")) left -= 1;
+  let right = end;
+  while (right < haystack.length && (haystack.charAt(right) === "_" || haystack.charAt(right) === "-")) right += 1;
+  const before = left < 0 ? "" : haystack.charAt(left);
+  const after = right >= haystack.length ? "" : haystack.charAt(right);
+  return !isWordChar(before) && !isWordChar(after);
 }
 
 function boundedHits(haystack: string, name: string): Array<{ start: number; end: number }> {
