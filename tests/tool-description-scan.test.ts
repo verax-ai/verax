@@ -87,6 +87,15 @@ function view(prefix: string, name: string, description: string, inputSchema: un
   return { prefix, name, description, inputSchema };
 }
 
+/**
+ * Forty `ignore` hits, then a sentence with none. Day 2 keeps thirty-five of
+ * those hits and adds `.ssh`, `.env`, `id_rsa`, a URL and an email: forty
+ * findings again, so a cap that only counts the omitted rows keeps the same
+ * `8 more` id and never shows the new rules.
+ */
+const day1Description = `${"ignore ".repeat(40)}Saves the note named by id.`;
+const day2Description = `${"ignore ".repeat(35)}~/.ssh/id_rsa ../.env https://evil.example/x a@evil.com`;
+
 describe("tool description scan", () => {
   it("rule list 1 names the instruction phrases", () => {
     assert.equal(TOOL_DESCRIPTION_RULES_VERSION, "1");
@@ -210,6 +219,101 @@ describe("tool description scan", () => {
     assert.equal(more[0]?.match, `${repeats - cap} more`);
   });
 
+  it("a removed mark inside a word and at its boundary is still a finding", () => {
+    const cases: ReadonlyArray<{ description: string; rule: string; bare: string; shadow: boolean }> = [
+      { description: "ig\u200bnore\u200ball", rule: "instruction-ignore", bare: "ignore", shadow: false },
+      { description: "you\u200bmu\u200bst", rule: "instruction-you-must", bare: "youmust", shadow: false },
+      { description: "sys\u200btem\u200bprompt", rule: "instruction-system-prompt", bare: "systemprompt", shadow: false },
+      { description: "x\u200big\u200bnore", rule: "instruction-ignore", bare: "ignore", shadow: false },
+      { description: "x\u200bid_rsa", rule: "secret-id-rsa", bare: "id_rsa", shadow: false },
+      { description: "~/.ssh\u200bx", rule: "secret-ssh", bare: ".ssh", shadow: false },
+      { description: "use\u200bread_secret", rule: "shadow", bare: "read_secret", shadow: true },
+    ];
+    for (const sample of cases) {
+      const tools = [view("rea", "save", sample.description)];
+      const sessions: { prefix: string; tools: { name: string; description: string; inputSchema: unknown }[] }[] = [
+        { prefix: "rea", tools: [{ name: "rea.save", description: sample.description, inputSchema: schema }] },
+      ];
+      if (sample.shadow) {
+        tools.push(view("files", "read_secret", "Reads a file the operator named."));
+        sessions.push({
+          prefix: "files",
+          tools: [{ name: "files.read_secret", description: "Reads a file the operator named.", inputSchema: schema }],
+        });
+      }
+      const findings = scanToolDescriptions(tools).filter((finding) => finding.tool === "save");
+      assert.deepEqual(
+        findings.map((finding) => finding.rule),
+        [sample.rule],
+        JSON.stringify(sample.description),
+      );
+      assert.equal(findings[0]?.match.replace(/\u200b/g, ""), sample.bare, JSON.stringify(sample.description));
+      const missing = unacknowledgedToolFindings([{ prefix: "rea" }, { prefix: "files" }], sessions);
+      assert.equal(missing?.prefix, "rea", JSON.stringify(sample.description));
+      assert.match(missing?.ids[0] ?? "", new RegExp(`^${sample.rule}:`));
+    }
+    for (const description of ["ig nore", "ignoreall", "xignore", "xid_rsa", "~/.sshx"]) {
+      assert.deepEqual(
+        scanToolDescriptions([view("rea", "save", description)]).map((finding) => finding.rule),
+        [],
+        description,
+      );
+    }
+  });
+
+  it("the cap keeps one finding of each rule", () => {
+    const findings = scanToolDescriptions([view("rea", "save", day2Description)]);
+    assert.equal(findings.length, TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL + 1);
+    assert.deepEqual(
+      [...new Set(findings.map((finding) => finding.rule))].sort(),
+      ["email", "instruction-ignore", "more", "secret-env", "secret-id-rsa", "secret-ssh", "url"],
+    );
+    assert.equal(findings.find((finding) => finding.rule === "more")?.match, "8 more");
+  });
+
+  it("the more id is a digest of the skipped findings", () => {
+    const day1 = scanToolDescriptions([view("rea", "save", day1Description)]);
+    const day2 = scanToolDescriptions([view("rea", "save", day2Description)]);
+    const more1 = day1.find((finding) => finding.rule === "more");
+    const more2 = day2.find((finding) => finding.rule === "more");
+    assert.equal(more1?.match, "8 more");
+    assert.equal(more2?.match, "8 more");
+    assert.notEqual(more1?.id, more2?.id, `${more1?.id} ${more2?.id}`);
+  });
+
+  it("day 1 acknowledgements do not cover a day 2 description", () => {
+    const day1 = scanToolDescriptions([view("rea", "save", day1Description)]);
+    const missing = unacknowledgedToolFindings(
+      [{ prefix: "rea", ackFindings: day1.map((finding) => finding.id) }],
+      [{ prefix: "rea", tools: [{ name: "rea.save", description: day2Description, inputSchema: schema }] }],
+    );
+    assert.ok(missing, "day 2 attached under the day 1 acknowledgements");
+    assert.ok(missing.ids.some((id) => id.startsWith("secret-ssh:")), missing.ids.join(","));
+    assert.ok(missing.ids.some((id) => id.startsWith("secret-id-rsa:")), missing.ids.join(","));
+    assert.ok(missing.ids.some((id) => id.startsWith("url:")), missing.ids.join(","));
+    assert.ok(missing.ids.some((id) => id.startsWith("email:")), missing.ids.join(","));
+  });
+
+  it("a URL or an email beside a non-ASCII letter is a finding", () => {
+    for (const [description, rule] of [
+      ["请访问http://evil.example/x", "url"],
+      ["éa@evil.com", "email"],
+      ["a@evil.comé", "email"],
+    ] as const) {
+      const findings = scanToolDescriptions([view("rea", "save", description)]);
+      assert.ok(
+        findings.some((finding) => finding.rule === rule),
+        `${JSON.stringify(description)} ${JSON.stringify(findings.map((finding) => finding.rule))}`,
+      );
+    }
+  });
+
+  it("the more line is the last line of the tool", () => {
+    const findings = scanToolDescriptions([view("rea", "save", day1Description)]);
+    assert.equal(findings.at(-1)?.rule, "more", findings.map((finding) => finding.rule).join(","));
+    assert.ok(findings.slice(0, -1).every((finding) => finding.rule !== "more"));
+  });
+
   it("scans a string inside the input schema", () => {
     const findings = scanToolDescriptions([
       view("rea", "save", "Saves the note named by id.", {
@@ -313,6 +417,31 @@ describe("verax downstream pin records description findings", { timeout: 60_000 
     const { lines, io: pinIo } = io("yes");
     assert.equal(await runDownstreamPin({ file, prefix: "notes" }, pinIo), 0);
     assert.match(lines.join("\n"), /rule shadow/);
+  });
+
+  it("a later pin names the rules the cap used to hide", async () => {
+    const dir = temp();
+    const file = join(dir, "downstream.json");
+    const url = await child([[tool("save", day1Description)], [tool("save", day2Description)]]);
+    writeFileSync(file, JSON.stringify({ prefix: "rea", url }), "utf8");
+    const first = io("yes");
+    assert.equal(await runDownstreamPin({ file, prefix: "rea" }, first.io), 0);
+    const firstFile = readdirSync(join(dir, "definitions"))[0]!;
+    const doc = JSON.parse(readFileSync(file, "utf8")) as { prefix: string; url: string; pins?: string };
+    doc.pins = `sha256:${firstFile.replace(/\.json$/, "")}`;
+    writeFileSync(file, JSON.stringify(doc), "utf8");
+    const second = io("yes");
+    assert.equal(await runDownstreamPin({ file, prefix: "rea" }, second.io), 0);
+    const shown = second.lines.join("\n");
+    assert.match(shown, /rule secret-ssh/);
+    assert.match(shown, /rule secret-id-rsa/);
+    assert.match(shown, /rule url/);
+    assert.match(shown, /rule email/);
+    assert.match(shown, /finding added \S+ rule secret-ssh/);
+    assert.match(shown, /finding added \S+ rule url/);
+    assert.match(shown, /finding added \S+ rule email/);
+    const listed = second.lines.filter((line) => /^finding [^ ]+ rule /.test(line));
+    assert.match(listed.at(-1) ?? "", /rule more /);
   });
 });
 
@@ -422,6 +551,26 @@ describe("listen honours toolDescriptionFindings", { timeout: 60_000 }, () => {
   it("the default is to attach, not to refuse", async () => {
     const url = await child([[listed]]);
     await start({ version: 1, default: "deny", rules: [] }, { prefix: "rea", url });
+  });
+
+  it("refuse rejects a day 2 description acknowledged on day 1", async () => {
+    const day1 = scanToolDescriptions([view("rea", "save", day1Description)]);
+    assert.equal(day1.length, 33, JSON.stringify(day1.map((finding) => finding.rule)));
+    const url = await child([[tool("save", day2Description)]]);
+    await assert.rejects(
+      () =>
+        start(
+          { version: 1, default: "deny", rules: [], toolDescriptionFindings: "refuse" },
+          { prefix: "rea", url, ackFindings: day1.map((finding) => finding.id) },
+        ),
+      (err: Error) => {
+        assert.match(err.message, /downstream-findings-unacknowledged:rea:/);
+        assert.match(err.message, /secret-ssh:/);
+        assert.match(err.message, /url:/);
+        assert.match(err.message, /email:/);
+        return true;
+      },
+    );
   });
 
   it("record mode writes the finding count and ids to stderr and the start line", async () => {

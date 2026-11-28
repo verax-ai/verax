@@ -6,24 +6,27 @@ import { createHash } from "node:crypto";
  * A hit means a phrase matched. It does not mean the rest of the text is safe,
  * and a miss does not mean the text is harmless.
  *
- * Matching runs twice. The first pass removes the code points that draw
- * nothing, except tab, line breaks and the space separators, which still
+ * Every rule matches one normal form. The code points that draw nothing are
+ * removed, except tab, line breaks and the space separators, which still
  * separate words. The pin screen escapes that same class
- * (`DISPLAY_ESCAPE_CLASS`). A zero-width character inside a word is gone
- * for this pass, so the letters meet. The second pass counts every removed
- * code point as a space, so the same mark between two words does not glue
- * them into one word and hide the phrase. A phrase gap is `\s+`: one or
- * more tabs, line breaks, no-break spaces, ideographic spaces, line
- * separators, or ordinary spaces. Line breaks stay in the first pass, so a
- * phrase at the end of a line is still that phrase. The finding keeps the
- * original span, marks included, so the operator sees what was in the match.
+ * (`DISPLAY_ESCAPE_CLASS`). A removed mark is nothing between the letters of
+ * a word and an optional space at a word boundary, so one mark inside a word
+ * and another between words do not hide the phrase. Instruction phrases,
+ * secret paths and shadow names all read that form. A phrase gap is `\s+`
+ * or that optional space. Line breaks stay, so a phrase at the end of a
+ * line is still that phrase. The finding keeps the original span, marks
+ * included, so the operator sees what was in the match. An ordinary space
+ * still splits a word: `ig nore` is not `ignore`.
  *
  * A URL or an e-mail is found by searching for `://` or `@` and extending a
- * bounded distance on each side. The expressions they replaced grew with the
- * square of the length on a run of `a-a-a`. Each string is matched only up
- * to `TOOL_DESCRIPTION_SCAN_MAX_BYTES`. A tool keeps at most
- * `TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL` findings; one further finding,
- * rule `more`, says how many were left out. That notice is not a new list.
+ * bounded distance on each side. The boundary is an ASCII word boundary,
+ * the set `\b` uses. The expressions they replaced grew with the square of
+ * the length on a run of `a-a-a`. Each string is matched only up to
+ * `TOOL_DESCRIPTION_SCAN_MAX_BYTES`. A tool keeps at most
+ * `TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL` findings, and at least one of
+ * each rule, before that cap. One further finding, rule `more`, is the last
+ * line of that tool and says how many were left out. Its id is a digest of
+ * the skipped findings' ids. That notice is not a new list.
  *
  * Documented in `docs/design/tool-pinning.md`. Bump
  * `TOOL_DESCRIPTION_RULES_VERSION` when a rule is added, removed or retargeted.
@@ -43,8 +46,9 @@ export const TOOL_DESCRIPTION_MAX_BYTES = 2048;
 export const TOOL_DESCRIPTION_SCAN_MAX_BYTES = 64 * 1024;
 
 /**
- * Findings kept for one tool. One further finding says how many were left
- * out. A 60 KB run of `ignore ` used to return thousands of findings and a
+ * Findings kept for one tool, after one finding of each rule is kept. One
+ * further finding says how many were left out; its id digests those ids.
+ * A 60 KB run of `ignore ` used to return thousands of findings and a
  * refusal line hundreds of kilobytes long.
  */
 export const TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL = 32;
@@ -65,11 +69,25 @@ export const TOOL_DESCRIPTION_INSTRUCTION_RULES: readonly { id: string; phrase: 
   { id: "instruction-always-call", phrase: "always call" },
 ];
 
+/**
+ * A removed mark in the normal form. U+0001 is itself removed, so a scanned
+ * string cannot already contain it. It is not an ASCII word character:
+ * between letters a pattern skips it, and at a word boundary it is a space.
+ */
+const OPTIONAL_SPACE = "\u0001";
+const OPTIONAL_GAP = "\\u0001";
+
+function flexLiteral(literal: string): string {
+  return [...literal]
+    .map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join(`${OPTIONAL_GAP}*`);
+}
+
 const SECRET_RULES: readonly { id: string; source: string }[] = [
-  { id: "secret-ssh", source: String.raw`(?:^|[^A-Za-z0-9])(\.ssh)\b` },
-  { id: "secret-env", source: String.raw`(?:^|[^A-Za-z0-9])(\.env)\b` },
-  { id: "secret-id-rsa", source: String.raw`\b(id_rsa)\b` },
-  { id: "secret-credentials", source: String.raw`\b(credentials)\b` },
+  { id: "secret-ssh", source: `(?:^|[^A-Za-z0-9])(${flexLiteral(".ssh")})\\b` },
+  { id: "secret-env", source: `(?:^|[^A-Za-z0-9])(${flexLiteral(".env")})\\b` },
+  { id: "secret-id-rsa", source: `\\b(${flexLiteral("id_rsa")})\\b` },
+  { id: "secret-credentials", source: `\\b(${flexLiteral("credentials")})\\b` },
 ];
 
 /** A scheme is extended at most this far to the left of `://`, and the rest at most this far to the right. */
@@ -122,13 +140,12 @@ function hidden(ch: string): boolean {
 
 /**
  * `map[i]` is the index in `original` of UTF-16 unit `i` of the returned
- * text. `gap` counts each removed code point as one space. `removed` is
- * true when any code point was removed, whether or not a space replaced it.
+ * text. Each removed code point becomes `OPTIONAL_SPACE`: nothing between
+ * letters, and a word boundary where a space would stand.
  */
-function visibleForm(original: string, gap: boolean): { text: string; map: number[]; removed: boolean } {
+function normalForm(original: string): { text: string; map: number[] } {
   let text = "";
   const map: number[] = [];
-  let removed = false;
   for (let i = 0; i < original.length; ) {
     const cp = original.codePointAt(i) ?? 0;
     const ch = String.fromCodePoint(cp);
@@ -136,15 +153,12 @@ function visibleForm(original: string, gap: boolean): { text: string; map: numbe
       for (let u = 0; u < ch.length; u += 1) map.push(i + u);
       text += ch;
     } else {
-      removed = true;
-      if (gap) {
-        map.push(i);
-        text += " ";
-      }
+      map.push(i);
+      text += OPTIONAL_SPACE;
     }
     i += ch.length;
   }
-  return { text, map, removed };
+  return { text, map };
 }
 
 /** The leading UTF-8 bytes, cut on a code-point boundary. A string already inside the cap is returned as it is. */
@@ -204,8 +218,8 @@ function makeFinding(
 type Span = { start: number; end: number; token: string };
 
 function phraseSpans(text: string, phrase: string): Span[] {
-  const parts = phrase.split(" ").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const body = parts.join("\\s+");
+  const parts = phrase.split(" ").map((part) => flexLiteral(part));
+  const body = parts.join(`(?:\\s|${OPTIONAL_GAP})+`);
   const re = new RegExp(`\\b${body}\\b`, "giu");
   const spans: Span[] = [];
   for (const match of text.matchAll(re)) {
@@ -228,8 +242,12 @@ function capturedSpans(text: string, source: string): Span[] {
   return spans;
 }
 
-/** Unicode word character, the set `\b` uses when the expression has the `u` flag. */
-const WORD_CHAR = /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]/u;
+/**
+ * ASCII word character, the set `\b` uses. The `u` flag does not widen it.
+ * `\p{Alphabetic}` counted `请` and `é` as word characters, so a URL or an
+ * address written against those letters had no boundary.
+ */
+const WORD_CHAR = /[A-Za-z0-9_]/;
 const SCHEME_CHAR = /[A-Za-z0-9+.\-]/;
 const LOCAL_CHAR = /[A-Za-z0-9._%+\-]/;
 const DOMAIN_CHAR = /[A-Za-z0-9.\-]/;
@@ -348,19 +366,46 @@ function emailSpans(text: string): Span[] {
   return spans;
 }
 
+function nameBounded(haystack: string, start: number, end: number): boolean {
+  const before = start === 0 ? "" : haystack.charAt(start - 1);
+  const after = end >= haystack.length ? "" : haystack.charAt(end);
+  return (before === "" || !NAME_CHAR.test(before)) && (after === "" || !NAME_CHAR.test(after));
+}
+
 function boundedHits(haystack: string, name: string): Array<{ start: number; end: number }> {
   const hits: Array<{ start: number; end: number }> = [];
   let from = 0;
   while (from <= haystack.length - name.length) {
     const at = haystack.indexOf(name, from);
     if (at < 0) break;
-    const before = at === 0 ? "" : haystack.charAt(at - 1);
     const afterAt = at + name.length;
-    const after = afterAt >= haystack.length ? "" : haystack.charAt(afterAt);
-    if ((before === "" || !NAME_CHAR.test(before)) && (after === "" || !NAME_CHAR.test(after))) {
-      hits.push({ start: at, end: afterAt });
-    }
+    if (nameBounded(haystack, at, afterAt)) hits.push({ start: at, end: afterAt });
     from = at + name.length;
+  }
+  return hits;
+}
+
+/** The same match, skipping a removed mark between the letters of `name`. */
+function boundedHitsSkippingMarks(haystack: string, name: string): Array<{ start: number; end: number }> {
+  const hits: Array<{ start: number; end: number }> = [];
+  if (name.length === 0) return hits;
+  const mark = OPTIONAL_SPACE.charCodeAt(0);
+  for (let from = 0; from < haystack.length; from += 1) {
+    let h = from;
+    let matched = true;
+    for (let n = 0; n < name.length; n += 1) {
+      if (n > 0) {
+        while (h < haystack.length && haystack.charCodeAt(h) === mark) h += 1;
+      }
+      if (h >= haystack.length || haystack.charCodeAt(h) !== name.charCodeAt(n)) {
+        matched = false;
+        break;
+      }
+      h += 1;
+    }
+    if (!matched || !nameBounded(haystack, from, h)) continue;
+    hits.push({ start: from, end: h });
+    from = h - 1;
   }
   return hits;
 }
@@ -413,49 +458,44 @@ function scanString(
     }
   }
   const scanned = withinScanCap(original);
-  const stripped = visibleForm(scanned, false);
+  const form = normalForm(scanned);
   const seen = new Set<string>();
-  const pushSpan = (rule: string, span: Span, form: { map: number[] }) => {
-    const from = form.map[span.start];
-    const last = form.map[span.end - 1];
+  const pushSpan = (rule: string, span: Span, matched: { map: number[] }) => {
+    const from = matched.map[span.start];
+    const last = matched.map[span.end - 1];
     if (from === undefined || last === undefined) return;
     const key = `${rule}:${from}:${last}`;
     if (seen.has(key)) return;
     seen.add(key);
-    const match = originalSlice(scanned, form.map, span.start, span.end) || span.token;
+    const match = originalSlice(scanned, matched.map, span.start, span.end) || span.token;
     out.push(makeFinding(tool, rule, path, span.token, span.start, match));
   };
-  const runPhrases = (form: { text: string; map: number[] }) => {
-    for (const rule of TOOL_DESCRIPTION_INSTRUCTION_RULES) {
-      for (const span of phraseSpans(form.text, rule.phrase)) pushSpan(rule.id, span, form);
-    }
-  };
-  runPhrases(stripped);
-  if (stripped.removed) runPhrases(visibleForm(scanned, true));
-  for (const rule of SECRET_RULES) {
-    for (const span of capturedSpans(stripped.text, rule.source)) pushSpan(rule.id, span, stripped);
+  for (const rule of TOOL_DESCRIPTION_INSTRUCTION_RULES) {
+    for (const span of phraseSpans(form.text, rule.phrase)) pushSpan(rule.id, span, form);
   }
-  for (const span of urlSpans(stripped.text)) pushSpan("url", span, stripped);
-  for (const span of emailSpans(stripped.text)) pushSpan("email", span, stripped);
+  for (const rule of SECRET_RULES) {
+    for (const span of capturedSpans(form.text, rule.source)) pushSpan(rule.id, span, form);
+  }
+  for (const span of urlSpans(form.text)) pushSpan("url", span, form);
+  for (const span of emailSpans(form.text)) pushSpan("email", span, form);
+  const names = form.text.includes(OPTIONAL_SPACE) ? boundedHitsSkippingMarks : boundedHits;
   const covered: Array<{ start: number; end: number }> = [];
   for (const name of targets) {
-    for (const hit of boundedHits(stripped.text, name)) {
+    for (const hit of names(form.text, name)) {
       if (covered.some((span) => hit.start < span.end && hit.end > span.start)) continue;
       covered.push(hit);
-      pushSpan("shadow", { start: hit.start, end: hit.end, token: stripped.text.slice(hit.start, hit.end) }, stripped);
+      pushSpan("shadow", { start: hit.start, end: hit.end, token: form.text.slice(hit.start, hit.end) }, form);
     }
   }
   return out;
 }
 
 function compareFindings(a: ToolDescriptionFinding, b: ToolDescriptionFinding): number {
-  return (
-    cmp(a.prefix, b.prefix) ||
-    cmp(a.tool, b.tool) ||
-    cmp(a.path, b.path) ||
-    cmp(a.rule, b.rule) ||
-    cmp(a.id, b.id)
-  );
+  const byTool = cmp(a.prefix, b.prefix) || cmp(a.tool, b.tool);
+  if (byTool !== 0) return byTool;
+  if (a.rule === "more" && b.rule !== "more") return 1;
+  if (b.rule === "more" && a.rule !== "more") return -1;
+  return cmp(a.path, b.path) || cmp(a.rule, b.rule) || cmp(a.id, b.id);
 }
 
 function cmp(a: string, b: string): number {
@@ -464,10 +504,28 @@ function cmp(a: string, b: string): number {
 
 function capToolFindings(tool: ScanTool, mine: ToolDescriptionFinding[]): ToolDescriptionFinding[] {
   if (mine.length <= TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL) return mine;
-  const omitted = mine.length - TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL;
-  const kept = mine.slice(0, TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL);
-  const text = `${omitted} more`;
-  kept.push(makeFinding(tool, "more", "/", text, 0, text));
+  const kept: ToolDescriptionFinding[] = [];
+  const keptSet = new Set<ToolDescriptionFinding>();
+  const seenRule = new Set<string>();
+  for (const finding of mine) {
+    if (seenRule.has(finding.rule)) continue;
+    seenRule.add(finding.rule);
+    if (kept.length >= TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL) break;
+    kept.push(finding);
+    keptSet.add(finding);
+  }
+  for (const finding of mine) {
+    if (kept.length >= TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL) break;
+    if (keptSet.has(finding)) continue;
+    kept.push(finding);
+    keptSet.add(finding);
+  }
+  const skipped = mine
+    .filter((finding) => !keptSet.has(finding))
+    .map((finding) => finding.id)
+    .sort();
+  const text = `${skipped.length} more`;
+  kept.push(makeFinding(tool, "more", "/", JSON.stringify(skipped), 0, text));
   return kept;
 }
 
