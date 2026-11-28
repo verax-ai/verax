@@ -223,6 +223,8 @@ function originalSlice(original: string, map: number[], start: number, end: numb
   return original.slice(from, last + 1);
 }
 
+type FindingLocation = "schema-key" | "schema-value";
+
 function findingId(
   prefix: string,
   tool: string,
@@ -230,8 +232,11 @@ function findingId(
   path: string,
   start: number,
   decoded: string,
+  location?: FindingLocation,
 ): string {
-  const payload = JSON.stringify([TOOL_DESCRIPTION_RULES_VERSION, prefix, tool, rule, path, start, decoded]);
+  const parts = [TOOL_DESCRIPTION_RULES_VERSION, prefix, tool, rule, path, start, decoded];
+  if (location !== undefined) parts.push(location);
+  const payload = JSON.stringify(parts);
   const digest = createHash("sha256").update(payload, "utf8").digest("hex").slice(0, 16);
   return `${rule}:${digest}`;
 }
@@ -243,9 +248,10 @@ function makeFinding(
   decoded: string,
   start: number,
   match: string,
+  location?: FindingLocation,
 ): ToolDescriptionFinding {
   return {
-    id: findingId(tool.prefix, tool.name, rule, path, start, decoded),
+    id: findingId(tool.prefix, tool.name, rule, path, start, decoded, location),
     prefix: tool.prefix,
     tool: tool.name,
     rule,
@@ -499,9 +505,14 @@ function pointerSegment(segment: string): string {
   return segment.replace(/~/g, "~0").replace(/\//g, "~1");
 }
 
-function eachString(value: unknown, path: string, visit: (path: string, text: string) => void): void {
+function eachString(
+  value: unknown,
+  path: string,
+  visit: (path: string, text: string, location?: FindingLocation) => void,
+): void {
   if (typeof value === "string") {
-    visit(path, value);
+    // A literal $key field shares its display path with a property name.
+    visit(path, value, path.endsWith("/$key") ? "schema-value" : undefined);
     return;
   }
   if (Array.isArray(value)) {
@@ -510,9 +521,31 @@ function eachString(value: unknown, path: string, visit: (path: string, text: st
   }
   if (value !== null && typeof value === "object") {
     for (const [key, child] of Object.entries(value)) {
-      visit(`${path}/${pointerSegment(key)}/$key`, key);
-      eachString(child, `${path}/${pointerSegment(key)}`, visit);
+      const childPath = `${path}/${pointerSegment(key)}`;
+      visit(`${childPath}/$key`, key, "schema-key");
+      eachString(child, childPath, visit);
     }
+  }
+}
+
+/** A Fenwick tree of maximum ends, indexed by interval start. */
+class ShadowIntervalIndex {
+  private readonly maxEnds: Uint32Array;
+
+  constructor(length: number) {
+    this.maxEnds = new Uint32Array(length + 1);
+  }
+
+  addIfDisjoint(start: number, end: number): boolean {
+    // For [start, end), query intervals with a start strictly before end.
+    for (let i = end; i > 0; i -= i & -i) {
+      if (this.maxEnds[i]! > start) return false;
+    }
+    for (let i = start + 1; i < this.maxEnds.length; i += i & -i) {
+      if (this.maxEnds[i]! >= end) break;
+      this.maxEnds[i] = end;
+    }
+    return true;
   }
 }
 
@@ -522,6 +555,7 @@ function scanString(
   original: string,
   targets: readonly string[],
   measure: boolean,
+  location?: FindingLocation,
 ): ToolDescriptionFinding[] {
   const out: ToolDescriptionFinding[] = [];
   if (measure) {
@@ -547,7 +581,7 @@ function scanString(
     // Start in the normal form, plus the marked original span. A mark before
     // a URL shifts the start; a mark inside the span changes the text.
     const start = formAt.get(from);
-    out.push(makeFinding(tool, rule, path, match, start ?? span.start, match));
+    out.push(makeFinding(tool, rule, path, match, start ?? span.start, match, location));
   };
   for (const rule of TOOL_DESCRIPTION_INSTRUCTION_RULES) {
     for (const span of phraseSpans(form.text, rule.phrase)) pushSpan(rule.id, span, form);
@@ -559,11 +593,11 @@ function scanString(
   for (const span of urlSpans(plain.text)) pushSpan("url", span, plain);
   for (const span of emailSpans(plain.text)) pushSpan("email", span, plain);
   const names = form.text.includes(OPTIONAL_SPACE) ? boundedHitsSkippingMarks : boundedHits;
-  const covered: Array<{ start: number; end: number }> = [];
+  let covered: ShadowIntervalIndex | undefined;
   for (const name of targets) {
     for (const hit of names(form.text, name)) {
-      if (covered.some((span) => hit.start < span.end && hit.end > span.start)) continue;
-      covered.push(hit);
+      covered ??= new ShadowIntervalIndex(form.text.length);
+      if (!covered.addIfDisjoint(hit.start, hit.end)) continue;
       pushSpan("shadow", { start: hit.start, end: hit.end, token: form.text.slice(hit.start, hit.end) }, form);
     }
   }
@@ -620,8 +654,8 @@ export function scanToolDescriptions(tools: readonly ScanTool[]): ToolDescriptio
       mine.push(...scanString(tool, "/description", tool.description, targets, true));
     }
     if (tool.inputSchema !== undefined) {
-      eachString(tool.inputSchema, "/inputSchema", (path, text) => {
-        mine.push(...scanString(tool, path, text, targets, false));
+      eachString(tool.inputSchema, "/inputSchema", (path, text, location) => {
+        mine.push(...scanString(tool, path, text, targets, false, location));
       });
     }
     findings.push(...capToolFindings(tool, mine));

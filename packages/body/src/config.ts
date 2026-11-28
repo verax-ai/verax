@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, statSync } from "node:fs";
 
 export const EX_CONFIG = 78;
 
@@ -160,7 +160,7 @@ function jwksPinParses(raw: string): { keys: Record<string, unknown>[] } | null 
 }
 
 /** A directory or an unreadable file. A path that is not there is left to the read. */
-export function policyFileRefusal(path: string): string | null {
+export function policyFileRefusal(path: string, { checkReadable = true } = {}): string | null {
   let st: ReturnType<typeof statSync>;
   try {
     st = statSync(path);
@@ -171,8 +171,9 @@ export function policyFileRefusal(path: string): string | null {
   }
   if (st.isDirectory()) return `${POLICY_FILE_ERROR_PREFIX}is a directory: ${path}`;
   if (!st.isFile()) return `${POLICY_FILE_ERROR_PREFIX}is missing or unreadable: ${path}`;
+  if (!checkReadable) return null;
   try {
-    readFileSync(path);
+    closeSync(openSync(path, "r"));
   } catch {
     return `${POLICY_FILE_ERROR_PREFIX}is missing or unreadable: ${path}`;
   }

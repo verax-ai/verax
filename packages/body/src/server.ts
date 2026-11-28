@@ -18,7 +18,6 @@ import {
   explain,
   LedgerDenyUnrecorded,
   loadApprovalsFromDir,
-  loadPolicy,
   terminalText,
   type ApprovalRow,
   type LedgerCounts,
@@ -34,7 +33,7 @@ import { agentsWindow } from "./agents.ts";
 import { copyDefinition } from "./definitions.ts";
 import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
-import { createBodyServices, TOOL_NAMES } from "./wiring.ts";
+import { createBodyServices, loadBodyPolicy, TOOL_NAMES } from "./wiring.ts";
 import {
   openDownstream,
   parseDownstreamDocument,
@@ -373,20 +372,6 @@ function downstreamPublic(
 }
 
 /**
- * A policy file that does not load fails where the body is built, as it does
- * today. Only a file that loads can ask to refuse, so a broken file is not
- * read here as a refusal.
- */
-function toolDescriptionFindingsMode(policyFile: string): "record" | "refuse" {
-  try {
-    const loaded = loadPolicy(readFileSync(policyFile, "utf8"));
-    return loaded.toolDescriptionFindings === "refuse" ? "refuse" : "record";
-  } catch {
-    return "record";
-  }
-}
-
-/**
  * Opens every child the document names. One child that refuses to attach
  * closes the ones already open and throws: a half-attached body would serve a
  * tool list its operator never wrote.
@@ -505,18 +490,18 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // The children are attached before the door opens. A named document the body
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.
-  const findingsMode = config.downstreamFile ? toolDescriptionFindingsMode(config.policyFile) : "record";
+  const policySnapshot = loadBodyPolicy(config.policyFile);
   const { sessions, specs: downstreamSpecs, findings: attachFindings } = await attachDownstream(
     config.downstreamFile ?? null,
     bodyPublicKeyPems,
-    findingsMode,
+    policySnapshot.policy.toolDescriptionFindings ?? "record",
   );
   const extraTools = sessions.flatMap((session) => session.tools);
   let services: ReturnType<typeof createBodyServices>;
   try {
     services = createBodyServices({
       stateDir: config.stateDir,
-      policyFile: config.policyFile,
+      policySnapshot,
       recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       keysDir,

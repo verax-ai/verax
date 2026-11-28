@@ -151,10 +151,16 @@ id under `ackFindings`. The refusal is
 whole start, as every attach error does. A value other than `record` or
 `refuse` does not load (`policy-tool-description-findings`). A bad
 `ackFindings` list does not parse (`downstream-ack-findings-invalid:<prefix>`).
+The body reads the policy before attaching and uses that same snapshot for
+attach and for the service's policy hash. An edit during attach takes effect
+on the next start.
 
 An id is the rule, a colon, and 16 hex digits. The hash covers the list
 version, the prefix, the tool, the rule, the path, where in the normal form
-the match started, and the marked original span. A mark inserted before a
+the match started, and the marked original span. A schema property name and
+a string value at a literal `$key` field can share a displayed path. Their
+ids include distinct location tags. Existing acknowledgements for those
+locations must use the ids from a new scan. A mark inserted before a
 URL or an e-mail shifts that start. A mark inserted inside the span changes
 the text. Either one is a new id, so an acknowledgement of the unmarked
 address does not cover the marked copy. A new list version changes every

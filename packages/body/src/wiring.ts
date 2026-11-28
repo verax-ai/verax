@@ -80,6 +80,23 @@ function isLegacyExplainPin(value: string): boolean {
   return value.includes("BEGIN") && value.includes("PUBLIC KEY");
 }
 
+type BodyPolicySnapshot = { policy: Policy; policyDocument: unknown };
+
+export function loadBodyPolicy(policyFile: string): BodyPolicySnapshot {
+  const policyRefusal = policyFileRefusal(policyFile, { checkReadable: false });
+  if (policyRefusal) throw new Error(policyRefusal);
+  let text: string;
+  try {
+    text = readFileSync(policyFile, "utf8");
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EISDIR") throw new Error(`${POLICY_FILE_ERROR_PREFIX}is a directory: ${policyFile}`);
+    throw new Error(`${POLICY_FILE_ERROR_PREFIX}is missing or unreadable: ${policyFile}`);
+  }
+  const policyDocument = JSON.parse(text) as unknown;
+  return { policyDocument, policy: loadPolicy(text) };
+}
+
 /**
  * Tool functions live in a Map that is not exported. The only way to
  * reach them at runtime is `proxy.call` -> `inner`. Extra tools (a
@@ -88,7 +105,6 @@ function isLegacyExplainPin(value: string): boolean {
  */
 export function createBodyServices(opts: {
   stateDir: string;
-  policyFile: string;
   recordSigner: RecordSigner;
   effectSigner: EffectSigner;
   now?: () => number;
@@ -98,7 +114,10 @@ export function createBodyServices(opts: {
   headDir?: string;
   alarmWebhookUrl?: string;
   alarmRetryMs?: number;
-}): BodyServices {
+} & (
+  | { policyFile: string; policySnapshot?: never }
+  | { policyFile?: never; policySnapshot: BodyPolicySnapshot }
+)): BodyServices {
   const extraNames: string[] = [];
   const alarmUrl = opts.alarmWebhookUrl?.trim() ?? "";
   if (alarmUrl !== "" && !isAllowedAlarmWebhookUrl(alarmUrl)) {
@@ -119,18 +138,7 @@ export function createBodyServices(opts: {
 
   // The policy is read before the ledger opens: opening takes the ledger lock,
   // and a start the policy stops must not leave that lock for the next one.
-  const policyRefusal = policyFileRefusal(opts.policyFile);
-  if (policyRefusal) throw new Error(policyRefusal);
-  let policyText: string;
-  try {
-    policyText = readFileSync(opts.policyFile, "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "EISDIR") throw new Error(`${POLICY_FILE_ERROR_PREFIX}is a directory: ${opts.policyFile}`);
-    throw new Error(`${POLICY_FILE_ERROR_PREFIX}is missing or unreadable: ${opts.policyFile}`);
-  }
-  const policyDocument = JSON.parse(policyText) as unknown;
-  const policy = loadPolicy(policyText);
+  const { policyDocument, policy } = opts.policySnapshot ?? loadBodyPolicy(opts.policyFile);
   const publicKeyPem = assertRecordKeyTrust(opts);
   const ledger = new FileLedger(opts.stateDir);
   ledger.remoteWitness = (row, resultHash) => requestWitnessSign(opts.stateDir, row, resultHash);
