@@ -9,6 +9,7 @@ import { createProxy, FileLedger, loadPolicy, sha256Canonical, terminalText } fr
 
 import { runCli } from "../packages/body/src/cli.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
+import { persistPolicySnapshot } from "../packages/body/src/policy-store.ts";
 
 const basePolicy = {
   version: 1,
@@ -1074,6 +1075,266 @@ describe("verax policy rehearse", () => {
       assert.deepEqual(report.notRehearsable, { [TENANT_GATE_REASON]: 1 });
       assert.equal(report.skipped[0]!.id, "explain-1");
       assert.equal(report.skipped[0]!.reason, TENANT_GATE_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not name a rule when a data-class depth check can refuse before it", async () => {
+    const recorded = {
+      version: 1,
+      default: "deny",
+      rules: [{ id: "old-put", tool: "memory.put", requires: [], text: "Writing memory." }],
+    };
+    const next = {
+      version: 2,
+      default: "deny",
+      dataClasses: { email: "allow" },
+      rules: [{ id: "new-put", tool: "memory.put", requires: ["absent"], text: "Writing memory needs a scope." }],
+    };
+    const principal = { brain: "brain-1", scopes: new Set<string>() };
+    const levels = [64, 65, 70];
+    const dir = tempDir();
+    const signers = loadOrCreateSigners(dir);
+    const ledger = new FileLedger(dir);
+    try {
+      persistPolicySnapshot(dir, loadPolicy(recorded).hash, recorded);
+      let clock = Date.UTC(2026, 10, 27, 12, 0, 0);
+      let n = 0;
+      const proxy = createProxy({
+        policy: loadPolicy(recorded),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => clock++,
+        nonce: () => `depth-${n++}`,
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      for (const level of levels) {
+        const allowed = await proxy.call({ name: "memory.put", arguments: nestedArguments(level) }, principal);
+        assert.equal(allowed.content[0]?.text, "ok");
+      }
+      const decisions = await ledger.decisions();
+      assert.deepEqual(
+        decisions.map((row) => row.claims.reasonCode),
+        ["allow", "allow", "allow"],
+      );
+    } finally {
+      ledger.close();
+    }
+
+    const ruled = loadPolicy(next).evaluate({ name: "memory.put", arguments: nestedArguments(64) }, principal);
+    assert.equal(ruled.decision, "deny");
+    assert.equal(ruled.reasonCode, "scope-missing");
+    assert.equal(ruled.rule, "new-put");
+
+    for (const level of levels) {
+      const denyDir = tempDir();
+      const denyLedger = new FileLedger(denyDir);
+      try {
+        const denyProxy = createProxy({
+          policy: loadPolicy(next),
+          recordSigner: signers.recordSigner,
+          effectSigner: signers.effectSigner,
+          ledger: denyLedger,
+          now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+          nonce: () => `live-${level}`,
+          inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+        });
+        const refused = await denyProxy.call({ name: "memory.put", arguments: nestedArguments(level) }, principal);
+        const text = refused.content[0]?.text ?? "";
+        if (level === 64) assert.match(text, /^denied:scope-missing:/);
+        else assert.match(text, /^denied:data-class-unscanned:/);
+      } finally {
+        denyLedger.close();
+        rmSync(denyDir, { recursive: true, force: true });
+      }
+    }
+
+    try {
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(next)}\n`);
+      const before = treeDigest(dir);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      assert.equal(treeDigest(dir), before);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: { newRule: string | null }[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [DEPTH_REASON]: 3 });
+      assert.deepEqual(
+        report.skipped.map((row) => row.reason),
+        [DEPTH_REASON, DEPTH_REASON, DEPTH_REASON],
+      );
+      assert.deepEqual(
+        report.skipped.map((row) => row.id),
+        ["depth-0", "depth-1", "depth-2"],
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not name a rule when a raised disk limit can refuse before it", async () => {
+    const recorded = {
+      version: 1,
+      default: "deny",
+      limits: { diskFreeBytes: 1 },
+      rules: [{ id: "old-put", tool: "memory.put", requires: [], text: "Writing memory." }],
+    };
+    const next = {
+      version: 1,
+      default: "deny",
+      limits: { diskFreeBytes: 1_000_000_000_000_000 },
+      rules: [{ id: "new-put", tool: "memory.put", requires: ["absent"], text: "Writing memory needs a scope." }],
+    };
+    assert.equal(loadPolicy(recorded).limits.diskFreeBytes, 1);
+    assert.equal(loadPolicy(next).limits.diskFreeBytes, 1_000_000_000_000_000);
+    const principal = { brain: "brain-1", scopes: new Set<string>() };
+    const dir = tempDir();
+    const signers = loadOrCreateSigners(dir);
+    const ledger = new FileLedger(dir);
+    try {
+      persistPolicySnapshot(dir, loadPolicy(recorded).hash, recorded);
+      const proxy = createProxy({
+        policy: loadPolicy(recorded),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+        nonce: () => "disk-allow",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const allowed = await proxy.call({ name: "memory.put", arguments: {} }, principal);
+      assert.equal(allowed.content[0]?.text, "ok");
+      const decisions = await ledger.decisions();
+      assert.equal(decisions[0]?.claims.reasonCode, "allow");
+    } finally {
+      ledger.close();
+    }
+
+    const denyDir = tempDir();
+    const denyLedger = new FileLedger(denyDir);
+    try {
+      const denyProxy = createProxy({
+        policy: loadPolicy(next),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger: denyLedger,
+        now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+        nonce: () => "disk-live",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const refused = await denyProxy.call({ name: "memory.put", arguments: {} }, principal);
+      assert.match(refused.content[0]?.text ?? "", /^denied:ledger-disk-low:/);
+    } finally {
+      denyLedger.close();
+      rmSync(denyDir, { recursive: true, force: true });
+    }
+
+    try {
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(next)}\n`);
+      const before = treeDigest(dir);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      assert.equal(treeDigest(dir), before);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: { newRule: string | null }[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [DISK_REASON]: 1 });
+      assert.equal(report.skipped.length, 1);
+      assert.equal(report.skipped[0]!.id, "disk-allow");
+      assert.equal(report.skipped[0]!.reason, DISK_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names scope-missing's rule for a 64-level call when the depth check does not run", async () => {
+    const recorded = {
+      version: 1,
+      default: "deny",
+      rules: [{ id: "old-put", tool: "memory.put", requires: [], text: "Writing memory." }],
+    };
+    const next = {
+      version: 1,
+      default: "deny",
+      rules: [{ id: "new-put", tool: "memory.put", requires: ["absent"], text: "Writing memory needs a scope." }],
+    };
+    const principal = { brain: "brain-1", scopes: new Set<string>() };
+    const args = nestedArguments(64);
+    const dir = tempDir();
+    const signers = loadOrCreateSigners(dir);
+    const ledger = new FileLedger(dir);
+    try {
+      persistPolicySnapshot(dir, loadPolicy(recorded).hash, recorded);
+      const proxy = createProxy({
+        policy: loadPolicy(recorded),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+        nonce: () => "level-64",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const allowed = await proxy.call({ name: "memory.put", arguments: args }, principal);
+      assert.equal(allowed.content[0]?.text, "ok");
+    } finally {
+      ledger.close();
+    }
+
+    const denyDir = tempDir();
+    const denyLedger = new FileLedger(denyDir);
+    try {
+      const denyProxy = createProxy({
+        policy: loadPolicy(next),
+        recordSigner: signers.recordSigner,
+        effectSigner: signers.effectSigner,
+        ledger: denyLedger,
+        now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+        nonce: () => "level-64-live",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const refused = await denyProxy.call({ name: "memory.put", arguments: args }, principal);
+      assert.match(refused.content[0]?.text ?? "", /^denied:scope-missing:/);
+    } finally {
+      denyLedger.close();
+      rmSync(denyDir, { recursive: true, force: true });
+    }
+
+    try {
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(next)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 1, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        skipped: unknown[];
+        changed: { from: string; rule: string | null; to: string; newRule: string | null; tool: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.skipped, []);
+      assert.equal(report.changed.length, 1);
+      assert.equal(report.changed[0]!.tool, "memory.put");
+      assert.equal(report.changed[0]!.from, "allow");
+      assert.equal(report.changed[0]!.rule, "old-put");
+      assert.equal(report.changed[0]!.to, "deny");
+      assert.equal(report.changed[0]!.newRule, "new-put");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

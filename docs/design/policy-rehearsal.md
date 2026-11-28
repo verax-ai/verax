@@ -54,17 +54,19 @@ It does not keep the arguments. A spend rule reads the amount, the currency
 and the payee, and a daily cap also reads a total that is not on the record.
 An egress rule for `message.send` reads the destination from the arguments.
 Data classes and file-type blocks read the argument text. Once the new
-policy names data classes, the proxy also refuses arguments deeper than 64,
-whatever the selection, and the record does not keep the arguments that
-check would read. When the rehearsed policy is a different one, an allow or
-a hold is not rehearsable. A deny does not take that path. Rate and daily limits read counters. A disk
-limit reads free space. The limit compared is the effective
-`limits.diskFreeBytes` of each policy, default included. When the new limit
-is higher than the recorded policy's, an allow or a hold is not rehearsable:
-the free space at the time is not on the record. The recorded limit is read
-from `policies/<hash>.json`. When that snapshot is missing or cannot be
-read, an allow or a hold is not rehearsable: the rehearsal does not assume
-a limit. A deny does not need the snapshot for this check. None of those
+policy names data classes, the proxy refuses arguments deeper than 64
+before any rule, whatever the selection, and the record does not keep the
+arguments that check would read. When the rehearsed policy is a different
+one, that check cannot be reproduced, so the record is not rehearsable and
+the rehearsal does not name a rule. Rate and daily limits read counters. A
+disk limit reads free space. The proxy checks it before any rule. The limit
+compared is the effective `limits.diskFreeBytes` of each policy, default
+included. When the new limit is higher than the recorded policy's, the
+record is not rehearsable: the free space at the time is not on the record,
+so the rehearsal does not name a rule. The recorded limit is read from
+`policies/<hash>.json`. When that snapshot is missing or cannot be read, an
+allow or a hold is not rehearsable: the rehearsal does not assume a limit.
+A deny does not need the snapshot for this check. None of those
 values are on the decision or its inputs row. A rehearsal does not invent
 them, and it does not read `approvals.jsonl` to fill them in. A timestamp
 outside -8.64e15..8.64e15 cannot be shown. When the hashes differ and the
@@ -73,11 +75,14 @@ never counted as changed or unchanged.
 
 Some verdicts do not read that missing input. A tool with no rule is `no-rule`
 without the arguments. A missing scope is `scope-missing` before the
-arguments are read. A deny that stays a deny is rehearsed. For `memory.get`
+arguments are read. The rehearsal names that rule only when the depth check
+and the disk check are not uncertain. A deny that stays a deny is rehearsed
+in that case. For `memory.get`
 and `audit.explain`, a deny the new policy would turn into an allow or a
 hold is not rehearsed: the tenant gate runs only for an allow or a hold,
 and it reads the arguments. `requireInputs` looks only at whether the stored
-declaration list is empty. A deny from an empty list is rehearsed.
+declaration list is empty. A deny from an empty list is rehearsed when the
+depth check and the disk check are not uncertain.
 
 A halt, a disk refusal, a rate refusal, a tenant refusal, an operator
 approval, a control event, a revocation, and a result record are not policy

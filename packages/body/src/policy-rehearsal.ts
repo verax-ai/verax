@@ -201,10 +201,6 @@ function verdictOf(
       return { ok: false, reason: COUNTER_REASON };
     }
     if (argumentTextMatters(loaded.policy, tool)) return { ok: false, reason: TEXT_REASON };
-    // The proxy refuses arguments deeper than 64 whenever data classes are
-    // named, including when every selection is allow. The record does not
-    // keep those arguments, so an allow or a hold is not reproduced.
-    if (loaded.policy.dataClasses !== undefined) return { ok: false, reason: DEPTH_REASON };
   }
   return { ok: true, verdict: found };
 }
@@ -506,6 +502,20 @@ export function rehearsePolicy(stateDir: string, policy: Policy, opts: RehearseO
       skip(rehearsed.reason);
       continue;
     }
+    const prior = snapshotFor(claims.policyHash);
+    // The proxy checks free space, then argument depth, before any rule
+    // (proxy.ts, the disk check and the depth check). Neither value is on
+    // the record. When the check would refuse or cannot be reproduced, the
+    // rehearsal does not name a rule. A missing snapshot still lets a deny
+    // through: the old limit cannot be compared, and that gap is separate.
+    if (prior !== null && next.policy.limits.diskFreeBytes > prior.policy.limits.diskFreeBytes) {
+      skip(DISK_REASON);
+      continue;
+    }
+    if (next.policy.dataClasses !== undefined) {
+      skip(DEPTH_REASON);
+      continue;
+    }
     const open = rehearsed.verdict.decision === "allow" || rehearsed.verdict.decision === "defer";
     if (
       open &&
@@ -515,13 +525,8 @@ export function rehearsePolicy(stateDir: string, policy: Policy, opts: RehearseO
       skip(TENANT_GATE_REASON);
       continue;
     }
-    const prior = snapshotFor(claims.policyHash);
     if (open && prior === null) {
       skip(SNAPSHOT_REASON);
-      continue;
-    }
-    if (open && prior !== null && next.policy.limits.diskFreeBytes > prior.policy.limits.diskFreeBytes) {
-      skip(DISK_REASON);
       continue;
     }
     const oldRule = prior ? oldRuleOf(prior, claims.subject, recordedReason) : null;

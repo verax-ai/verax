@@ -317,9 +317,10 @@ the same and how many move, for example allow to deny or allow to held
 hash on the record, the decision is unchanged. Otherwise a decision the
 rehearsal cannot reproduce is counted as not rehearsable, never as changed or
 unchanged: a rule that needs an argument, a counter, free space or text
-the record does not keep; an allow or a hold under a data-class policy,
-because arguments deeper than 64 are refused and the record does not keep
-them; a higher disk limit than the recorded policy; an allow or a hold
+the record does not keep; a data-class policy, because the proxy refuses
+arguments deeper than 64 before any rule and the record does not keep
+them; a higher disk limit than the recorded policy, which the proxy checks
+before any rule; an allow or a hold
 whose recorded policy snapshot is missing or unreadable; a deny for
 memory.get or audit.explain that would become an allow or a hold, because
 the tenant gate reads arguments the record does not keep; or a timestamp

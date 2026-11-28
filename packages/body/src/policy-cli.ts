@@ -21,9 +21,10 @@ unchanged, including when the rule id differs. When the rehearsed policy's
 hash is the hash on the record, the decision is unchanged. Otherwise a
 decision the rehearsal cannot reproduce is not rehearsable: it is not counted as
 unchanged or as changed. That includes a rule that needs an argument, a
-counter, free space or argument text the record does not keep, an allow or
-a hold under a data-class policy whose depth check reads arguments the
-record does not keep, a higher disk limit than the recorded policy, an
+counter, free space or argument text the record does not keep, a
+data-class policy whose depth check runs before any rule and reads
+arguments the record does not keep, a higher disk limit than the recorded
+policy, which the proxy checks before any rule, an
 allow or a hold whose recorded policy snapshot is missing or unreadable, a
 deny for memory.get or audit.explain that would become an allow or a hold,
 and a timestamp outside -8.64e15..8.64e15.
