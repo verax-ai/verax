@@ -429,6 +429,7 @@ describe("canary credentials", () => {
         "base64url query",
         "hex query",
         "hex upper query",
+        "hex mixed-case query",
         "hex path",
         "0x hex",
         "base64 longer than 8192",
@@ -444,6 +445,15 @@ describe("canary credentials", () => {
         else if (placeName === "base64url query") text = `https://mail.example/hook?k=${b64url}`;
         else if (placeName === "hex query") text = `https://mail.example/hook?k=${hex}`;
         else if (placeName === "hex upper query") text = `https://mail.example/hook?k=${hex.toUpperCase()}`;
+        else if (placeName === "hex mixed-case query") {
+          // A hex decoder reads any letter case, so every other letter is upper case here.
+          let letter = 0;
+          const mixed = hex.replace(/[a-f]/g, (c) => (letter++ % 2 === 1 ? c.toUpperCase() : c));
+          assert.notEqual(mixed, hex);
+          assert.notEqual(mixed, hex.toUpperCase());
+          assert.equal(Buffer.from(mixed, "hex").toString("utf8"), value);
+          text = `https://mail.example/hook?k=${mixed}`;
+        }
         else if (placeName === "hex path") text = `https://mail.example/${hex}/item`;
         else if (placeName === "0x hex") text = `see 0x${hex} now`;
         else {
