@@ -369,7 +369,7 @@ One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking
 
 `memory.get`, `memory.put` and `audit.explain` do not taint a session and are not egress. A downstream tool nobody labelled is treated as both, and `verax doctor` names it. The operator can label a tool in the policy (`toolLabels`) or in the downstream document (`labels`), including an empty list.
 
-This follows sessions Verax can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. The design is [docs/design/session-taint.md](docs/design/session-taint.md).
+This follows sessions Verax can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. The design is [docs/design/session-taint.md](docs/design/session-taint.md).
 
 ## What the body does beyond the gate
 

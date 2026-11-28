@@ -11,7 +11,14 @@ import { explain } from "../src/explain.ts";
 import { sha256Canonical } from "../src/hash.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
-import { appendTaintClearLine, applyTaintClearFile, createTaintMemory, sessionIdOf } from "../src/session-taint.ts";
+import {
+  appendTaintClearLine,
+  applyTaintClearFile,
+  createTaintMemory,
+  noteTaintReturn,
+  sessionIdOf,
+  taintReplayHooks,
+} from "../src/session-taint.ts";
 import { tenantKey } from "../src/tenant.ts";
 import { createProxy } from "../src/proxy.ts";
 import type { DecisionInputs, Principal, ToolCall, ToolResult } from "../src/types.ts";
@@ -1026,6 +1033,46 @@ describe("session taint", { concurrency: 1 }, () => {
       }
     } finally {
       rmSync(dirHeld, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a return the retried replay did not see, and holds the next egress on that source", async () => {
+    const ledger = new MemoryLedger();
+    let reads = 0;
+    const realEffects = ledger.effects.bind(ledger);
+    (ledger as { effects: typeof ledger.effects }).effects = async () => {
+      reads += 1;
+      if (reads === 1) throw new Error("EIO");
+      return realEffects();
+    };
+    const { proxy, seen } = proxyOf({
+      ledger,
+      nonce: queuedNonce(["send-unreadable", "read-1", "send-held"]),
+    });
+    const first = await proxy.call({ name: "message.send", arguments: { to: "a@mail.example", text: "hi" } }, reader);
+    assert.match(first.content[0]?.text ?? "", /deferred:approval-required:send-unreadable/);
+    const failed = (await ledger.decisions()).find((row) => row.claims.ref === "send-unreadable");
+    assert.equal(failed?.claims.reasonCode, "taint-unreadable");
+    assert.deepEqual(seen, []);
+    const session = sessionIdOf(reader);
+    assert.ok(session);
+    taintReplayHooks.afterRead = (memory) => {
+      noteTaintReturn(memory, session, { sourceRecordId: "record-unseen", sourceRef: "read-unseen" }, reader.jti);
+    };
+    try {
+      const read = await proxy.call(readCall, reader);
+      assert.equal(read.isError, false);
+      const send = await proxy.call({ name: "message.send", arguments: { to: "a@mail.example", text: "later" } }, reader);
+      assert.match(send.content[0]?.text ?? "", /deferred:approval-required:send-held/);
+      assert.deepEqual(seen, ["message.read"]);
+      const inputs = await proxy.inputsLog.get("send-held");
+      assert.equal(inputs?.sessionTaint?.sourceRecordId, "record-unseen");
+      assert.equal(inputs?.sessionTaint?.sourceRef, "read-unseen");
+      const held = (await ledger.decisions()).find((row) => row.claims.ref === "send-held");
+      assert.equal(held?.claims.decision, "defer");
+      assert.equal(held?.claims.reasonCode, "session-tainted");
+    } finally {
+      taintReplayHooks.afterRead = null;
     }
   });
 });

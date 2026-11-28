@@ -193,11 +193,27 @@ function clearRequestHash(line: ClearLine): string {
 }
 
 /**
+ * Runs after the ledger snapshot is in hand and before it is merged.
+ * The race test records a return the snapshot did not include.
+ * Production leaves this null.
+ */
+export const taintReplayHooks: { afterRead: ((memory: TaintMemory) => void) | null } = {
+  afterRead: null,
+};
+
+/**
  * Replay taint from the ledger in durable effect order. A reads-untrusted
  * allow taints only once its effect row is there, including `:threw`, and
  * not when the only effect is `:halted`. A clear effect lifts it. A
  * decision with no effect is not a completed read and is not a completed
  * clear. The source stays the first completed return until the clear.
+ *
+ * The replay is built into fresh maps and then merged. A session the
+ * snapshot has keeps the ledger's source, because that is the first
+ * return. A live entry the snapshot does not have stays: it is newer
+ * than every clear in the snapshot. A clear is signed only after a
+ * replay has succeeded, and a retry runs only while that has not
+ * happened yet.
  */
 export async function loadTaintFromLedger(opts: {
   ledger: Ledger;
@@ -207,9 +223,8 @@ export async function loadTaintFromLedger(opts: {
   const decisions = await opts.ledger.decisions();
   const effects = await opts.ledger.effects();
   const index = await readInputsIndex(opts.inputsLog);
-  opts.memory.tainted.clear();
-  opts.memory.recorded.clear();
-  opts.memory.jtiBySession.clear();
+  taintReplayHooks.afterRead?.(opts.memory);
+  const replay = createTaintMemory();
   const byRef = new Map<string, typeof decisions>();
   for (const rec of decisions) {
     const ref = rec.claims.ref;
@@ -218,7 +233,7 @@ export async function loadTaintFromLedger(opts: {
     if (list) list.push(rec);
     else byRef.set(ref, [rec]);
     if (rec.claims.reasonCode === TAINT_CLEAR_REASON && typeof rec.claims.requestHash === "string") {
-      opts.memory.recorded.add(rec.claims.requestHash);
+      replay.recorded.add(rec.claims.requestHash);
     }
   }
   for (const effect of effects) {
@@ -235,7 +250,7 @@ export async function loadTaintFromLedger(opts: {
         : await inputsMatchingHash(opts.inputsLog, ref, rec.claims.inputsHash);
       if (!inputs) continue;
       if (inputs.taintClear && rec.claims.reasonCode === TAINT_CLEAR_REASON && effectClass === CONTROL_EFFECT) {
-        noteTaintClear(opts.memory, inputs.taintClear.session);
+        noteTaintClear(replay, inputs.taintClear.session);
         continue;
       }
       const receiving = effect.receivingSession;
@@ -255,16 +270,22 @@ export async function loadTaintFromLedger(opts: {
         inputs.toolLabels?.readsUntrusted === true &&
         typeof subject === "string" &&
         (effectClass === subject || effectClass === `${subject}:threw`) &&
-        !opts.memory.tainted.has(stored.id)
+        !replay.tainted.has(stored.id)
       ) {
-        opts.memory.tainted.set(stored.id, {
+        replay.tainted.set(stored.id, {
           sourceRecordId: decisionRecordHash(rec),
           sourceRef: ref,
         });
-        opts.memory.jtiBySession.set(stored.id, stored.jti);
+        replay.jtiBySession.set(stored.id, stored.jti);
       }
     }
   }
+  for (const [session, source] of replay.tainted) {
+    opts.memory.tainted.set(session, source);
+    const jti = replay.jtiBySession.get(session);
+    if (jti !== undefined) opts.memory.jtiBySession.set(session, jti);
+  }
+  for (const hash of replay.recorded) opts.memory.recorded.add(hash);
 }
 
 export async function applyTaintClearFile(opts: {

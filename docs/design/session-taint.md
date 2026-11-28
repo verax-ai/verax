@@ -66,4 +66,4 @@ If that replay cannot parse the ledger, the call does not throw. An egress call 
 
 ## The limit
 
-Taint follows sessions this body can see: one tenant and one JWT `jti` on this process's ledger. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content is not filtered. A shell that can write the state directory can write the clear file; that is the same bound as the halt switch, described in the threat model.
+Taint follows sessions this body can see: one tenant and one JWT `jti` on this process's ledger. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. Content is not filtered. A shell that can write the state directory can write the clear file; that is the same bound as the halt switch, described in the threat model.
