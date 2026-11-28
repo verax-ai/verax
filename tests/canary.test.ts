@@ -7,6 +7,7 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
+import { systemToolEnv } from "../packages/body/src/install.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
 import {
@@ -114,12 +115,16 @@ function assertOwnerOnly(path: string): void {
     `$acl = Get-Acl -LiteralPath '${literal}'`,
     "$acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }",
   ].join("; ");
-  const listed = spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
+  // The clean environment the installer gives system tools. An inherited PowerShell 7
+  // PSModulePath makes Windows PowerShell 5.1 fail to load Get-Acl's module.
+  const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const listed = spawnSync(powershell, ["-NoProfile", "-Command", command], {
     encoding: "utf8",
+    env: systemToolEnv("win32"),
     windowsHide: true,
   });
   assert.equal(listed.status, 0, listed.stderr);
-  const who = spawnSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
+  const who =spawnSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"), ["/user", "/fo", "csv", "/nh"], {
     encoding: "utf8",
     windowsHide: true,
   });
