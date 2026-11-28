@@ -89,4 +89,47 @@ describe("session taint over HTTP", () => {
       await issuer.close();
     }
   });
+
+  it("holds a 257-character jti and a jti with a tab", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "verax-taint-http-jti-"));
+    const audience = "http://127.0.0.1/verax-test";
+    const issuer = await startDevIssuer(0, audience);
+    const server = await listen({
+      issuer: issuer.issuer,
+      jwksUrl: issuer.jwksUrl,
+      audience,
+      stateDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+      policyFile: policyFile(stateDir),
+      tlsTerminated: false,
+    });
+    const port = (server.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const failures: string[] = [];
+      for (const jti of ["h".repeat(257), "tab\there"]) {
+        const token = await issuer.sign({ jti, scope: "verax:read verax:act" });
+        const first = await call(base, token, "message.send", { to: "a@mail.example", text: "hi" });
+        const read = await call(base, token, "message.read", {});
+        const held = await call(base, token, "message.send", { to: "a@mail.example", text: "again" });
+        if (
+          !/\\"queued\\":true/.test(first) ||
+          /deferred:approval-required:/.test(first) ||
+          !/\[\]/.test(read) ||
+          /deferred:approval-required:/.test(read) ||
+          !/deferred:approval-required:/.test(held) ||
+          /\\"queued\\":true/.test(held)
+        ) {
+          failures.push(`${JSON.stringify(jti)} first=${first} read=${read} send=${held}`);
+        }
+      }
+      assert.deepEqual(failures, []);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+      await issuer.close();
+    }
+  });
 });

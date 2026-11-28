@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -6,10 +7,11 @@ import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
-import { inputsMatchingHash } from "./inputs.ts";
+import { inputsMatchingHash, readInputsIndex } from "./inputs.ts";
+import { tenantKey } from "./tenant.ts";
 import type { DecisionInputs, InputsLog, Ledger, RecordSigner } from "./types.ts";
 
-/** One token. The body already refuses a call whose JWT has no `jti`. */
+/** One token. The body refuses a call whose JWT has no `jti`. Any other `jti` stays. */
 export const TAINT_CLEAR_FILE = "taint-clear.jsonl";
 export const TAINT_CLEAR_SUBJECT = "verax.taint-clear";
 export const TAINT_CLEAR_REASON = "taint-cleared";
@@ -25,25 +27,63 @@ export type TaintMemory = {
   /** The ledger could not be read. An egress allow is held until a later read works. */
   replayFailed: boolean;
   tainted: Map<string, TaintSource>;
+  /** Session key to the raw `jti`, so a clear of that `jti` can find one session. */
+  jtiBySession: Map<string, string>;
   recorded: Set<string>;
+  /** Bad clear lines already named on stderr. A later sync does not repeat them. */
+  clearWarned: Set<string>;
 };
 
 export function createTaintMemory(): TaintMemory {
-  return { loaded: false, replayFailed: false, tainted: new Map(), recorded: new Set() };
+  return {
+    loaded: false,
+    replayFailed: false,
+    tainted: new Map(),
+    jtiBySession: new Map(),
+    recorded: new Set(),
+    clearWarned: new Set(),
+  };
 }
 
 /**
- * The session id Verax already requires on a token: the JWT `jti`.
- * Empty, over 256 characters, or carrying a control character is not a session.
- * A call without one is not joined to any other call.
+ * Session key for one token: SHA-256 of the tenant key concatenated with the
+ * JWT `jti`. The body already requires a `jti` and refuses only an empty one,
+ * so a long `jti` or one that contains a control character is still a session.
+ * Absent or empty is not a session.
  */
-export function sessionIdOf(jti: string | undefined): string | null {
-  if (typeof jti !== "string" || jti.length < 1 || jti.length > 256) return null;
-  for (let i = 0; i < jti.length; i += 1) {
-    const c = jti.charCodeAt(i);
+export function sessionIdOf(principal: {
+  brain?: string;
+  iss?: string;
+  tenant?: string;
+  org?: string;
+  jti?: string;
+} | undefined): string | null {
+  if (!principal) return null;
+  const jti = principal.jti;
+  if (typeof jti !== "string" || jti.length < 1) return null;
+  const key = tenantKey({
+    brain: principal.brain ?? "",
+    iss: principal.iss,
+    tenant: principal.tenant,
+    org: principal.org,
+  });
+  return createHash("sha256").update(key + jti, "utf8").digest("hex");
+}
+
+/** What an operator may write as `--session`. A newline would be a second line. */
+function clearSessionToken(value: unknown): string | null {
+  if (typeof value !== "string" || value.length < 1 || value.length > 4096) return null;
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
     if (c < 0x20 || c === 0x7f) return null;
   }
-  return jti;
+  return value;
+}
+
+/** Cedulon accepts a decision time only when it is a non-negative safe integer. */
+function clearAtMs(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return value;
 }
 
 export function taintSourceOf(memory: TaintMemory, session: string): TaintSource | null {
@@ -51,12 +91,29 @@ export function taintSourceOf(memory: TaintMemory, session: string): TaintSource
 }
 
 /** The first return that taints a clean session is the source. A later one does not replace it. */
-export function noteTaintReturn(memory: TaintMemory, session: string, source: TaintSource): void {
-  if (!memory.tainted.has(session)) memory.tainted.set(session, source);
+export function noteTaintReturn(memory: TaintMemory, session: string, source: TaintSource, jti?: string): void {
+  if (memory.tainted.has(session)) return;
+  memory.tainted.set(session, source);
+  if (typeof jti === "string" && jti.length > 0) memory.jtiBySession.set(session, jti);
 }
 
-export function noteTaintClear(memory: TaintMemory, session: string): void {
-  memory.tainted.delete(session);
+/**
+ * `token` is either the session key or the raw `jti`. A raw `jti` shared by
+ * two sessions clears neither of them.
+ */
+export function noteTaintClear(memory: TaintMemory, token: string): void {
+  if (memory.tainted.delete(token)) {
+    memory.jtiBySession.delete(token);
+    return;
+  }
+  const hits: string[] = [];
+  for (const [id, jti] of memory.jtiBySession) {
+    if (jti === token && memory.tainted.has(id)) hits.push(id);
+  }
+  if (hits.length !== 1) return;
+  const id = hits[0]!;
+  memory.tainted.delete(id);
+  memory.jtiBySession.delete(id);
 }
 
 type ClearLine = { session: string; by: string; via: "cli"; atMs: number };
@@ -66,15 +123,16 @@ type ClearLine = { session: string; by: string; via: "cli"; atMs: number };
  * record on the next sync. A tool call does not write this file.
  */
 export function appendTaintClearLine(stateDir: string, line: { session: string; by: string; atMs: number }): void {
-  const session = sessionIdOf(line.session);
+  const session = clearSessionToken(line.session);
   if (!session) throw new Error("taint-clear-session");
   const by = typeof line.by === "string" && line.by !== "" && line.by.length <= 256 ? line.by : "unknown";
-  if (typeof line.atMs !== "number" || !Number.isFinite(line.atMs)) throw new Error("taint-clear-time");
-  const row: ClearLine = { session, by, via: "cli", atMs: line.atMs };
+  const atMs = clearAtMs(line.atMs);
+  if (atMs === null) throw new Error("taint-clear-time");
+  const row: ClearLine = { session, by, via: "cli", atMs };
   appendFileSync(join(stateDir, TAINT_CLEAR_FILE), `${JSON.stringify(row)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
-function readClearLines(stateDir: string): ClearLine[] {
+function readClearLines(stateDir: string, warned: Set<string>): ClearLine[] {
   let text: string;
   try {
     text = readFileSync(join(stateDir, TAINT_CLEAR_FILE), "utf8");
@@ -83,20 +141,45 @@ function readClearLines(stateDir: string): ClearLine[] {
     throw err;
   }
   const out: ClearLine[] = [];
-  for (const line of text.split("\n")) {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
     if (line === "") continue;
     try {
       const row = JSON.parse(line) as { session?: unknown; by?: unknown; atMs?: unknown };
-      const session = sessionIdOf(typeof row.session === "string" ? row.session : undefined);
+      const atMs = clearAtMs(row.atMs);
+      if (atMs === null) {
+        const warnKey = `${i + 1}:${line}`;
+        if (!warned.has(warnKey)) {
+          warned.add(warnKey);
+          process.stderr.write(`verax-proxy: taint-clear skipped ${TAINT_CLEAR_FILE}:${i + 1}\n`);
+        }
+        continue;
+      }
+      const session = clearSessionToken(row.session);
       if (!session) continue;
-      if (typeof row.atMs !== "number" || !Number.isFinite(row.atMs)) continue;
       const by = typeof row.by === "string" && row.by !== "" && row.by.length <= 256 ? row.by : "unknown";
-      out.push({ session, by, via: "cli", atMs: row.atMs });
+      out.push({ session, by, via: "cli", atMs });
     } catch {
       // A torn last line is skipped. The next append is a new line.
     }
   }
   return out;
+}
+
+function storedSession(inputs: DecisionInputs): { id: string; jti: string } | null {
+  if (typeof inputs.session !== "string" || inputs.session.length < 1) return null;
+  const brain = inputs.principal?.brain;
+  if (typeof brain !== "string") return null;
+  const id = sessionIdOf({
+    brain,
+    iss: inputs.principal.iss,
+    tenant: inputs.principal.tenant,
+    org: inputs.principal.org,
+    jti: inputs.session,
+  });
+  if (!id) return null;
+  return { id, jti: inputs.session };
 }
 
 function clearRequestHash(line: ClearLine): string {
@@ -118,31 +201,40 @@ export async function loadTaintFromLedger(opts: {
     if (effect.row.effectClass === "duplicate-effect") continue;
     if (typeof effect.row.ref === "string") returned.add(effect.row.ref);
   }
+  // Decisions first, then one pass over the inputs files. Matching each record
+  // on its own re-reads the whole file and holds the admission queue for the
+  // square of the count.
+  const decisions = await opts.ledger.decisions();
+  const index = await readInputsIndex(opts.inputsLog);
   opts.memory.tainted.clear();
   opts.memory.recorded.clear();
-  for (const rec of await opts.ledger.decisions()) {
+  opts.memory.jtiBySession.clear();
+  for (const rec of decisions) {
     const ref = rec.claims.ref;
     if (typeof ref !== "string" || typeof rec.claims.inputsHash !== "string") continue;
-    const inputs = await inputsMatchingHash(opts.inputsLog, ref, rec.claims.inputsHash);
+    const inputs = index
+      ? (index.get(`${rec.claims.inputsHash}:${ref}`) ?? null)
+      : await inputsMatchingHash(opts.inputsLog, ref, rec.claims.inputsHash);
     if (!inputs) continue;
     if (inputs.taintClear) {
-      opts.memory.tainted.delete(inputs.taintClear.session);
+      noteTaintClear(opts.memory, inputs.taintClear.session);
       if (rec.claims.reasonCode === TAINT_CLEAR_REASON && typeof rec.claims.requestHash === "string") {
         opts.memory.recorded.add(rec.claims.requestHash);
       }
     }
+    const stored = storedSession(inputs);
     if (
+      stored &&
       rec.claims.decision === "allow" &&
-      typeof inputs.session === "string" &&
       inputs.toolLabels?.readsUntrusted === true &&
-      returned.has(ref)
+      returned.has(ref) &&
+      !opts.memory.tainted.has(stored.id)
     ) {
-      if (!opts.memory.tainted.has(inputs.session)) {
-        opts.memory.tainted.set(inputs.session, {
-          sourceRecordId: decisionRecordHash(rec),
-          sourceRef: ref,
-        });
-      }
+      opts.memory.tainted.set(stored.id, {
+        sourceRecordId: decisionRecordHash(rec),
+        sourceRef: ref,
+      });
+      opts.memory.jtiBySession.set(stored.id, stored.jti);
     }
   }
 }
@@ -160,7 +252,7 @@ export async function applyTaintClearFile(opts: {
   // The record's time is the line the operator wrote (`atMs`), so a replay
   // matches the file. `now` is the body's clock for callers that already have it.
   void opts.now;
-  for (const line of readClearLines(opts.stateDir)) {
+  for (const line of readClearLines(opts.stateDir, opts.memory.clearWarned)) {
     const requestHash = clearRequestHash(line);
     if (opts.memory.recorded.has(requestHash)) continue;
     const ref = opts.nonce();

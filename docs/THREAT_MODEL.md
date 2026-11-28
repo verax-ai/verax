@@ -15,7 +15,8 @@ allow-list); otherwise it sees tool name and scopes only.
 ## session taint
 
 A result can steer the next call. Verax does not read the text of that
-result. It remembers that this token's session (`jti`) received a result
+result. It remembers that this token's session (the SHA-256 of the tenant
+key and the `jti`) received a result
 from a tool labelled `reads-untrusted`, and it holds a later egress call
 for an operator. The default labels are `message.read` as
 `reads-untrusted`, and `message.send` and `spend` as egress. An unlabelled

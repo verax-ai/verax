@@ -15,8 +15,8 @@ export type Principal = {
   /** Explicit JWT `org` claim, when the issuer sends one and `tenant` is absent. */
   org?: string;
   /**
-   * JWT `jti`. One token is one session. Absent on a direct `proxy.call`
-   * that is not a token, and that call is not joined to any other.
+   * JWT `jti`. With the tenant key it names the session. Absent on a direct
+   * `proxy.call` that is not a token. An egress call with no `jti` is held.
    */
   jti?: string;
 };
@@ -287,8 +287,9 @@ export type DecisionInputs = {
     returnedHash: string;
   };
   /**
-   * JWT `jti` of the token that made this call. Set only when the tool
-   * carries a session label, so an unlabelled call's inputs stay as they were.
+   * JWT `jti` of the token that made this call. The gate's session key is the
+   * SHA-256 of the tenant key and this `jti`. Set only when the tool carries
+   * a session label, so an unlabelled call's inputs stay as they were.
    */
   session?: string;
   /** Labels that applied when this call was decided. Replay does not re-read the policy. */

@@ -48,6 +48,8 @@ import { tenantKey } from "./tenant.ts";
 import type { DecisionInputRow, DecisionInputs, Ledger, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
 import { isTextContent } from "./types.ts";
 
+type SessionMark = { session: string; jti: string; readsUntrusted: true };
+
 function scopedClaimsRef(principal: Principal, raw: string): string {
   if (principal.iss || principal.tenant || principal.org) {
     return `${tenantKey(principal)}:${raw}`;
@@ -404,23 +406,36 @@ export function createProxy(deps: ProxyDeps) {
     return labels.readsUntrusted || labels.egress;
   }
 
-  async function syncSessionTaint(): Promise<void> {
+  let taintInflight: Promise<void> | null = null;
+
+  async function ensureTaintLoaded(): Promise<void> {
     // Only a labelled call replays taint. A full decisions() read on every
     // memory.get would be a second read beside the control sync, which is
-    // counted as one for a run of ordinary calls.
-    if (!taintMemory.loaded) {
-      try {
-        await loadTaintFromLedger({ ledger: deps.ledger, inputsLog, memory: taintMemory });
-        taintMemory.loaded = true;
-        taintMemory.replayFailed = false;
-      } catch {
-        // A ledger that cannot be parsed is already fail-closed on the rate
-        // and halt paths. Do not throw out of the call, and do not mark the
-        // replay loaded: the next labelled call tries again.
-        taintMemory.replayFailed = true;
-      }
+    // counted as one for a run of ordinary calls. The read stays outside the
+    // admission queue so an unlabelled call is not held behind it.
+    if (taintMemory.loaded) return;
+    if (!taintInflight) {
+      taintInflight = (async () => {
+        try {
+          await loadTaintFromLedger({ ledger: deps.ledger, inputsLog, memory: taintMemory });
+          taintMemory.loaded = true;
+          taintMemory.replayFailed = false;
+        } catch {
+          // A ledger that cannot be parsed is already fail-closed on the rate
+          // and halt paths. Do not throw out of the call, and do not mark the
+          // replay loaded: the next labelled call tries again.
+          taintMemory.loaded = false;
+          taintMemory.replayFailed = true;
+        } finally {
+          taintInflight = null;
+        }
+      })();
     }
-    if (stateDir === null || taintMemory.replayFailed) return;
+    await taintInflight;
+  }
+
+  async function applySessionClears(): Promise<void> {
+    if (stateDir === null || !taintMemory.loaded || taintMemory.replayFailed) return;
     await applyTaintClearFile({
       stateDir,
       now: deps.now,
@@ -433,7 +448,7 @@ export function createProxy(deps: ProxyDeps) {
     });
   }
 
-  async function noteReturnedTaint(ref: string, mark: { session: string; readsUntrusted: true } | null): Promise<void> {
+  async function noteReturnedTaint(ref: string, mark: SessionMark | null): Promise<void> {
     if (!mark) return;
     let sourceRecordId = signedHashByRef.get(ref);
     if (!sourceRecordId) {
@@ -442,7 +457,7 @@ export function createProxy(deps: ProxyDeps) {
       if (!rec) return;
       sourceRecordId = decisionRecordHash(rec);
     }
-    noteTaintReturn(taintMemory, mark.session, { sourceRecordId, sourceRef: ref });
+    noteTaintReturn(taintMemory, mark.session, { sourceRecordId, sourceRef: ref }, mark.jti);
   }
 
   async function runInner(
@@ -451,7 +466,7 @@ export function createProxy(deps: ProxyDeps) {
     ref: string,
     effectRecorded: { ok: boolean },
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
-    taintMark: { session: string; readsUntrusted: true } | null,
+    taintMark: SessionMark | null,
   ): Promise<ToolResult> {
     const dispatchedName = call.name;
     const dispatchedArgs = deepFreeze(structuredClone(call.arguments));
@@ -641,7 +656,7 @@ export function createProxy(deps: ProxyDeps) {
     allowRef: string,
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
-    taintMark: { session: string; readsUntrusted: true } | null,
+    taintMark: SessionMark | null,
   ): AdmissionPlan {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
@@ -833,11 +848,14 @@ export function createProxy(deps: ProxyDeps) {
         return denied("ledger-disk-low", ref);
       }
       const given = readRef(call.arguments);
+      const labelled = sessionTool(dispatched.name);
+      if (labelled) await ensureTaintLoaded();
 
       const plan = await admission.enqueue(async (): Promise<AdmissionPlan> => {
         // A halt that landed while this call waited must be on the chain before the deny.
         if (stateDir) await syncControlRecords();
-        if (sessionTool(dispatched.name)) await syncSessionTaint();
+        // The replay already ran outside this queue. The clear file writes, so it stays here.
+        if (labelled) await applySessionClears();
         // A call that waited here behind another admission reads the halt flag again.
         {
           const halted = await denyIfHalted();
@@ -1118,9 +1136,11 @@ export function createProxy(deps: ProxyDeps) {
                     result: await recordHaltedAfterAllow(allow.ref, toRun, principal),
                   };
                 }
-                const taintMark =
-                  bound?.session && bound.toolLabels?.readsUntrusted === true
-                    ? { session: bound.session, readsUntrusted: true as const }
+                const storedJti = typeof bound?.session === "string" && bound.session.length > 0 ? bound.session : undefined;
+                const replayId = storedJti ? sessionIdOf({ ...principal, jti: storedJti }) : null;
+                const taintMark: SessionMark | null =
+                  replayId && storedJti && bound?.toolLabels?.readsUntrusted === true
+                    ? { session: replayId, jti: storedJti, readsUntrusted: true }
                     : null;
                 return launchInner(toRun, principal, allow.ref, scopedRef, boundRows, taintMark);
               }
@@ -1214,7 +1234,8 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
-        const session = sessionIdOf(principal.jti);
+        const session = sessionIdOf(principal);
+        const rawJti = session && typeof principal.jti === "string" ? principal.jti : null;
         const labels = resolveToolLabels({
           tool: dispatched.name,
           policyLabels: deps.policy.toolLabels,
@@ -1222,10 +1243,10 @@ export function createProxy(deps: ProxyDeps) {
           downstreamTools: deps.downstreamTools,
           unlabelledDownstream: deps.policy.unlabelledDownstream,
         });
-        if (session && (labels.readsUntrusted || labels.egress)) {
+        if (session && rawJti && (labels.readsUntrusted || labels.egress)) {
           recordInputs = {
             ...recordInputs,
-            session,
+            session: rawJti,
             toolLabels: {
               ...(labels.readsUntrusted ? { readsUntrusted: true as const } : {}),
               ...(labels.egress ? { egress: true as const } : {}),
@@ -1261,6 +1282,12 @@ export function createProxy(deps: ProxyDeps) {
               reasonCode = "session-tainted";
             }
           }
+        }
+        // No token, or a token with no jti: there is no session to join, so an
+        // outgoing call is held. The body already refuses an empty jti on HTTP.
+        if (!session && labels.egress && decision === "allow") {
+          decision = deps.policy.sessionTaint === "deny" ? "deny" : "defer";
+          reasonCode = "session-unkeyed";
         }
         const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
         // What the brain is told: its own `_ref`, so a retry carries the same key back.
@@ -1313,8 +1340,8 @@ export function createProxy(deps: ProxyDeps) {
         if (stateDir && isProxyHalted(stateDir)) {
           return { kind: "done", result: await recordHaltedAfterAllow(ref, forwarded, principal) };
         }
-        const taintMark =
-          session && labels.readsUntrusted ? { session, readsUntrusted: true as const } : null;
+        const taintMark: SessionMark | null =
+          session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
         return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
       });
 

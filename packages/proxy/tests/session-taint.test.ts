@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -7,11 +8,13 @@ import { decisionRecordHash, verifyDecisionRecord } from "@cedulon/core";
 
 import { approvePending } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
+import { sha256Canonical } from "../src/hash.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
-import { appendTaintClearLine } from "../src/session-taint.ts";
+import { appendTaintClearLine, sessionIdOf } from "../src/session-taint.ts";
+import { tenantKey } from "../src/tenant.ts";
 import { createProxy } from "../src/proxy.ts";
-import type { Principal, ToolCall, ToolResult } from "../src/types.ts";
+import type { DecisionInputs, Principal, ToolCall, ToolResult } from "../src/types.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
 
 const POLICY = {
@@ -88,7 +91,7 @@ function proxyOf(opts: {
 const readCall: ToolCall = { name: "message.read", arguments: {} };
 const sendCall: ToolCall = { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-1" } };
 
-describe("session taint", () => {
+describe("session taint", { concurrency: 1 }, () => {
   it("holds an egress call after an untrusted read and names that call", async () => {
     const ledger = new MemoryLedger();
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]) });
@@ -133,13 +136,17 @@ describe("session taint", () => {
     const bare = new MemoryLedger();
     const bareProxy = proxyOf({ ledger: bare, nonce: queuedNonce(["send-bare"]) });
     const noJti: Principal = { brain: "brain-1", scopes: reader.scopes };
-    await bareProxy.proxy.call(
+    const bareSend = await bareProxy.proxy.call(
       { name: "message.send", arguments: { to: "a@mail.example", text: "hi" } },
       noJti,
     );
+    assert.match(bareSend.content[0]?.text ?? "", /deferred:approval-required:send-bare/);
+    assert.deepEqual(bareProxy.seen, []);
     const bareInputs = await bareProxy.proxy.inputsLog.get("send-bare");
     assert.equal(bareInputs !== null && "session" in bareInputs, false);
-    assert.equal((await bare.decisions())[0]?.claims.decision, "allow");
+    const bareRec = (await bare.decisions())[0]!;
+    assert.equal(bareRec.claims.decision, "defer");
+    assert.equal(bareRec.claims.reasonCode, "session-unkeyed");
   });
 
   it("runs a held call the operator approves, and the next egress call stays held", async () => {
@@ -312,5 +319,275 @@ describe("session taint", () => {
     assert.equal(inputs?.session, "tok-1");
     assert.equal(inputs?.toolLabels?.egress, true);
     assert.equal(inputs?.sessionTaint, undefined);
+  });
+
+  it("holds a long jti and a jti that contains a control character", async () => {
+    const failures: string[] = [];
+    for (const jti of ["j".repeat(257), "tab\there"]) {
+      const ledger = new MemoryLedger();
+      const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]) });
+      const principal: Principal = { ...reader, jti };
+      const read = await proxy.call(readCall, principal);
+      const send = await proxy.call(sendCall, principal);
+      const text = send.content[0]?.text ?? "";
+      const inputs = await proxy.inputsLog.get("send-1");
+      if (read.isError || !/deferred:approval-required:send-1/.test(text) || seen.join(",") !== "message.read" || inputs?.session !== jti || inputs?.sessionTaint?.sourceRef !== "read-1") {
+        failures.push(`${JSON.stringify(jti)} readError=${read.isError} send=${text} seen=${seen.join(",")} session=${inputs?.session ?? ""} source=${inputs?.sessionTaint?.sourceRef ?? ""}`);
+      }
+    }
+    assert.deepEqual(failures, []);
+  });
+
+  it("holds an outgoing call when no session can be derived", async () => {
+    const failures: string[] = [];
+    for (const jti of [undefined, ""] as const) {
+      const ledger = new MemoryLedger();
+      const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["send-none"]) });
+      const noJti: Principal = { brain: "brain-1", scopes: reader.scopes, ...(jti === "" ? { jti } : {}) };
+      const send = await proxy.call(
+        { name: "message.send", arguments: { to: "a@mail.example", text: "hi" } },
+        noJti,
+      );
+      const text = send.content[0]?.text ?? "";
+      const rec = (await ledger.decisions())[0];
+      const inputs = await proxy.inputsLog.get("send-none");
+      if (
+        !/deferred:approval-required:send-none/.test(text) ||
+        seen.length !== 0 ||
+        rec?.claims.decision !== "defer" ||
+        rec?.claims.reasonCode !== "session-unkeyed" ||
+        (inputs !== null && "session" in inputs)
+      ) {
+        failures.push(`${jti === undefined ? "absent" : "empty"} send=${text} decision=${rec?.claims.decision} reason=${rec?.claims.reasonCode}`);
+      }
+    }
+    assert.deepEqual(failures, []);
+    const deniedLedger = new MemoryLedger();
+    const deniedProxy = proxyOf({
+      ledger: deniedLedger,
+      nonce: queuedNonce(["send-deny"]),
+      policy: { ...POLICY, sessionTaint: "deny" },
+    });
+    const denied = await deniedProxy.proxy.call(
+      { name: "message.send", arguments: { to: "a@mail.example", text: "hi" } },
+      { brain: "brain-1", scopes: reader.scopes },
+    );
+    assert.match(denied.content[0]?.text ?? "", /denied:session-unkeyed:send-deny/);
+    assert.deepEqual(deniedProxy.seen, []);
+  });
+
+  it("does not hold one issuer because another issuer read on the same jti", async () => {
+    const ledger = new MemoryLedger();
+    const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-a", "send-b"]) });
+    const shared = "shared-jti";
+    const a: Principal = { brain: "alice", iss: "https://issuer-a.example", scopes: reader.scopes, jti: shared };
+    const b: Principal = { brain: "alice", iss: "https://issuer-b.example", scopes: reader.scopes, jti: shared };
+    await proxy.call(readCall, a);
+    const sent = await proxy.call(
+      { name: "message.send", arguments: { to: "a@mail.example", text: "hi" } },
+      b,
+    );
+    assert.equal(sent.isError, false);
+    assert.equal(sent.content[0]?.text, "ok");
+    assert.deepEqual(seen, ["message.read", "message.send"]);
+  });
+
+  it("one clear does not open the other issuer's session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-tenants-"));
+    const ledger = new FileLedger(dir);
+    try {
+      const { proxy, seen } = proxyOf({
+        ledger,
+        nonce: queuedNonce(["read-a", "read-b", "clear-a"]),
+      });
+      const shared = "shared-jti";
+      const a: Principal = { brain: "alice", iss: "https://issuer-a.example", scopes: reader.scopes, jti: shared };
+      const b: Principal = { brain: "alice", iss: "https://issuer-b.example", scopes: reader.scopes, jti: shared };
+      const keyOf = (principal: Principal) =>
+        createHash("sha256").update(tenantKey(principal) + (principal.jti ?? ""), "utf8").digest("hex");
+      assert.notEqual(keyOf(a), keyOf(b));
+      await proxy.call(readCall, a);
+      await proxy.call(readCall, b);
+      appendTaintClearLine(dir, { session: keyOf(a), by: "operator", atMs: 50 });
+      const opened = await proxy.call(
+        { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-a" } },
+        a,
+      );
+      assert.equal(opened.isError, false);
+      assert.equal(opened.content[0]?.text, "ok");
+      const held = await proxy.call(
+        { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-b" } },
+        b,
+      );
+      assert.match(held.content[0]?.text ?? "", /deferred:approval-required:send-b/);
+      assert.deepEqual(seen, ["message.read", "message.read", "message.send"]);
+      const heldRec = (await ledger.decisions()).find((d) => d.claims.ref?.endsWith(":send-b"));
+      assert.equal(heldRec?.claims.reasonCode, "session-tainted");
+      assert.equal(sessionIdOf(a), keyOf(a));
+      assert.equal(sessionIdOf(b), keyOf(b));
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("skips a clear line whose atMs is not a non-negative safe integer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-bad-at-"));
+    const ledger = new FileLedger(dir);
+    const errLines: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      errLines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "read-2"]) });
+      await proxy.call(readCall, reader);
+      writeFileSync(
+        join(dir, "taint-clear.jsonl"),
+        [
+          '{"session":"tok-1","by":"op","via":"cli","atMs":-1}',
+          '{"session":"tok-1","by":"op","via":"cli","atMs":1.5}',
+          '{"session":"tok-1","by":"op","via":"cli","atMs":1e308}',
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const again = await proxy.call(readCall, reader);
+      assert.equal(again.isError, false);
+      const send = await proxy.call(sendCall, reader);
+      assert.match(send.content[0]?.text ?? "", /deferred:approval-required:send-1/);
+      assert.deepEqual(seen, ["message.read", "message.read"]);
+      const stderr = errLines.join("");
+      assert.match(stderr, /taint-clear skipped taint-clear\.jsonl:1/);
+      assert.match(stderr, /taint-clear skipped taint-clear\.jsonl:2/);
+      assert.match(stderr, /taint-clear skipped taint-clear\.jsonl:3/);
+      assert.equal(
+        (await ledger.decisions()).some((d) => d.claims.reasonCode === "taint-cleared"),
+        false,
+      );
+    } finally {
+      process.stderr.write = orig;
+      ledger.close();
+    }
+  });
+
+  it("replays 4000 records in bounded time without blocking another session", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-replay-"));
+    const total = 4000;
+    const seedRef = "read-seed";
+    const seedInputs: DecisionInputs = {
+      principal: { brain: "brain-1", scopes: ["verax:act", "verax:pay", "verax:read"] },
+      inputs: [],
+      session: "tok-1",
+      toolLabels: { readsUntrusted: true },
+    };
+    const decisionLines: string[] = [];
+    const inputLines: string[] = [];
+    for (let i = 0; i < total - 1; i += 1) {
+      const inputs: DecisionInputs = {
+        principal: { brain: "filler", scopes: [] },
+        inputs: [],
+        n: i,
+        pad: "0123456789".repeat(20),
+      } as DecisionInputs;
+      const ref = `f${i}`;
+      inputLines.push(JSON.stringify({ ref, inputs }));
+      decisionLines.push(
+        JSON.stringify({
+          claims: {
+            ref,
+            requestHash: "ab".repeat(32),
+            inputsHash: sha256Canonical(inputs),
+            policyHash: "cd".repeat(32),
+            decision: "deny",
+            reasonCode: "no-rule",
+            subject: "memory.get",
+            timestampMs: 1_700_000_000_000,
+            nonce: ref,
+            prevRecordHash: null,
+            effectHash: null,
+            effectClass: null,
+            decider: "verax-proxy",
+          },
+          publicKeyPem: "test",
+          encoding: "cose",
+          coseHex: "00",
+        }),
+      );
+    }
+    inputLines.push(JSON.stringify({ ref: seedRef, inputs: seedInputs }));
+    decisionLines.push(
+      JSON.stringify({
+        claims: {
+          ref: seedRef,
+          requestHash: "ef".repeat(32),
+          inputsHash: sha256Canonical(seedInputs),
+          policyHash: "cd".repeat(32),
+          decision: "allow",
+          reasonCode: "allow",
+          subject: "message.read",
+          timestampMs: 1_700_000_000_000,
+          nonce: seedRef,
+          prevRecordHash: null,
+          effectHash: "11".repeat(32),
+          effectClass: "message.read",
+          decider: "verax-proxy",
+        },
+        publicKeyPem: "test",
+        encoding: "cose",
+        coseHex: "00",
+      }),
+    );
+    writeFileSync(join(dir, "decisions.jsonl"), `${decisionLines.join("\n")}\n`, "utf8");
+    writeFileSync(join(dir, "inputs.jsonl"), `${inputLines.join("\n")}\n`, "utf8");
+    writeFileSync(
+      join(dir, "effects.jsonl"),
+      `${JSON.stringify({
+        row: {
+          ref: seedRef,
+          effectHash: "11".repeat(32),
+          effectClass: "message.read",
+          timestampMs: 1_700_000_000_000,
+          actor: "brain-1",
+        },
+        witnessClass: "self",
+      })}\n`,
+      "utf8",
+    );
+    const ledger = new FileLedger(dir);
+    try {
+      const { proxy } = proxyOf({ ledger, nonce: queuedNonce(["spare-1", "spare-2"]) });
+      let reads = 0;
+      const orig = ledger.decisions.bind(ledger);
+      let notifyReplay = (): void => {};
+      const replayStarted = new Promise<void>((resolve) => {
+        notifyReplay = resolve;
+      });
+      ledger.decisions = async () => {
+        reads += 1;
+        // The first read is the control sync, outside the admission queue.
+        // The second is the taint replay.
+        if (reads === 2) notifyReplay();
+        return orig();
+      };
+      const markedStarted = performance.now();
+      const marked = proxy.call(sendCall, reader);
+      await replayStarted;
+      const other: Principal = { brain: "brain-2", scopes: new Set(["verax:read"]), jti: "other-1" };
+      const unmarkedStarted = performance.now();
+      const got = await proxy.call({ name: "memory.get", arguments: { id: "m1", _ref: "get-1" } }, other);
+      const unmarkedMs = performance.now() - unmarkedStarted;
+      const sent = await marked;
+      const markedMs = performance.now() - markedStarted;
+      assert.equal(got.isError, false);
+      assert.match(sent.content[0]?.text ?? "", /deferred:approval-required:send-1/);
+      assert.equal((await proxy.inputsLog.get("send-1"))?.sessionTaint?.sourceRef, seedRef);
+      assert.ok(
+        markedMs < 3000 && unmarkedMs < 1000,
+        `replay ${markedMs.toFixed(0)} ms over ${total} records; unmarked call waited ${unmarkedMs.toFixed(0)} ms`,
+      );
+    } finally {
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
