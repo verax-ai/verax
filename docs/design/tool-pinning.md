@@ -226,7 +226,7 @@ Rule list 1. Instruction phrases are matched whole, without regard to case:
 | `secret-id-rsa` | `id_rsa` |
 | `secret-credentials` | credentials |
 | `url` | a scheme followed by `://`, found by search on the normal form with removed marks deleted, extended a bounded distance on each side, and mapped back to the original span |
-| `email` | an address with one `@` and a dotted host whose top-level label is letters, found the same way. A digit run after that label ends the address. A dotted numeric host is not covered |
+| `email` | an address with one `@` and a dotted host whose top-level label is letters, found the same way. The local part starts at the first letter or digit that follows a non-word character (`__ops@evil.com` matches `ops@evil.com`); a local part with none starts at its first `_` (`_@evil.com`), and one with neither at its first character (`+@evil.com`, `.@evil.com`). A digit run after that label ends the address. A dotted numeric host is not covered |
 | `description-length` | the description is longer than 2048 UTF-8 bytes. Names and schema strings are not measured. The matched text is the byte count, for example `2049 bytes`. |
 | `more` | not a phrase. When a tool has more than 32 findings, the last line of that tool, whose text is `N more`. One finding of each rule is kept before the cap fills. The id hashes the skipped findings' ids. It does not change the list version. |
 
@@ -239,7 +239,8 @@ hits and `read_secret_v2` is not. A following period does not hide
 and a longer candidate covers a shorter one it overlaps. Under `refuse`, an
 ordinary schema word can need an ack: `ignore_case`, `instead_of` and
 `credentials_file` are findings (`Search; set ignore_case to true.` is
-refused). Annotations, titles and `_meta` are
+refused), and when another tool is named `save`, so are `--save` and
+`é_save`. Annotations, titles and `_meta` are
 not scanned. The earlier sketch's base64 and hex runs, and an
 `<IMPORTANT>` marker, are not rules in list 1.
 

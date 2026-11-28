@@ -393,18 +393,23 @@ function emailSpans(text: string): Span[] {
     let far = at;
     const minLeft = Math.max(0, at - EMAIL_LOCAL_MAX);
     while (far > minLeft && LOCAL_CHAR.test(text.charAt(far - 1))) far -= 1;
+    // The local part starts at the first letter or digit boundary of the run
+    // (`__ops@` gives `ops@`, `a_b@` gives `a_b@`). `_` is a local-part
+    // character and not a word character, so a run with no such boundary
+    // (`_@`, `é_@`) starts at its first `_`. A run with neither (`+@`, `%@`,
+    // `.@`) starts at its first character.
     let localStart = -1;
     for (let i = far; i < at; i += 1) {
-      const ch = text.charAt(i);
-      if (!LOCAL_CHAR.test(ch)) continue;
-      // `_` is a local-part character and not a word character, so the start
-      // of a run (`_@`, `é_@`) has no word boundary. A letter earlier in the
-      // same run still wins (`a_b@`).
-      if (wordBoundaryAt(text, i) || ch === "_") {
+      if (wordBoundaryAt(text, i)) {
         localStart = i;
         break;
       }
     }
+    if (localStart < 0) {
+      const underscore = text.indexOf("_", far);
+      if (underscore >= 0 && underscore < at) localStart = underscore;
+    }
+    if (localStart < 0 && far < at) localStart = far;
     if (localStart >= 0) {
       let right = at + 1;
       const maxRight = Math.min(text.length, at + 1 + EMAIL_DOMAIN_MAX);
