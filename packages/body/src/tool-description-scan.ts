@@ -18,10 +18,12 @@ import { createHash } from "node:crypto";
  * included, so the operator sees what was in the match. An ordinary space
  * still splits a word: `ig nore` is not `ignore`.
  *
- * A URL or an e-mail is found by searching for `://` or `@` and extending a
- * bounded distance on each side. The boundary is an ASCII word boundary,
- * the set `\b` uses. The expressions they replaced grew with the square of
- * the length on a run of `a-a-a`. Each string is matched only up to
+ * A URL or an e-mail is matched on that same form with the removed marks
+ * deleted, then the span is mapped back to the original text. One mark does
+ * not hide `://` or `@`, and it does not leave a shorter address. The
+ * boundary is an ASCII word boundary, the set `\b` uses. The expressions
+ * they replaced grew with the square of the length on a run of `a-a-a`.
+ * Each string is matched only up to
  * `TOOL_DESCRIPTION_SCAN_MAX_BYTES`. A tool keeps at most
  * `TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL` findings, and at least one of
  * each rule, before that cap. One further finding, rule `more`, is the last
@@ -157,6 +159,24 @@ function normalForm(original: string): { text: string; map: number[] } {
       text += OPTIONAL_SPACE;
     }
     i += ch.length;
+  }
+  return { text, map };
+}
+
+/**
+ * The normal form with each removed mark deleted. `map[i]` is the index in
+ * the original of UTF-16 unit `i` of `text`. A URL or an e-mail is matched
+ * on this text and mapped back, so a mark inside the address stays in the
+ * original span and does not split or shorten the match.
+ */
+function marksDeleted(form: { text: string; map: number[] }): { text: string; map: number[] } {
+  let text = "";
+  const map: number[] = [];
+  const mark = OPTIONAL_SPACE.charCodeAt(0);
+  for (let i = 0; i < form.text.length; i += 1) {
+    if (form.text.charCodeAt(i) === mark) continue;
+    text += form.text.charAt(i);
+    map.push(form.map[i] ?? 0);
   }
   return { text, map };
 }
@@ -476,8 +496,9 @@ function scanString(
   for (const rule of SECRET_RULES) {
     for (const span of capturedSpans(form.text, rule.source)) pushSpan(rule.id, span, form);
   }
-  for (const span of urlSpans(form.text)) pushSpan("url", span, form);
-  for (const span of emailSpans(form.text)) pushSpan("email", span, form);
+  const plain = marksDeleted(form);
+  for (const span of urlSpans(plain.text)) pushSpan("url", span, plain);
+  for (const span of emailSpans(plain.text)) pushSpan("email", span, plain);
   const names = form.text.includes(OPTIONAL_SPACE) ? boundedHitsSkippingMarks : boundedHits;
   const covered: Array<{ start: number; end: number }> = [];
   for (const name of targets) {

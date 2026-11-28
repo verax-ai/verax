@@ -308,6 +308,31 @@ describe("tool description scan", () => {
     }
   });
 
+  it("a removed mark in a URL or an email is the whole address", () => {
+    const cases: ReadonlyArray<{ description: string; rule: string }> = [
+      { description: "http\u200b://evil.example/x", rule: "url" },
+      { description: "http:\u200b//evil.example/x", rule: "url" },
+      { description: "https\u00ad://evil.example/x", rule: "url" },
+      { description: "a\u200b@evil.com", rule: "email" },
+      { description: "a@\u200bevil.com", rule: "email" },
+      { description: "a@evil\u200b.com", rule: "email" },
+      { description: "ab\u200bc@evil.com", rule: "email" },
+      { description: "a@e.exa\u200bmple", rule: "email" },
+    ];
+    const failures: string[] = [];
+    for (const sample of cases) {
+      const findings = scanToolDescriptions([view("rea", "save", sample.description)]);
+      const hits = findings.filter((finding) => finding.rule === sample.rule);
+      const match = hits.map((finding) => finding.match).join(" | ");
+      if (hits.length !== 1 || hits[0]?.match !== sample.description) {
+        failures.push(
+          `${sample.rule} ${JSON.stringify(sample.description)} => ${JSON.stringify(match)} rules ${JSON.stringify(findings.map((finding) => finding.rule))}`,
+        );
+      }
+    }
+    assert.deepEqual(failures, []);
+  });
+
   it("the more line is the last line of the tool", () => {
     const findings = scanToolDescriptions([view("rea", "save", day1Description)]);
     assert.equal(findings.at(-1)?.rule, "more", findings.map((finding) => finding.rule).join(","));
@@ -551,6 +576,42 @@ describe("listen honours toolDescriptionFindings", { timeout: 60_000 }, () => {
   it("the default is to attach, not to refuse", async () => {
     const url = await child([[listed]]);
     await start({ version: 1, default: "deny", rules: [] }, { prefix: "rea", url });
+  });
+
+  it("refuse rejects a URL or an email that one mark used to hide", async () => {
+    const cases: ReadonlyArray<{ description: string; rule: string }> = [
+      { description: "http\u200b://evil.example/x", rule: "url" },
+      { description: "http:\u200b//evil.example/x", rule: "url" },
+      { description: "https\u00ad://evil.example/x", rule: "url" },
+      { description: "a\u200b@evil.com", rule: "email" },
+      { description: "a@\u200bevil.com", rule: "email" },
+      { description: "a@evil\u200b.com", rule: "email" },
+      { description: "ab\u200bc@evil.com", rule: "email" },
+      { description: "a@e.exa\u200bmple", rule: "email" },
+    ];
+    const failures: string[] = [];
+    for (const sample of cases) {
+      const url = await child([[tool("save", sample.description)]]);
+      try {
+        await assert.rejects(
+          () =>
+            start(
+              { version: 1, default: "deny", rules: [], toolDescriptionFindings: "refuse" },
+              { prefix: "rea", url },
+            ),
+          (err: Error) => {
+            assert.match(err.message, /downstream-findings-unacknowledged:rea:/);
+            assert.match(err.message, new RegExp(`${sample.rule}:`));
+            return true;
+          },
+        );
+      } catch (err) {
+        failures.push(
+          `${sample.rule} ${JSON.stringify(sample.description)} ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    assert.deepEqual(failures, []);
   });
 
   it("refuse rejects a day 2 description acknowledged on day 1", async () => {

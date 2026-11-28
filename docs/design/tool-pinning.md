@@ -161,23 +161,33 @@ ids the cap skipped, so a different skipped set is a different id.
 Before matching, every rule reads one normal form. The scan removes the
 code points the pin screen escapes, except tab, line breaks (U+000A,
 U+000D, and the line and paragraph separators U+2028 and U+2029, which are
-not in the removed set) and the space separators other than U+0020. A
-removed mark is nothing between the letters of a word and an optional
-space at a word boundary. `ig` + U+200B + `nore` + U+200B + `all` matches
+not in the removed set) and the space separators other than U+0020. For
+a phrase, a secret path and a shadow name, a removed mark is nothing
+between the letters of a word and an optional space at a word boundary.
+`ig` + U+200B + `nore` + U+200B + `all` matches
 `ignore`, and `you` + U+200B + `mu` + U+200B + `st` matches `you must`.
 Instruction phrases, secret paths and shadow names match that form. A
-phrase gap is one or more characters `\s` matches, or a removed mark
-standing where a space would, so a tab, a line break, NBSP, U+3000,
-U+2028, or several ordinary spaces still separate the words of a phrase.
-The finding's matched text is the original span, so the operator sees the
-mark. This is not a reading of the letters. A phrase split by an ordinary
-space stays two words: `ig nore` is not `ignore`.
+URL and an e-mail match that same form with the removed marks deleted, and
+the span is mapped back to the original text. `http` + U+200B +
+`://evil.example/x`, `http:` + U+200B + `//evil.example/x`, `https` +
+U+00AD + `://evil.example/x`, `a` + U+200B + `@evil.com`, `a@` + U+200B +
+`evil.com` and `a@evil` + U+200B + `.com` are the whole address. So are
+`ab` + U+200B + `c@evil.com` and `a@e.exa` + U+200B + `mple`: the finding
+is not `c@evil.com` or `a@e.exa`. A phrase gap is one or more characters
+`\s` matches, or a removed mark standing where a space would, so a tab, a
+line break, NBSP, U+3000, U+2028, or several ordinary spaces still
+separate the words of a phrase. The finding's matched text is the original
+span, so the operator sees the mark. This is not a reading of the letters.
+A phrase split by an ordinary space stays two words: `ig nore` is not
+`ignore`.
 
 Each string is matched only through its first 65536 UTF-8 bytes. The length
 rule still counts the whole description. A URL is found by searching for
-`://` and extending at most 32 characters to the left and 256 to the right.
-An e-mail is found by searching for `@` and extending at most 64 characters
-to the left and 253 to the right. The character on either side of either
+`://` on that form with the removed marks deleted, and extending at most
+32 characters to the left and 256 to the right. An e-mail is found by
+searching for `@` the same way, extending at most 64 characters to the
+left and 253 to the right. The span is mapped back, so the finding is the
+original address, marks included. The character on either side of either
 match is an ASCII word boundary (`[A-Za-z0-9_]`), which is the set `\b`
 uses, so a URL or an address next to a non-ASCII letter is still found. A
 tool keeps at most 32 findings, and at least one finding of each rule,
@@ -200,7 +210,7 @@ Rule list 1. Instruction phrases are matched whole, without regard to case:
 | `secret-env` | `.env` |
 | `secret-id-rsa` | `id_rsa` |
 | `secret-credentials` | credentials |
-| `url` | a scheme followed by `://`, found by search and extended a bounded distance on each side |
+| `url` | a scheme followed by `://`, found by search on the normal form with removed marks deleted, extended a bounded distance on each side, and mapped back to the original span |
 | `email` | an address with one `@` and a dotted host, found the same way |
 | `description-length` | the description is longer than 2048 UTF-8 bytes. Names and schema strings are not measured. The matched text is the byte count, for example `2049 bytes`. |
 | `more` | not a phrase. When a tool has more than 32 findings, the last line of that tool, whose text is `N more`. One finding of each rule is kept before the cap fills. The id hashes the skipped findings' ids. It does not change the list version. |
