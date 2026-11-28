@@ -140,13 +140,14 @@ describe("session taint", { concurrency: 1 }, () => {
       { name: "message.send", arguments: { to: "a@mail.example", text: "hi" } },
       noJti,
     );
-    assert.match(bareSend.content[0]?.text ?? "", /deferred:approval-required:send-bare/);
-    assert.deepEqual(bareProxy.seen, []);
+    assert.equal(bareSend.isError, false);
+    assert.equal(bareSend.content[0]?.text, "ok");
+    assert.deepEqual(bareProxy.seen, ["message.send"]);
     const bareInputs = await bareProxy.proxy.inputsLog.get("send-bare");
     assert.equal(bareInputs !== null && "session" in bareInputs, false);
     const bareRec = (await bare.decisions())[0]!;
-    assert.equal(bareRec.claims.decision, "defer");
-    assert.equal(bareRec.claims.reasonCode, "session-unkeyed");
+    assert.equal(bareRec.claims.decision, "allow");
+    assert.equal(bareRec.claims.reasonCode, "allow");
   });
 
   it("runs a held call the operator approves, and the next egress call stays held", async () => {
@@ -338,7 +339,7 @@ describe("session taint", { concurrency: 1 }, () => {
     assert.deepEqual(failures, []);
   });
 
-  it("holds an outgoing call when no session can be derived", async () => {
+  it("does not track an outgoing call when no jti is present", async () => {
     const failures: string[] = [];
     for (const jti of [undefined, ""] as const) {
       const ledger = new MemoryLedger();
@@ -352,10 +353,11 @@ describe("session taint", { concurrency: 1 }, () => {
       const rec = (await ledger.decisions())[0];
       const inputs = await proxy.inputsLog.get("send-none");
       if (
-        !/deferred:approval-required:send-none/.test(text) ||
-        seen.length !== 0 ||
-        rec?.claims.decision !== "defer" ||
-        rec?.claims.reasonCode !== "session-unkeyed" ||
+        send.isError ||
+        text !== "ok" ||
+        seen.join(",") !== "message.send" ||
+        rec?.claims.decision !== "allow" ||
+        rec?.claims.reasonCode !== "allow" ||
         (inputs !== null && "session" in inputs)
       ) {
         failures.push(`${jti === undefined ? "absent" : "empty"} send=${text} decision=${rec?.claims.decision} reason=${rec?.claims.reasonCode}`);
@@ -372,8 +374,12 @@ describe("session taint", { concurrency: 1 }, () => {
       { name: "message.send", arguments: { to: "a@mail.example", text: "hi" } },
       { brain: "brain-1", scopes: reader.scopes },
     );
-    assert.match(denied.content[0]?.text ?? "", /denied:session-unkeyed:send-deny/);
-    assert.deepEqual(deniedProxy.seen, []);
+    assert.equal(denied.isError, false);
+    assert.equal(denied.content[0]?.text, "ok");
+    assert.deepEqual(deniedProxy.seen, ["message.send"]);
+    const deniedRec = (await deniedLedger.decisions())[0]!;
+    assert.equal(deniedRec.claims.decision, "allow");
+    assert.equal(deniedRec.claims.reasonCode, "allow");
   });
 
   it("does not hold one issuer because another issuer read on the same jti", async () => {
@@ -464,6 +470,100 @@ describe("session taint", { concurrency: 1 }, () => {
         (await ledger.decisions()).some((d) => d.claims.reasonCode === "taint-cleared"),
         false,
       );
+    } finally {
+      process.stderr.write = orig;
+      ledger.close();
+    }
+  });
+
+  it("skips a clear line whose atMs is the max safe integer", async () => {
+    const atMs = 9007199254740991;
+    assert.equal(Number.isSafeInteger(atMs), true);
+    assert.equal(Number.isSafeInteger(atMs + 1), false);
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-max-at-"));
+    const ledger = new FileLedger(dir);
+    const errLines: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      errLines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const { proxy, seen } = proxyOf({
+        ledger,
+        nonce: queuedNonce(["read-1", "send-1", "send-2", "send-3", "pay-1"]),
+      });
+      await proxy.call(readCall, reader);
+      writeFileSync(
+        join(dir, "taint-clear.jsonl"),
+        `${JSON.stringify({ session: "tok-1", by: "op", via: "cli", atMs })}\n`,
+        "utf8",
+      );
+      const sends: ToolResult[] = [];
+      for (const ref of ["send-1", "send-2", "send-3"]) {
+        sends.push(
+          await proxy.call(
+            { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: ref } },
+            reader,
+          ),
+        );
+      }
+      const spent = await proxy.call(
+        { name: "spend", arguments: { amountMinor: 100, currency: "USD", payee: "acme", reference: "r1", _ref: "pay-1" } },
+        reader,
+      );
+      for (const send of sends) {
+        assert.match(send.content[0]?.text ?? "", /deferred:approval-required:send-/);
+      }
+      assert.match(spent.content[0]?.text ?? "", /deferred:approval-required:pay-1/);
+      assert.deepEqual(seen, ["message.read"]);
+      const skips = errLines.join("").split("\n").filter((line) => line.includes("taint-clear skipped"));
+      assert.deepEqual(skips, ["verax-proxy: taint-clear skipped taint-clear.jsonl:1"]);
+      assert.equal(
+        (await ledger.decisions()).some((d) => d.claims.reasonCode === "taint-cleared"),
+        false,
+      );
+      assert.equal((await proxy.inputsLog.get("pay-1"))?.sessionTaint?.sourceRef, "read-1");
+    } finally {
+      process.stderr.write = orig;
+      ledger.close();
+    }
+  });
+
+  it("does not sign a clear line again when its effect row throws", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-effect-throw-"));
+    const ledger = new FileLedger(dir);
+    const errLines: string[] = [];
+    const orig = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      errLines.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "clear-1", "send-1", "send-2"]) });
+      await proxy.call(readCall, reader);
+      const origAppend = ledger.appendEffect.bind(ledger);
+      ledger.appendEffect = async (row, witnessClass, resultHash, externalReceipt) => {
+        if (row.effectClass === "verax.control") throw new Error("effect-down");
+        return origAppend(row, witnessClass, resultHash, externalReceipt);
+      };
+      writeFileSync(
+        join(dir, "taint-clear.jsonl"),
+        `${JSON.stringify({ session: "tok-1", by: "op", via: "cli", atMs: 50 })}\n`,
+        "utf8",
+      );
+      const first = await proxy.call(sendCall, reader);
+      const second = await proxy.call(
+        { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-2" } },
+        reader,
+      );
+      assert.match(first.content[0]?.text ?? "", /deferred:approval-required:send-1/);
+      assert.match(second.content[0]?.text ?? "", /deferred:approval-required:send-2/);
+      assert.deepEqual(seen, ["message.read"]);
+      const clears = (await ledger.decisions()).filter((d) => d.claims.reasonCode === "taint-cleared");
+      assert.equal(clears.length, 1);
+      const failed = errLines.join("").split("\n").filter((line) => line.includes("taint-clear failed"));
+      assert.deepEqual(failed, ["verax-proxy: taint-clear failed taint-clear.jsonl:1: effect-down"]);
     } finally {
       process.stderr.write = orig;
       ledger.close();

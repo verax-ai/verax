@@ -15,8 +15,9 @@ import {
 
 const USAGE = `usage: verax explain <stateDir> <ref>
 
-  For a held or denied egress call, prints the decision, the rule, and the
-  record id of the call that tainted the session. Does not take the ledger lock.
+  Prints the decision and the reason. When the inputs name a taint source,
+  also prints the rule and the record id of the call that tainted the session.
+  Does not take the ledger lock.
 `;
 
 function readJsonl(path: string): unknown[] {

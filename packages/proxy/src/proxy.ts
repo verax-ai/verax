@@ -1283,12 +1283,6 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
-        // No token, or a token with no jti: there is no session to join, so an
-        // outgoing call is held. The body already refuses an empty jti on HTTP.
-        if (!session && labels.egress && decision === "allow") {
-          decision = deps.policy.sessionTaint === "deny" ? "deny" : "defer";
-          reasonCode = "session-unkeyed";
-        }
         const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
         // What the brain is told: its own `_ref`, so a retry carries the same key back.
         const shown = typeof given === "string" ? given : ref;

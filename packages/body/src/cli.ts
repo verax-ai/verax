@@ -77,8 +77,8 @@ Usage: verax <command> [options]
                        halt on silence; --url <https://host/healthz> --token-file <path>
                        reports remotely (remote halt is out of scope)
   explain <stateDir> <ref>
-                       for a held or denied egress call, the call that tainted
-                       the session and the rule that held it
+                       prints the decision and the reason. When the inputs name
+                       a taint source, also the source and the rule
   taint clear <stateDir> --session <jti>
                        clear that token's session taint. The body signs the
                        clear the next time it syncs. A tool call cannot do this.

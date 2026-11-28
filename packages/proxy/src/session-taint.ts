@@ -80,9 +80,14 @@ function clearSessionToken(value: unknown): string | null {
   return value;
 }
 
-/** Cedulon accepts a decision time only when it is a non-negative safe integer. */
+/**
+ * Cedulon accepts a decision time only when it is a non-negative safe integer.
+ * The effect extract's window ends one millisecond later, so that sum has to
+ * be a safe integer too. `9007199254740991` is safe, and the next integer is not.
+ */
 function clearAtMs(value: unknown): number | null {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  if (!Number.isSafeInteger(value + 1)) return null;
   return value;
 }
 
@@ -117,6 +122,7 @@ export function noteTaintClear(memory: TaintMemory, token: string): void {
 }
 
 type ClearLine = { session: string; by: string; via: "cli"; atMs: number };
+type ParsedClearLine = ClearLine & { lineNo: number };
 
 /**
  * The operator command appends one line. The body copies it into a signed
@@ -132,7 +138,7 @@ export function appendTaintClearLine(stateDir: string, line: { session: string; 
   appendFileSync(join(stateDir, TAINT_CLEAR_FILE), `${JSON.stringify(row)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
-function readClearLines(stateDir: string, warned: Set<string>): ClearLine[] {
+function readClearLines(stateDir: string, warned: Set<string>): ParsedClearLine[] {
   let text: string;
   try {
     text = readFileSync(join(stateDir, TAINT_CLEAR_FILE), "utf8");
@@ -140,7 +146,7 @@ function readClearLines(stateDir: string, warned: Set<string>): ClearLine[] {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
-  const out: ClearLine[] = [];
+  const out: ParsedClearLine[] = [];
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
@@ -159,7 +165,7 @@ function readClearLines(stateDir: string, warned: Set<string>): ClearLine[] {
       const session = clearSessionToken(row.session);
       if (!session) continue;
       const by = typeof row.by === "string" && row.by !== "" && row.by.length <= 256 ? row.by : "unknown";
-      out.push({ session, by, via: "cli", atMs });
+      out.push({ session, by, via: "cli", atMs, lineNo: i + 1 });
     } catch {
       // A torn last line is skipped. The next append is a new line.
     }
@@ -255,52 +261,62 @@ export async function applyTaintClearFile(opts: {
   for (const line of readClearLines(opts.stateDir, opts.memory.clearWarned)) {
     const requestHash = clearRequestHash(line);
     if (opts.memory.recorded.has(requestHash)) continue;
-    const ref = opts.nonce();
-    const inputs: DecisionInputs = {
-      principal: { brain: "verax-proxy", scopes: [] },
-      inputs: [],
-      taintClear: { session: line.session, by: line.by, via: line.via, atMs: line.atMs },
-    };
-    const inputsHash = sha256Canonical(inputs);
-    const effectHash = sha256Canonical({
-      action: "taint-clear",
-      session: line.session,
-      by: line.by,
-      via: line.via,
-      atMs: line.atMs,
-    });
-    await opts.inputsLog.append(ref, inputs);
-    await opts.ledger.appendDecisionChained((prevRecordHash) =>
-      signDecisionRecord(
-        {
-          decider: "verax-proxy",
-          subject: TAINT_CLEAR_SUBJECT,
-          requestHash,
-          policyHash: opts.policyHash,
-          inputsHash,
-          decision: "allow",
-          reasonCode: TAINT_CLEAR_REASON,
-          ref,
-          effectHash,
-          effectClass: CONTROL_EFFECT,
-          timestampMs: line.atMs,
-          nonce: ref,
-          prevRecordHash,
-        },
-        opts.recordSigner.privateKeyPem,
-        opts.recordSigner.publicKeyPem,
-      ),
-    );
-    const row: EffectRow = {
-      ref,
-      effectHash,
-      effectClass: CONTROL_EFFECT,
-      timestampMs: line.atMs,
-      actor: line.by,
-    };
-    await opts.ledger.appendEffect(row, "self", effectHash);
-    opts.memory.recorded.add(requestHash);
-    noteTaintClear(opts.memory, line.session);
+    try {
+      const ref = opts.nonce();
+      const inputs: DecisionInputs = {
+        principal: { brain: "verax-proxy", scopes: [] },
+        inputs: [],
+        taintClear: { session: line.session, by: line.by, via: line.via, atMs: line.atMs },
+      };
+      const inputsHash = sha256Canonical(inputs);
+      const effectHash = sha256Canonical({
+        action: "taint-clear",
+        session: line.session,
+        by: line.by,
+        via: line.via,
+        atMs: line.atMs,
+      });
+      await opts.inputsLog.append(ref, inputs);
+      await opts.ledger.appendDecisionChained((prevRecordHash) =>
+        signDecisionRecord(
+          {
+            decider: "verax-proxy",
+            subject: TAINT_CLEAR_SUBJECT,
+            requestHash,
+            policyHash: opts.policyHash,
+            inputsHash,
+            decision: "allow",
+            reasonCode: TAINT_CLEAR_REASON,
+            ref,
+            effectHash,
+            effectClass: CONTROL_EFFECT,
+            timestampMs: line.atMs,
+            nonce: ref,
+            prevRecordHash,
+          },
+          opts.recordSigner.privateKeyPem,
+          opts.recordSigner.publicKeyPem,
+        ),
+      );
+      // Seen before the effect row. A throw there must not sign this line again.
+      opts.memory.recorded.add(requestHash);
+      const row: EffectRow = {
+        ref,
+        effectHash,
+        effectClass: CONTROL_EFFECT,
+        timestampMs: line.atMs,
+        actor: line.by,
+      };
+      await opts.ledger.appendEffect(row, "self", effectHash);
+      noteTaintClear(opts.memory, line.session);
+    } catch (err) {
+      const message = (err instanceof Error ? err.message : "taint-clear-failed").replace(/[\r\n]+/g, " ").slice(0, 200);
+      const warnKey = `apply:${line.lineNo}:${requestHash}`;
+      if (!opts.memory.clearWarned.has(warnKey)) {
+        opts.memory.clearWarned.add(warnKey);
+        process.stderr.write(`verax-proxy: taint-clear failed ${TAINT_CLEAR_FILE}:${line.lineNo}: ${message}\n`);
+      }
+    }
   }
 }
 
