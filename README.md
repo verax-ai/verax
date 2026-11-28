@@ -307,6 +307,30 @@ at `vectors-v1` with verifiers of their own and posted the results:
 A matching run shows that another verifier reads these encodings and reaches
 the same verdict at the same stage. It is not an independent audit of the body.
 
+## Rehearse a policy before switching it on
+
+`verax policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>`
+reads the ledger and re-evaluates each recorded decision under that policy.
+It writes nothing and runs no tool. The table lists how many decisions stay
+the same and how many move, for example allow to deny or allow to held
+(`held` is the ledger's defer). When the rehearsed policy's hash is the
+hash on the record, the decision is unchanged. Otherwise a decision the
+rehearsal cannot reproduce is counted as not rehearsable, never as changed or
+unchanged: a rule that needs an argument, a counter, free space or text
+the record does not keep; a data-class policy, because the proxy refuses
+arguments deeper than 64 before any rule and the record does not keep
+them; a higher disk limit than the recorded policy, which the proxy checks
+before any rule; an allow or a hold
+whose recorded policy snapshot is missing or unreadable; a deny for
+memory.get or audit.explain that would become an allow or a hold, because
+the tenant gate reads arguments the record does not keep; or a timestamp
+outside -8.64e15..8.64e15. Exit 0 when no rehearsed decision changes,
+1 when a rehearsed decision changes, and 2 on usage or a read error.
+
+A rehearsal shows what the recorded calls would get. It says nothing about
+calls that were never made. The detail is in
+[docs/design/policy-rehearsal.md](docs/design/policy-rehearsal.md).
+
 ## Install
 
 ```sh
@@ -368,6 +392,33 @@ true.
   read fail closed.
 - Doctor and heartbeat: `verax doctor` names what is missing or stale before
   the first call finds out.
+- Downstream HTTP: an HTTP downstream must require a credential that only
+  the Verax service holds, set in `headers`. A body without a JWKS file
+  refuses one that has no credential in `headers`, that answers one
+  `initialize` sent with none of those headers
+  (`downstream-http-credential-required:<prefix>`), or whose probe cannot
+  decide (`downstream-http-credential-undecided:<prefix>`). A body with a
+  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (`verax
+  install` writes it into `verax.env`). The probe's `initialize` is the one
+  the real connection sends: the same client name and version, the same
+  capabilities, the same protocol version, and the same `Accept` and
+  `Content-Type`, with none of the configured headers. It reads the stream
+  as it arrives and counts only the message whose `id` is its request. A JSON-RPC `result` is enough
+  (`"error": null` counts), and a 2xx that times out after the headers,
+  passes 1 MiB before that message, or does not parse, is refused as
+  `downstream-http-credential-required`. Only 401 and 403 count as the child
+  refusing the probe. Any other status, a JSON-RPC `error`, a connection
+  error, or a timeout before the headers is
+  `downstream-http-credential-undecided`. `"unauthenticated":
+  "acknowledged"` is the only way to attach it anyway, and that field is
+  part of the pin. `verax doctor --env-file` loads the file the way `verax
+  serve --env-file` does, fails when the probe sees a result or cannot
+  decide, and warns for an acknowledgement. Doctor does not open `verax.env`
+  unless the flag names it. `verax init --local` does not write
+  `VERAX_INSTALLED` and only warns; at attach that warning is one line on
+  stderr. The probe shows that the downstream refuses an unauthenticated
+  `initialize` identical to the one Verax sends. It cannot check where else
+  the downstream's own credential is stored.
 
 ### Watch for silence
 
