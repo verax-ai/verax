@@ -247,11 +247,12 @@ export type ApprovalSignature = {
 };
 
 /**
- * The model a brain's decision was made under. `digest` is the SHA-256 of
- * the bytes Verax hashed for this decision, or null when it did not hash a
- * file. It is never a pinned digest Verax did not compute. `source` is
- * `measured` only when `digest` is a hash computed for that row. A hosted
- * model, an unpinned file, and a weights file that could not be hashed are
+ * The model a brain's decision was made under. `digest` is the SHA-256
+ * Verax computed the last time the weights file's size and modification
+ * time changed, or null when it did not hash a file. It is never a pinned
+ * digest Verax did not compute. `source` is `measured` only when `digest`
+ * is that hash. A hosted model, an unpinned file, and a weights file that
+ * could not be hashed are
  * `declared` with `digest` null. A model carried from an earlier row when
  * the gate returns nothing is `declared` with `digest` null.
  */

@@ -463,12 +463,17 @@ async function approvePendingUnlocked(opts: {
   }
   if (opts.now() > snap.expiresAtMs) {
     const expireRef = opts.nonce();
-    const prior = await inputsLog.get(opts.ref);
+    // The gate is not asked. The model is the signed defer's, never the
+    // ref's last inputs line, and it is not signed as measured.
+    const prior = signed.inputs;
+    const carried: DecisionModel | undefined = prior?.model
+      ? { id: prior.model.id, digest: null, source: "declared" }
+      : undefined;
     const inputs: DecisionInputs = {
       principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
       inputs: prior?.inputs ?? [],
       approver: approverInputs(opts),
-      ...(prior?.model ? { model: prior.model } : {}),
+      ...(carried ? { model: carried } : {}),
     };
     const inputsHash = sha256Canonical(inputs);
     await inputsLog.append(expireRef, inputs);

@@ -304,6 +304,10 @@ export function createModelGate(opts: {
   const cache = new Map<string, FileCache>();
   const noted = new Set<string>();
   let declaredModels = new Set<string>();
+  // Empty `declaredModels` is both "no good read yet" and "a good read with
+  // no model". The flag is the first of those. A start that found no roster
+  // is not a fresh gate: while running it refuses nobody new.
+  let noGoodReadYet = true;
   let force = false;
 
   function loadRoster(): RosterRead {
@@ -317,6 +321,7 @@ export function createModelGate(opts: {
       if (agent.model !== undefined) next.add(agent.id);
     }
     declaredModels = next;
+    noGoodReadYet = false;
   }
 
   /** `verax model pin` writes `models/<sha256>.json` beside the roster. */
@@ -420,7 +425,7 @@ export function createModelGate(opts: {
     const doc = loadRoster();
     if (doc.status === "missing") return null;
     if (doc.status === "invalid") {
-      const pinnedHere = declaredModels.has(brain) || (declaredModels.size === 0 && manifestBrains().has(brain));
+      const pinnedHere = declaredModels.has(brain) || (noGoodReadYet && manifestBrains().has(brain));
       if (!pinnedHere) return null;
       return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
     }
@@ -468,9 +473,13 @@ export function createModelGate(opts: {
       force = true;
       try {
         const doc = loadRoster();
-        if (doc.status === "missing") return;
+        if (doc.status === "missing") {
+          noGoodReadYet = false;
+          return;
+        }
         if (doc.status === "invalid") {
           if (declaredModels.size > 0 || manifestOnDisk()) throw new Error(rosterRefusal(doc.reason));
+          noGoodReadYet = false;
           return;
         }
         remember(doc.value);

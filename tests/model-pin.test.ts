@@ -5,7 +5,7 @@
 
 import { strict as assert } from "node:assert";
 import { createHash, createPublicKey, verify as verifySig } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
@@ -23,6 +23,7 @@ import { createModelGate, hashWeightsFile, runModelPin, type ModelGate } from ".
 import { listen } from "../packages/body/src/server.ts";
 import { renderVerify, runVerify } from "../packages/body/src/verify-cli.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { approvePending } from "../packages/proxy/src/approvals.ts";
 import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, MemoryLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
@@ -999,5 +1000,157 @@ describe("model pin c4", () => {
     await gate.assertStart();
     const approved = await approveHeld({ declareModel: false, breakRoster: "json", changeWeights: false });
     assert.equal(approved.code, 0, approved.err + approved.out);
+  });
+});
+
+describe("model pin c5", () => {
+  const spendPolicy = {
+    version: 1,
+    default: "deny",
+    approvalTtlMs: 30,
+    rules: [
+      {
+        id: "spend-true",
+        tool: "spend",
+        requires: ["verax:pay"],
+        mode: "approve",
+        text: "Spends need operator approval.",
+        spend: { maxAmountMinor: 200_000, currency: "TRY", payees: ["true-ads"], dailyMaxMinor: 300_000 },
+      },
+    ],
+  };
+  const payer = { brain: "brain-1", scopes: new Set(["verax:pay"]) };
+
+  function plantNamedManifest(dir: string, brain: string): void {
+    const folder = join(dir, "models");
+    mkdirSync(folder, { recursive: true });
+    const body = `${JSON.stringify({ v: 1, brain })}\n`;
+    const digest = createHash("sha256").update(body).digest("hex");
+    writeFileSync(join(folder, `${digest}.json`), body);
+  }
+
+  async function expirePinnedSpend(opts: { changeWeights: boolean; forge: boolean }): Promise<{
+    stateDir: string;
+    model: { id?: string; digest?: string | null; source?: string };
+  }> {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const roster = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(roster, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    applyPin(roster, "brain-1", printedPin(accepted.text));
+    const stateDir = temp();
+    const gate = createModelGate({ inventoryFile: roster, stateDir });
+    await gate.assertStart();
+    let nowMs = 1_700_000_000_000;
+    const ledger = new FileLedger(stateDir);
+    ledgers.push(ledger);
+    const proxy = createProxy({
+      policy: loadPolicy(spendPolicy),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => nowMs,
+      nonce: () => "pay-1",
+      modelIdentity: (brain: string) => gate.identity(brain),
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    const held = await proxy.call(
+      { name: "spend", arguments: { amountMinor: 100, currency: "TRY", payee: "true-ads", reference: "r1" } },
+      payer,
+    );
+    assert.match(held.content[0]?.text ?? "", /deferred:approval-required:pay-1/);
+    const prior = await proxy.inputsLog.get("pay-1");
+    assert.equal(prior?.model?.source, "measured");
+    assert.equal(prior?.model?.id, "local-1");
+    if (opts.changeWeights) writeFileSync(weights, "other-bytes");
+    if (opts.forge) {
+      appendFileSync(
+        join(stateDir, "inputs.jsonl"),
+        `${JSON.stringify({
+          ref: "pay-1",
+          inputs: {
+            principal: { brain: "brain-1", scopes: ["verax:pay"] },
+            inputs: [],
+            model: { id: "forged-model", digest: "a".repeat(64), source: "measured" },
+          },
+        })}\n`,
+      );
+    }
+    nowMs += 31;
+    const expired = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => nowMs,
+      nonce: () => "exp-1",
+      ref: "pay-1",
+      approverId: "op-1",
+      via: "cli",
+      policyHash: (await ledger.decisions()).find((row) => row.claims.ref === "pay-1")!.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    if (expired.ok) assert.fail("approval did not expire");
+    assert.equal(expired.reason, "expired");
+    const row = await proxy.inputsLog.get("exp-1");
+    ledger.close();
+    return {
+      stateDir,
+      model: { id: row?.model?.id, digest: row?.model?.digest ?? null, source: row?.model?.source },
+    };
+  }
+
+  it("an expired approval does not sign a measured digest after the weights change", async () => {
+    const expired = await expirePinnedSpend({ changeWeights: true, forge: false });
+    assert.equal(expired.model.source, "declared");
+    assert.equal(expired.model.digest, null);
+    assert.equal(expired.model.id, "local-1");
+    const verified = await verifyLedger(expired.stateDir);
+    assert.equal(verified.ok, true, JSON.stringify(verified.problems));
+    const row = (verified.models ?? []).find((model) => model.ref === "exp-1");
+    assert.equal(row?.source, "declared");
+    assert.equal(row?.digest, null);
+    assert.equal(row?.id, "local-1");
+    let explained = "";
+    const code = await runExplain([expired.stateDir, "exp-1"], (line) => {
+      explained += line;
+    });
+    assert.equal(code, 0, explained);
+    assert.match(explained, /model local-1 digest none declared/);
+  });
+
+  it("an expired approval keeps the signed model when a measured line is appended", async () => {
+    const expired = await expirePinnedSpend({ changeWeights: false, forge: true });
+    assert.equal(expired.model.id, "local-1");
+    assert.equal(expired.model.source, "declared");
+    assert.equal(expired.model.digest, null);
+    const verified = await verifyLedger(expired.stateDir);
+    assert.equal(verified.ok, true, JSON.stringify(verified.problems));
+    const row = (verified.models ?? []).find((model) => model.ref === "exp-1");
+    assert.equal(row?.id, "local-1");
+    assert.notEqual(row?.id, "forged-model");
+    assert.equal(row?.source, "declared");
+    assert.equal(row?.digest, null);
+  });
+
+  it("a good read with no model does not refuse a brain a manifest names", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1")]);
+    plantNamedManifest(dir, "brain-1");
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    breakOneJsonCharacter(file);
+    assert.equal(await gate.identity("brain-1"), null);
+  });
+
+  it("a gate that started with no roster does not refuse a brain a later manifest names", async () => {
+    const dir = temp();
+    const file = join(dir, "roster.json");
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    writeFileSync(file, "{");
+    plantNamedManifest(dir, "brain-1");
+    assert.equal(await gate.identity("brain-1"), null);
   });
 });

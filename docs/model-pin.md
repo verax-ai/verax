@@ -37,7 +37,7 @@ read had a brain that declared a model. Then the start stops with
 the brains that declared a model in the last good read.
 `verax approve` builds a fresh gate, so it has no last good read. When
 the roster is invalid and a manifest in `models/` names the brain,
-approve refuses that brain until the operator pins again. A missing
+approve refuses that brain until the roster parses again. A missing
 roster file stays no declaration.
 
 `verax verify` and `verax doctor` read each model incident and say
@@ -47,9 +47,10 @@ declared, and only from the inputs row whose hash is the decision's
 signed `inputsHash`. When that row was changed after signing, the line
 is `model unverified`. A ledger written before this field still verifies.
 
-The digest on a decision is a hash Verax computed for that row, or
-null. `source` is `measured` only when that row's digest was computed
-for that row. A model carried from an earlier row when the gate returns
+The digest on a decision is a hash Verax computed, or
+null. `source` is `measured` only when the digest is the one Verax
+computed the last time the file's size and modification time changed.
+A model carried from an earlier row when the gate returns
 nothing is `declared` with `digest` null. A missing or unreadable
 weights file is not recorded as the pinned digest with `measured`.
 
