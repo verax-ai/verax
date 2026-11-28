@@ -67,8 +67,9 @@ included, after 20 warmup calls, and takes the median of 50 calls. That
 is the time the gate adds before the tool runs. The ledger write is not
 part of the figure.
 
-Measured on this machine (Windows, Node 24.22.1), three isolated runs:
-medians 1.424 ms, 1.427 ms and 1.434 ms. A run in the same process as the
-ledger cost test printed 2.133 ms. The bound below is the gate.
+This commit's median was not measured here: the shell could not start, so
+no figure is written. The previous 1.424 ms, 1.427 ms and 1.434 ms lines
+are not this commit's result. This line needs measuring. The bound below
+is the gate.
 
 The test fails when the median exceeds 25 ms (`CANARY_CHECK_BOUND_MS`).

@@ -464,9 +464,10 @@ function located(hit: Prepared, segments: readonly string[], toolName: string): 
  * The first active canary found in the arguments, the tool name, or the
  * arguments joined so a value split across fields is still one string.
  * String leaves are joined on their own, so a number sitting between two
- * halves is not part of that string. A second join includes number leaves,
- * so a secret split into two JSON numbers is still one string. The string
- * join is searched first. Hex and base64 are substrings of the text and of
+ * halves is not part of that string. A second join runs only when a number
+ * leaf is present, and it includes those leaves with the strings. A secret
+ * split into two JSON numbers is still one string when no string value sits
+ * between them. The string join is searched first. Hex and base64 are substrings of the text and of
  * each percent-decoded variant, including that variant with whitespace
  * removed. Percent-encoding is decoded up to three times; an invalid `%`
  * sequence is left as it is, and `+` is also tried as a space. A number
@@ -498,7 +499,7 @@ export function matchCanary(
       if (!hit) return null;
       return { id: hit.id, where: "arguments", subject: subjectOf(hit, toolName) };
     };
-    return pick(false) ?? pick(true);
+    return pick(false) ?? (rows.some((row) => row.number) ? pick(true) : null);
   };
   const stack: { value: unknown; segments: string[]; depth: number }[] = [{ value: args, segments: [], depth: 0 }];
   const absorb = (text: string, segments: string[], number: boolean): CanaryMatch | null => {
