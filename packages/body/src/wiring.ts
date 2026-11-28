@@ -250,7 +250,7 @@ export function createBodyServices(opts: {
     nonce,
     inner,
     resolveInput: (id, principal) => readMemoryMeta(opts.stateDir, id, principal, store, onIntegrity),
-    ...(opts.modelGate ? { modelIdentity: (brain: string) => opts.modelGate!.identity(brain) } : {}),
+    ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
     checkTenantMismatch: async (call, principal) => {
       if (call.name === "memory.get") {
         if (memoryHistoryUnavailable(opts.stateDir, store)) return false;
@@ -284,6 +284,6 @@ export function createBodyServices(opts: {
     memoryStore: store,
     stopAlarms,
     ...(opts.keysDir ? { keysDir: opts.keysDir } : {}),
-    ...(opts.modelGate ? { modelIdentity: (brain: string) => opts.modelGate!.identity(brain) } : {}),
+    ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
   };
 }

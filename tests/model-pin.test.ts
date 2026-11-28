@@ -1247,3 +1247,271 @@ describe("model pin c5", () => {
     assert.equal(await gate.identity("brain-1"), null);
   });
 });
+
+describe("model pin c8", () => {
+  const spendPolicy = {
+    version: 1,
+    default: "deny",
+    rules: [
+      {
+        id: "spend-true",
+        tool: "spend",
+        requires: ["verax:pay"],
+        mode: "approve",
+        text: "Spends need operator approval.",
+        spend: { maxAmountMinor: 200_000, currency: "TRY", payees: ["true-ads"], dailyMaxMinor: 300_000 },
+      },
+    ],
+  };
+  const payer = { brain: "brain-1", scopes: new Set(["verax:pay"]) };
+
+  function setWeightsPath(file: string, brain: string, weights: string): void {
+    const doc = JSON.parse(readFileSync(file, "utf8")) as {
+      agents: { id: string; model?: { weights?: string } }[];
+    };
+    const row = doc.agents.find((item) => item.id === brain);
+    assert.ok(row?.model);
+    row.model.weights = weights;
+    writeFileSync(file, JSON.stringify(doc));
+  }
+
+  it("a restarted gate refuses a known pin when the roster is broken and the manifest is gone", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    applyPin(file, "brain-1", printedPin(accepted.text));
+    const stateDir = temp();
+    const gate = createModelGate({ inventoryFile: file, stateDir });
+    await gate.assertStart();
+    assert.equal((await gate.identity("brain-1"))?.refusal, null);
+    rmSync(join(dir, "models"), { recursive: true, force: true });
+    breakOneJsonCharacter(file);
+
+    const restarted = createModelGate({ inventoryFile: file, stateDir });
+    await assert.rejects(() => restarted.assertStart(), /model-roster-invalid:json/);
+    const view = await restarted.identity("brain-1");
+    assert.match(view?.refusal ?? "", /model-roster-invalid:json/);
+
+    let ran = 0;
+    const ledger = new MemoryLedger();
+    const proxy = openProxy(ledger, (brain) => restarted.identity(brain), () => {
+      ran += 1;
+    });
+    const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
+    assert.equal(result.isError, true);
+    assert.match(result.content[0]?.text ?? "", /model-roster-invalid:json/);
+    assert.equal(ran, 0);
+    const decisions = await ledger.decisions();
+    assert.equal(decisions[0]?.claims.decision, "deny");
+    assert.equal(decisions[0]?.claims.reasonCode, "model-roster-invalid:json");
+  });
+
+  it("keeps a measured defer pending when the roster and manifest are broken and the pin state is gone", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const roster = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(roster, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    const named = printedPin(accepted.text);
+    applyPin(roster, "brain-1", named);
+    const stateDir = temp();
+    const policyPath = join(stateDir, "policy.json");
+    writeFileSync(policyPath, JSON.stringify(spendPolicy));
+    const signers = loadOrCreateSigners(stateDir);
+    const ledger = new FileLedger(stateDir);
+    ledgers.push(ledger);
+    const gate = createModelGate({ inventoryFile: roster, stateDir });
+    await gate.assertStart();
+    const proxy = createProxy({
+      policy: loadPolicy(spendPolicy),
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => "pay-1",
+      modelIdentity: (brain: string) => gate.identity(brain),
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    const held = await proxy.call(
+      { name: "spend", arguments: { amountMinor: 100, currency: "TRY", payee: "true-ads", reference: "r1" } },
+      payer,
+    );
+    assert.match(held.content[0]?.text ?? "", /deferred:approval-required:pay-1/);
+    const prior = await proxy.inputsLog.get("pay-1");
+    assert.equal(prior?.model?.source, "measured");
+    assert.equal(typeof prior?.model?.digest, "string");
+    ledger.close();
+
+    const pinState = join(stateDir, "model-pin-state");
+    assert.equal(existsSync(pinState), true);
+    rmSync(pinState, { recursive: true, force: true });
+    breakOneJsonCharacter(roster);
+    breakOneJsonCharacter(join(dir, "models", `${named.slice("sha256:".length)}.json`));
+
+    const err: string[] = [];
+    const out: string[] = [];
+    const code = await runApprove(
+      ["approve", stateDir, "pay-1"],
+      (line) => err.push(line),
+      (line) => out.push(line),
+      { isTTY: true, ask: async () => "100" },
+      { elevated: () => false, env: { ...process.env, VERAX_POLICY_FILE: policyPath, VERAX_INVENTORY_FILE: roster } },
+    );
+    assert.equal(code, 1, err.join("") + out.join(""));
+    assert.match(err.join(""), /model-roster-invalid/);
+    assert.equal(loadApprovalsFromDir(stateDir).find((row) => row.ref === "pay-1")?.status, "pending");
+    const again = new FileLedger(stateDir);
+    ledgers.push(again);
+    const decisions = await again.decisions();
+    assert.equal(
+      decisions.some((row) => row.claims.reasonCode === "approved-by-operator"),
+      false,
+    );
+    assert.deepEqual(decisions.map((row) => [row.claims.ref, row.claims.decision]), [["pay-1", "defer"]]);
+    again.close();
+  });
+
+  it("an older weights check does not lock a pin approved while that check was hashing", { timeout: 15_000 }, async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    applyPin(file, "brain-1", printedPin(accepted.text));
+    let releaseFirst: (() => void) | undefined;
+    let markStarted: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let holdNext = false;
+    const release = (): void => {
+      const done = releaseFirst;
+      releaseFirst = undefined;
+      done?.();
+    };
+    const gate = createModelGate({
+      inventoryFile: file,
+      stateDir: temp(),
+      hashFile: async (path) => {
+        const digest = await hashWeightsFile(path);
+        if (holdNext) {
+          holdNext = false;
+          markStarted?.();
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+        }
+        return digest;
+      },
+    });
+    await gate.assertStart();
+    holdNext = true;
+    writeFileSync(weights, "world!");
+    const later = new Date(Date.now() + 10_000);
+    utimesSync(weights, later, later);
+    const digestV2 = createHash("sha256").update("world!").digest("hex");
+    const first = gate.identity("brain-1");
+    try {
+      await started;
+      const reapproved = await pin(file, "brain-1", "yes");
+      assert.equal(reapproved.code, 0, reapproved.text);
+      applyPin(file, "brain-1", printedPin(reapproved.text));
+      const acceptedNow = await gate.identity("brain-1");
+      assert.equal(acceptedNow?.refusal, null);
+      assert.equal(acceptedNow?.digest, digestV2);
+      release();
+      const finished = await first;
+      assert.equal(finished?.refusal, null);
+      assert.equal(finished?.digest, digestV2);
+      const again = await gate.identity("brain-1");
+      assert.equal(again?.refusal, null);
+      assert.equal(again?.digest, digestV2);
+      assert.equal(again?.expectedDigest, undefined);
+    } finally {
+      release();
+    }
+  });
+
+  it("a path mismatch records the manifest digest on the call refusal and the approval refusal", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const roster = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(roster, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    applyPin(roster, "brain-1", printedPin(accepted.text));
+    const expectedDigest = createHash("sha256").update("hello").digest("hex");
+    const stateDir = temp();
+    const policyPath = join(stateDir, "policy.json");
+    writeFileSync(policyPath, JSON.stringify(spendPolicy));
+    const signers = loadOrCreateSigners(stateDir);
+    const ledger = new FileLedger(stateDir);
+    ledgers.push(ledger);
+    const gate = createModelGate({ inventoryFile: roster, stateDir, ...signers.recordSigner });
+    await gate.assertStart();
+    let n = 0;
+    let ran = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(spendPolicy),
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => {
+        n += 1;
+        return n === 1 ? "pay-1" : `call-${n}`;
+      },
+      modelIdentity: (brain: string) => gate.identity(brain),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const held = await proxy.call(
+      { name: "spend", arguments: { amountMinor: 100, currency: "TRY", payee: "true-ads", reference: "r1" } },
+      payer,
+    );
+    assert.match(held.content[0]?.text ?? "", /deferred:approval-required:pay-1/);
+    setWeightsPath(roster, "brain-1", "other.bin");
+    const refused = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0]?.text ?? "", /model-pin-invalid:brain-1/);
+    assert.equal(ran, 0);
+    ledger.close();
+
+    const err: string[] = [];
+    const out: string[] = [];
+    const code = await runApprove(
+      ["approve", stateDir, "pay-1"],
+      (line) => err.push(line),
+      (line) => out.push(line),
+      { isTTY: true, ask: async () => "100" },
+      { elevated: () => false, env: { ...process.env, VERAX_POLICY_FILE: policyPath, VERAX_INVENTORY_FILE: roster } },
+    );
+    assert.equal(code, 1, err.join("") + out.join(""));
+    assert.match(err.join(""), /model-pin-invalid:brain-1/);
+
+    const again = new FileLedger(stateDir);
+    ledgers.push(again);
+    try {
+      const denials = (await again.decisions()).filter((row) => row.claims.reasonCode === "model-pin-invalid:brain-1");
+      assert.equal(denials.length, 2);
+      for (const denial of denials) {
+        const inputs = await inputsLogFor(again).get(String(denial.claims.ref));
+        assert.deepEqual(inputs?.model, {
+          id: "local-1",
+          digest: null,
+          source: "declared",
+          expectedDigest,
+        });
+      }
+    } finally {
+      again.close();
+    }
+  });
+});

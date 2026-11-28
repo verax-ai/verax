@@ -268,6 +268,16 @@ export type DecisionModel = {
 /** What the body knows about one brain's model at the moment of a decision. */
 export type ModelIdentity = DecisionModel & { refusal: string | null };
 
+/**
+ * Model fields from the signed defer row that matches the decision being
+ * approved. A measured digest is pin evidence when a fresh gate cannot read
+ * the roster and has neither a manifest nor a persisted pin.
+ */
+export type ModelPinEvidence = {
+  source?: "measured" | "declared";
+  digest?: string | null;
+};
+
 export type DecisionInputs = {
   principal: { brain: string; scopes: string[]; iss?: string; tenant?: string; org?: string };
   inputs: DecisionInputRow[];
@@ -330,7 +340,7 @@ export type ProxyDeps = {
    * Roster lookup for the brain on this call. Absent, decisions are written
    * exactly as before. A refusal is a signed deny; the tool does not run.
    */
-  modelIdentity?: (brain: string) => Promise<ModelIdentity | null>;
+  modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
 };
 
 export type ExplainFinding = {

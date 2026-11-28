@@ -27,13 +27,20 @@ import { raiseModelIncident } from "./model-incident.ts";
  * cannot be read, is not JSON, or does not parse — including another brain's
  * `state` — stops start with `model-roster-invalid` only when model pinning
  * is in use: a content-addressed manifest is present in the `models/`
- * directory beside the roster, or this process's last good read had a brain
- * that declared a model. Otherwise the break is absence, with its reason,
+ * directory beside the roster, this process's last good read had a brain
+ * that declared a model, or the state directory records a verified pin or a
+ * pin refusal. Otherwise the break is absence, with its reason,
  * and the inventory door still serves null plus that reason. While running,
  * the same break refuses only the brains that declared a model in the last
  * good read or have a persisted refusal. A fresh approval process can also
- * identify a brain by its last verified pin. A missing roster has no new
+ * identify a brain by its last verified pin, and by a measured digest on the
+ * signed defer row that matches the decision, when that roster read is not
+ * valid. A missing roster has no new
  * declaration and does not clear a persisted refusal.
+ *
+ * A manifest for the same brain and model still names its weights digest on
+ * a refusal when the declared path does not match. That record is
+ * `expectedDigest`, with `digest` null, because Verax did not hash the file.
  *
  * A hosted model has no weights file. The pin records the identifier only.
  * Verax cannot measure a hosted model.
@@ -73,7 +80,9 @@ type FileCache = { stat: WeightsStat; digest: string };
 type RefusedModel = ModelView & { refusal: string };
 type PinState = {
   trustedPin?: string;
-  refusal?: { pin: string; atMs: number; view: RefusedModel };
+  /** Bumped when a pin is trusted, so a check that started earlier cannot overwrite it. */
+  pinVersion?: number;
+  refusal?: { pin: string; atMs: number; view: RefusedModel; pinVersion?: number };
 };
 
 // The CLI and the gate use the same wall-clock scale, with sub-millisecond
@@ -309,10 +318,16 @@ export async function runModelPin(
   return 0;
 }
 
+/** Model fields from the signed defer row that matches the decision being approved. */
+export type ModelPinEvidence = {
+  source?: "measured" | "declared";
+  digest?: string | null;
+};
+
 export type ModelGate = {
   /** Hash pinned local files. A mismatch throws the named finding after the incident is written. */
   assertStart(): Promise<void>;
-  identity(brain: string): Promise<ModelView | null>;
+  identity(brain: string, evidence?: ModelPinEvidence): Promise<ModelView | null>;
 };
 
 export function createModelGate(opts: {
@@ -380,6 +395,30 @@ export function createModelGate(opts: {
       }
     }
     return brains;
+  }
+
+  /** A verified pin or a pin refusal recorded for any brain. A fresh start has no last good read. */
+  function persistedPinInUse(): boolean {
+    let names: string[];
+    try {
+      names = readdirSync(join(opts.stateDir, "model-pin-state"));
+    } catch {
+      return false;
+    }
+    const folder = join(opts.stateDir, "model-pin-state");
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(join(folder, name), "utf8")) as unknown;
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        const state = parsed as PinState;
+        if (typeof state.trustedPin === "string" && state.trustedPin !== "") return true;
+        if (state.refusal !== undefined && state.refusal !== null) return true;
+      } catch {
+        // An unreadable pin record is not a known pin.
+      }
+    }
+    return false;
   }
 
   function writePointer(): void {
@@ -461,32 +500,86 @@ export function createModelGate(opts: {
     return `model-roster-invalid:${reason}`;
   }
 
-  async function refusePin(brain: string, pin: string, view: RefusedModel): Promise<ModelView> {
+  const STALE_PIN = Symbol("stale-pin");
+
+  function pinVersionOf(state: PinState): number {
+    return typeof state.pinVersion === "number" && Number.isFinite(state.pinVersion) ? state.pinVersion : 0;
+  }
+
+  /** Undefined when the roster cannot be read, null when this brain has no pin. */
+  function rosterPin(brain: string): string | null | undefined {
+    const doc = loadRoster();
+    if (doc.status !== "ok") return undefined;
+    const pin = doc.value.agents.find((item) => item.id === brain)?.model?.pin;
+    return pin === undefined ? null : pin;
+  }
+
+  /** True when the pin this check started from is no longer the pin on record. */
+  function pinReplaced(brain: string, pin: string, seenVersion: number): boolean {
+    const state = readPinState(brain);
+    if (pinVersionOf(state) !== seenVersion) return true;
+    const current = rosterPin(brain);
+    return current !== undefined && current !== pin;
+  }
+
+  function measuredEvidence(evidence: ModelPinEvidence | undefined): boolean {
+    return evidence?.source === "measured" && typeof evidence.digest === "string" && SHA_RE.test(evidence.digest);
+  }
+
+  async function refusePin(
+    brain: string,
+    pin: string,
+    view: RefusedModel,
+    seenVersion: number,
+  ): Promise<ModelView | typeof STALE_PIN> {
+    if (pinReplaced(brain, pin, seenVersion)) return STALE_PIN;
     const state = readPinState(brain);
     if (state.refusal?.pin !== pin) {
-      writePinState(brain, { ...state, refusal: { pin, atMs: pinTimeMs(), view } });
+      const latest = readPinState(brain);
+      if (pinReplaced(brain, pin, seenVersion) || pinVersionOf(latest) !== pinVersionOf(state)) return STALE_PIN;
+      if (latest.trustedPin !== undefined && latest.trustedPin !== pin) return STALE_PIN;
+      const current = rosterPin(brain);
+      if (current !== undefined && current !== pin) return STALE_PIN;
+      writePinState(brain, {
+        ...latest,
+        refusal: { pin, atMs: pinTimeMs(), view, pinVersion: pinVersionOf(latest) },
+      });
     }
     await note(brain, view.refusal, view.expectedDigest ?? "pin", view.digest);
     return view;
   }
 
-  function verifiedPin(brain: string, pin: string, manifest: ModelManifest, view: ModelView): ModelView {
+  function verifiedPin(
+    brain: string,
+    pin: string,
+    manifest: ModelManifest,
+    view: ModelView,
+    seenVersion: number,
+  ): ModelView | typeof STALE_PIN {
+    if (pinReplaced(brain, pin, seenVersion)) return STALE_PIN;
     const state = readPinState(brain);
+    if (pinReplaced(brain, pin, seenVersion)) return STALE_PIN;
     if (state.refusal && (state.refusal.pin === pin || (manifest.approval?.atMs ?? 0) <= state.refusal.atMs)) {
       const expectedDigest = manifest.weights?.sha256;
       return { ...view, refusal: state.refusal.view.refusal, ...(expectedDigest ? { expectedDigest } : {}) };
     }
-    if (state.trustedPin !== pin || state.refusal) writePinState(brain, { trustedPin: pin });
+    if (state.trustedPin !== pin || state.refusal) {
+      const latest = readPinState(brain);
+      if (pinVersionOf(latest) !== seenVersion && latest.trustedPin !== undefined && latest.trustedPin !== pin) return STALE_PIN;
+      const current = rosterPin(brain);
+      if (current !== undefined && current !== pin) return STALE_PIN;
+      writePinState(brain, { trustedPin: pin, pinVersion: pinVersionOf(latest) + 1 });
+    }
     return view;
   }
 
-  async function identity(brain: string): Promise<ModelView | null> {
+  async function identityOnce(brain: string, evidence?: ModelPinEvidence): Promise<ModelView | null | typeof STALE_PIN> {
     const doc = loadRoster();
     const state = readPinState(brain);
     if (doc.status === "missing") return state.refusal?.view ?? null;
     if (doc.status === "invalid") {
       const pinnedHere = state.refusal || declaredModels.has(brain) ||
-        (noGoodReadYet && (state.trustedPin !== undefined || manifestBrains().has(brain)));
+        (noGoodReadYet && (state.trustedPin !== undefined || manifestBrains().has(brain) || measuredEvidence(evidence)));
       if (!pinnedHere) return null;
       return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
     }
@@ -495,33 +588,63 @@ export function createModelGate(opts: {
     if (agent?.model === undefined) return state.refusal?.view ?? null;
     const model = agent.model;
     if (model.pin === undefined) return state.refusal?.view ?? declaredView(model);
+    const seenVersion = pinVersionOf(readPinState(brain));
     const loaded = readManifest(opts.inventoryFile, model.pin);
     const invalid = `model-pin-invalid:${brain}`;
     const invalidView = { ...declaredView(model), refusal: invalid };
     if (!loaded.ok || loaded.manifest.brain !== brain || loaded.manifest.model !== model.id) {
-      return refusePin(brain, model.pin, invalidView);
+      return refusePin(brain, model.pin, invalidView, seenVersion);
     }
     if (model.weights === undefined) {
       if (loaded.manifest.measured !== false || loaded.manifest.weights !== null) {
-        return refusePin(brain, model.pin, invalidView);
+        return refusePin(brain, model.pin, invalidView, seenVersion);
       }
-      return verifiedPin(brain, model.pin, loaded.manifest, declaredView(model));
+      return verifiedPin(brain, model.pin, loaded.manifest, declaredView(model), seenVersion);
     }
     const pinned = loaded.manifest.weights;
     if (loaded.manifest.measured !== true || pinned === null || pinned.path !== model.weights) {
-      return refusePin(brain, model.pin, invalidView);
+      return refusePin(brain, model.pin, {
+        id: model.id,
+        digest: null,
+        source: "declared",
+        refusal: invalid,
+        ...(pinned?.sha256 ? { expectedDigest: pinned.sha256 } : {}),
+      }, seenVersion);
     }
     const changed = `model-weights-changed:${brain}`;
     let measured: string;
     try {
       measured = await currentDigest(resolvedWeights(opts.inventoryFile, model.weights));
     } catch {
-      return refusePin(brain, model.pin, { ...declaredView(model), expectedDigest: pinned.sha256, refusal: changed });
+      if (pinReplaced(brain, model.pin, seenVersion)) return STALE_PIN;
+      return refusePin(brain, model.pin, { ...declaredView(model), expectedDigest: pinned.sha256, refusal: changed }, seenVersion);
     }
+    if (pinReplaced(brain, model.pin, seenVersion)) return STALE_PIN;
     if (measured !== pinned.sha256) {
-      return refusePin(brain, model.pin, { id: model.id, digest: measured, source: "measured", expectedDigest: pinned.sha256, refusal: changed });
+      return refusePin(brain, model.pin, {
+        id: model.id,
+        digest: measured,
+        source: "measured",
+        expectedDigest: pinned.sha256,
+        refusal: changed,
+      }, seenVersion);
     }
-    return verifiedPin(brain, model.pin, loaded.manifest, { id: model.id, digest: measured, source: "measured", refusal: null });
+    return verifiedPin(brain, model.pin, loaded.manifest, {
+      id: model.id,
+      digest: measured,
+      source: "measured",
+      refusal: null,
+    }, seenVersion);
+  }
+
+  async function identity(brain: string, evidence?: ModelPinEvidence): Promise<ModelView | null> {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const found = await identityOnce(brain, evidence);
+      if (found !== STALE_PIN) return found;
+    }
+    // The pin moved on every attempt. Fail this call closed and do not persist
+    // a refusal that would lock whatever pin is current now.
+    return { id: brain, digest: null, source: "declared", refusal: `model-pin-invalid:${brain}` };
   }
 
   return {
@@ -535,7 +658,7 @@ export function createModelGate(opts: {
           return;
         }
         if (doc.status === "invalid") {
-          if (declaredModels.size > 0 || manifestOnDisk()) throw new Error(rosterRefusal(doc.reason));
+          if (declaredModels.size > 0 || manifestOnDisk() || persistedPinInUse()) throw new Error(rosterRefusal(doc.reason));
           noGoodReadYet = false;
           return;
         }
@@ -576,5 +699,5 @@ export function modelIdentityFromState(
     stateDir,
     ...(alarmWebhookUrl !== "" ? { alarmWebhookUrl } : {}),
   });
-  return (brain) => gate.identity(brain);
+  return (brain, evidence) => gate.identity(brain, evidence);
 }

@@ -29,7 +29,7 @@ import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
-import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, Policy, RecordSigner } from "./types.ts";
+import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, ModelPinEvidence, Policy, RecordSigner } from "./types.ts";
 
 export type ApprovalRow = {
   ref: string;
@@ -384,7 +384,7 @@ export async function approvePending(opts: {
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
   /** When the roster declares a model, a mismatch refuses this approval. */
-  modelIdentity?: (brain: string) => Promise<ModelIdentity | null>;
+  modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
 }): Promise<ApproveResult> {
   return approvalLockFor(opts.ledger).enqueue(() => approvePendingUnlocked(opts));
 }
@@ -432,7 +432,7 @@ async function approvePendingUnlocked(opts: {
     | { ok: true }
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
-  modelIdentity?: (brain: string) => Promise<ModelIdentity | null>;
+  modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
 }): Promise<ApproveResult> {
   if (approvalsHalted(opts.ledger)) return { ok: false, reason: "halted" };
   const inputsLog = opts.inputsLog ?? inputsLogFor(opts.ledger);
@@ -513,7 +513,13 @@ async function approvePendingUnlocked(opts: {
   // approvals row, which nothing signs.
   const prior = signed.inputs ?? (await inputsLog.get(opts.ref));
   const brain = prior?.principal.brain ?? snap.brain;
-  const view = opts.modelIdentity ? await opts.modelIdentity(brain) : null;
+  // The signed row, not a later inputs line, is the pin evidence an older
+  // build did not persist. A measured digest keeps the request pending while
+  // the roster cannot be read.
+  const signedModel = signed.inputs?.model;
+  const evidence: ModelPinEvidence | undefined =
+    signedModel?.source === "measured" ? { source: "measured", digest: signedModel.digest } : undefined;
+  const view = opts.modelIdentity ? await opts.modelIdentity(brain, evidence) : null;
   const refusal = view?.refusal;
   if (refusal) {
     // The roster can be repaired and the same request considered again.

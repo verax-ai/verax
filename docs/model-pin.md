@@ -31,13 +31,15 @@ A roster file that is missing is no model declaration. A roster file
 that exists and cannot be read, is not JSON, or does not parse,
 including another brain's `state`, stays absence with its reason unless
 model pinning is in use. Pinning is in use when a manifest file is in
-the `models/` directory beside the roster, or this process's last good
-read had a brain that declared a model. Then the start stops with
+the `models/` directory beside the roster, this process's last good
+read had a brain that declared a model, or the state directory records
+a verified pin or a pin refusal. Then the start stops with
 `model-roster-invalid`. While running, that failed read refuses only
 the brains that declared a model in the last good read.
 `verax approve` builds a fresh gate, so it has no last good read. When
 the roster is invalid and a manifest in `models/` names the brain,
-or the state directory records its last verified pin, approve leaves
+the state directory records its last verified pin, or the signed defer
+row that matches the decision carries a measured digest, approve leaves
 the request pending until the roster can be verified. A missing roster
 file stays no declaration. Neither condition clears a recorded pin
 refusal.
@@ -55,7 +57,10 @@ null. `source` is `measured` only when the digest is the one Verax
 last computed for that file: when the process started, or when its
 file identity, size or timestamps last changed (`verax approve` computes
 it each time). The expected digest is stored in `expectedDigest` when
-known, including when no stable measurement was available.
+known, including when no stable measurement was available. A manifest
+for the same brain and model still supplies that digest when its
+weights path does not match the declaration; that refusal records
+`digest` null.
 A model carried from an earlier row when the gate returns
 nothing is `declared` with `digest` null. A missing or unreadable
 weights file is not recorded as the pinned digest with `measured`.

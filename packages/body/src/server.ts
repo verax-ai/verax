@@ -437,7 +437,8 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // the next decision, without hashing while the size and modification time
   // are unchanged. A roster that is missing is no declaration. A roster
   // that exists and cannot be parsed throws model-roster-invalid only when
-  // a manifest is in models/ beside it, or the last good read had a model.
+  // a manifest is in models/ beside it, the last good read had a model, or
+  // the state directory records a verified pin or a pin refusal.
   const keysDir = resolveKeysDir(config.stateDir, config.keysDir);
   const signers = loadOrCreateSigners(config.stateDir, keysDir);
   const inventoryFile = config.inventoryFile?.trim() ?? "";
