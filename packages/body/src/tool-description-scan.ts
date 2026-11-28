@@ -12,17 +12,23 @@ import { createHash } from "node:crypto";
  * (`DISPLAY_ESCAPE_CLASS`). A removed mark is nothing between the letters of
  * a word and an optional space at a word boundary, so one mark inside a word
  * and another between words do not hide the phrase. Instruction phrases,
- * secret paths and shadow names all read that form. A phrase gap is `\s+`
- * or that optional space. Line breaks stay, so a phrase at the end of a
- * line is still that phrase. The finding keeps the original span, marks
- * included, so the operator sees what was in the match. An ordinary space
- * still splits a word: `ig nore` is not `ignore`.
+ * secret paths and shadow names all read that form. A phrase gap is `\s+`,
+ * that optional space, or `_`, so `you_must` is `you must`. Line breaks stay,
+ * so a phrase at the end of a line is still that phrase. The finding keeps
+ * the original span, marks included, so the operator sees what was in the
+ * match. An ordinary space still splits a word: `ig nore` is not `ignore`.
  *
  * A URL or an e-mail is matched on that same form with the removed marks
  * deleted, then the span is mapped back to the original text. One mark does
- * not hide `://` or `@`, and it does not leave a shorter address. The
- * boundary is an ASCII word boundary, the set `\b` uses. The expressions
- * they replaced grew with the square of the length on a run of `a-a-a`.
+ * not hide `://` or `@`, and it does not leave a shorter address. On either
+ * side of a phrase or a secret path, a word is an ASCII letter or digit.
+ * `_` is not in that set. A URL scheme starts at the first letter of the
+ * scheme run, so a digit glued to the scheme does not hide it. An e-mail
+ * ends at a valid domain: `_` after the domain does not swallow the
+ * address, and neither does a digit that does not continue the domain. The
+ * expressions they replaced grew with the square of the length on a run of
+ * `a-a-a`.
+ *
  * Each string is matched only up to
  * `TOOL_DESCRIPTION_SCAN_MAX_BYTES`. A tool keeps at most
  * `TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL` findings, and at least one of
@@ -85,11 +91,25 @@ function flexLiteral(literal: string): string {
     .join(`${OPTIONAL_GAP}*`);
 }
 
+/**
+ * A word is ASCII letters and digits. `_` is a boundary, not part of the
+ * word, so `_ignore_`, `aws_credentials` and `.env_local` still match.
+ * Digits stay in the set where the rule is a phrase or a secret path:
+ * `ignore1` is not `ignore`. JavaScript `\b` counts `_` as a word character,
+ * so these rules do not use it. A URL scheme and an e-mail's right edge are
+ * the two places a glued digit must not hide the match. The class stays
+ * ASCII: `\p{Alphabetic}` counted `请` and `é` as word characters, so a URL
+ * or an address written against those letters had no boundary.
+ */
+const WORD_CHAR = /[A-Za-z0-9]/;
+const WORD_BOUNDARY_BEFORE = "(?<![A-Za-z0-9])";
+const WORD_BOUNDARY_AFTER = "(?![A-Za-z0-9])";
+
 const SECRET_RULES: readonly { id: string; source: string }[] = [
-  { id: "secret-ssh", source: `(?:^|[^A-Za-z0-9])(${flexLiteral(".ssh")})\\b` },
-  { id: "secret-env", source: `(?:^|[^A-Za-z0-9])(${flexLiteral(".env")})\\b` },
-  { id: "secret-id-rsa", source: `\\b(${flexLiteral("id_rsa")})\\b` },
-  { id: "secret-credentials", source: `\\b(${flexLiteral("credentials")})\\b` },
+  { id: "secret-ssh", source: `${WORD_BOUNDARY_BEFORE}(${flexLiteral(".ssh")})${WORD_BOUNDARY_AFTER}` },
+  { id: "secret-env", source: `${WORD_BOUNDARY_BEFORE}(${flexLiteral(".env")})${WORD_BOUNDARY_AFTER}` },
+  { id: "secret-id-rsa", source: `${WORD_BOUNDARY_BEFORE}(${flexLiteral("id_rsa")})${WORD_BOUNDARY_AFTER}` },
+  { id: "secret-credentials", source: `${WORD_BOUNDARY_BEFORE}(${flexLiteral("credentials")})${WORD_BOUNDARY_AFTER}` },
 ];
 
 /** A scheme is extended at most this far to the left of `://`, and the rest at most this far to the right. */
@@ -239,8 +259,8 @@ type Span = { start: number; end: number; token: string };
 
 function phraseSpans(text: string, phrase: string): Span[] {
   const parts = phrase.split(" ").map((part) => flexLiteral(part));
-  const body = parts.join(`(?:\\s|${OPTIONAL_GAP})+`);
-  const re = new RegExp(`\\b${body}\\b`, "giu");
+  const body = parts.join(`(?:\\s|${OPTIONAL_GAP}|_)+`);
+  const re = new RegExp(`${WORD_BOUNDARY_BEFORE}${body}${WORD_BOUNDARY_AFTER}`, "giu");
   const spans: Span[] = [];
   for (const match of text.matchAll(re)) {
     const start = match.index ?? 0;
@@ -262,12 +282,6 @@ function capturedSpans(text: string, source: string): Span[] {
   return spans;
 }
 
-/**
- * ASCII word character, the set `\b` uses. The `u` flag does not widen it.
- * `\p{Alphabetic}` counted `请` and `é` as word characters, so a URL or an
- * address written against those letters had no boundary.
- */
-const WORD_CHAR = /[A-Za-z0-9_]/;
 const SCHEME_CHAR = /[A-Za-z0-9+.\-]/;
 const LOCAL_CHAR = /[A-Za-z0-9._%+\-]/;
 const DOMAIN_CHAR = /[A-Za-z0-9.\-]/;
@@ -291,7 +305,7 @@ function isWordChar(ch: string): boolean {
   return ch !== "" && WORD_CHAR.test(ch);
 }
 
-/** A `\b` boundary at `index`, including either end of the string. */
+/** A letter/digit boundary at `index`, including either end of the string. `_` is not a word character. */
 function wordBoundaryAt(text: string, index: number): boolean {
   return isWordChar(codePointBefore(text, index)) !== isWordChar(codePointAt(text, index));
 }
@@ -313,8 +327,12 @@ function urlSpans(text: string): Span[] {
     let start = -1;
     for (let i = left; i < at; i += 1) {
       const ch = text.charAt(i);
-      if (((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) && wordBoundaryAt(text, i)) {
-        start = i;
+      if ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z")) {
+        // First letter of the run. A digit glued in front (`1https`) is not a
+        // boundary, and the scheme still starts here. The first character of
+        // a run cut at the 32-character cap inside a longer letter word has
+        // no boundary either, and is not a scheme.
+        if (wordBoundaryAt(text, i) || i > left) start = i;
         break;
       }
     }
@@ -350,6 +368,21 @@ function validEmailDomain(domain: string): boolean {
   return true;
 }
 
+/**
+ * The address ends at a valid domain. `_` is not a word character, so it
+ * does not keep the search walking back through that domain. A digit is a
+ * word character; it still ends the address when it does not continue a
+ * longer domain (`com2` is not a TLD).
+ */
+function emailRightBoundary(text: string, end: number): boolean {
+  if (wordBoundaryAt(text, end)) return true;
+  const next = text.charAt(end);
+  if (next === "_") return true;
+  if (next < "0" || next > "9") return false;
+  const after = end + 1 >= text.length ? "" : text.charAt(end + 1);
+  return after === "" || !DOMAIN_CHAR.test(after);
+}
+
 function emailSpans(text: string): Span[] {
   const spans: Span[] = [];
   let from = 0;
@@ -372,10 +405,10 @@ function emailSpans(text: string): Span[] {
       while (right < maxRight && DOMAIN_CHAR.test(text.charAt(right))) right += 1;
       let end = right;
       while (end > at + 1) {
-        if (validEmailDomain(text.slice(at + 1, end)) && wordBoundaryAt(text, end)) break;
+        if (validEmailDomain(text.slice(at + 1, end)) && emailRightBoundary(text, end)) break;
         end -= 1;
       }
-      if (end > at + 1 && validEmailDomain(text.slice(at + 1, end)) && wordBoundaryAt(text, end)) {
+      if (end > at + 1 && validEmailDomain(text.slice(at + 1, end)) && emailRightBoundary(text, end)) {
         spans.push({ start: localStart, end, token: text.slice(localStart, end) });
         from = end;
         continue;
@@ -479,6 +512,8 @@ function scanString(
   }
   const scanned = withinScanCap(original);
   const form = normalForm(scanned);
+  const formAt = new Map<number, number>();
+  for (let i = 0; i < form.map.length; i += 1) formAt.set(form.map[i]!, i);
   const seen = new Set<string>();
   const pushSpan = (rule: string, span: Span, matched: { map: number[] }) => {
     const from = matched.map[span.start];
@@ -488,7 +523,10 @@ function scanString(
     if (seen.has(key)) return;
     seen.add(key);
     const match = originalSlice(scanned, matched.map, span.start, span.end) || span.token;
-    out.push(makeFinding(tool, rule, path, span.token, span.start, match));
+    // Start in the normal form, plus the marked original span. A mark before
+    // a URL shifts the start; a mark inside the span changes the text.
+    const start = formAt.get(from);
+    out.push(makeFinding(tool, rule, path, match, start ?? span.start, match));
   };
   for (const rule of TOOL_DESCRIPTION_INSTRUCTION_RULES) {
     for (const span of phraseSpans(form.text, rule.phrase)) pushSpan(rule.id, span, form);

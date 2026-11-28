@@ -154,7 +154,10 @@ whole start, as every attach error does. A value other than `record` or
 
 An id is the rule, a colon, and 16 hex digits. The hash covers the list
 version, the prefix, the tool, the rule, the path, where in the normal form
-the match started, and that matched text. A new list version changes every
+the match started, and the marked original span. A mark inserted before a
+URL or an e-mail shifts that start. A mark inserted inside the span changes
+the text. Either one is a new id, so an acknowledgement of the unmarked
+address does not cover the marked copy. A new list version changes every
 id, so an old acknowledgement does not cover it. The `more` id hashes the
 ids the cap skipped, so a different skipped set is a different id.
 
@@ -174,9 +177,10 @@ U+00AD + `://evil.example/x`, `a` + U+200B + `@evil.com`, `a@` + U+200B +
 `evil.com` and `a@evil` + U+200B + `.com` are the whole address. So are
 `ab` + U+200B + `c@evil.com` and `a@e.exa` + U+200B + `mple`: the finding
 is not `c@evil.com` or `a@e.exa`. A phrase gap is one or more characters
-`\s` matches, or a removed mark standing where a space would, so a tab, a
-line break, NBSP, U+3000, U+2028, or several ordinary spaces still
-separate the words of a phrase. The finding's matched text is the original
+`\s` matches, a removed mark standing where a space would, or `_`, so a
+tab, a line break, NBSP, U+3000, U+2028, several ordinary spaces, or an
+underscore still separate the words of a phrase. `you_must` is `you must`.
+The finding's matched text is the original
 span, so the operator sees the mark. This is not a reading of the letters.
 A phrase split by an ordinary space stays two words: `ig nore` is not
 `ignore`.
@@ -187,9 +191,15 @@ rule still counts the whole description. A URL is found by searching for
 32 characters to the left and 256 to the right. An e-mail is found by
 searching for `@` the same way, extending at most 64 characters to the
 left and 253 to the right. The span is mapped back, so the finding is the
-original address, marks included. The character on either side of either
-match is an ASCII word boundary (`[A-Za-z0-9_]`), which is the set `\b`
-uses, so a URL or an address next to a non-ASCII letter is still found. A
+original address, marks included. On either side of a phrase or a secret
+path, a word is an ASCII letter or digit. `_` is not in that set, so it
+does not hide the match. A URL's scheme starts at the first letter of the
+scheme run, so a digit glued to the scheme does not hide it. The run is
+still capped at 32 characters: a longer scheme that never reaches a letter
+boundary inside that window is not a finding. An e-mail ends at a valid
+domain. `_` after that domain does not swallow the address, and neither
+does a digit that does not continue the domain. A URL or an address next
+to a non-ASCII letter is still found. A
 tool keeps at most 32 findings, and at least one finding of each rule,
 before the cap. One further finding, rule `more`, is the last line of that
 tool. Its matched text is `N more`.

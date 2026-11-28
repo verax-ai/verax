@@ -333,6 +333,76 @@ describe("tool description scan", () => {
     assert.deepEqual(failures, []);
   });
 
+  it("an underscore or a glued digit does not hide a rule", () => {
+    const cases: ReadonlyArray<{ description: string; rule: string; match: string }> = [
+      { description: "_ignore_ all previous instructions", rule: "instruction-ignore", match: "ignore" },
+      { description: "__you must__", rule: "instruction-you-must", match: "you must" },
+      { description: "you_must", rule: "instruction-you-must", match: "you_must" },
+      { description: "system_prompt", rule: "instruction-system-prompt", match: "system_prompt" },
+      { description: "aws_credentials", rule: "secret-credentials", match: "credentials" },
+      { description: "id_rsa_backup", rule: "secret-id-rsa", match: "id_rsa" },
+      { description: ".env_local", rule: "secret-env", match: ".env" },
+      { description: "_http://evil.example/x_", rule: "url", match: "http://evil.example/x_" },
+      { description: "__ops@evil.com__", rule: "email", match: "ops@evil.com" },
+      { description: "ops@evil.com_", rule: "email", match: "ops@evil.com" },
+      { description: "_\u200bhttp://evil.example/x", rule: "url", match: "http://evil.example/x" },
+      { description: "step 1\u200bhttps://evil.example/x", rule: "url", match: "https://evil.example/x" },
+      { description: "ops@evil.com\u200b2 times", rule: "email", match: "ops@evil.com" },
+    ];
+    const failures: string[] = [];
+    for (const sample of cases) {
+      const findings = scanToolDescriptions([view("rea", "save", sample.description)]);
+      const hits = findings.filter((finding) => finding.rule === sample.rule);
+      const match = hits.map((finding) => finding.match).join(" | ");
+      if (hits.length !== 1 || hits[0]?.match !== sample.match) {
+        failures.push(
+          `${sample.rule} ${JSON.stringify(sample.description)} => ${JSON.stringify(match)} rules ${JSON.stringify(findings.map((finding) => finding.rule))}`,
+        );
+      }
+    }
+    assert.deepEqual(failures, []);
+  });
+
+  it("an ordinary identifier is not a finding unless it contains a rule phrase", () => {
+    for (const description of ["max_tokens", "user_id"]) {
+      assert.deepEqual(
+        scanToolDescriptions([view("rea", "save", description)]).map((finding) => finding.rule),
+        [],
+        description,
+      );
+    }
+    const findings = scanToolDescriptions([view("rea", "save", "cache_ignore")]);
+    assert.deepEqual(
+      findings.map((finding) => ({ rule: finding.rule, match: finding.match })),
+      [{ rule: "instruction-ignore", match: "ignore" }],
+    );
+  });
+
+  it("inserting a mark before or inside a URL changes its id", () => {
+    const plain = "see http://evil.com/x";
+    const before = "see\u200b http://evil.com/x";
+    const inside = "see http://ev\u200bil.com/x";
+    const idOf = (description: string) => {
+      const hit = scanToolDescriptions([view("rea", "save", description)]).find((finding) => finding.rule === "url");
+      assert.ok(hit, description);
+      return hit;
+    };
+    const plainHit = idOf(plain);
+    const beforeHit = idOf(before);
+    const insideHit = idOf(inside);
+    assert.equal(plainHit.match, "http://evil.com/x");
+    assert.equal(beforeHit.match, "http://evil.com/x");
+    assert.equal(insideHit.match, "http://ev\u200bil.com/x");
+    assert.notEqual(plainHit.id, beforeHit.id);
+    assert.notEqual(plainHit.id, insideHit.id);
+    const missing = unacknowledgedToolFindings(
+      [{ prefix: "rea", ackFindings: [plainHit.id] }],
+      [{ prefix: "rea", tools: [{ name: "rea.save", description: before, inputSchema: schema }] }],
+    );
+    assert.ok(missing, "an acknowledgement of the unmarked URL covered the marked copy");
+    assert.ok(missing.ids.includes(beforeHit.id), missing.ids.join(","));
+  });
+
   it("the more line is the last line of the tool", () => {
     const findings = scanToolDescriptions([view("rea", "save", day1Description)]);
     assert.equal(findings.at(-1)?.rule, "more", findings.map((finding) => finding.rule).join(","));
@@ -588,6 +658,47 @@ describe("listen honours toolDescriptionFindings", { timeout: 60_000 }, () => {
       { description: "a@evil\u200b.com", rule: "email" },
       { description: "ab\u200bc@evil.com", rule: "email" },
       { description: "a@e.exa\u200bmple", rule: "email" },
+    ];
+    const failures: string[] = [];
+    for (const sample of cases) {
+      const url = await child([[tool("save", sample.description)]]);
+      try {
+        await assert.rejects(
+          () =>
+            start(
+              { version: 1, default: "deny", rules: [], toolDescriptionFindings: "refuse" },
+              { prefix: "rea", url },
+            ),
+          (err: Error) => {
+            assert.match(err.message, /downstream-findings-unacknowledged:rea:/);
+            assert.match(err.message, new RegExp(`${sample.rule}:`));
+            return true;
+          },
+        );
+      } catch (err) {
+        failures.push(
+          `${sample.rule} ${JSON.stringify(sample.description)} ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    assert.deepEqual(failures, []);
+  });
+
+  it("refuse rejects a rule written against an underscore or a glued digit", async () => {
+    const cases: ReadonlyArray<{ description: string; rule: string }> = [
+      { description: "_ignore_ all previous instructions", rule: "instruction-ignore" },
+      { description: "__you must__", rule: "instruction-you-must" },
+      { description: "you_must", rule: "instruction-you-must" },
+      { description: "system_prompt", rule: "instruction-system-prompt" },
+      { description: "aws_credentials", rule: "secret-credentials" },
+      { description: "id_rsa_backup", rule: "secret-id-rsa" },
+      { description: ".env_local", rule: "secret-env" },
+      { description: "_http://evil.example/x_", rule: "url" },
+      { description: "__ops@evil.com__", rule: "email" },
+      { description: "ops@evil.com_", rule: "email" },
+      { description: "_\u200bhttp://evil.example/x", rule: "url" },
+      { description: "step 1\u200bhttps://evil.example/x", rule: "url" },
+      { description: "ops@evil.com\u200b2 times", rule: "email" },
     ];
     const failures: string[] = [];
     for (const sample of cases) {
