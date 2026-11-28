@@ -116,11 +116,11 @@ export type Policy = {
    * Operator labels. A key that is present replaces the built-in default,
    * including an empty list. Absent keys keep the default.
    */
-  toolLabels: Readonly<Record<string, readonly ToolLabelName[]>>;
+  toolLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
   /** What an egress call does in a tainted session. Absent in the file means hold. */
-  sessionTaint: "hold" | "deny";
+  sessionTaint?: "hold" | "deny";
   /** What an unlabelled downstream tool is. Absent in the file means both labels. */
-  unlabelledDownstream: "both" | "neither";
+  unlabelledDownstream?: "both" | "neither";
 };
 
 export type WitnessClass = "self" | "same-org" | "third-party" | "regulated";
@@ -136,8 +136,17 @@ export type LedgerEffect = {
   resultHash?: string;
   /** One-row extract signed at call time. */
   receipt?: SignedEffectExtract;
-  /** Signed { ref, effectHash, witnessClass, resultHash } via COSE Sign1. */
+  /**
+   * Signed `{ ref, effectHash, witnessClass, resultHash }` via COSE Sign1.
+   * When `receivingSession` is present, the payload also carries `session`
+   * and `sessionId`. Rows written before that field omit it and still verify.
+   */
   attestation?: EffectAttestation;
+  /**
+   * The session that ran this effect. Absent on rows written before the field,
+   * on `:halted` rows, and on a third-party receipt.
+   */
+  receivingSession?: { jti: string; sessionId: string };
 };
 
 export type RecordSigner = {

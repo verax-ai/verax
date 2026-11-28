@@ -14,8 +14,9 @@
  *               its recorded `effectHash` equals the row's `effectHash`, and
  *               the row carries an attestation and a witness receipt that both
  *               verify under one effect key. The signed COSE payload is
- *               `{ ref, effectHash, witnessClass, resultHash }`, compared after
- *               decode, and the receipt's effect (`body.effects[0]`, every
+ *               `{ ref, effectHash, witnessClass, resultHash }`, plus `session`
+ *               and `sessionId` when the row carries `receivingSession`, compared
+ *               after decode, and the receipt's effect (`body.effects[0]`, every
  *               field the writer put there) must be that same row. A
  *               `third-party` row instead needs a one-row receipt verified
  *               under `thirdPartyPublicKeyPems` supplied by the reader, equal
@@ -407,6 +408,7 @@ type EffectOnDisk = {
   resultHash?: unknown;
   attestation?: { coseHex?: unknown };
   receipt?: SignedEffectExtract;
+  receivingSession?: { jti?: unknown; sessionId?: unknown };
 };
 
 function isPublicKeyPem(pem: unknown): pem is string {
@@ -437,9 +439,10 @@ function noteEd25519(pem: string | null | undefined, problems: string[]): void {
 
 /**
  * The writer signs `{ ref, effectHash, witnessClass, resultHash }` as COSE
- * Sign1 and a one-row extract. A row with either missing is not bound. Both
- * must verify under the key the caller settled on for this row's witness
- * class — never a key this row brought by itself.
+ * Sign1 and a one-row extract. When the row carries `receivingSession`, the
+ * payload also has `session` and `sessionId`. A row with either signature
+ * missing is not bound. Both must verify under the key the caller settled
+ * on for this row's witness class — never a key this row brought by itself.
  */
 function effectSignatureCoversRow(effect: EffectOnDisk, effectKey: string | null): boolean {
   const coseHex = effect.attestation?.coseHex;
@@ -453,11 +456,21 @@ function effectSignatureCoversRow(effect: EffectOnDisk, effectKey: string | null
   if (typeof ref !== "string" || typeof effectHash !== "string" || typeof witnessClass !== "string") {
     return false;
   }
+  const receiving = effect.receivingSession;
+  const sessionBound =
+    receiving &&
+    typeof receiving.jti === "string" &&
+    receiving.jti !== "" &&
+    typeof receiving.sessionId === "string" &&
+    receiving.sessionId !== ""
+      ? { session: receiving.jti, sessionId: receiving.sessionId }
+      : null;
   const expected = canonical({
     ref,
     effectHash,
     witnessClass,
     resultHash: typeof effect.resultHash === "string" ? effect.resultHash : null,
+    ...(sessionBound ?? {}),
   });
   let decodedPayload: unknown;
   try {

@@ -248,6 +248,15 @@ function inputsWithoutSource(inputs: DecisionInputs): DecisionInputs {
 }
 
 export function createProxy(deps: ProxyDeps) {
+  deps = {
+    ...deps,
+    policy: {
+      ...deps.policy,
+      toolLabels: deps.policy.toolLabels ?? {},
+      sessionTaint: deps.policy.sessionTaint ?? "hold",
+      unlabelledDownstream: deps.policy.unlabelledDownstream ?? "both",
+    },
+  };
   const inputsLog = deps.inputsLog ?? inputsLogFor(deps.ledger);
   const approvals = approvalsLogFor(deps.ledger);
   const admission = new SerialQueue();
@@ -484,13 +493,14 @@ export function createProxy(deps: ProxyDeps) {
       result = await deps.inner(frozenCall, principal, ref, bound);
     } catch (err) {
       const resultHash = sha256Canonical(thrownPayload(err));
-      const row: EffectRow = {
+      const row = {
         ref,
         effectHash: thrownHash,
         effectClass: `${dispatchedName}:threw`,
         timestampMs: deps.now(),
         actor: principal.brain,
-      };
+        ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
+      } as EffectRow;
       try {
         await deps.ledger.appendEffect(row, "self", resultHash);
         effectRecorded.ok = true;
@@ -508,13 +518,14 @@ export function createProxy(deps: ProxyDeps) {
       });
       throw gated.error;
     }
-    const row: EffectRow = {
+    const row = {
       ref,
       effectHash: dispatchedHash,
       effectClass: dispatchedName,
       timestampMs: deps.now(),
       actor: principal.brain,
-    };
+      ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
+    } as EffectRow;
     const { effectReceipt, ...normalResult } = result;
     const resultHash = sha256Canonical(normalResult);
     const signedRow = effectReceipt?.body?.effects?.[0];
@@ -1136,11 +1147,11 @@ export function createProxy(deps: ProxyDeps) {
                     result: await recordHaltedAfterAllow(allow.ref, toRun, principal),
                   };
                 }
-                const storedJti = typeof bound?.session === "string" && bound.session.length > 0 ? bound.session : undefined;
-                const replayId = storedJti ? sessionIdOf({ ...principal, jti: storedJti }) : null;
+                const liveJti = typeof principal.jti === "string" && principal.jti.length > 0 ? principal.jti : undefined;
+                const liveId = liveJti ? sessionIdOf(principal) : null;
                 const taintMark: SessionMark | null =
-                  replayId && storedJti && bound?.toolLabels?.readsUntrusted === true
-                    ? { session: replayId, jti: storedJti, readsUntrusted: true }
+                  liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
+                    ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
                 return launchInner(toRun, principal, allow.ref, scopedRef, boundRows, taintMark);
               }

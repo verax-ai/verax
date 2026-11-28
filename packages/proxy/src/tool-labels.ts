@@ -64,13 +64,15 @@ function flags(labels: readonly ToolLabelName[], labelled: boolean): ResolvedToo
  */
 export function resolveToolLabels(opts: {
   tool: string;
-  policyLabels: Readonly<Record<string, readonly ToolLabelName[]>>;
+  policyLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
   documentLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
   downstreamTools?: ReadonlySet<string>;
-  unlabelledDownstream: "both" | "neither";
+  unlabelledDownstream?: "both" | "neither";
 }): ResolvedToolLabels {
-  if (Object.prototype.hasOwnProperty.call(opts.policyLabels, opts.tool)) {
-    return flags(opts.policyLabels[opts.tool] ?? [], true);
+  const policyLabels = opts.policyLabels ?? {};
+  const unlabelledDownstream = opts.unlabelledDownstream ?? "both";
+  if (Object.prototype.hasOwnProperty.call(policyLabels, opts.tool)) {
+    return flags(policyLabels[opts.tool] ?? [], true);
   }
   if (opts.documentLabels && Object.prototype.hasOwnProperty.call(opts.documentLabels, opts.tool)) {
     return flags(opts.documentLabels[opts.tool] ?? [], true);
@@ -79,7 +81,7 @@ export function resolveToolLabels(opts: {
     return flags(BUILTIN_TOOL_LABELS[opts.tool] ?? [], true);
   }
   if (opts.downstreamTools?.has(opts.tool)) {
-    if (opts.unlabelledDownstream === "neither") {
+    if (unlabelledDownstream === "neither") {
       return { readsUntrusted: false, egress: false, labelled: false };
     }
     return { readsUntrusted: true, egress: true, labelled: false };

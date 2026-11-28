@@ -11,7 +11,7 @@ import { explain } from "../src/explain.ts";
 import { sha256Canonical } from "../src/hash.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
-import { appendTaintClearLine, sessionIdOf } from "../src/session-taint.ts";
+import { appendTaintClearLine, applyTaintClearFile, createTaintMemory, sessionIdOf } from "../src/session-taint.ts";
 import { tenantKey } from "../src/tenant.ts";
 import { createProxy } from "../src/proxy.ts";
 import type { DecisionInputs, Principal, ToolCall, ToolResult } from "../src/types.ts";
@@ -687,6 +687,265 @@ describe("session taint", { concurrency: 1 }, () => {
       );
     } finally {
       ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("replays a clear that finished before the read, and ignores a halted read", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-order-"));
+    const ledger = new FileLedger(dir);
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const proxy = createProxy({
+      policy: loadPolicy(POLICY),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: tickingNow(),
+      nonce: queuedNonce(["read-1"]),
+      inner: async (call) => {
+        if (call.name === "message.read") {
+          started();
+          await hold;
+        }
+        return ok();
+      },
+    });
+    const pending = proxy.call(readCall, reader);
+    await readStarted;
+    appendTaintClearLine(dir, { session: "tok-1", by: "op-1", atMs: 1_700_000_000_000 });
+    await applyTaintClearFile({
+      stateDir: dir,
+      now: () => 2_000_000_000_000,
+      nonce: queuedNonce(["clear-1"]),
+      policyHash: loadPolicy(POLICY).hash,
+      recordSigner: RECORD_SIGNER,
+      inputsLog: proxy.inputsLog,
+      ledger,
+      memory: createTaintMemory(),
+    });
+    release();
+    const read = await pending;
+    assert.equal(read.isError, false);
+    ledger.close();
+    const restarted = new FileLedger(dir);
+    try {
+      const next = proxyOf({ ledger: restarted, nonce: queuedNonce(["send-9"]) });
+      const send = await next.proxy.call(
+        { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-9" } },
+        reader,
+      );
+      assert.match(send.content[0]?.text ?? "", /session-tainted/);
+    } finally {
+      restarted.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not taint a session whose approved read was only halted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-halted-"));
+    const ledger = new FileLedger(dir);
+    const readApprove = {
+      ...POLICY,
+      rules: POLICY.rules.map((rule) => (rule.tool === "message.read" ? { ...rule, mode: "approve" as const } : rule)),
+    };
+    const tokenB: Principal = { ...reader, jti: "tok-B" };
+    try {
+      const { proxy } = proxyOf({
+        ledger,
+        policy: readApprove,
+        nonce: queuedNonce(["read-1", "allow-1"]),
+      });
+      const held = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, reader);
+      assert.match(held.content[0]?.text ?? "", /deferred:approval-required:read-1/);
+      const approved = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now: tickingNow(),
+        nonce: queuedNonce(["allow-1"]),
+        ref: "read-1",
+        approverId: "op-1",
+        via: "cli",
+        policyHash: (await ledger.decisions()).find((d) => d.claims.ref === "read-1")!.claims.policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true);
+      writeFileSync(join(dir, "halted"), "");
+      const stopped = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, tokenB);
+      assert.match(stopped.content[0]?.text ?? "", /denied:halted/);
+      const halted = (await ledger.effects()).some((effect) => effect.row.effectClass === "message.read:halted");
+      assert.equal(halted, true);
+      ledger.close();
+      const restarted = new FileLedger(dir);
+      try {
+        const next = proxyOf({ ledger: restarted, policy: readApprove, nonce: queuedNonce(["send-b"]) });
+        const send = await next.proxy.call(
+          { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-b" } },
+          tokenB,
+        );
+        assert.equal(send.isError, false, send.content[0]?.text);
+        assert.equal(send.content[0]?.text, "ok");
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("taints the session that ran an approved read, including after a restart", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-receiver-"));
+    const ledger = new FileLedger(dir);
+    const readApprove = {
+      ...POLICY,
+      rules: POLICY.rules.map((rule) => (rule.tool === "message.read" ? { ...rule, mode: "approve" as const } : rule)),
+    };
+    const tokenA: Principal = { ...reader, jti: "tok-A" };
+    const tokenB: Principal = { ...reader, jti: "tok-B" };
+    const sendFor = (ref: string) => ({ name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: ref } });
+    try {
+      const { proxy } = proxyOf({
+        ledger,
+        policy: readApprove,
+        nonce: queuedNonce(["read-1", "allow-1", "send-b", "send-a"]),
+      });
+      const held = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, tokenA);
+      assert.match(held.content[0]?.text ?? "", /deferred:approval-required:read-1/);
+      const approved = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now: tickingNow(),
+        nonce: queuedNonce(["allow-1"]),
+        ref: "read-1",
+        approverId: "op-1",
+        via: "cli",
+        policyHash: (await ledger.decisions()).find((d) => d.claims.ref === "read-1")!.claims.policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true);
+      const ran = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, tokenB);
+      assert.equal(ran.isError, false, ran.content[0]?.text);
+      const sendB = await proxy.call(sendFor("send-b"), tokenB);
+      assert.match(sendB.content[0]?.text ?? "", /session-tainted/);
+      const sendA = await proxy.call(sendFor("send-a"), tokenA);
+      assert.equal(sendA.isError, false, sendA.content[0]?.text);
+      assert.equal(sendA.content[0]?.text, "ok");
+      ledger.close();
+      const restarted = new FileLedger(dir);
+      try {
+        const next = proxyOf({
+          ledger: restarted,
+          policy: readApprove,
+          nonce: queuedNonce(["send-b2", "send-a2"]),
+        });
+        const againB = await next.proxy.call(sendFor("send-b2"), tokenB);
+        assert.match(againB.content[0]?.text ?? "", /session-tainted/);
+        const againA = await next.proxy.call(sendFor("send-a2"), tokenA);
+        assert.equal(againA.isError, false, againA.content[0]?.text);
+        assert.equal(againA.content[0]?.text, "ok");
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stamps a clear when it is written, so a window still returns the earlier row", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-window-"));
+    const ledger = new FileLedger(dir);
+    try {
+      const { proxy } = proxyOf({
+        ledger,
+        nonce: queuedNonce(["read-1"]),
+        now: () => 1_000_000,
+      });
+      const read = await proxy.call(readCall, reader);
+      assert.equal(read.isError, false);
+      appendTaintClearLine(dir, { session: "tok-1", by: "op-1", atMs: 1 });
+      await applyTaintClearFile({
+        stateDir: dir,
+        now: () => 2_000_000,
+        nonce: queuedNonce(["clear-1"]),
+        policyHash: loadPolicy(POLICY).hash,
+        recordSigner: RECORD_SIGNER,
+        inputsLog: proxy.inputsLog,
+        ledger,
+        memory: createTaintMemory(),
+      });
+      const decisions = await ledger.decisionsWindow(900_000, 2_500_000);
+      assert.equal(decisions.more, false);
+      assert.equal(decisions.rows.length, 2);
+      const effects = await ledger.effectsWindow(900_000, 2_500_000);
+      assert.equal(effects.length, 2);
+      const clear = (await ledger.decisions()).find((row) => row.claims.reasonCode === "taint-cleared");
+      if (!clear) assert.fail("missing taint-cleared decision");
+      assert.equal(clear.claims.timestampMs, 2_000_000);
+      const inputs = await proxy.inputsLog.get(String(clear.claims.ref));
+      assert.equal(inputs?.taintClear?.atMs, 1);
+    } finally {
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accepts a policy object that omits the labels added after f7fe6cf", async () => {
+    const loaded = loadPolicy(POLICY);
+    const legacy = { ...loaded };
+    delete (legacy as { toolLabels?: unknown }).toolLabels;
+    delete (legacy as { sessionTaint?: unknown }).sessionTaint;
+    delete (legacy as { unlabelledDownstream?: unknown }).unlabelledDownstream;
+    const ledger = new MemoryLedger();
+    const proxy = createProxy({
+      policy: legacy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: tickingNow(),
+      nonce: queuedNonce(["read-1"]),
+      inner: async () => ok(),
+    });
+    const read = await proxy.call(readCall, reader);
+    assert.equal(read.isError, false);
+    assert.equal(read.content[0]?.text, "ok");
+  });
+
+  it("taints a read whose effect is :threw", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-taint-threw-"));
+    const ledger = new FileLedger(dir);
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(POLICY),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: tickingNow(),
+        nonce: queuedNonce(["read-1"]),
+        inner: async () => {
+          throw new Error("boom");
+        },
+      });
+      await assert.rejects(() => proxy.call(readCall, reader));
+      const threw = (await ledger.effects()).some((effect) => effect.row.effectClass === "message.read:threw");
+      assert.equal(threw, true);
+      ledger.close();
+      const restarted = new FileLedger(dir);
+      try {
+        const next = proxyOf({ ledger: restarted, nonce: queuedNonce(["send-1"]) });
+        const send = await next.proxy.call(sendCall, reader);
+        assert.match(send.content[0]?.text ?? "", /session-tainted/);
+      } finally {
+        restarted.close();
+      }
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -306,8 +306,8 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
       if (policyPath !== "") {
         try {
           const policy = loadPolicy(JSON.parse(readFileSync(policyPath, "utf8")));
-          policyLabels = policy.toolLabels;
-          unlabelledMode = policy.unlabelledDownstream;
+          policyLabels = policy.toolLabels ?? {};
+          unlabelledMode = policy.unlabelledDownstream ?? "both";
         } catch {
           // A policy this process cannot read is already a failed start. Doctor
           // does not invent labels for it.

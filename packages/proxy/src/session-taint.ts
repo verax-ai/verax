@@ -193,54 +193,76 @@ function clearRequestHash(line: ClearLine): string {
 }
 
 /**
- * Replay taint from the ledger. A reads-untrusted allow taints only once its
- * effect row is there (the call returned). A clear record after that lifts it.
- * The source stays the first such return until the clear.
+ * Replay taint from the ledger in durable effect order. A reads-untrusted
+ * allow taints only once its effect row is there, including `:threw`, and
+ * not when the only effect is `:halted`. A clear effect lifts it. A
+ * decision with no effect is not a completed read and is not a completed
+ * clear. The source stays the first completed return until the clear.
  */
 export async function loadTaintFromLedger(opts: {
   ledger: Ledger;
   inputsLog: InputsLog;
   memory: TaintMemory;
 }): Promise<void> {
-  const returned = new Set<string>();
-  for (const effect of await opts.ledger.effects()) {
-    if (effect.row.effectClass === "duplicate-effect") continue;
-    if (typeof effect.row.ref === "string") returned.add(effect.row.ref);
-  }
-  // Decisions first, then one pass over the inputs files. Matching each record
-  // on its own re-reads the whole file and holds the admission queue for the
-  // square of the count.
   const decisions = await opts.ledger.decisions();
+  const effects = await opts.ledger.effects();
   const index = await readInputsIndex(opts.inputsLog);
   opts.memory.tainted.clear();
   opts.memory.recorded.clear();
   opts.memory.jtiBySession.clear();
+  const byRef = new Map<string, typeof decisions>();
   for (const rec of decisions) {
     const ref = rec.claims.ref;
-    if (typeof ref !== "string" || typeof rec.claims.inputsHash !== "string") continue;
-    const inputs = index
-      ? (index.get(`${rec.claims.inputsHash}:${ref}`) ?? null)
-      : await inputsMatchingHash(opts.inputsLog, ref, rec.claims.inputsHash);
-    if (!inputs) continue;
-    if (inputs.taintClear) {
-      noteTaintClear(opts.memory, inputs.taintClear.session);
-      if (rec.claims.reasonCode === TAINT_CLEAR_REASON && typeof rec.claims.requestHash === "string") {
-        opts.memory.recorded.add(rec.claims.requestHash);
-      }
+    if (typeof ref !== "string") continue;
+    const list = byRef.get(ref);
+    if (list) list.push(rec);
+    else byRef.set(ref, [rec]);
+    if (rec.claims.reasonCode === TAINT_CLEAR_REASON && typeof rec.claims.requestHash === "string") {
+      opts.memory.recorded.add(rec.claims.requestHash);
     }
-    const stored = storedSession(inputs);
-    if (
-      stored &&
-      rec.claims.decision === "allow" &&
-      inputs.toolLabels?.readsUntrusted === true &&
-      returned.has(ref) &&
-      !opts.memory.tainted.has(stored.id)
-    ) {
-      opts.memory.tainted.set(stored.id, {
-        sourceRecordId: decisionRecordHash(rec),
-        sourceRef: ref,
-      });
-      opts.memory.jtiBySession.set(stored.id, stored.jti);
+  }
+  for (const effect of effects) {
+    const effectClass = effect.row.effectClass;
+    if (effectClass === "duplicate-effect" || effectClass.endsWith(":halted")) continue;
+    const ref = effect.row.ref;
+    if (typeof ref !== "string") continue;
+    const recs = byRef.get(ref);
+    if (!recs) continue;
+    for (const rec of recs) {
+      if (typeof rec.claims.inputsHash !== "string") continue;
+      const inputs = index
+        ? (index.get(`${rec.claims.inputsHash}:${ref}`) ?? null)
+        : await inputsMatchingHash(opts.inputsLog, ref, rec.claims.inputsHash);
+      if (!inputs) continue;
+      if (inputs.taintClear && rec.claims.reasonCode === TAINT_CLEAR_REASON && effectClass === CONTROL_EFFECT) {
+        noteTaintClear(opts.memory, inputs.taintClear.session);
+        continue;
+      }
+      const receiving = effect.receivingSession;
+      const fromEffect =
+        receiving &&
+        typeof receiving.jti === "string" &&
+        receiving.jti !== "" &&
+        typeof receiving.sessionId === "string" &&
+        receiving.sessionId !== ""
+          ? { id: receiving.sessionId, jti: receiving.jti }
+          : null;
+      const stored = fromEffect ?? storedSession(inputs);
+      const subject = rec.claims.subject;
+      if (
+        stored &&
+        rec.claims.decision === "allow" &&
+        inputs.toolLabels?.readsUntrusted === true &&
+        typeof subject === "string" &&
+        (effectClass === subject || effectClass === `${subject}:threw`) &&
+        !opts.memory.tainted.has(stored.id)
+      ) {
+        opts.memory.tainted.set(stored.id, {
+          sourceRecordId: decisionRecordHash(rec),
+          sourceRef: ref,
+        });
+        opts.memory.jtiBySession.set(stored.id, stored.jti);
+      }
     }
   }
 }
@@ -255,10 +277,11 @@ export async function applyTaintClearFile(opts: {
   ledger: Ledger;
   memory: TaintMemory;
 }): Promise<void> {
-  // The record's time is the line the operator wrote (`atMs`), so a replay
-  // matches the file. `now` is the body's clock for callers that already have it.
-  void opts.now;
+  // The request time stays in the signed inputs (`atMs`). The decision and
+  // the effect are stamped when they are written, so a late clear cannot
+  // hide an earlier row from a window read.
   for (const line of readClearLines(opts.stateDir, opts.memory.clearWarned)) {
+    const writtenAt = opts.now();
     const requestHash = clearRequestHash(line);
     if (opts.memory.recorded.has(requestHash)) continue;
     try {
@@ -290,7 +313,7 @@ export async function applyTaintClearFile(opts: {
             ref,
             effectHash,
             effectClass: CONTROL_EFFECT,
-            timestampMs: line.atMs,
+            timestampMs: writtenAt,
             nonce: ref,
             prevRecordHash,
           },
@@ -304,7 +327,7 @@ export async function applyTaintClearFile(opts: {
         ref,
         effectHash,
         effectClass: CONTROL_EFFECT,
-        timestampMs: line.atMs,
+        timestampMs: writtenAt,
         actor: line.by,
       };
       await opts.ledger.appendEffect(row, "self", effectHash);
