@@ -112,6 +112,8 @@ export type Policy = {
   media?: MediaConfig;
   /** Document `scanCharCap`. Results read it even when no `dataClasses` key is set. */
   scanCharCap?: number;
+  /** Absent means a canary match halts the body. `deny` records the deny and leaves the switch alone. */
+  canary?: "halt" | "deny";
   /**
    * Operator labels. A key that is present replaces the built-in default,
    * including an empty list. Absent keys keep the default.
@@ -295,6 +297,8 @@ export type DecisionInputs = {
     withheld: Record<string, number>;
     returnedHash: string;
   };
+  /** A canary match. The id and the place in the call, never the value. */
+  canary?: { finding: "canary-exfiltration"; id: string; where: string };
   /**
    * JWT `jti` of the token that made this call. The gate's session key is the
    * SHA-256 of the tenant key and this `jti`. Set only when the tool carries

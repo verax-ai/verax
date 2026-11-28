@@ -38,6 +38,23 @@ export { diskProbe } from "./disk.ts";
 export { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 export { signEffectAttestation } from "./ledger.ts";
 export { spokenReason } from "./spoken-reason.ts";
+export {
+  CANARY_CHECK_BOUND_MS,
+  CANARY_FILE,
+  CANARY_FINDING,
+  CANARY_SHAPES,
+  activeCanaryValue,
+  addCanary,
+  CanaryStoreError,
+  haltForCanary,
+  listCanaries,
+  loadActiveCanaries,
+  matchCanary,
+  readCanaryFile,
+  retireCanary,
+  writeCanaryFile,
+} from "./canary.ts";
+export type { CanaryListRow, CanaryMatch, CanaryNeedle, CanaryShape, StoredCanary } from "./canary.ts";
 export { OPERATOR_REMOVED_DIR, operatorRemovalMark } from "./operator-removal-sync.ts";
 export type { ApprovalRow, ApproveResult } from "./approvals.ts";
 export type { CardCsvOpts, ChannelRow, ReconcileReport } from "./reconcile.ts";

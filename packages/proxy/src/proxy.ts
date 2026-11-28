@@ -1,4 +1,5 @@
-import { isProxyHalted } from "./process-halt.ts";
+import { CANARY_FINDING, haltForCanary, loadActiveCanaries, markCanaryHalted, matchCanary, writeCanaryIncident } from "./canary.ts";
+import { isProxyHalted, persistHaltedSwitch } from "./process-halt.ts";
 import { decisionRecordHash, signDecisionRecord } from "@cedulon/core";
 import type { DecisionKind } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
@@ -840,6 +841,92 @@ export function createProxy(deps: ProxyDeps) {
         });
         return denied("halted", ref);
       }
+      async function denyIfCanary(): Promise<ToolResult | null> {
+        if (!stateDir) return null;
+        const loaded = loadActiveCanaries(stateDir);
+        if (!loaded.ok) {
+          const ref = deps.nonce();
+          await writeRecord({
+            decision: "deny",
+            reasonCode: loaded.reason,
+            ref,
+            requestHash,
+            inputs: { principal: resolved.inputs.principal, inputs: [] },
+            effectHash: null,
+            subject: call.name,
+            timestampMs,
+          });
+          return denied(loaded.reason, ref);
+        }
+        if (loaded.canaries.length === 0) return null;
+        const matched = matchCanary(call.arguments, loaded.canaries, call.name);
+        if (matched === null) return null;
+        if (matched === "too-wide") {
+          const ref = deps.nonce();
+          await writeRecord({
+            decision: "deny",
+            reasonCode: "canary-unscanned",
+            ref,
+            requestHash,
+            inputs: { principal: resolved.inputs.principal, inputs: [] },
+            effectHash: null,
+            subject: call.name,
+            timestampMs,
+          });
+          return denied("canary-unscanned", ref);
+        }
+        const enforcement = deps.policy.canary === "deny" ? "deny" : "halt";
+        // The switch goes on before either write. A failed finding or
+        // decision record must not leave the agent running.
+        if (enforcement === "halt") {
+          try {
+            haltForCanary(stateDir, timestampMs);
+          } catch (err) {
+            const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+            process.stderr.write(`verax-proxy: canary halt: ${terminalText(message)}\n`);
+            markCanaryHalted(stateDir);
+            persistHaltedSwitch(stateDir);
+          }
+        }
+        const failures: string[] = [];
+        const reportWrite = (note: string): void => {
+          process.stderr.write(`verax-proxy: ${terminalText(note)}\n`);
+          failures.push(note);
+        };
+        try {
+          writeCanaryIncident(stateDir, {
+            id: matched.id,
+            where: matched.where,
+            enforcement,
+            observedAt: timestampMs,
+          });
+        } catch (err) {
+          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+          reportWrite(`canary finding write failed: ${message}`);
+        }
+        const ref = deps.nonce();
+        try {
+          await writeRecord({
+            decision: "deny",
+            reasonCode: CANARY_FINDING,
+            ref,
+            requestHash,
+            inputs: {
+              principal: resolved.inputs.principal,
+              inputs: [],
+              canary: { finding: CANARY_FINDING, id: matched.id, where: matched.where },
+            },
+            effectHash: null,
+            subject: matched.subject,
+            timestampMs,
+          });
+        } catch (err) {
+          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+          reportWrite(`canary decision record write failed: ${message}`);
+        }
+        if (failures.length > 0) throw new Error(failures.join("; "));
+        return denied(CANARY_FINDING, ref);
+      }
       {
         const halted = await denyIfHalted();
         if (halted) return halted;
@@ -871,6 +958,10 @@ export function createProxy(deps: ProxyDeps) {
         {
           const halted = await denyIfHalted();
           if (halted) return { kind: "done", result: halted };
+        }
+        {
+          const caught = await denyIfCanary();
+          if (caught) return { kind: "done", result: caught };
         }
         if (tooDeep) {
           const reasonCode = "data-class-unscanned";

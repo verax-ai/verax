@@ -61,6 +61,8 @@ export type PolicyDocument = {
   localTools?: readonly string[];
   fileTypes?: { block: readonly string[] };
   scanCharCap?: number;
+  /** Absent: a canary match halts. `deny` records the deny and does not flip the switch. */
+  canary?: "halt" | "deny";
   /** Operator labels. A present key replaces the built-in default for that tool. */
   toolLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
   /** Absent means hold. */
@@ -123,6 +125,7 @@ const DOCUMENT_KEYS = new Set([
   "approvalTtlMs",
   "limits",
   "requireInputs",
+  "canary",
   "toolLabels",
   "sessionTaint",
   "unlabelledDownstream",
@@ -461,6 +464,10 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
       throw new Error("policy-data-class-local-tools");
     }
   }
+  if (rec.canary !== undefined) {
+    if (rec.canary !== "halt" && rec.canary !== "deny") throw new Error("policy-canary");
+    document.canary = rec.canary === "halt" ? "halt" : "deny";
+  }
   rejectDuplicateRules(document.rules);
   return document;
 }
@@ -642,6 +649,7 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     approvalTtlMs: document.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
     limits,
     ...(document.requireInputs ? { requireInputs: true as const } : {}),
+    ...(document.canary !== undefined ? { canary: document.canary } : {}),
     toolLabels: document.toolLabels ?? {},
     sessionTaint: document.sessionTaint ?? "hold",
     unlabelledDownstream: document.unlabelledDownstream ?? "both",
