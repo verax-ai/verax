@@ -130,7 +130,7 @@ function assertOwnerOnly(path: string): void {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line !== "");
-  assert.ok(sids.length > 0 && sids.length <= 4, listed.stdout);
+  assert.ok(sids.length > 0 && sids.length <= 4, `stdout: ${listed.stdout} stderr: ${listed.stderr}`);
   for (const sid of sids) assert.ok(allowed.has(sid), `${sid} in ${listed.stdout}`);
 }
 
