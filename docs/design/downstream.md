@@ -48,9 +48,12 @@ and a `url` that is not `http:` or `https:` is `downstream-url-invalid`.
 `headers` is the operator's, for a child that wants its own bearer; the
 body's token is not forwarded on either transport. An HTTP downstream must
 require a credential that only the Verax service holds, set in `headers`.
-On attach, and again from `verax doctor --env-file`, Verax sends one MCP
-`initialize` to that URL with no configured headers. The probe sends the
-protocol version the real connection sends, reads the answer as it arrives,
+On attach, and again from `verax doctor --env-file`, the probe sends one
+`initialize` and, when the server opened a session, one `DELETE` for it.
+Neither request carries the configured headers. The `initialize` is the
+one the real connection sends: the same client name and version, the same
+capabilities, the same protocol version, and the same `Accept` and
+`Content-Type`. The probe reads the answer as it arrives,
 and counts only the JSON-RPC message whose `id` is that request. It stops
 at that message; the stream does not have to end, `"error": null` is not an
 error, and an SSE line may end in a bare CR. A message for another `id` is
@@ -76,9 +79,10 @@ acknowledged. Doctor does not open `verax.env` unless the flag names it.
 `verax init --local` does not write `VERAX_INSTALLED` and only warns,
 because local mode is not a boundary; at attach that warning is one line
 on stderr naming the child and the reason. The probe never sends the
-header values and never writes them into a finding. Verax can check that
-the downstream refuses an unauthenticated call; it cannot check where else
-the downstream's own credential is stored.
+header values and never writes them into a finding. The probe shows that
+the downstream refuses an unauthenticated `initialize` identical to the
+one Verax sends. It cannot check where else the downstream's own
+credential is stored.
 
 The live Conarium and
 Tugra servers are reachable only this way — and the local stdio Conarium
@@ -258,9 +262,9 @@ any status other than 401 or 403, a JSON-RPC `error`, a connection error,
 or a timeout before the headers). Only 401 and 403 are the refusal that
 allows attach. The document must say `"unauthenticated": "acknowledged"`
 to attach anyway. `verax doctor --env-file` is how `verax.env` is read.
-Verax can check that the downstream refuses an
-unauthenticated call; it cannot check where else the downstream's own
-credential is stored.
+The probe shows that the downstream refuses an unauthenticated
+`initialize` identical to the one Verax sends. It cannot check where else
+the downstream's own credential is stored.
 
 **Why.** The threat model is a hostile brain, not a hostile
 operator. Egress exists to stop the brain picking a destination.

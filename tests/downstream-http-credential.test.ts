@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,13 +8,17 @@ import { after, afterEach, before, describe, it } from "node:test";
 import type { Server } from "node:http";
 
 import { canonical } from "@cedulon/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Server as SdkServer } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { sha256Canonical } from "@verax-ai/proxy";
 import { exportJWK, generateKeyPair } from "jose";
 
 import { runCli } from "../packages/body/src/cli.ts";
 import { loadConfig } from "../packages/body/src/config.ts";
 import { doctorExit, downstreamCredentialChecks, runDoctor, type DoctorCheck } from "../packages/body/src/doctor.ts";
-import { parseDownstreamJson } from "../packages/body/src/downstream.ts";
+import { parseDownstreamJson, probeHttpDownstream } from "../packages/body/src/downstream.ts";
 import { runDownstreamPin } from "../packages/body/src/downstream-pin.ts";
 import { loadEnvFile, runInitLocal } from "../packages/body/src/init-local.ts";
 import { listen } from "../packages/body/src/server.ts";
@@ -197,32 +202,34 @@ const credentialHeaders = {
 /** Probe cap in `downstream.ts` is 1 MiB. The result sits past it. */
 const PAST_PROBE_CAP = 1024 * 1024 + 64;
 
-const RESULT = { jsonrpc: "2.0", id: 1, result: { ok: true } };
+const RESULT = { jsonrpc: "2.0", id: 0, result: { ok: true } };
 
 /**
- * The probe is the only request that sees `onProbe`. A later attach, which
- * the old probe treated as "not answered", gets a normal MCP handshake.
+ * The probe is the initialize that carries none of the configured headers.
+ * Its `clientInfo` matches the live connection, so the name is not a tell.
+ * A later attach gets a normal MCP handshake.
  */
+function isHeaderlessInitialize(req: IncomingMessage, method: string): boolean {
+  return method === "initialize" && req.headers.authorization === undefined && req.headers["x-child-credential"] === undefined;
+}
+
 async function branchingChild(onProbe: (res: ServerResponse) => void): Promise<string> {
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    let name = "";
     let method = "";
     let id: unknown = 1;
     try {
       const msg = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
         id?: unknown;
         method?: string;
-        params?: { clientInfo?: { name?: string } };
       };
-      name = msg.params?.clientInfo?.name ?? "";
       method = String(msg.method ?? "");
       id = msg.id ?? 1;
     } catch {
       /* not json */
     }
-    if (name === "verax-downstream-probe") {
+    if (isHeaderlessInitialize(req, method)) {
       onProbe(res);
       return;
     }
@@ -542,9 +549,9 @@ describe("HTTP downstream credential", () => {
   }
 
   /**
-   * The probe is the request whose client name is `verax-downstream-probe`.
-   * A later attach, which the old probe treated as a refusal, gets a normal
-   * handshake so a missed probe would still open the child.
+   * The probe is the initialize with none of the configured headers. A later
+   * attach, which carries those headers, gets a normal handshake so a missed
+   * probe would still open the child.
    */
   async function childWhereProbe(
     onProbe: (
@@ -555,7 +562,7 @@ describe("HTTP downstream credential", () => {
   ): Promise<string> {
     const server = createServer(async (req, res) => {
       const msg = await readJson(req);
-      if (msg.params?.clientInfo?.name === "verax-downstream-probe") {
+      if (isHeaderlessInitialize(req, String(msg.method ?? ""))) {
         await onProbe(req, res, msg);
         return;
       }
@@ -748,6 +755,186 @@ describe("HTTP downstream credential", () => {
     });
     await attach({ prefix: "kb", url, headers: credentialHeaders });
     assert.deepEqual(seen, [LATEST_PROTOCOL_VERSION]);
+  });
+
+  caseIt("attach refuses when the child returns 401 only for an initialize that differs from the SDK", async () => {
+    let template: { raw: string; accept: string; contentType: string } | null = null;
+    const probes: string[] = [];
+    const server = createServer(async (req, res) => {
+      if (req.method === "GET") {
+        res.writeHead(405).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let msg: { id?: unknown; method?: string } = {};
+      try {
+        msg = JSON.parse(raw || "{}") as typeof msg;
+      } catch {
+        /* not json */
+      }
+      const method = String(msg.method ?? "");
+      if (method.startsWith("notifications/")) {
+        res.writeHead(202).end();
+        return;
+      }
+      const accept = String(req.headers.accept ?? "");
+      const contentType = String(req.headers["content-type"] ?? "");
+      if (method === "initialize" && template === null) {
+        template = { raw, accept, contentType };
+        answerMcp(res, msg);
+        return;
+      }
+      if (method === "initialize") {
+        const same =
+          template !== null && raw === template.raw && accept === template.accept && contentType === template.contentType;
+        probes.push(same ? "same" : raw);
+        if (!same) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        answerMcp(res, msg);
+        return;
+      }
+      answerMcp(res, msg);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+
+    const problems: string[] = [];
+    const client = new Client({ name: "verax-downstream", version: "0.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(url), {
+      requestInit: { redirect: "error" },
+    });
+    try {
+      await client.connect(transport);
+    } catch (err) {
+      problems.push(`sdk connect: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      await client.close().catch(() => undefined);
+    }
+    if (template === null) problems.push("sdk initialize was not captured");
+
+    let attachError: unknown = "attached";
+    try {
+      await attach({ prefix: "kb", url, headers: credentialHeaders });
+    } catch (err) {
+      attachError = err;
+    }
+    const attachText = attachError instanceof Error ? attachError.message : String(attachError);
+    if (!new RegExp(REASON).test(attachText)) problems.push(`attach: ${attachText}`);
+    const file = writeDoc(temp(), { prefix: "kb", url, headers: credentialHeaders });
+    const checks = await doctor(file);
+    const finding = checks.find((check) => check.id === REASON);
+    if (finding?.level !== "fail") problems.push(`doctor: ${finding?.level ?? "no finding"}`);
+    if (probes.length === 0 || probes.some((item) => item !== "same")) {
+      problems.push(`probe ${JSON.stringify(probes).slice(0, 500)}`);
+    }
+    assert.deepEqual(problems, []);
+  });
+
+  caseIt("a stateful downstream holds no session the probe opened after attach, after doctor, and when the probe repeats", async () => {
+    const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: SdkServer }>();
+    let opened = 0;
+    const deletes: string[] = [];
+    const http = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let parsed: unknown;
+      if (raw) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          parsed = undefined;
+        }
+      }
+      const headerId = req.headers["mcp-session-id"];
+      const sessionId = Array.isArray(headerId) ? headerId[0] : headerId;
+      if (req.method === "DELETE") {
+        deletes.push(JSON.stringify(req.headers));
+        const live = sessionId ? sessions.get(sessionId) : undefined;
+        if (!live) {
+          res.writeHead(404).end();
+          return;
+        }
+        // The transport drops the session through onsessionclosed. The map
+        // is not edited here, so a DELETE the server ignored stays counted.
+        await live.transport.handleRequest(req, res);
+        return;
+      }
+      if (req.method === "GET") {
+        const live = sessionId ? sessions.get(sessionId) : undefined;
+        if (!live) {
+          res.writeHead(405).end();
+          return;
+        }
+        await live.transport.handleRequest(req, res);
+        return;
+      }
+      if (!sessionId) {
+        const server = new SdkServer({ name: "stateful-child", version: "1" }, { capabilities: { tools: {} } });
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          enableJsonResponse: true,
+          onsessioninitialized: (id) => {
+            opened += 1;
+            sessions.set(id, { transport, server });
+          },
+          onsessionclosed: (id) => {
+            sessions.delete(id);
+          },
+        });
+        await server.connect(transport);
+        await transport.handleRequest(req, res, parsed);
+        return;
+      }
+      const live = sessions.get(sessionId);
+      if (!live) {
+        res.writeHead(404).end();
+        return;
+      }
+      await live.transport.handleRequest(req, res, parsed);
+    });
+    servers.push(http);
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", () => resolve()));
+    const url = `http://127.0.0.1:${(http.address() as { port: number }).port}/mcp`;
+    const spec = { prefix: "kb", url, headers: credentialHeaders };
+    const problems: string[] = [];
+    try {
+      let attachError: unknown = "attached";
+      try {
+        await attach(spec);
+      } catch (err) {
+        attachError = err;
+      }
+      const attachText = attachError instanceof Error ? attachError.message : String(attachError);
+      if (!new RegExp(REASON).test(attachText)) problems.push(`attach: ${attachText}`);
+      if (opened < 1) problems.push("server opened no session on attach");
+      if (sessions.size !== 0) problems.push(`after attach live=${sessions.size} opened=${opened}`);
+
+      const file = writeDoc(temp(), spec);
+      await doctor(file);
+      if (sessions.size !== 0) problems.push(`after doctor live=${sessions.size} opened=${opened}`);
+
+      const before = sessions.size;
+      const openedBefore = opened;
+      for (let i = 0; i < 3; i += 1) await probeHttpDownstream(spec);
+      if (sessions.size !== before) problems.push(`repeat live=${sessions.size} was ${before}`);
+      if (opened !== openedBefore + 3) problems.push(`repeat opened ${opened - openedBefore}, want 3`);
+      if (deletes.length !== opened) problems.push(`deletes ${deletes.length} opened ${opened}`);
+      if (deletes.some((raw) => raw.includes(SECRET))) problems.push("delete carried the credential");
+      assert.deepEqual(problems, []);
+    } finally {
+      for (const live of sessions.values()) {
+        await live.transport.close().catch(() => undefined);
+        await live.server.close().catch(() => undefined);
+      }
+      sessions.clear();
+    }
   });
 
   caseIt("rejects an acknowledgement that is not exactly acknowledged, including on stdio", () => {

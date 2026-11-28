@@ -438,8 +438,49 @@ export function httpCredentialIsLocal(input: { jwksFile?: string | null; install
 }
 
 const PROBE_BODY_CAP = 1024 * 1024;
-/** The initialize request's id. Only a message carrying this id is the probe's. */
-const PROBE_ID = 1;
+/**
+ * The first request id a new SDK client uses. `Protocol` starts at 0.
+ * Only a message carrying this id is the probe's.
+ */
+const PROBE_ID = 0;
+/**
+ * The live HTTP connection (`openDownstream`). The probe's `initialize` is
+ * built from this same client, so a child cannot answer one and refuse the
+ * other. `StreamableHTTPClientTransport.send` sets the two header values.
+ */
+const HTTP_DOWNSTREAM_CLIENT_INFO = { name: "verax-downstream", version: "0.0.0" };
+const HTTP_DOWNSTREAM_ACCEPT = "application/json, text/event-stream";
+const HTTP_DOWNSTREAM_CONTENT_TYPE = "application/json";
+
+function httpDownstreamClient(): Client {
+  return new Client({ name: HTTP_DOWNSTREAM_CLIENT_INFO.name, version: HTTP_DOWNSTREAM_CLIENT_INFO.version });
+}
+
+/**
+ * The object `Client.connect` hands to `Protocol.request` for that client.
+ * Field order is the SDK's: the request fields, then `jsonrpc`, then `id`.
+ */
+function httpDownstreamInitializeMessage(): {
+  method: "initialize";
+  params: {
+    protocolVersion: typeof LATEST_PROTOCOL_VERSION;
+    capabilities: Record<string, never>;
+    clientInfo: { name: string; version: string };
+  };
+  jsonrpc: "2.0";
+  id: number;
+} {
+  return {
+    method: "initialize",
+    params: {
+      protocolVersion: LATEST_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: HTTP_DOWNSTREAM_CLIENT_INFO.name, version: HTTP_DOWNSTREAM_CLIENT_INFO.version },
+    },
+    jsonrpc: "2.0",
+    id: PROBE_ID,
+  };
+}
 
 type ProbeBodyCall = "answered" | "rpc-error" | "no-decision";
 type ProbeClass = "answered" | "rpc-error" | "ignore";
@@ -559,41 +600,46 @@ async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
 }
 
 /**
- * One `initialize`, and none of the operator's headers. The protocol version
- * is the one the SDK sends on the real connection. A JSON-RPC result means
- * the child is reachable with no credential. A 2xx the probe cannot read
- * counts the same way. Only 401 and 403 are a refusal. Every other outcome
- * (another status, a JSON-RPC error, a connection error, a timeout before
- * the headers) is undecided. Header values are not sent and are not written
- * into an error.
+ * One `initialize`, the same one `httpDownstreamClient` sends, and none of
+ * the operator's headers. When the answer carries `Mcp-Session-Id`, one
+ * `DELETE` for that session, again with none of those headers. A JSON-RPC
+ * result means the child is reachable with no credential. A 2xx the probe
+ * cannot read counts the same way. Only 401 and 403 are a refusal. Every
+ * other outcome (another status, a JSON-RPC error, a connection error, a
+ * timeout before the headers) is undecided. Header values are not sent and
+ * are not written into an error.
  */
 export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpProbeOutcome> {
   if (spec.url === undefined) return "refused";
+  const url = spec.url;
   const timeoutMs = spec.timeoutMs ?? 10_000;
   let res: Response;
   try {
-    res = await fetch(spec.url, {
+    res = await fetch(url, {
       method: "POST",
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
-        accept: "application/json, text/event-stream",
-        "content-type": "application/json",
+        accept: HTTP_DOWNSTREAM_ACCEPT,
+        "content-type": HTTP_DOWNSTREAM_CONTENT_TYPE,
       },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: PROBE_ID,
-        method: "initialize",
-        params: {
-          protocolVersion: LATEST_PROTOCOL_VERSION,
-          capabilities: {},
-          clientInfo: { name: "verax-downstream-probe", version: "0.0.0" },
-        },
-      }),
+      body: JSON.stringify(httpDownstreamInitializeMessage()),
     });
   } catch {
     return "undecided";
   }
+  const sessionId = res.headers.get("mcp-session-id");
+  let outcome: HttpProbeOutcome;
+  try {
+    outcome = await probeCall(res);
+  } finally {
+    if (sessionId) await deleteProbeSession(url, sessionId, timeoutMs);
+  }
+  return outcome;
+}
+
+/** The credential decision. The session, if the server opened one, is closed by the caller. */
+async function probeCall(res: Response): Promise<HttpProbeOutcome> {
   if (res.status === 401 || res.status === 403) {
     await res.body?.cancel().catch(() => undefined);
     return "refused";
@@ -608,6 +654,25 @@ export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpPro
   } catch {
     // A 2xx that timed out or broke after the headers was not seen to refuse.
     return "answered";
+  }
+}
+
+/**
+ * Streamable HTTP ends a session with `DELETE` and `Mcp-Session-Id`.
+ * The configured headers stay off this request. A failure here does not
+ * change the credential decision: the initialize was already classified.
+ */
+async function deleteProbeSession(url: string, sessionId: string, timeoutMs: number): Promise<void> {
+  try {
+    const res = await fetch(url, {
+      method: "DELETE",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "mcp-session-id": sessionId },
+    });
+    await res.body?.cancel().catch(() => undefined);
+  } catch {
+    /* the initialize outcome stands */
   }
 }
 
@@ -975,7 +1040,7 @@ export async function openDownstream(
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
   const transport = spec.url !== undefined ? httpTransport(spec, overflow) : stdioTransport(spec);
-  const client = new Client({ name: "verax-downstream", version: "0.0.0" });
+  const client = httpDownstreamClient();
   // Closing the transport ends every call still waiting on this child at once,
   // an event stream included, instead of at its timeout.
   overflow.detach = () => void transport.close().catch(() => undefined);
