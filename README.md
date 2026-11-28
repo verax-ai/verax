@@ -462,7 +462,7 @@ would look: an environment file, a document it can read, or
 The body must be stopped. If it is running, the command refuses with
 `canary-plant-body-running` and writes nothing.
 Before a tool runs, a call that carries the value, or the same value in
-base64 or base64url (including inside a longer run), hex in either case
+base64 or base64url (including inside a longer run), hex in any letter case
 (a query value, a path segment, or a `0x` prefix), or split across
 whitespace, is a signed deny and, unless policy sets `canary` to
 `deny`, a halt. A JSON number is read as its decimal digits, including

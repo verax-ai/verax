@@ -82,8 +82,8 @@ removed, and it searches each percent-decoded form of the text in both
 of those ways.
 
 - the exact value
-- hex, lower case and upper case, including a path segment and a `0x`
-  prefix
+- hex in any letter case (lower, upper or mixed), including a path
+  segment and a `0x` prefix
 - base64 and base64url, including each of the three byte alignments
   inside a longer run, and a run longer than 8192 characters. An aligned
   slice is only a candidate. It matches when that slice and the bytes

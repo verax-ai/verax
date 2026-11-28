@@ -394,7 +394,6 @@ type Prepared = {
   value: string;
   bytes: Buffer;
   hexLower: string;
-  hexUpper: string;
   base64: readonly string[];
   base64url: readonly string[];
 };
@@ -434,7 +433,6 @@ function prepare(canaries: readonly CanaryNeedle[]): Prepared[] {
       value: row.value,
       bytes,
       hexLower,
-      hexUpper: hexLower.toUpperCase(),
       base64: base64Candidates(bytes, "base64"),
       base64url: base64Candidates(bytes, "base64url"),
     });
@@ -590,8 +588,10 @@ function encodedIn(text: string, rows: readonly Prepared[]): Prepared | null {
   const collapsed = collapseSpace(text);
   const haystacks = collapsed === text ? [text] : [text, collapsed];
   for (const hay of haystacks) {
+    // A hex decoder reads any letter case, so hex is compared on lower-cased text.
+    const lower = hay.toLowerCase();
     for (const row of rows) {
-      if (hay.includes(row.hexLower) || hay.includes(row.hexUpper)) return row;
+      if (lower.includes(row.hexLower)) return row;
       if (base64Hit(hay, row.base64, false, row.bytes)) return row;
       if (base64Hit(hay, row.base64url, true, row.bytes)) return row;
     }
@@ -637,7 +637,7 @@ function located(hit: Prepared, segments: readonly string[], toolName: string): 
  * leaf is present, and it includes those leaves with the strings. A secret
  * split into two JSON numbers is still one string when no string value sits
  * between them. The string join is searched first. Hex is the whole value
- * in either case. Base64 and base64url are searched at each byte
+ * in any letter case. Base64 and base64url are searched at each byte
  * alignment; an aligned slice is only a candidate until that slice and
  * the bytes beside it decode to the whole value. A one-character near
  * miss is not that value. Both are searched in the text and in each
