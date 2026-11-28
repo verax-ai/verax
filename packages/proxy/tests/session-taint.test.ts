@@ -302,7 +302,7 @@ describe("session taint", { concurrency: 1 }, () => {
     const labelled = loadPolicy({ ...POLICY, toolLabels: { "message.read": [] } });
     assert.notEqual(labelled.hash, plain.hash);
     assert.throws(() => parsePolicyDocument({ ...POLICY, toolLabel: {} }), /policy-unknown-key:toolLabel/);
-    assert.equal(plain.toolLabels["message.read"], undefined);
+    assert.equal(plain.toolLabels?.["message.read"], undefined);
     assert.equal(plain.sessionTaint, "hold");
     assert.equal(plain.unlabelledDownstream, "both");
   });
@@ -741,7 +741,15 @@ describe("session taint", { concurrency: 1 }, () => {
         { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-9" } },
         reader,
       );
-      assert.match(send.content[0]?.text ?? "", /session-tainted/);
+      // The policy would allow message.send. The hold's wire text stays
+      // approval-required; the reason and the signed inputs name the taint.
+      assert.match(send.content[0]?.text ?? "", /deferred:approval-required:send-9/);
+      const sendInputs = await next.proxy.inputsLog.get("send-9");
+      assert.equal(sendInputs?.sessionTaint?.sourceRef, "read-1");
+      assert.equal(typeof sendInputs?.sessionTaint?.sourceRecordId, "string");
+      const sendRec = (await restarted.decisions()).find((d) => d.claims.ref === "send-9");
+      assert.equal(sendRec?.claims.decision, "defer");
+      assert.equal(sendRec?.claims.reasonCode, "session-tainted");
     } finally {
       restarted.close();
       rmSync(dir, { recursive: true, force: true });
@@ -780,18 +788,29 @@ describe("session taint", { concurrency: 1 }, () => {
       writeFileSync(join(dir, "halted"), "");
       const stopped = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, tokenB);
       assert.match(stopped.content[0]?.text ?? "", /denied:halted/);
-      const halted = (await ledger.effects()).some((effect) => effect.row.effectClass === "message.read:halted");
-      assert.equal(halted, true);
+      // The switch is already on when the retry enters, so the pre-queue halt
+      // denies it. That path does not append message.read:halted. The read
+      // never returned, which is what keeps the session clean.
+      const returned = (await ledger.effects()).some(
+        (effect) => effect.row.effectClass === "message.read" || effect.row.effectClass === "message.read:threw",
+      );
+      assert.equal(returned, false);
+      rmSync(join(dir, "halted"));
       ledger.close();
       const restarted = new FileLedger(dir);
       try {
-        const next = proxyOf({ ledger: restarted, policy: readApprove, nonce: queuedNonce(["send-b"]) });
+        const next = proxyOf({
+          ledger: restarted,
+          policy: readApprove,
+          nonce: queuedNonce(["resume-1", "send-b"]),
+        });
         const send = await next.proxy.call(
           { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-b" } },
           tokenB,
         );
         assert.equal(send.isError, false, send.content[0]?.text);
         assert.equal(send.content[0]?.text, "ok");
+        assert.equal((await next.proxy.inputsLog.get("send-b"))?.sessionTaint, undefined);
       } finally {
         restarted.close();
       }
@@ -834,10 +853,15 @@ describe("session taint", { concurrency: 1 }, () => {
       const ran = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, tokenB);
       assert.equal(ran.isError, false, ran.content[0]?.text);
       const sendB = await proxy.call(sendFor("send-b"), tokenB);
-      assert.match(sendB.content[0]?.text ?? "", /session-tainted/);
+      assert.match(sendB.content[0]?.text ?? "", /deferred:approval-required:send-b/);
+      assert.equal((await proxy.inputsLog.get("send-b"))?.sessionTaint?.sourceRef, "allow-1");
+      const sendBRec = (await ledger.decisions()).find((d) => d.claims.ref === "send-b");
+      assert.equal(sendBRec?.claims.decision, "defer");
+      assert.equal(sendBRec?.claims.reasonCode, "session-tainted");
       const sendA = await proxy.call(sendFor("send-a"), tokenA);
       assert.equal(sendA.isError, false, sendA.content[0]?.text);
       assert.equal(sendA.content[0]?.text, "ok");
+      assert.equal((await proxy.inputsLog.get("send-a"))?.sessionTaint, undefined);
       ledger.close();
       const restarted = new FileLedger(dir);
       try {
@@ -847,10 +871,14 @@ describe("session taint", { concurrency: 1 }, () => {
           nonce: queuedNonce(["send-b2", "send-a2"]),
         });
         const againB = await next.proxy.call(sendFor("send-b2"), tokenB);
-        assert.match(againB.content[0]?.text ?? "", /session-tainted/);
+        assert.match(againB.content[0]?.text ?? "", /deferred:approval-required:send-b2/);
+        assert.equal((await next.proxy.inputsLog.get("send-b2"))?.sessionTaint?.sourceRef, "allow-1");
+        const againBRec = (await restarted.decisions()).find((d) => d.claims.ref === "send-b2");
+        assert.equal(againBRec?.claims.reasonCode, "session-tainted");
         const againA = await next.proxy.call(sendFor("send-a2"), tokenA);
         assert.equal(againA.isError, false, againA.content[0]?.text);
         assert.equal(againA.content[0]?.text, "ok");
+        assert.equal((await next.proxy.inputsLog.get("send-a2"))?.sessionTaint, undefined);
       } finally {
         restarted.close();
       }
@@ -941,12 +969,63 @@ describe("session taint", { concurrency: 1 }, () => {
       try {
         const next = proxyOf({ ledger: restarted, nonce: queuedNonce(["send-1"]) });
         const send = await next.proxy.call(sendCall, reader);
-        assert.match(send.content[0]?.text ?? "", /session-tainted/);
+        assert.match(send.content[0]?.text ?? "", /deferred:approval-required:send-1/);
+        const sendInputs = await next.proxy.inputsLog.get("send-1");
+        assert.equal(sendInputs?.sessionTaint?.sourceRef, "read-1");
+        assert.equal(typeof sendInputs?.sessionTaint?.sourceRecordId, "string");
+        const sendRec = (await restarted.decisions()).find((d) => d.claims.ref === "send-1");
+        assert.equal(sendRec?.claims.decision, "defer");
+        assert.equal(sendRec?.claims.reasonCode, "session-tainted");
       } finally {
         restarted.close();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+
+    // The other branch: message.send is already approve, so the reason stays
+    // approval-required and the signed inputs still name the thrown read.
+    const dirHeld = mkdtempSync(join(tmpdir(), "verax-taint-threw-held-"));
+    const sendApprove = {
+      ...POLICY,
+      rules: POLICY.rules.map((rule) => (rule.tool === "message.send" ? { ...rule, mode: "approve" as const } : rule)),
+    };
+    const ledgerHeld = new FileLedger(dirHeld);
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(sendApprove),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger: ledgerHeld,
+        now: tickingNow(),
+        nonce: queuedNonce(["read-2"]),
+        inner: async () => {
+          throw new Error("boom");
+        },
+      });
+      await assert.rejects(() => proxy.call(readCall, reader));
+      ledgerHeld.close();
+      const restarted = new FileLedger(dirHeld);
+      try {
+        const next = proxyOf({
+          ledger: restarted,
+          policy: sendApprove,
+          nonce: queuedNonce(["send-2"]),
+        });
+        const send = await next.proxy.call(
+          { name: "message.send", arguments: { to: "a@mail.example", text: "hi", _ref: "send-2" } },
+          reader,
+        );
+        assert.match(send.content[0]?.text ?? "", /deferred:approval-required:send-2/);
+        assert.equal((await next.proxy.inputsLog.get("send-2"))?.sessionTaint?.sourceRef, "read-2");
+        const heldRec = (await restarted.decisions()).find((d) => d.claims.ref === "send-2");
+        assert.equal(heldRec?.claims.decision, "defer");
+        assert.equal(heldRec?.claims.reasonCode, "approval-required");
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      rmSync(dirHeld, { recursive: true, force: true });
     }
   });
 });
