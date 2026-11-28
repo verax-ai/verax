@@ -405,9 +405,9 @@ function emailSpans(text: string): Span[] {
         break;
       }
     }
-    if (localStart < 0) {
-      const underscore = text.indexOf("_", far);
-      if (underscore >= 0 && underscore < at) localStart = underscore;
+    // Bounded by `at`: a search to the end of the text would make a run of `@` quadratic.
+    for (let i = far; localStart < 0 && i < at; i += 1) {
+      if (text.charAt(i) === "_") localStart = i;
     }
     if (localStart < 0 && far < at) localStart = far;
     if (localStart >= 0) {
