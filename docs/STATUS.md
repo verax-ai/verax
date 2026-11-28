@@ -873,8 +873,10 @@ that is set). `verax doctor` does the same as a `model-incident:<eventId>`
 check.
 
 A decision's model `digest` is a hash Verax computed, or null.
-`source` is `measured` only when the digest is the one Verax computed
-the last time the file's size and modification time changed.
+`source` is `measured` only when the digest is the one Verax last
+computed for that file: when the process started, or when the file's
+size or modification time last changed (`verax approve` computes it
+each time).
 A model carried from an earlier row when the gate returns
 nothing is `declared` with `digest` null. A missing weights
 file is not stored as the pinned digest with `measured`.

@@ -389,7 +389,9 @@ is `model unverified`. A ledger written before this field still verifies.
 
 The digest on a decision is a hash Verax computed, or
 null. `source` is `measured` only when the digest is the one Verax
-computed the last time the file's size and modification time changed.
+last computed for that file: when the process started, or when the
+file's size or modification time last changed (`verax approve` computes
+it each time).
 A model carried from an earlier row when the gate returns
 nothing is `declared` with `digest` null. A missing or unreadable
 weights file is not recorded as the pinned digest with `measured`.
