@@ -770,8 +770,8 @@ describe("install hardening c3", () => {
     assert.doesNotMatch(taskScript(false), /Register-ScheduledTask\b[^;]*-Force/);
   });
 
-  it("keeps -Force when the marker says this install owns the task", () => {
-    assert.match(taskScript(true), /Register-ScheduledTask\b[^;]*-Force/);
+  it("does not pass -Force when the marker says this install owns the task", () => {
+    assert.doesNotMatch(taskScript(true), /Register-ScheduledTask\b[^;]*-Force/);
   });
 
   it("refuses a task that appears before a first install's registration", async () => {
@@ -910,7 +910,7 @@ describe("install hardening c3", () => {
       assert.equal(code, 0, err.join(""));
       const written = JSON.parse(readFileSync(markerPath, "utf8")) as { parentModuleDirs?: string[]; createdTask?: boolean };
       assert.ok(written.parentModuleDirs?.some((dir) => dir.toLowerCase() === kept.toLowerCase()), JSON.stringify(written.parentModuleDirs));
-      assert.match(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
+      assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
     } finally {
       await new Promise<void>((resolve) => health.close(() => resolve()));
       rmSync(root, { recursive: true, force: true });
@@ -1008,6 +1008,141 @@ describe("install hardening c3", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("install hardening c4", () => {
+  async function secondRegistration(keepState: boolean): Promise<void> {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c4-task-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const markerPath = join(programData, "Verax", "install.json");
+    const err: string[] = [];
+    const scripts: string[] = [];
+    let phase: "first" | "second" = "first";
+    const port = await freePort();
+    let healthListening = false;
+    const health = createHttpServer((req, res) => {
+      if (req.url !== "/healthz") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const nonceFile = join(programData, "Verax", "state", "install-health-nonce");
+      let nonce = "";
+      try {
+        nonce = readFileSync(nonceFile, "utf8").trim();
+      } catch {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, nonce }));
+    });
+    const ensureHealth = (): void => {
+      if (healthListening) return;
+      healthListening = true;
+      health.listen(port, "127.0.0.1");
+    };
+    const env = { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") };
+    const windowsMachineRoots = { programData, programFiles };
+    const exec = (argv: readonly string[], stdin?: string) => {
+      const blob = argv.join("\n");
+      if (stdin && stdin.startsWith("[")) {
+        const out: Record<string, string> = {};
+        for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+        return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+      }
+      if (blob.includes("Register-ScheduledTask")) {
+        scripts.push(blob);
+        if (phase === "second") {
+          return {
+            status: 1,
+            stdout: "",
+            stderr: "Halen varolan bir dosya oluşturulamaz.\nHRESULT:0x800700B7\n",
+          };
+        }
+        ensureHealth();
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+      if (blob.includes(".Sddl")) {
+        const matched = blob.match(/LiteralPath '([^']*)'/);
+        const target = (matched?.[1] ?? "").replace(/''/g, "'");
+        return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+      }
+      if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+      if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+      if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+      if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+      if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+      if (argv.includes("install") && argv.includes("--prefix")) {
+        stageBody(argv, winOpts.bodyVersion);
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    const io = { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } };
+    try {
+      const first = await runInstall(["install", "--port", String(port)], {
+        platform: "win32",
+        env,
+        windowsMachineRoots,
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        healthTimeoutMs: 10_000,
+        exec,
+        io,
+      });
+      assert.equal(first, 0, err.join(""));
+      const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { createdTask?: boolean };
+      marker.createdTask = true;
+      writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
+      err.length = 0;
+      const removed = await runUninstall(keepState ? ["uninstall", "--keep-state"] : ["uninstall"], {
+        platform: "win32",
+        env,
+        windowsMachineRoots,
+        elevated: () => true,
+        codeProbe: () => false,
+        exec,
+        io,
+      });
+      assert.equal(removed, 0, err.join(""));
+      phase = "second";
+      scripts.length = 0;
+      err.length = 0;
+      const second = await runInstall(["install", "--port", String(port)], {
+        platform: "win32",
+        env,
+        windowsMachineRoots,
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        healthTimeoutMs: 10_000,
+        exec,
+        io,
+      });
+      const text = err.join("");
+      assert.equal(scripts.length, 1, text);
+      assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
+      assert.match(scripts[0] ?? "", /HRESULT:0x/);
+      assert.equal(second, 78, text);
+      assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+    } finally {
+      await new Promise<void>((resolve) => health.close(() => resolve()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("refuses a task registered between uninstall --keep-state and the next install", async () => {
+    await secondRegistration(true);
+  });
+
+  it("refuses a task registered between a full uninstall and the next install", async () => {
+    await secondRegistration(false);
   });
 });
 

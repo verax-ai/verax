@@ -83,10 +83,9 @@ and so is a path that is not a symbolic link and is group- or other-writable.
 A symbolic link's own mode is not that test. The mode on the tree is explicit
 so a 077 umask does not leave it unreadable to the service. A scheduled task
 named `Verax Body` is refused when the code directory does not exist yet and
-the task is already present, marker or no marker. A first install registers
-without `-Force`, so a task created after that check is refused by
-registration itself. `-Force` is used only when the install marker records
-that this install owns the task. An administrator, or
+the task is already present, marker or no marker. Registration does not pass `-Force`, on a first install or on one that
+follows uninstall, so a task created after the missing check is refused
+by registration itself. An administrator, or
 root, is outside this model: they can change the ACL, the task, the unit, or
 the launch daemon. An elevated terminal the operator leaves open for the
 agent is also outside it.

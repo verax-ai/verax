@@ -848,7 +848,7 @@ export type PlanOpts = {
   veraxRootExists?: boolean;
   /** `install.json` written by a previous verax install. */
   markerExists?: boolean;
-  /** The marker records `createdTask`, so this install may update `Verax Body`. */
+  /** Older markers recorded `createdTask`. Registration ignores it and never passes `-Force`. */
   scheduledTaskOwned?: boolean;
   /** Junction, symlink, or other reparse point. Named in the refusal. */
   reparsePath?: string;
@@ -2382,7 +2382,7 @@ export function powerShellScript(body: string): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     "Set-StrictMode -Version 3",
-    `try { ${body} } catch { [Console]::Error.WriteLine("${PS_ERROR_MARK} $($_.Exception.Message)"); [Console]::Error.WriteLine($_.Exception.Message); exit 1 }`,
+    `try { ${body} } catch { [Console]::Error.WriteLine("${PS_ERROR_MARK} $($_.Exception.Message)"); [Console]::Error.WriteLine($_.Exception.Message); [Console]::Error.WriteLine(('HRESULT:0x{0:X8}' -f [uint32]$_.Exception.HResult)); if ($_.FullyQualifiedErrorId) { [Console]::Error.WriteLine($_.FullyQualifiedErrorId) }; exit 1 }`,
   ].join("; ");
 }
 
@@ -2452,12 +2452,10 @@ function windowsAccountOps(password: string, create: boolean, tempDir: string): 
   return [powershellStdin(windowsAccountBody(create, tempDir), password, tempDir)];
 }
 
-function windowsTaskBody(nodeBin: string, cliBin: string, envFile: string, logFile: string, force: boolean): string {
+function windowsTaskBody(nodeBin: string, cliBin: string, envFile: string, logFile: string): string {
   const argument = `"${cliBin}" serve --env-file "${envFile}" --log-file "${logFile}" --clear-stale-lock`;
-  const register = [
-    "Register-ScheduledTask -TaskName 'Verax Body' -Action $action -Trigger @($trigger, $watch) -User $sid -Password $plain -RunLevel Limited -Settings $settings",
-    force ? "-Force" : "",
-  ].filter((part) => part !== "").join(" ");
+  const register =
+    "Register-ScheduledTask -TaskName 'Verax Body' -Action $action -Trigger @($trigger, $watch) -User $sid -Password $plain -RunLevel Limited -Settings $settings";
   return [
     psModuleImports([
       "ScheduledTasks",
@@ -2478,8 +2476,8 @@ function windowsTaskBody(nodeBin: string, cliBin: string, envFile: string, logFi
   ].join("; ");
 }
 
-function windowsTaskOp(password: string, nodeBin: string, cliBin: string, envFile: string, logFile: string, tempDir: string, force: boolean): PlanOp {
-  return powershellStdin(windowsTaskBody(nodeBin, cliBin, envFile, logFile, force), password, tempDir);
+function windowsTaskOp(password: string, nodeBin: string, cliBin: string, envFile: string, logFile: string, tempDir: string): PlanOp {
+  return powershellStdin(windowsTaskBody(nodeBin, cliBin, envFile, logFile), password, tempDir);
 }
 
 /** Module import lines, then `command` unchanged. */
@@ -2545,7 +2543,6 @@ export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
         "C:\\Program Files\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js",
         "C:\\ProgramData\\Verax\\state\\body.env",
         "C:\\ProgramData\\Verax\\state\\body.log",
-        false,
       )),
     },
     {
@@ -2555,7 +2552,6 @@ export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
         "C:\\Program Files\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js",
         "C:\\ProgramData\\Verax\\state\\body.env",
         "C:\\ProgramData\\Verax\\state\\body.log",
-        true,
       )),
     },
     {
@@ -3168,7 +3164,7 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
       { op: "place-token", path: paths.tokenPath },
       grantFile(paths.tokenPath, tokenWho.principal, "R"),
     );
-    ops.push(windowsTaskOp(winPassword, opts.execPath, cliBin, envFile, logFile, tempDir, opts.scheduledTaskOwned === true));
+    ops.push(windowsTaskOp(winPassword, opts.execPath, cliBin, envFile, logFile, tempDir));
   } else if (platform === "linux" && posixIds) {
     const tokenDir = path.posix.dirname(paths.tokenPath);
     ops.push(
@@ -4922,34 +4918,6 @@ function stampParentModuleDirs(contents: string, dirs: readonly string[]): strin
   }
 }
 
-/** The scheduled task was registered by this install, so a later install may pass `-Force`. */
-function stampCreatedTask(contents: string): string {
-  try {
-    const parsed = JSON.parse(contents) as Record<string, unknown>;
-    if (parsed.createdTask === true) return contents;
-    parsed.createdTask = true;
-    return `${JSON.stringify(parsed, null, 2)}\n`;
-  } catch {
-    return contents;
-  }
-}
-
-function writeCreatedTask(markerPath: string): void {
-  let text = "";
-  try {
-    text = readFileSync(markerPath, "utf8");
-  } catch {
-    return;
-  }
-  const next = stampCreatedTask(text);
-  if (next === text) return;
-  try {
-    writeFileSync(markerPath, next);
-  } catch {
-    // The task is already registered. The flag only changes the next install's -Force.
-  }
-}
-
 function registrationNamesExistingTask(argv: readonly string[], ran: ExecResult): boolean {
   const script = [...argv].reverse().find((arg) => arg.includes("Register-ScheduledTask")) ?? "";
   if (script === "") return false;
@@ -5165,9 +5133,6 @@ async function execute(
           const printed = /VERAX_SVC_SID:(S-1-[0-9-]+)/i.exec(ran.stdout ?? "");
           if (printed?.[1]) winSid = printed[1].toUpperCase();
           rememberCreatedAccount(created, resolved);
-          if (resolved.some((arg) => arg.includes("Register-ScheduledTask"))) {
-            writeCreatedTask(path.win32.join(path.win32.dirname(plan.stateDir), "install.json"));
-          }
         }
         continue;
       }
@@ -5277,7 +5242,6 @@ async function execute(
         const priorRecord = markerRecord(markerPrior.prior);
         const carriedModules = mergeParentModuleDirs([parentModuleDirsIn(priorRecord), created.parentModules]);
         if (carriedModules.length > 0) contents = stampParentModuleDirs(contents, carriedModules);
-        if (priorRecord?.createdTask === true) contents = stampCreatedTask(contents);
         if (platform === "linux") contents = stampLinuxAccountIds(contents, created);
       }
       mkdirSync(path.dirname(step.path), { recursive: true });
