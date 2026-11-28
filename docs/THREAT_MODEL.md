@@ -116,6 +116,28 @@ terminal (an error when it attaches, the pin listing) is written with
 controls and the characters that draw nothing as escapes; in 0.5.1 an
 error at attach reached the terminal of `verax serve` as it was.
 
+An HTTP downstream the agent's account can also reach is a way around the
+gate: the agent calls that server itself and no decision record is written.
+A body without a JWKS file, and a body with a JWKS file when `verax install`
+has written `VERAX_INSTALLED=1` into `verax.env`, refuses one that has no
+credential in `headers`, one that answers an initialize sent without those
+headers, or one the probe cannot decide, unless the document says
+`"unauthenticated": "acknowledged"`. Only 401 and 403 count as the child
+refusing that initialize. A JSON-RPC `result` counts, `"error": null`
+included, and so does a 2xx that times out after the headers, passes 1 MiB,
+or does not parse (`downstream-http-credential-required`). A JSON-RPC
+`error`, any other status, a connection error, or a timeout before the
+headers is `downstream-http-credential-undecided`. The probe sends the
+protocol version the real connection sends, reads the stream as it arrives,
+and counts only the message whose `id` is its request. The acknowledgement
+is part of the child's pin. `verax doctor --env-file` fails when the probe
+sees a result or cannot decide, and warns when the acknowledgement is
+present. The flag loads the file the way `verax serve --env-file` does;
+doctor does not open `verax.env` on its own. Local mode (`verax init
+--local`) only warns, including one line on stderr at attach. Verax can
+check that the downstream refuses an unauthenticated call; it cannot check
+where else the downstream's own credential is stored.
+
 ## the operator is honest but forgetful
 
 The person who wrote the policy text is not assumed malicious. They are

@@ -35,8 +35,11 @@ import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
 import { createBodyServices, TOOL_NAMES } from "./wiring.ts";
 import {
+  httpCredentialFinding,
+  httpCredentialIsLocal,
   openDownstream,
   parseDownstreamDocument,
+  probeHttpDownstream,
   type DownstreamSession,
   type DownstreamSpec,
   type DownstreamTool,
@@ -381,6 +384,7 @@ function downstreamPublic(
 async function attachDownstream(
   file: string | null,
   bodyPublicKeyPems: readonly string[],
+  opts: { local: boolean },
 ): Promise<{ sessions: DownstreamSession[]; specs: DownstreamSpec[] }> {
   if (file === null || file.trim() === "") return { sessions: [], specs: [] };
   let text: string;
@@ -396,6 +400,17 @@ async function attachDownstream(
     try {
       // The manifest sits beside the operator's document. An installed body
       // cannot write the state directory, so the pin is read from here.
+      // Local mode is not a boundary: the same finding is one stderr line
+      // here and a doctor warning. `installed` is VERAX_INSTALLED, which
+      // `verax install` writes. A JWKS file without that line is local mode.
+      // A body with no JWKS file is not.
+      if (spec.url !== undefined) {
+        const finding = httpCredentialFinding(spec, await probeHttpDownstream(spec));
+        if (finding) {
+          if (opts.local) process.stderr.write(`verax-body: ${terminalText(spec.prefix)}: ${terminalText(finding.id)}\n`);
+          else throw new Error(finding.id);
+        }
+      }
       sessions.push(await openDownstream(spec, { definitionsDir: dirname(file) }));
     } catch (err) {
       await closeAll(sessions);
@@ -460,7 +475,9 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // The children are attached before the door opens. A named document the body
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.
-  const { sessions, specs: downstreamSpecs } = await attachDownstream(config.downstreamFile ?? null, bodyPublicKeyPems);
+  const { sessions, specs: downstreamSpecs } = await attachDownstream(config.downstreamFile ?? null, bodyPublicKeyPems, {
+    local: httpCredentialIsLocal(config),
+  });
   const extraTools = sessions.flatMap((session) => session.tools);
   let services: ReturnType<typeof createBodyServices>;
   try {

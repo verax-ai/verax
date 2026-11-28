@@ -831,6 +831,38 @@ challenge, no metadata document is served, and `verax doctor` warns
 The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
+## Policy rehearsal — not released
+
+| Capability | Since | What it does | What it does not do | Guard |
+| --- | --- | --- | --- | --- |
+| Policy rehearsal | not released | `verax policy rehearse --policy <file>` reads the ledger and re-evaluates each recorded decision under that policy. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does, 2 on usage or a read error. `held` is the ledger's defer. When the rehearsed policy's hash is the hash on the record, the decision is unchanged. Otherwise a decision the rehearsal cannot reproduce is counted as not rehearsable, never as changed or unchanged: a rule that needs an argument, a counter, free space or text the record does not keep; a data-class policy, because the proxy refuses arguments deeper than 64 before any rule and the record does not keep them; a higher disk limit than the recorded policy, which the proxy checks before any rule; an allow or a hold whose recorded policy snapshot is missing or unreadable; a deny for memory.get or audit.explain that would become an allow or a hold, because the tenant gate reads arguments the record does not keep; or a timestamp outside -8.64e15..8.64e15. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
+
+## HTTP downstream credential — not in a release
+
+Not in the 0.9.0 matrix above. A body without a JWKS file refuses an HTTP
+downstream that has no credential in `headers`, that answers one
+`initialize` sent with none of those headers
+(`downstream-http-credential-required:<prefix>`), or whose probe cannot
+decide (`downstream-http-credential-undecided:<prefix>`). A body with a
+JWKS file refuses in the same cases when `VERAX_INSTALLED=1`. The probe
+sends the protocol version the real connection sends, reads the stream as
+it arrives, and counts only the message whose `id` is its request. A
+JSON-RPC `result` is enough (`"error": null` counts), and a 2xx that times
+out after the headers, passes 1 MiB before that message, or does not parse,
+is refused the same way. Only 401 and 403 count as the child refusing the
+probe. Any other status, a JSON-RPC `error`, a connection error, or a
+timeout before the headers is undecided. `"unauthenticated":
+"acknowledged"` is the only way to attach it anyway, and that field is part
+of the pin. `verax install` writes `VERAX_INSTALLED=1` into `verax.env`.
+`verax doctor --env-file <file>` loads that file the way `verax serve
+--env-file` does, fails when the probe sees a result or cannot decide, and
+warns for an acknowledgement. Doctor does not open `verax.env` unless the
+flag names it. `verax init --local` does not write `VERAX_INSTALLED` and
+only warns; at attach that warning is one line on stderr.
+
+| Capability | Since | What it does | What it does not do | Guard |
+| --- | --- | --- | --- | --- |
+| HTTP downstream credential | not released | On attach and on `verax doctor --env-file`, one MCP `initialize` is sent to each HTTP child with no configured headers, using the protocol version the real connection sends. The probe reads the stream as it arrives and counts only the message whose `id` is that request. A body with no JWKS file refuses; a body with a JWKS file refuses when `VERAX_INSTALLED=1` (written by `verax install`). It refuses a child with no credential header, one that returns a JSON-RPC result (`"error": null` counts), or a 2xx the probe cannot read (timeout after the headers, 1 MiB cap, or bytes that are not that message) as `downstream-http-credential-required`. Any other outcome is `downstream-http-credential-undecided`: a status other than 401 or 403, a JSON-RPC `error`, a connection error, or a timeout before the headers. Only 401 and 403 allow attach when a header is set. An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. `verax doctor --env-file` loads the file the way `verax serve --env-file` does and does not open `verax.env` on its own. Local mode (`verax init --local`) only warns, including one line on stderr at attach. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. A non-empty header counts as a credential; the probe is what decides the call. | `downstream-http-credential` |
 
 ## Session taint — not released
 
