@@ -404,7 +404,7 @@ async function attachDownstream(
       if (spec.url !== undefined) {
         const finding = httpCredentialFinding(spec, await probeHttpDownstream(spec));
         if (finding) {
-          if (opts.local) process.stderr.write(`verax-body: ${spec.prefix}: ${finding.id}\n`);
+          if (opts.local) process.stderr.write(`verax-body: ${terminalText(spec.prefix)}: ${terminalText(finding.id)}\n`);
           else throw new Error(finding.id);
         }
       }

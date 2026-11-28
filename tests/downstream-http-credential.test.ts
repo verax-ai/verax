@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmS
 import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, describe, it } from "node:test";
+import { after, afterEach, before, describe, it } from "node:test";
 import type { Server } from "node:http";
 
 import { canonical } from "@cedulon/core";
@@ -37,12 +37,51 @@ const issuers: DevIssuer[] = [];
 const bodies: Server[] = [];
 const dirs: string[] = [];
 
+/**
+ * One state directory, one issuer, one local JWKS for the whole file.
+ * Each case still gets its own downstream. A suite-level limit cancelled
+ * the tail under load; the limit sits on the case instead. Closing without
+ * `closeAllConnections` left this process in `server.close` for minutes.
+ */
+const AUDIENCE = "http://127.0.0.1/verax-test";
+let suiteDir = "";
+let doctorDir = "";
+let policyFile = "";
+let localJwks = "";
+let issuer: DevIssuer | null = null;
+let downstreamN = 0;
+
+const registerCase = it;
+function caseIt(name: string, fn: () => void | Promise<void>): void {
+  registerCase(name, { timeout: 60_000 }, fn);
+}
+
+function dropConnections(server: HttpServer): void {
+  server.closeAllConnections();
+}
+
+async function closeListed(list: Array<HttpServer | Server>): Promise<void> {
+  const open = list.splice(0);
+  for (const server of open) dropConnections(server);
+  await Promise.all(
+    open.map(
+      (server) =>
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        }),
+    ),
+  );
+}
+
+afterEach(async () => {
+  await closeListed(bodies);
+  await closeListed(servers);
+});
+
 after(async () => {
-  for (const body of bodies) {
-    if (body.listening) await new Promise<void>((resolve) => body.close(() => resolve()));
-  }
-  for (const server of servers) await new Promise<void>((resolve) => server.close(() => resolve()));
-  for (const issuer of issuers) await issuer.close().catch(() => undefined);
+  await closeListed(bodies);
+  await closeListed(servers);
+  for (const open of issuers) await open.close().catch(() => undefined);
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -115,7 +154,7 @@ async function doctor(file: string, extra: NodeJS.ProcessEnv = {}): Promise<Doct
     VERAX_ISSUER: "http://127.0.0.1:8790",
     VERAX_JWKS_URL: "http://127.0.0.1:8790/.well-known/jwks.json",
     VERAX_AUDIENCE: "http://127.0.0.1:8787",
-    VERAX_STATE_DIR: temp(),
+    VERAX_STATE_DIR: doctorDir,
     VERAX_POLICY_FILE: "policy.json",
     VERAX_DOWNSTREAM: file,
     ...extra,
@@ -125,28 +164,22 @@ async function doctor(file: string, extra: NodeJS.ProcessEnv = {}): Promise<Doct
 }
 
 async function attach(doc: unknown, opts: { local?: boolean; file?: string } = {}): Promise<void> {
-  const stateDir = temp();
-  const policyFile = join(stateDir, "policy.json");
-  writeFileSync(policyFile, `${JSON.stringify({ version: 1, default: "deny", rules: [] })}\n`, "utf8");
-  const downstreamFile = opts.file ?? join(stateDir, "downstream.json");
-  if (opts.file === undefined) writeFileSync(downstreamFile, `${JSON.stringify(doc)}\n`, "utf8");
-  const audience = "http://127.0.0.1/verax-test";
-  let jwksFile: string | undefined;
-  if (opts.local) {
-    const { publicKey } = await generateKeyPair("ES256", { extractable: true });
-    const jwk = await exportJWK(publicKey);
-    jwksFile = join(stateDir, "jwks.json");
-    writeFileSync(jwksFile, JSON.stringify({ keys: [{ ...jwk, kid: "local-cred", alg: "ES256", use: "sig" }] }));
+  await closeListed(bodies);
+  let downstreamFile: string;
+  if (opts.file !== undefined) {
+    downstreamFile = opts.file;
   } else {
-    issuers.push(await startDevIssuer(0, audience));
+    downstreamN += 1;
+    downstreamFile = join(suiteDir, `downstream-${downstreamN}.json`);
+    writeFileSync(downstreamFile, `${JSON.stringify(doc)}\n`, "utf8");
   }
-  const issuer = issuers[issuers.length - 1];
+  const jwksFile = opts.local ? localJwks : undefined;
   const server = await listen({
     issuer: opts.local ? "http://127.0.0.1:8790" : issuer!.issuer,
     jwksUrl: opts.local ? "" : issuer!.jwksUrl,
     ...(jwksFile ? { jwksFile } : {}),
-    audience,
-    stateDir,
+    audience: AUDIENCE,
+    stateDir: suiteDir,
     bindHost: "127.0.0.1",
     bindPort: 0,
     policyFile,
@@ -251,8 +284,21 @@ function answeredCases(): Array<[string, (res: ServerResponse) => void]> {
   ];
 }
 
-describe("HTTP downstream credential", { timeout: 60_000 }, () => {
-  it("installed attach refuses a child that answers with no headers, and doctor fails naming it", async () => {
+describe("HTTP downstream credential", () => {
+  before(async () => {
+    suiteDir = temp();
+    doctorDir = temp();
+    policyFile = join(suiteDir, "policy.json");
+    writeFileSync(policyFile, `${JSON.stringify({ version: 1, default: "deny", rules: [] })}\n`, "utf8");
+    issuer = await startDevIssuer(0, AUDIENCE);
+    issuers.push(issuer);
+    const { publicKey } = await generateKeyPair("ES256", { extractable: true });
+    const jwk = await exportJWK(publicKey);
+    localJwks = join(suiteDir, "local-jwks.json");
+    writeFileSync(localJwks, JSON.stringify({ keys: [{ ...jwk, kid: "local-cred", alg: "ES256", use: "sig" }] }));
+  });
+
+  caseIt("installed attach refuses a child that answers with no headers, and doctor fails naming it", async () => {
     const { url, hits } = await mcpChild({ requireCredential: false, status: 401 });
     const file = writeDoc(temp(), { prefix: "kb", url });
     await assert.rejects(attach({ prefix: "kb", url }), new RegExp(REASON));
@@ -265,7 +311,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.equal(doctorExit(checks), 1);
   });
 
-  it("the same child, acknowledged, attaches; doctor warns; the pin records the acknowledgement", async () => {
+  caseIt("the same child, acknowledged, attaches; doctor warns; the pin records the acknowledgement", async () => {
     const { url } = await mcpChild({ requireCredential: false, status: 401 });
     const dir = temp();
     const file = writeDoc(dir, { prefix: "kb", url, unauthenticated: "acknowledged" });
@@ -310,7 +356,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
   });
 
   for (const status of [401, 403] as const) {
-    it(`a child that answers ${status} without its headers and with them attaches, and doctor is clean`, async () => {
+    caseIt(`a child that answers ${status} without its headers and with them attaches, and doctor is clean`, async () => {
       const { url, hits } = await mcpChild({ requireCredential: true, status });
       const doc = { prefix: "kb", url, headers: credentialHeaders };
       const file = writeDoc(temp(), doc);
@@ -331,7 +377,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     });
   }
 
-  it("local mode only warns, and still attaches", async () => {
+  caseIt("local mode only warns, and still attaches", async () => {
     const { url } = await mcpChild({ requireCredential: false, status: 401 });
     const file = writeDoc(temp(), { prefix: "kb", url });
     const jwksDir = temp();
@@ -346,7 +392,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.equal(doctorExit(checks), 0);
   });
 
-  it("the probe carries no Authorization and no other configured header", async () => {
+  caseIt("the probe carries no Authorization and no other configured header", async () => {
     const { url, hits } = await mcpChild({ requireCredential: false, status: 401 });
     await assert.rejects(attach({ prefix: "kb", url, headers: credentialHeaders }), new RegExp(REASON));
     assert.ok(hits.length >= 1);
@@ -356,7 +402,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.ok(hits.some((hit) => hit.method === "initialize"));
   });
 
-  it("a stdio child is not probed and still attaches", async () => {
+  caseIt("a stdio child is not probed and still attaches", async () => {
     let hits = 0;
     const trap = createServer((_req, res) => {
       hits += 1;
@@ -397,7 +443,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
    * credential must be refused here, and `doctor --env-file` must fail on
    * that name. `VERAX_DOWNSTREAM` is only in the env file.
    */
-  it("install's init path refuses a child that answers with no credential, and doctor --env-file fails naming it", async () => {
+  caseIt("install's init path refuses a child that answers with no credential, and doctor --env-file fails naming it", async () => {
     const { url } = await mcpChild({ requireCredential: false, status: 401 });
     const stateDir = temp();
     const code = await runInitLocal(
@@ -445,7 +491,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
   });
 
   for (const [name, onProbe] of answeredCases()) {
-    it(`${name} counts as answered and is refused at attach`, async () => {
+    caseIt(`${name} counts as answered and is refused at attach`, async () => {
       const url = await branchingChild(onProbe);
       await assert.rejects(
         attach({
@@ -521,15 +567,14 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
   }
 
   async function doctorCli(file: string): Promise<{ code: number; out: string; err: string }> {
-    const stateDir = temp();
-    const envPath = join(stateDir, "verax.env");
+    const envPath = join(doctorDir, "verax.env");
     writeFileSync(
       envPath,
       [
         "VERAX_ISSUER=http://127.0.0.1:8790",
         "VERAX_JWKS_URL=http://127.0.0.1:8790/.well-known/jwks.json",
         "VERAX_AUDIENCE=http://127.0.0.1:8787",
-        `VERAX_STATE_DIR=${stateDir}`,
+        `VERAX_STATE_DIR=${doctorDir}`,
         "VERAX_POLICY_FILE=policy.json",
         `VERAX_DOWNSTREAM=${file}`,
         "",
@@ -577,7 +622,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
       status === 400
         ? "400 to the probe protocol version is undecided at attach, and doctor --env-file fails naming it"
         : `${status} is undecided at attach, and doctor --env-file fails naming it`;
-    it(title, async () => {
+    caseIt(title, async () => {
       const seen: string[] = [];
       const url = await childWhereProbe((_req, res, msg) => {
         seen.push(String(msg.params?.protocolVersion ?? ""));
@@ -598,7 +643,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     });
   }
 
-  it("200 with a JSON-RPC error is undecided at attach, and doctor --env-file fails naming it", async () => {
+  caseIt("200 with a JSON-RPC error is undecided at attach, and doctor --env-file fails naming it", async () => {
     const url = await childWhereProbe((_req, res, msg) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
@@ -612,7 +657,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.deepEqual(await undecidedProblems(url), []);
   });
 
-  it("headers after the timeout are undecided at attach, and doctor --env-file fails naming it", async () => {
+  caseIt("headers after the timeout are undecided at attach, and doctor --env-file fails naming it", async () => {
     const url = await childWhereProbe(async (_req, res, msg) => {
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, 900);
@@ -633,14 +678,14 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.deepEqual(await undecidedProblems(url), []);
   });
 
-  it("a cut socket is undecided at attach, and doctor --env-file fails naming it", async () => {
+  caseIt("a cut socket is undecided at attach, and doctor --env-file fails naming it", async () => {
     const url = await childWhereProbe((req) => {
       req.socket.destroy();
     });
     assert.deepEqual(await undecidedProblems(url), []);
   });
 
-  it("an SSE error for another id followed by the probe result counts as answered", async () => {
+  caseIt("an SSE error for another id followed by the probe result counts as answered", async () => {
     const url = await childWhereProbe((_req, res, msg) => {
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(
@@ -670,7 +715,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.equal(attachText.includes("downstream-http-credential-undecided"), false);
   });
 
-  it("local mode writes one warning line naming the downstream and the reason", async () => {
+  caseIt("local mode writes one warning line naming the downstream and the reason", async () => {
     const { url } = await mcpChild({ requireCredential: false, status: 401 });
     const lines: string[] = [];
     const original = process.stderr.write.bind(process.stderr);
@@ -694,7 +739,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.deepEqual(warnings, ["verax-body: local: downstream-http-credential-required:local"]);
   });
 
-  it("the probe protocol version equals the SDK version", async () => {
+  caseIt("the probe protocol version equals the SDK version", async () => {
     const seen: string[] = [];
     const url = await childWhereProbe((_req, res, msg) => {
       seen.push(String(msg.params?.protocolVersion ?? ""));
@@ -705,7 +750,7 @@ describe("HTTP downstream credential", { timeout: 60_000 }, () => {
     assert.deepEqual(seen, [LATEST_PROTOCOL_VERSION]);
   });
 
-  it("rejects an acknowledgement that is not exactly acknowledged, including on stdio", () => {
+  caseIt("rejects an acknowledgement that is not exactly acknowledged, including on stdio", () => {
     assert.throws(
       () => parseDownstreamJson(JSON.stringify({ prefix: "kb", url: "http://127.0.0.1/mcp", unauthenticated: "yes" })),
       /downstream-unauthenticated-invalid:kb/,
