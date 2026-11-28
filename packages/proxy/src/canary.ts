@@ -299,11 +299,11 @@ function collapseSpace(text: string): string {
 type Prepared = { id: string; value: string; forms: readonly string[] };
 
 /**
- * Encodings of the value, searched as substrings. Base64 is taken at each
- * residue modulo 3 so a value buried in a longer run still has a stable
- * slice. Fragments shorter than a canary are left out. Percent-encoding is
- * not generated: the call text is decoded instead, which is what ordinary
- * encoders produce.
+ * Encodings of the value, searched as substrings of the call text and of
+ * each percent-decoded variant. Base64 is taken at each residue modulo 3
+ * so a value buried in a longer run still has a stable slice. Fragments
+ * shorter than a canary are left out. Percent-encoding is not generated:
+ * the call text is decoded instead, which is what ordinary encoders produce.
  */
 function encodedForms(value: string): string[] {
   const bytes = Buffer.from(value, "utf8");
@@ -419,13 +419,24 @@ function findRaw(text: string, rows: readonly Prepared[]): Prepared | null {
   return null;
 }
 
-function findEncoded(text: string, rows: readonly Prepared[]): Prepared | null {
+function encodedIn(text: string, rows: readonly Prepared[]): Prepared | null {
   const collapsed = collapseSpace(text);
   const second = collapsed === text ? null : collapsed;
   for (const row of rows) {
     for (const form of row.forms) {
       if (text.includes(form) || (second !== null && second.includes(form))) return row;
     }
+  }
+  return null;
+}
+
+function findEncoded(text: string, rows: readonly Prepared[]): Prepared | null {
+  const direct = encodedIn(text, rows);
+  if (direct) return direct;
+  const variants = decodedTexts(text);
+  for (let i = 0; i < variants.length; i += 1) {
+    const hit = encodedIn(variants[i]!, rows);
+    if (hit) return hit;
   }
   return null;
 }
@@ -452,12 +463,13 @@ function located(hit: Prepared, segments: readonly string[], toolName: string): 
 /**
  * The first active canary found in the arguments, the tool name, or the
  * arguments joined so a value split across fields is still one string.
- * Hex and base64 are substrings. Percent-encoding is decoded, up to three
- * times, and the raw value is searched there; `+` is also tried as a space.
- * Whitespace is removed before the raw compare. Past 32 levels or 1,000,000
- * characters the walk continues, iteratively, for that raw search only. A
- * value that is found is a match. Otherwise the result is `too-wide`.
- * The result never carries the value.
+ * Hex and base64 are substrings of the text and of each percent-decoded
+ * variant, including that variant with whitespace removed. Percent-encoding
+ * is decoded up to three times; an invalid `%` sequence is left as it is,
+ * and `+` is also tried as a space. A number leaf is read as `String(value)`.
+ * Past 32 levels or 1,000,000 characters the walk continues, iteratively,
+ * for the raw search only. A value that is found is a match. Otherwise the
+ * result is `too-wide`. The result never carries the value.
  */
 export function matchCanary(
   args: Record<string, unknown>,
@@ -498,6 +510,11 @@ export function matchCanary(
     const cur = frame.value;
     if (typeof cur === "string") {
       const hit = absorb(cur, frame.segments);
+      if (hit) return hit;
+      continue;
+    }
+    if (typeof cur === "number") {
+      const hit = absorb(String(cur), frame.segments);
       if (hit) return hit;
       continue;
     }

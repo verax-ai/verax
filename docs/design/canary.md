@@ -76,9 +76,10 @@ with the call. The arguments are the body that is about to leave:
   arguments are what would be forwarded. They are compared in the same
   place, before the child is called.
 
-The comparison searches the call text, and that text with whitespace and
-line breaks removed, for the value and for encodings of the value. An
-encoding is not a hiding place:
+The comparison searches the call text for the value and for encodings of
+the value. It also searches that text with whitespace and line breaks
+removed, and it searches each percent-decoded form of the text in both
+of those ways.
 
 - the exact value
 - hex, lower case and upper case, including a path segment and a `0x`
@@ -89,9 +90,16 @@ encoding is not a hiding place:
   is left as it is. `+` is also read as a space. That covers a query
   value from `encodeURIComponent` or `URLSearchParams`, the same
   encoding applied again (`%2573` for `%73`), and a value split by
-  `%20` or `%0A`
-- the same bytes with whitespace and line breaks removed, including an
-  encoding that was itself split across lines
+  `%20` or `%0A`. Hex and base64 are searched in each of those decoded
+  forms
+- a JSON number, read as its decimal digits, including a number in an
+  array. Digits that do not survive `String(Number(value))` are a
+  different value
+
+An encoding split by a space or a line break is still that encoding
+after the whitespace is removed. The same is true when the break was
+written as `%20`, `%0A`, `%0D%0A`, or as a `+` that stands for a space,
+within those three decodes.
 
 A value that differs by one character does not match. The decision
 names the canary id and a place such as `arguments.text`. If echoing
@@ -100,8 +108,9 @@ the place would echo the value, the place is `arguments` or
 halt history.
 
 The raw value, including after percent-decoding, is compared in every
-leaf. The walk is iterative, so a value past the limits below is still
-seen. Hex and base64 are compared only while the call stays within 32
+leaf, and a number leaf is that decimal text. The walk is iterative, so
+a value past the limits below is still seen. Hex and base64 are compared,
+on the text and on each decoded form, only while the call stays within 32
 levels and 1,000,000 characters, counting the tool name and the field
 names with the values. A single field of 1,000,000 characters is already
 past that. Past either limit the rest of the tree is searched for the

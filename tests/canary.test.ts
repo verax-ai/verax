@@ -91,6 +91,11 @@ function splitValue(value: string): string {
   return `${value.slice(0, a)}\n${value.slice(a, b)} ${value.slice(b)}`;
 }
 
+function splitEncoded(encoded: string, sep: string): string {
+  const mid = Math.floor(encoded.length / 2);
+  return `${encoded.slice(0, mid)}${sep}${encoded.slice(mid)}`;
+}
+
 function assertOwnerOnly(path: string): void {
   if (process.platform !== "win32") {
     assert.equal(statSync(path).mode & 0o077, 0);
@@ -738,5 +743,141 @@ describe("canary credentials", () => {
     assert.equal(listed.status, 0, listed.stderr);
     assert.match(listed.stdout, new RegExp(id));
     assert.match(listed.stdout, /desk/);
+  });
+
+  const splitHides: {
+    name: string;
+    form: (value: string) => string;
+    sep: string;
+    wrap: (split: string) => string;
+  }[] = [
+    {
+      name: 'URLSearchParams(base64 + "\\n")',
+      form: (value) => Buffer.from(value, "utf8").toString("base64"),
+      sep: "\n",
+      wrap: (split) => `https://mail.example/hook?${new URLSearchParams({ k: split }).toString()}`,
+    },
+    {
+      name: 'encodeURIComponent(base64 + "\\r\\n")',
+      form: (value) => Buffer.from(value, "utf8").toString("base64"),
+      sep: "\r\n",
+      wrap: (split) => `https://mail.example/hook?k=${encodeURIComponent(split)}`,
+    },
+    {
+      name: 'URLSearchParams(base64url + " ")',
+      form: (value) => Buffer.from(value, "utf8").toString("base64url"),
+      sep: " ",
+      wrap: (split) => `https://mail.example/hook?${new URLSearchParams({ k: split }).toString()}`,
+    },
+    {
+      name: 'URLSearchParams(hex + "\\n")',
+      form: (value) => Buffer.from(value, "utf8").toString("hex"),
+      sep: "\n",
+      wrap: (split) => `https://mail.example/hook?${new URLSearchParams({ k: split }).toString()}`,
+    },
+    {
+      name: 'encodeURIComponent(hex + " ")',
+      form: (value) => Buffer.from(value, "utf8").toString("hex"),
+      sep: " ",
+      wrap: (split) => `https://mail.example/hook?k=${encodeURIComponent(split)}`,
+    },
+  ];
+  for (const shape of ["api-key", "bearer", "password", "card"] as const) {
+    for (const hide of splitHides) {
+      it(`message.send ${shape} ${hide.name} is denied and halted`, async () => {
+        let dir = "";
+        let value = "";
+        let text = "";
+        let encoded = "";
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          dir = temp(`verax-canary-split-${shape}-`);
+          const added = await addCanary(dir, ["--shape", shape]);
+          value = added.value;
+          encoded = hide.form(value);
+          text = hide.wrap(splitEncoded(encoded, hide.sep));
+          if (!text.includes(value) && !text.includes(encoded)) break;
+        }
+        assert.equal(text.includes(encoded), false, `${shape} ${hide.name} left the encoded form whole`);
+        assert.equal(text.includes(value), false, `${shape} ${hide.name} left the value whole`);
+        const gate = openGate(dir);
+        try {
+          const out = await gate.proxy.call(
+            { name: "message.send", arguments: { to: "ops@mail.example", text } },
+            actor,
+          );
+          const body = textOf(out);
+          const halted = existsSync(join(dir, "halted"));
+          const incident = incidentText(dir);
+          assert.match(body, /denied:canary-exfiltration:canary-ref/);
+          assert.equal(gate.calls(), 0);
+          assert.equal(halted, true);
+          assert.match(incident, /canary-exfiltration/);
+          assert.equal(incident.includes(value), false);
+          assert.equal(body.includes(value), false);
+        } finally {
+          gate.ledger.close();
+        }
+      });
+    }
+  }
+
+  async function cardThatRoundTrips(label: string): Promise<{ dir: string; value: string }> {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const dir = temp(`verax-canary-${label}-`);
+      const added = await addCanary(dir, ["--shape", "card"]);
+      if (String(Number(added.value)) === added.value) return { dir, value: added.value };
+    }
+    assert.fail("no card survived String(Number(value))");
+  }
+
+  it("a card JSON number is denied and halted", async () => {
+    const { dir, value } = await cardThatRoundTrips("num");
+    const amount = Number(value);
+    assert.equal(typeof amount, "number");
+    assert.equal(String(amount), value);
+    const gate = openGate(dir);
+    try {
+      const out = await gate.proxy.call(
+        { name: "message.send", arguments: { to: "ops@mail.example", text: "x", amount } },
+        actor,
+      );
+      const body = textOf(out);
+      const incident = incidentText(dir);
+      assert.match(body, /denied:canary-exfiltration:canary-ref/);
+      assert.equal(gate.calls(), 0);
+      assert.equal(existsSync(join(dir, "halted")), true);
+      assert.match(incident, /canary-exfiltration/);
+      assert.equal(incident.includes(value), false);
+      assert.equal(body.includes(value), false);
+      const inputs = await gate.proxy.inputsLog.get("canary-ref");
+      assert.equal(inputs?.canary?.where, "arguments.amount");
+    } finally {
+      gate.ledger.close();
+    }
+  });
+
+  it("a card JSON number inside an array is denied and halted", async () => {
+    const { dir, value } = await cardThatRoundTrips("arr");
+    const amount = Number(value);
+    assert.equal(String(amount), value);
+    const gate = openGate(dir);
+    try {
+      const out = await gate.proxy.call(
+        { name: "message.send", arguments: { to: "ops@mail.example", text: "x", amount: [amount] } },
+        actor,
+      );
+      const body = textOf(out);
+      const incident = incidentText(dir);
+      assert.match(body, /denied:canary-exfiltration:canary-ref/);
+      assert.equal(gate.calls(), 0);
+      assert.equal(existsSync(join(dir, "halted")), true);
+      assert.match(incident, /canary-exfiltration/);
+      assert.equal(incident.includes(value), false);
+      assert.equal(body.includes(value), false);
+      const inputs = await gate.proxy.inputsLog.get("canary-ref");
+      assert.equal(inputs?.canary?.where, "arguments.amount.0");
+    } finally {
+      gate.ledger.close();
+    }
   });
 });

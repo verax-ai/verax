@@ -406,11 +406,16 @@ Before a tool runs, a call that carries the value, or the same value in
 base64 or base64url (including inside a longer run), hex in either case
 (a query value, a path segment, or a `0x` prefix), or split across
 whitespace, is a signed deny and, unless policy sets `canary` to
-`deny`, a halt. Percent-encoding is read by decoding the text up to
+`deny`, a halt. A JSON number is read as its decimal digits, including
+a number in an array; digits that do not survive that conversion are a
+different value. Percent-encoding is read by decoding the text up to
 three times. An invalid `%` sequence is left as it is, and `+` is also
-read as a space, so a query value from `encodeURIComponent` or
-`URLSearchParams` is the same value. Ordinary text that does not carry
-the value is allowed only inside that scan. With one active canary,
+read as a space. The raw value and the hex and base64 forms are searched
+in each decoded form, and in that form with whitespace removed, so a
+query value from `encodeURIComponent` or `URLSearchParams` is still the
+value when a percent-encoded space or line break splits an encoding.
+Ordinary text that does not carry the value is allowed only inside that
+scan. With one active canary,
 1,000,001 characters, three 400 KB fields, or an object 33 levels deep
 is a signed deny `canary-unscanned` and does not halt. The raw value is
 still searched past that limit, and a value that is found halts.
