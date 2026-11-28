@@ -350,7 +350,8 @@ export function renderVerify(
   lines.push(r.inputs.line);
   for (const model of r.models ?? []) {
     const digest = model.digest === null ? "none" : model.digest;
-    lines.push(escapeOperatorLine(`model ${model.ref} ${model.id} digest ${digest} ${model.source}`));
+    const expected = model.expectedDigest === undefined ? "" : ` expected ${model.expectedDigest}`;
+    lines.push(escapeOperatorLine(`model ${model.ref} ${model.id} digest ${digest} ${model.source}${expected}`));
   }
   for (const incident of modelIncidents) lines.push(incident);
   if (r.tail.checkpoint) {

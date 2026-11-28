@@ -23,7 +23,7 @@ import { createModelGate, hashWeightsFile, runModelPin, type ModelGate } from ".
 import { listen } from "../packages/body/src/server.ts";
 import { renderVerify, runVerify } from "../packages/body/src/verify-cli.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
-import { approvePending } from "../packages/proxy/src/approvals.ts";
+import { approvePending, loadApprovalsFromDir } from "../packages/proxy/src/approvals.ts";
 import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, MemoryLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
@@ -517,6 +517,72 @@ describe("model pin", () => {
     assert.equal("model" in otherInputs, false);
   });
 
+  it("refuses weights that change during every hash and never caches an unstable digest", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    applyPin(file, "brain-1", printedPin(accepted.text));
+
+    // The old retry reads the approved bytes on its second attempt, then
+    // caches that digest against stat data from the changed file.
+    writeFileSync(weights, "not-approved");
+    let hashes = 0;
+    const gate = createModelGate({
+      inventoryFile: file,
+      stateDir: temp(),
+      hashFile: async (path) => {
+        const digest = await hashWeightsFile(path);
+        hashes += 1;
+        if (hashes === 1) writeFileSync(path, "hello");
+        else appendFileSync(path, "!");
+        return digest;
+      },
+    });
+    await assert.rejects(() => gate.assertStart(), /model-weights-changed:brain-1/);
+    assert.equal(hashes, 2);
+    const view = await gate.identity("brain-1");
+    assert.equal(view?.refusal, "model-weights-changed:brain-1");
+    assert.equal(view?.digest, null);
+    assert.ok(hashes > 2, "a later check must hash again after an unstable read");
+  });
+
+  it("keeps restored weights refused across gates until the operator pins them again", async () => {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const approved = await pin(file, "brain-1", "yes");
+    assert.equal(approved.code, 0, approved.text);
+    applyPin(file, "brain-1", printedPin(approved.text));
+    const stateDir = temp();
+    const gate = createModelGate({ inventoryFile: file, stateDir });
+    await gate.assertStart();
+
+    const changedAt = new Date("2026-11-28T12:00:00Z");
+    writeFileSync(weights, "hellp");
+    utimesSync(weights, changedAt, changedAt);
+    assert.equal((await gate.identity("brain-1"))?.refusal, "model-weights-changed:brain-1");
+    writeFileSync(weights, "hello");
+    const restoredAt = new Date("2026-11-28T12:01:00Z");
+    utimesSync(weights, restoredAt, restoredAt);
+    assert.equal((await gate.identity("brain-1"))?.refusal, "model-weights-changed:brain-1");
+    const restarted = createModelGate({ inventoryFile: file, stateDir });
+    await assert.rejects(() => restarted.assertStart(), /model-weights-changed:brain-1/);
+
+    const rejected = await pin(file, "brain-1", "no");
+    assert.equal(rejected.code, 1, rejected.text);
+    assert.equal((await restarted.identity("brain-1"))?.refusal, "model-weights-changed:brain-1");
+    const reapproved = await pin(file, "brain-1", "yes");
+    assert.equal(reapproved.code, 0, reapproved.text);
+    applyPin(file, "brain-1", printedPin(reapproved.text));
+    await restarted.assertStart();
+    assert.equal((await gate.identity("brain-1"))?.refusal, null);
+    assert.equal((await restarted.identity("brain-1"))?.digest, createHash("sha256").update("hello").digest("hex"));
+  });
+
   it("puts the model on the ledger, and an old ledger without it still verifies", async () => {
     const dir = temp();
     const weights = join(dir, "w.bin");
@@ -896,16 +962,20 @@ describe("model pin c4", () => {
     declareModel: boolean;
     breakRoster: "json" | "missing" | "none";
     changeWeights: boolean;
+    breakManifest?: boolean;
   }): Promise<{ code: number; err: string; out: string; stateDir: string }> {
     const dir = temp();
     const weights = join(dir, "w.bin");
     writeFileSync(weights, "hello");
     const model = opts.declareModel ? { id: "local-1", weights: "w.bin" } : undefined;
     const roster = writeRoster(dir, [agent("brain-1", model)]);
+    let manifestPath: string | undefined;
     if (opts.declareModel) {
       const accepted = await pin(roster, "brain-1", "yes");
       assert.equal(accepted.code, 0, accepted.text);
-      applyPin(roster, "brain-1", printedPin(accepted.text));
+      const named = printedPin(accepted.text);
+      applyPin(roster, "brain-1", named);
+      manifestPath = join(dir, "models", `${named.slice("sha256:".length)}.json`);
     }
     const stateDir = temp();
     const policyPath = join(stateDir, "policy.json");
@@ -914,7 +984,7 @@ describe("model pin c4", () => {
     const ledger = new FileLedger(stateDir);
     ledgers.push(ledger);
     const gate = createModelGate({ inventoryFile: roster, stateDir });
-    if (opts.breakRoster === "none") await gate.assertStart();
+    if (opts.breakRoster === "none" || opts.breakManifest) await gate.assertStart();
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
       recordSigner: signers.recordSigner,
@@ -938,6 +1008,12 @@ describe("model pin c4", () => {
     ledger.close();
     if (opts.breakRoster === "json") breakOneJsonCharacter(roster);
     if (opts.breakRoster === "missing") rmSync(roster);
+    if (opts.breakManifest) {
+      assert.ok(manifestPath);
+      breakOneJsonCharacter(manifestPath);
+      const restarted = createModelGate({ inventoryFile: roster, stateDir });
+      await assert.rejects(() => restarted.assertStart(), /model-roster-invalid:json/);
+    }
     if (opts.changeWeights) writeFileSync(weights, "other-bytes");
     const err: string[] = [];
     const out: string[] = [];
@@ -975,6 +1051,23 @@ describe("model pin c4", () => {
     const same = await approveHeld({ declareModel: true, breakRoster: "json", changeWeights: false });
     assert.equal(same.code, 1, same.err + same.out);
     assert.match(same.err, /model-roster-invalid/);
+  });
+
+  it("keeps the request pending and signs nothing when both the roster and trusted pin manifest are broken", async () => {
+    const broken = await approveHeld({
+      declareModel: true,
+      breakRoster: "json",
+      breakManifest: true,
+      changeWeights: false,
+    });
+    assert.equal(broken.code, 1, broken.err + broken.out);
+    assert.match(broken.err, /model-roster-invalid/);
+    assert.equal(loadApprovalsFromDir(broken.stateDir).find((row) => row.ref === "pay-1")?.status, "pending");
+    const ledger = new FileLedger(broken.stateDir);
+    ledgers.push(ledger);
+    const decisions = await ledger.decisions();
+    assert.deepEqual(decisions.map((row) => [row.claims.ref, row.claims.decision]), [["pay-1", "defer"]]);
+    ledger.close();
   });
 
   it("does not call a carried digest measured when the gate returns nothing", async () => {

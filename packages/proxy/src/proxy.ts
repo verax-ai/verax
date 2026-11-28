@@ -17,6 +17,7 @@ import { diskProbe } from "./disk.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "./in-flight-log.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { inputsLogFor } from "./inputs.ts";
+import { modelForDecision } from "./model-record.ts";
 import { controlUnchanged, createControlMemory, syncHaltControl } from "./control-sync.ts";
 import { createOperatorRemovalMemory, operatorRemovalUnchanged, syncOperatorRemovalControl } from "./operator-removal-sync.ts";
 import { createRevokeMemory, revokeUnchanged, syncRevokeControl } from "./revoke-sync.ts";
@@ -35,7 +36,7 @@ import { gateResultClasses, gateThrownError } from "./result-classes.ts";
 import { terminalText } from "./policy.ts";
 import { spokenReason } from "./spoken-reason.ts";
 import { tenantKey } from "./tenant.ts";
-import type { DecisionInputRow, DecisionInputs, DecisionModel, Ledger, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
+import type { DecisionInputRow, DecisionInputs, Ledger, ModelIdentity, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
 import { isTextContent } from "./types.ts";
 
 function scopedClaimsRef(principal: Principal, raw: string): string {
@@ -260,14 +261,6 @@ export function createProxy(deps: ProxyDeps) {
     process.stderr.write("verax-proxy: halt and disk limits are inactive without a ledger directory\n");
   }
 
-  async function stampModel(inputs: DecisionInputs): Promise<DecisionInputs> {
-    if (!deps.modelIdentity || inputs.model !== undefined) return inputs;
-    const view = await deps.modelIdentity(inputs.principal.brain);
-    if (!view || view.refusal?.startsWith("model-roster-invalid")) return inputs;
-    const model: DecisionModel = { id: view.id, digest: view.digest, source: view.source };
-    return { ...inputs, model };
-  }
-
   async function writeRecord(opts: {
     decision: DecisionKind;
     reasonCode: string;
@@ -278,8 +271,15 @@ export function createProxy(deps: ProxyDeps) {
     subject: string;
     timestampMs: number;
     decider?: string;
+    modelView?: ModelIdentity | null;
   }): Promise<void> {
-    const inputs = await stampModel(opts.inputs);
+    const view = opts.modelView !== undefined
+      ? opts.modelView
+      : opts.inputs.model === undefined
+        ? await deps.modelIdentity?.(opts.inputs.principal.brain) ?? null
+        : null;
+    const model = modelForDecision(view);
+    const inputs = model ? { ...opts.inputs, model } : opts.inputs;
     const inputsHash = sha256Canonical(inputs);
     await inputsLog.append(opts.ref, inputs);
     await deps.ledger.appendDecisionChained((prevRecordHash) =>
@@ -754,9 +754,8 @@ export function createProxy(deps: ProxyDeps) {
         });
         return denied("halted", ref);
       }
-      async function denyIfModelChanged(inputs: DecisionInputs): Promise<ToolResult | null> {
-        if (!deps.modelIdentity) return null;
-        const view = await deps.modelIdentity(principal.brain);
+      async function denyIfModelChanged(inputs: DecisionInputs, checked?: ModelIdentity | null): Promise<ToolResult | null> {
+        const view = checked !== undefined ? checked : await deps.modelIdentity?.(principal.brain);
         if (!view?.refusal) return null;
         const ref = deps.nonce();
         await writeRecord({
@@ -768,6 +767,7 @@ export function createProxy(deps: ProxyDeps) {
           effectHash: null,
           subject: call.name,
           timestampMs,
+          modelView: view,
         });
         return denied(view.refusal, ref);
       }
@@ -1076,6 +1076,8 @@ export function createProxy(deps: ProxyDeps) {
                     }
                   }
                 }
+                const refused = await denyIfModelChanged(preMetaInputs);
+                if (refused) return { kind: "done", result: refused };
                 if (stateDir && isProxyHalted(stateDir)) {
                   return {
                     kind: "done",
@@ -1174,6 +1176,10 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
+        // Bind the final gate result to both the signed row and dispatch.
+        const modelView = await deps.modelIdentity?.(principal.brain) ?? null;
+        const refused = await denyIfModelChanged(preMetaInputs, modelView);
+        if (refused) return { kind: "done", result: refused };
         const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
         // What the brain is told: its own `_ref`, so a retry carries the same key back.
         const shown = typeof given === "string" ? given : ref;
@@ -1187,6 +1193,7 @@ export function createProxy(deps: ProxyDeps) {
           effectHash: allow ? sha256Canonical(effectDescriptor(forwarded.name, forwarded.arguments)) : null,
           subject: call.name,
           timestampMs,
+          modelView,
         });
         if (typeof given === "string") {
           noteTenantRef(deps.ledger, tenantKey(principal), given);

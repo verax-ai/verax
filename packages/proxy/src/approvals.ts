@@ -27,6 +27,7 @@ import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
 import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, Policy, RecordSigner } from "./types.ts";
 
@@ -513,11 +514,12 @@ async function approvePendingUnlocked(opts: {
   const prior = signed.inputs ?? (await inputsLog.get(opts.ref));
   const brain = prior?.principal.brain ?? snap.brain;
   const view = opts.modelIdentity ? await opts.modelIdentity(brain) : null;
-  if (view?.refusal) {
+  const refusal = view?.refusal;
+  if (refusal) {
+    // The roster can be repaired and the same request considered again.
+    if (refusal.startsWith("model-roster-invalid:")) return { ok: false, reason: refusal };
     const denyRef = opts.nonce();
-    const refusedModel = view.refusal.startsWith("model-roster-invalid")
-      ? undefined
-      : { id: view.id, digest: view.digest, source: view.source };
+    const refusedModel = modelForDecision(view);
     const refused: DecisionInputs = {
       principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
       inputs: prior?.inputs ?? [],
@@ -535,7 +537,7 @@ async function approvePendingUnlocked(opts: {
           policyHash: opts.policyHash,
           inputsHash: refusedHash,
           decision: "deny",
-          reasonCode: view.refusal ?? "model-weights-changed",
+          reasonCode: refusal,
           ref: denyRef,
           effectHash: null,
           effectClass: defer.subject,
@@ -547,10 +549,10 @@ async function approvePendingUnlocked(opts: {
         opts.recordSigner.publicKeyPem,
       ),
     );
-    return { ok: false, reason: view.refusal };
+    return { ok: false, reason: refusal };
   }
   const carried: DecisionModel | undefined = view
-    ? { id: view.id, digest: view.digest, source: view.source }
+    ? modelForDecision(view)
     : prior?.model
       ? { id: prior.model.id, digest: null, source: "declared" }
       : undefined;

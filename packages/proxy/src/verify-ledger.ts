@@ -119,6 +119,7 @@ import {
 } from "@cedulon/checkpoint";
 import { canonical, decisionRecordHash, findDecisionRecordChainBreak, verifyDecisionRecord } from "@cedulon/core";
 import { decisionModelFrom } from "./model-record.ts";
+import type { DecisionModel } from "./types.ts";
 import type { SignedDecisionRecord } from "@cedulon/core";
 import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
@@ -186,7 +187,7 @@ export type VerifyResult = {
    * Model fields on inputs rows whose hash the record signed. Omitted when
    * none carry one, so a ledger from before the field still has the same result.
    */
-  models?: { ref: string; id: string; digest: string | null; source: "measured" | "declared" }[];
+  models?: ({ ref: string } & DecisionModel)[];
   /** Transparency Service receipts for checkpoints, when the ledger holds any. */
   anchors: VerifyAnchors;
   problems: string[];

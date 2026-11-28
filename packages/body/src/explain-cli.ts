@@ -50,7 +50,8 @@ export async function runExplain(argv: readonly string[], write: (s: string) => 
       write("model unverified\n");
     } else if (result.model) {
       const digest = result.model.digest === null ? "none" : result.model.digest;
-      write(`${escapeOperatorLine(`model ${result.model.id} digest ${digest} ${result.model.source}`)}\n`);
+      const expected = result.model.expectedDigest === undefined ? "" : ` expected ${result.model.expectedDigest}`;
+      write(`${escapeOperatorLine(`model ${result.model.id} digest ${digest} ${result.model.source}${expected}`)}\n`);
     } else {
       write("model none\n");
     }

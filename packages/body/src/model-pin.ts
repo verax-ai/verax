@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
@@ -13,9 +13,8 @@ import { raiseModelIncident } from "./model-incident.ts";
  * writes a content-addressed manifest beside the roster only after the
  * operator types yes. The roster is not edited.
  *
- * A pinned local file is hashed when Verax starts and again when its size
- * or modification time changes. A decision does not hash the file while
- * both are unchanged. A mismatch is the finding `model-weights-changed:<brain>`
+ * A pinned local file is hashed when Verax starts and again when its file
+ * identity, size or timestamps change. A mismatch is the finding `model-weights-changed:<brain>`
  * and a signed `verax.model-incident.v1` envelope. That purpose is not
  * `verax.incident.v1`: the body does not halt, and other brains keep running.
  * The envelope uses the record key. When an alarm webhook is configured, the
@@ -32,7 +31,9 @@ import { raiseModelIncident } from "./model-incident.ts";
  * that declared a model. Otherwise the break is absence, with its reason,
  * and the inventory door still serves null plus that reason. While running,
  * the same break refuses only the brains that declared a model in the last
- * good read. A later read that is merely missing stays no declaration.
+ * good read or have a persisted refusal. A fresh approval process can also
+ * identify a brain by its last verified pin. A missing roster has no new
+ * declaration and does not clear a persisted refusal.
  *
  * A hosted model has no weights file. The pin records the identifier only.
  * Verax cannot measure a hosted model.
@@ -53,6 +54,7 @@ export type ModelView = {
   digest: string | null;
   source: "measured" | "declared";
   refusal: string | null;
+  expectedDigest?: string;
 };
 
 type WeightsPin = { path: string; size: number; sha256: string };
@@ -63,9 +65,22 @@ type ModelManifest = {
   model: string;
   weights: WeightsPin | null;
   measured: boolean;
+  approval?: { id: string; atMs: number };
 };
 
-type FileCache = { size: number; mtimeMs: number; digest: string };
+type WeightsStat = Pick<ReturnType<typeof statSync>, "size" | "mtimeMs" | "ctimeMs" | "dev" | "ino">;
+type FileCache = { stat: WeightsStat; digest: string };
+type RefusedModel = ModelView & { refusal: string };
+type PinState = {
+  trustedPin?: string;
+  refusal?: { pin: string; atMs: number; view: RefusedModel };
+};
+
+// The CLI and the gate use the same wall-clock scale, with sub-millisecond
+// precision so an immediate approval can still follow a refusal.
+function pinTimeMs(): number {
+  return performance.timeOrigin + performance.now();
+}
 
 function say(out: (s: string) => void, text: string): void {
   out(text.endsWith("\n") ? text : `${text}\n`);
@@ -87,6 +102,27 @@ export async function hashWeightsFile(file: string): Promise<string> {
     stream.on("end", () => resolve());
   });
   return hash.digest("hex");
+}
+
+function weightsStat(file: string): WeightsStat {
+  const stat = statSync(file);
+  if (!stat.isFile()) throw new Error("weights file is not a file");
+  return stat;
+}
+
+function sameWeightsStat(before: WeightsStat, after: WeightsStat): boolean {
+  return before.size === after.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs &&
+    before.dev === after.dev && before.ino === after.ino;
+}
+
+async function stableWeights(file: string, hash: (file: string) => Promise<string>): Promise<FileCache> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const before = weightsStat(file);
+    const digest = await hash(file);
+    const after = weightsStat(file);
+    if (sameWeightsStat(before, after)) return { stat: after, digest };
+  }
+  throw new Error("weights file changed during hashing");
 }
 
 function resolvedWeights(inventoryFile: string, declared: string): string {
@@ -143,29 +179,21 @@ function readManifest(inventoryFile: string, pin: string): { ok: true; manifest:
   if (rec.v !== 1 || typeof rec.brain !== "string" || typeof rec.model !== "string" || typeof rec.measured !== "boolean") {
     return { ok: false };
   }
-  if (rec.weights === null) {
-    return {
-      ok: true,
-      digest,
-      manifest: { v: 1, brain: rec.brain, model: rec.model, weights: null, measured: rec.measured },
-    };
+  const manifest: ModelManifest = { v: 1, brain: rec.brain, model: rec.model, weights: null, measured: rec.measured };
+  if (rec.approval !== undefined) {
+    if (typeof rec.approval !== "object" || rec.approval === null) return { ok: false };
+    const { id, atMs } = rec.approval as { id?: unknown; atMs?: unknown };
+    if (typeof id !== "string" || id === "" || typeof atMs !== "number" || !Number.isFinite(atMs)) return { ok: false };
+    manifest.approval = { id, atMs };
   }
+  if (rec.weights === null) return { ok: true, digest, manifest };
   if (typeof rec.weights !== "object" || rec.weights === null || Array.isArray(rec.weights)) return { ok: false };
   const weights = rec.weights as Record<string, unknown>;
   if (typeof weights.path !== "string" || weights.path === "") return { ok: false };
   if (typeof weights.size !== "number" || !Number.isFinite(weights.size) || weights.size < 0) return { ok: false };
   if (typeof weights.sha256 !== "string" || !SHA_RE.test(weights.sha256)) return { ok: false };
-  return {
-    ok: true,
-    digest,
-    manifest: {
-      v: 1,
-      brain: rec.brain,
-      model: rec.model,
-      measured: rec.measured,
-      weights: { path: weights.path, size: weights.size, sha256: weights.sha256 },
-    },
-  };
+  manifest.weights = { path: weights.path, size: weights.size, sha256: weights.sha256 };
+  return { ok: true, digest, manifest };
 }
 
 function writeManifest(inventoryFile: string, manifest: ModelManifest): { ok: true; digest: string } | { ok: false; reason: string } {
@@ -229,13 +257,9 @@ export async function runModelPin(
     let digest: string;
     let size: number;
     try {
-      const before = statSync(path);
-      if (!before.isFile()) {
-        say(io.out, escapeOperatorLine(`weights file is not a file: ${local}`));
-        return 1;
-      }
-      digest = await hashWeightsFile(path);
-      size = statSync(path).size;
+      const measured = await stableWeights(path, hashWeightsFile);
+      digest = measured.digest;
+      size = measured.stat.size;
     } catch (err) {
       say(io.out, escapeOperatorLine(errorText(err)));
       return 1;
@@ -268,6 +292,7 @@ export async function runModelPin(
     model: agent.model.id,
     weights,
     measured: weights !== null,
+    approval: { id: randomUUID(), atMs: pinTimeMs() },
   };
   let written: { ok: true; digest: string } | { ok: false; reason: string };
   try {
@@ -363,6 +388,28 @@ export function createModelGate(opts: {
     writeFileSync(join(opts.stateDir, POINTER), `${opts.inventoryFile}\n`, { encoding: "utf8", mode: 0o600 });
   }
 
+  function pinStatePath(brain: string): string {
+    const key = createHash("sha256").update(brain).digest("hex");
+    return join(opts.stateDir, "model-pin-state", `${key}.json`);
+  }
+
+  function readPinState(brain: string): PinState {
+    try {
+      return JSON.parse(readFileSync(pinStatePath(brain), "utf8")) as PinState;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
+      throw err;
+    }
+  }
+
+  function writePinState(brain: string, state: PinState): void {
+    const path = pinStatePath(brain);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const tmp = `${path}.${randomUUID()}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(state)}\n`, { flag: "wx", mode: 0o600 });
+    renameSync(tmp, path);
+  }
+
   async function note(brain: string, code: string, pinned: string, measured: string | null): Promise<void> {
     const key = `${brain}\0${code}\0${pinned}\0${measured ?? ""}`;
     if (noted.has(key)) return;
@@ -397,20 +444,13 @@ export function createModelGate(opts: {
   }
 
   async function currentDigest(resolved: string): Promise<string> {
-    const before = statSync(resolved);
-    if (!before.isFile()) throw new Error("not-file");
+    const before = weightsStat(resolved);
     const hit = cache.get(resolved);
-    if (!force && hit && hit.size === before.size && hit.mtimeMs === before.mtimeMs) return hit.digest;
-    const digest = await hashFile(resolved);
-    const after = statSync(resolved);
-    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || !after.isFile()) {
-      const again = await hashFile(resolved);
-      const final = statSync(resolved);
-      cache.set(resolved, { size: final.size, mtimeMs: final.mtimeMs, digest: again });
-      return again;
-    }
-    cache.set(resolved, { size: before.size, mtimeMs: before.mtimeMs, digest });
-    return digest;
+    if (!force && hit && sameWeightsStat(hit.stat, before)) return hit.digest;
+    cache.delete(resolved);
+    const measured = await stableWeights(resolved, hashFile);
+    cache.set(resolved, measured);
+    return measured.digest;
   }
 
   function declaredView(model: InventoryModel): ModelView {
@@ -421,50 +461,67 @@ export function createModelGate(opts: {
     return `model-roster-invalid:${reason}`;
   }
 
+  async function refusePin(brain: string, pin: string, view: RefusedModel): Promise<ModelView> {
+    const state = readPinState(brain);
+    if (state.refusal?.pin !== pin) {
+      writePinState(brain, { ...state, refusal: { pin, atMs: pinTimeMs(), view } });
+    }
+    await note(brain, view.refusal, view.expectedDigest ?? "pin", view.digest);
+    return view;
+  }
+
+  function verifiedPin(brain: string, pin: string, manifest: ModelManifest, view: ModelView): ModelView {
+    const state = readPinState(brain);
+    if (state.refusal && (state.refusal.pin === pin || (manifest.approval?.atMs ?? 0) <= state.refusal.atMs)) {
+      const expectedDigest = manifest.weights?.sha256;
+      return { ...view, refusal: state.refusal.view.refusal, ...(expectedDigest ? { expectedDigest } : {}) };
+    }
+    if (state.trustedPin !== pin || state.refusal) writePinState(brain, { trustedPin: pin });
+    return view;
+  }
+
   async function identity(brain: string): Promise<ModelView | null> {
     const doc = loadRoster();
-    if (doc.status === "missing") return null;
+    const state = readPinState(brain);
+    if (doc.status === "missing") return state.refusal?.view ?? null;
     if (doc.status === "invalid") {
-      const pinnedHere = declaredModels.has(brain) || (noGoodReadYet && manifestBrains().has(brain));
+      const pinnedHere = state.refusal || declaredModels.has(brain) ||
+        (noGoodReadYet && (state.trustedPin !== undefined || manifestBrains().has(brain)));
       if (!pinnedHere) return null;
       return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
     }
     remember(doc.value);
     const agent = doc.value.agents.find((item) => item.id === brain);
-    if (agent?.model === undefined) return null;
+    if (agent?.model === undefined) return state.refusal?.view ?? null;
     const model = agent.model;
-    if (model.pin === undefined) return declaredView(model);
+    if (model.pin === undefined) return state.refusal?.view ?? declaredView(model);
     const loaded = readManifest(opts.inventoryFile, model.pin);
     const invalid = `model-pin-invalid:${brain}`;
+    const invalidView = { ...declaredView(model), refusal: invalid };
     if (!loaded.ok || loaded.manifest.brain !== brain || loaded.manifest.model !== model.id) {
-      await note(brain, invalid, "pin", null);
-      return { id: model.id, digest: null, source: "declared", refusal: invalid };
+      return refusePin(brain, model.pin, invalidView);
     }
     if (model.weights === undefined) {
       if (loaded.manifest.measured !== false || loaded.manifest.weights !== null) {
-        await note(brain, invalid, "pin", null);
-        return { id: model.id, digest: null, source: "declared", refusal: invalid };
+        return refusePin(brain, model.pin, invalidView);
       }
-      return declaredView(model);
+      return verifiedPin(brain, model.pin, loaded.manifest, declaredView(model));
     }
     const pinned = loaded.manifest.weights;
     if (loaded.manifest.measured !== true || pinned === null || pinned.path !== model.weights) {
-      await note(brain, invalid, "pin", null);
-      return { id: model.id, digest: null, source: "declared", refusal: invalid };
+      return refusePin(brain, model.pin, invalidView);
     }
     const changed = `model-weights-changed:${brain}`;
     let measured: string;
     try {
       measured = await currentDigest(resolvedWeights(opts.inventoryFile, model.weights));
     } catch {
-      await note(brain, changed, pinned.sha256, null);
-      return { id: model.id, digest: null, source: "declared", refusal: changed };
+      return refusePin(brain, model.pin, { ...declaredView(model), expectedDigest: pinned.sha256, refusal: changed });
     }
     if (measured !== pinned.sha256) {
-      await note(brain, changed, pinned.sha256, measured);
-      return { id: model.id, digest: measured, source: "measured", refusal: changed };
+      return refusePin(brain, model.pin, { id: model.id, digest: measured, source: "measured", expectedDigest: pinned.sha256, refusal: changed });
     }
-    return { id: model.id, digest: measured, source: "measured", refusal: null };
+    return verifiedPin(brain, model.pin, loaded.manifest, { id: model.id, digest: measured, source: "measured", refusal: null });
   }
 
   return {
@@ -485,7 +542,7 @@ export function createModelGate(opts: {
         remember(doc.value);
         const findings: string[] = [];
         for (const agent of doc.value.agents) {
-          if (agent.model?.pin === undefined) continue;
+          if (agent.model?.pin === undefined && !readPinState(agent.id).refusal) continue;
           const view = await identity(agent.id);
           if (view?.refusal) findings.push(view.refusal);
         }
