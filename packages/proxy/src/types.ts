@@ -1,6 +1,9 @@
 import type { DecisionKind, SignedDecisionRecord } from "@cedulon/core";
 import type { EffectRow, SignedEffectExtract } from "@cedulon/effect-extract";
 
+/** A tool label. `reads-untrusted` taints the session when the call returns. `egress` is held once it is tainted. */
+export type ToolLabelName = "reads-untrusted" | "egress";
+
 /** Who asked. G2 fills `brain` from JWT `sub` and `scopes` from `scope`. */
 export type Principal = {
   brain: string;
@@ -11,6 +14,11 @@ export type Principal = {
   tenant?: string;
   /** Explicit JWT `org` claim, when the issuer sends one and `tenant` is absent. */
   org?: string;
+  /**
+   * JWT `jti`. With the tenant key it names the session. Absent on a direct
+   * `proxy.call` that is not a token. An egress call with no `jti` is held.
+   */
+  jti?: string;
 };
 
 /** Same shape as `@cedulon/mcp-guard` so a later wrap can sit on this type. */
@@ -104,6 +112,15 @@ export type Policy = {
   media?: MediaConfig;
   /** Document `scanCharCap`. Results read it even when no `dataClasses` key is set. */
   scanCharCap?: number;
+  /**
+   * Operator labels. A key that is present replaces the built-in default,
+   * including an empty list. Absent keys keep the default.
+   */
+  toolLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
+  /** What an egress call does in a tainted session. Absent in the file means hold. */
+  sessionTaint?: "hold" | "deny";
+  /** What an unlabelled downstream tool is. Absent in the file means both labels. */
+  unlabelledDownstream?: "both" | "neither";
 };
 
 export type WitnessClass = "self" | "same-org" | "third-party" | "regulated";
@@ -119,8 +136,17 @@ export type LedgerEffect = {
   resultHash?: string;
   /** One-row extract signed at call time. */
   receipt?: SignedEffectExtract;
-  /** Signed { ref, effectHash, witnessClass, resultHash } via COSE Sign1. */
+  /**
+   * Signed `{ ref, effectHash, witnessClass, resultHash }` via COSE Sign1.
+   * When `receivingSession` is present, the payload also carries `session`
+   * and `sessionId`. Rows written before that field omit it and still verify.
+   */
   attestation?: EffectAttestation;
+  /**
+   * The session that ran this effect. Absent on rows written before the field,
+   * on `:halted` rows, and on a third-party receipt.
+   */
+  receivingSession?: { jti: string; sessionId: string };
 };
 
 export type RecordSigner = {
@@ -269,6 +295,26 @@ export type DecisionInputs = {
     withheld: Record<string, number>;
     returnedHash: string;
   };
+  /**
+   * JWT `jti` of the token that made this call. The gate's session key is the
+   * SHA-256 of the tenant key and this `jti`. Set only when the tool carries
+   * a session label, so an unlabelled call's inputs stay as they were.
+   */
+  session?: string;
+  /** Labels that applied when this call was decided. Replay does not re-read the policy. */
+  toolLabels?: { readsUntrusted?: true; egress?: true };
+  /**
+   * On an egress decision made while the session was tainted. `sourceRecordId`
+   * is `decisionRecordHash` of the call that tainted the session.
+   */
+  sessionTaint?: {
+    sourceRecordId: string;
+    sourceRef: string;
+    rule: string | null;
+    ruleText: string | null;
+  };
+  /** The operator clear. A tool call cannot write this. */
+  taintClear?: { session: string; by: string; via: "cli"; atMs: number };
 };
 
 /** How an operator's approval reached the ledger: a person at `verax approve`, a non-interactive `--from-script` run, or the body's `/api/approve`. */
@@ -302,6 +348,13 @@ export type ProxyDeps = {
   resolveInput?: (id: string, principal?: Principal) => Promise<ResolvedInput | null>;
   /** True when the call names another tenant's memory id or decision ref. */
   checkTenantMismatch?: (call: ToolCall, principal: Principal) => Promise<boolean>;
+  /** Prefixed downstream tool names attached for this process. */
+  downstreamTools?: ReadonlySet<string>;
+  /**
+   * Labels from the downstream document, keyed by the prefixed tool name.
+   * A key that is present is labelled, including an empty list.
+   */
+  downstreamLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
 };
 
 export type ExplainFinding = {
@@ -352,6 +405,16 @@ export type ExplainResult = {
   guarantee: "unconditional" | "conditional";
   warnings: ExplainWarning[];
   trustRoot: ExplainTrustRoot;
+  /**
+   * Set when this held or denied egress call was decided in a tainted session.
+   * `sourceRecordId` names the call that tainted it. `rule` is the egress rule.
+   */
+  sessionTaint?: {
+    sourceRecordId: string;
+    sourceRef: string;
+    rule: string | null;
+    ruleText: string | null;
+  };
   scope?: {
     accountId: string;
     railId: string;

@@ -363,6 +363,14 @@ The policy decides which of these a token's scopes may call;
 | `message.send` | Writes to the outbox; reaches only hosts the policy allow-lists. |
 | `spend` | Authorizes a payment and records it, under a cap, a payee list and a daily limit from the policy; held for an operator when the policy says so. The body does not move money. |
 
+## Session taint
+
+One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. Every call through the served body does: the body refuses a token with none, and every other `jti` is a session, including a long one or one with a control character. An in-process caller of `proxy.call` without a `jti` is not tracked. After `message.read` returns, a later `message.send` or `spend` on that same session is held for an operator, even when the rule would allow the send. `spend` was already held; the record then also names the call that tainted the session. `verax taint clear <stateDir> --session <jti>` clears the session that `jti` names when only one session has it. The same `jti` on another tenant is a different session, and one clear does not open both. The body signs that clear on its next sync. A tool call cannot clear it. `verax explain <stateDir> <ref>` prints the decision and the reason. When that call's inputs name a taint source, it also prints the source and the rule.
+
+`memory.get`, `memory.put` and `audit.explain` do not taint a session and are not egress. A downstream tool nobody labelled is treated as both, and `verax doctor` names it. The operator can label a tool in the policy (`toolLabels`) or in the downstream document (`labels`), including an empty list.
+
+This follows sessions Verax can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. The design is [docs/design/session-taint.md](docs/design/session-taint.md).
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in

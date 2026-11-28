@@ -508,6 +508,8 @@ async function approvePendingUnlocked(opts: {
     inputs: prior?.inputs ?? [],
     approver: approverInputs(opts),
     ...(signed.inputs?.dataClasses !== undefined ? { dataClasses: signed.inputs.dataClasses } : {}),
+    ...(prior?.session !== undefined ? { session: prior.session } : {}),
+    ...(prior?.toolLabels !== undefined ? { toolLabels: prior.toolLabels } : {}),
   };
   const inputsHash = sha256Canonical(inputs);
   const dispatchArgs = approvalDispatchArgs(snap);

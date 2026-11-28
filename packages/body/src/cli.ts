@@ -12,7 +12,9 @@ import { doctorBodyLog, doctorExit, downstreamCredentialChecks, runDoctor } from
 import { runDownstreamPin } from "./downstream-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
 import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
+import { runExplain } from "./explain-cli.ts";
 import { runHalt, runResume } from "./halt.ts";
+import { runTaint } from "./taint-cli.ts";
 import { main } from "./main.ts";
 import { runOperator } from "./operator-cli.ts";
 import { runAnchor } from "./anchor-cli.ts";
@@ -84,6 +86,12 @@ Usage: verax <command> [options]
   watch <stateDir> [--max-silence 30s] [--once] [--on-silence halt|exec] [--exec <command>]
                        halt on silence; --url <https://host/healthz> --token-file <path>
                        reports remotely (remote halt is out of scope)
+  explain <stateDir> <ref>
+                       prints the decision and the reason. When the inputs name
+                       a taint source, also the source and the rule
+  taint clear <stateDir> --session <jti>
+                       clear that token's session taint. The body signs the
+                       clear the next time it syncs. A tool call cannot do this.
   halt <stateDir>      stop the body from allowing anything further
   resume <stateDir>    lift a halt; who and when go to halt-history.jsonl
   unlock [--force] <stateDir>   clear a stale ledger lock
@@ -414,6 +422,12 @@ async function dispatchCli(
   }
   if (argv[0] === "verify") {
     return runVerify(argv.slice(1), (s) => stdout.write(`${s}\n`));
+  }
+  if (argv[0] === "explain") {
+    return runExplain(argv.slice(1), stdout, stderr);
+  }
+  if (argv[0] === "taint") {
+    return runTaint(argv.slice(1), stdout, stderr);
   }
   if (argv[0] === "report") {
     return runReport(argv.slice(1), (s) => stdout.write(`${s}\n`));
