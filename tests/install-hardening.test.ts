@@ -1148,19 +1148,20 @@ describe("install hardening c4", () => {
   });
 
   it(
-    "a thrown error in the real Windows PowerShell prints FullyQualifiedErrorId and no uint32 conversion error",
+    "a failing command in the real Windows PowerShell prints its FullyQualifiedErrorId and no uint32 conversion error",
     { skip: process.platform === "win32" ? false : "runs the real powershell.exe" },
     () => {
       const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-      const script = powerShellScript("throw (New-Object System.InvalidOperationException 'boom-message')");
+      // A plain `throw` would make the FullyQualifiedErrorId the message itself; Get-Item on a missing path
+      // gives an id the message does not contain, so the match below proves the id line is printed.
+      const script = powerShellScript("Get-Item 'C:\\definitely-not-here-xyz'");
       const ran = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], {
         encoding: "utf8",
         windowsHide: true,
       });
       const stderr = ran.stderr ?? "";
       assert.notEqual(ran.status, 0, stderr);
-      assert.match(stderr, /System\.InvalidOperationException/);
-      assert.match(stderr, /boom-message/);
+      assert.match(stderr, /PathNotFound,/);
       assert.doesNotMatch(stderr, /Cannot convert value/);
       assert.doesNotMatch(stderr, /UInt32/);
     },
