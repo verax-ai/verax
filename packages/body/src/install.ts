@@ -2377,12 +2377,12 @@ export function logonHolderMismatchLines(
   ];
 }
 
-/** Terminating errors exit 1. Native calls still need an explicit `$LASTEXITCODE` check. */
+/** Terminating errors exit 1. The catch prints FullyQualifiedErrorId, where 0x800700b7 appears; Exception.HResult does not. No braces inside the catch. Native calls still need an explicit `$LASTEXITCODE` check. */
 export function powerShellScript(body: string): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     "Set-StrictMode -Version 3",
-    `try { ${body} } catch { [Console]::Error.WriteLine("${PS_ERROR_MARK} $($_.Exception.Message)"); [Console]::Error.WriteLine($_.Exception.Message); [Console]::Error.WriteLine(('HRESULT:0x{0:X8}' -f [uint32]$_.Exception.HResult)); if ($_.FullyQualifiedErrorId) { [Console]::Error.WriteLine($_.FullyQualifiedErrorId) }; exit 1 }`,
+    `try { ${body} } catch { [Console]::Error.WriteLine("${PS_ERROR_MARK} $($_.Exception.Message)"); [Console]::Error.WriteLine($_.Exception.Message); [Console]::Error.WriteLine([string]$_.FullyQualifiedErrorId); exit 1 }`,
   ].join("; ");
 }
 
@@ -4921,9 +4921,8 @@ function stampParentModuleDirs(contents: string, dirs: readonly string[]): strin
 function registrationNamesExistingTask(argv: readonly string[], ran: ExecResult): boolean {
   const script = [...argv].reverse().find((arg) => arg.includes("Register-ScheduledTask")) ?? "";
   if (script === "") return false;
-  if (/Register-ScheduledTask\b[^;]*-Force/.test(script)) return false;
   const text = `${ran.stdout ?? ""}\n${ran.stderr ?? ""}`;
-  return /already exists|800700B7/i.test(text);
+  return /already exists|800700b7/i.test(text);
 }
 
 /** An absolute Windows path with no `..`. Anything else is not a folder this install recorded. */

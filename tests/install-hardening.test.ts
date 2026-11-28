@@ -18,6 +18,7 @@ import {
   linuxCodeTreeRefusal,
   parentModuleAclRefusal,
   planInstall,
+  powerShellScript,
   runInstall,
   runUninstall,
   systemToolName,
@@ -1060,7 +1061,7 @@ describe("install hardening c4", () => {
           return {
             status: 1,
             stdout: "",
-            stderr: "Halen varolan bir dosya oluşturulamaz.\nHRESULT:0x800700B7\n",
+            stderr: "HRESULT 0x800700b7,Register-ScheduledTask\n",
           };
         }
         ensureHealth();
@@ -1114,7 +1115,8 @@ describe("install hardening c4", () => {
       phase = "second";
       scripts.length = 0;
       err.length = 0;
-      const second = await runInstall(["install", "--port", String(port)], {
+      await new Promise<void>((resolve) => health.close(() => resolve()));
+      const second = await runInstall(keepState ? ["install", "--port", String(port), "--force"] : ["install", "--port", String(port)], {
         platform: "win32",
         env,
         windowsMachineRoots,
@@ -1128,7 +1130,7 @@ describe("install hardening c4", () => {
       const text = err.join("");
       assert.equal(scripts.length, 1, text);
       assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
-      assert.match(scripts[0] ?? "", /HRESULT:0x/);
+      assert.match(scripts[0] ?? "", /catch\s*\{[^}]*\[string\]\$_\.FullyQualifiedErrorId\);\s*exit\s+1/);
       assert.equal(second, 78, text);
       assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
     } finally {
@@ -1144,6 +1146,25 @@ describe("install hardening c4", () => {
   it("refuses a task registered between a full uninstall and the next install", async () => {
     await secondRegistration(false);
   });
+
+  it(
+    "a thrown error in the real Windows PowerShell prints FullyQualifiedErrorId and no uint32 conversion error",
+    { skip: process.platform === "win32" ? false : "runs the real powershell.exe" },
+    () => {
+      const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const script = powerShellScript("throw (New-Object System.InvalidOperationException 'boom-message')");
+      const ran = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const stderr = ran.stderr ?? "";
+      assert.notEqual(ran.status, 0, stderr);
+      assert.match(stderr, /System\.InvalidOperationException/);
+      assert.match(stderr, /boom-message/);
+      assert.doesNotMatch(stderr, /Cannot convert value/);
+      assert.doesNotMatch(stderr, /UInt32/);
+    },
+  );
 });
 
 function stageBody(argv: readonly string[], version: string): void {
