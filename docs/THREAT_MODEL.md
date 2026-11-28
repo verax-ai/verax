@@ -69,18 +69,24 @@ path, whether that folder already existed or this install creates it. A
 folder this install creates is born with a protected security descriptor
 (Administrators and SYSTEM full control, the service read and execute, no
 inherited access), and install refuses it when it is a reparse point or is
-not empty after that lock. The service refuses to start when such a directory
-is a reparse point, is not empty, is not administrator-owned, or a
-non-administrator can change it, including through an inheritable allow. That
-start check applies only to an entry under the installed service code
+not empty after that lock. An existing parent folder that is a reparse point
+or is not empty is refused too, before its owner is changed. The service
+refuses to start when such a directory is a reparse point, is not empty, is
+not administrator-owned, or a non-administrator can change it, including
+through an inheritable allow. That start check applies only to an entry
+under the installed service code
 directory, so a person's own `npm install -g` is left alone. A directory
 created after the process has already started is seen at the next start. On
 Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after
-npm. Install reads it back with `find`, so nothing is owned by someone other
-than root or is group- or other-writable, and the mode is explicit so a 077
-umask does not leave the tree unreadable to the service. A scheduled task
-named `Verax Body` is refused when the code directory does not exist yet,
-marker or no marker, instead of being registered over. An administrator, or
+npm. Install reads it back with `find`: a path not owned by root is refused,
+and so is a path that is not a symbolic link and is group- or other-writable.
+A symbolic link's own mode is not that test. The mode on the tree is explicit
+so a 077 umask does not leave it unreadable to the service. A scheduled task
+named `Verax Body` is refused when the code directory does not exist yet and
+the task is already present, marker or no marker. A first install registers
+without `-Force`, so a task created after that check is refused by
+registration itself. `-Force` is used only when the install marker records
+that this install owns the task. An administrator, or
 root, is outside this model: they can change the ACL, the task, the unit, or
 the launch daemon. An elevated terminal the operator leaves open for the
 agent is also outside it.

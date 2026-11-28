@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -86,6 +88,7 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "account-create": "New-LocalUser",
   "account-update": "Set-LocalUser",
   "scheduled-task": "Register-ScheduledTask",
+  "scheduled-task-owned": "Register-ScheduledTask",
   "parent-module-lock": null,
   "parent-module-confirm": null,
   "desktop-local-account-sids": null,
@@ -211,6 +214,41 @@ describe("PowerShell module imports", () => {
   it("fails when a mapped cmdlet precedes its module import", () => {
     const late = `Get-Acl\n${psModuleImportLine("Microsoft.PowerShell.Security")}`;
     assert.throws(() => checkScript("late", late), /Get-Acl/);
+  });
+
+  it("parses every catalogued PowerShell script with zero errors", { skip: process.platform === "win32" ? false : "PowerShell ParseInput is the Windows install parser" }, () => {
+    const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const dir = mkdtempSync(join(tmpdir(), "verax-ps-parse-"));
+    const probe = join(dir, "probe.ps1");
+    writeFileSync(
+      probe,
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "$tokens = $null",
+        "$errs = $null",
+        "$text = [IO.File]::ReadAllText($args[0], [Text.UTF8Encoding]::new($false))",
+        "[void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tokens, [ref]$errs)",
+        "if ($null -eq $errs -or $errs.Count -eq 0) { exit 0 }",
+        "foreach ($e in $errs) { Write-Output ('{0}:{1}:{2}' -f $e.Extent.StartLineNumber, $e.Extent.StartColumnNumber, $e.Message) }",
+        "exit 1",
+      ].join("\n"),
+      "utf8",
+    );
+    const failures: string[] = [];
+    try {
+      for (const item of windowsPowerShellScripts()) {
+        const file = join(dir, `${item.id}.ps1`);
+        writeFileSync(file, item.script, "utf8");
+        const ran = spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-File", probe, file], { encoding: "utf8" });
+        const errors = (ran.stdout ?? "").split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
+        if ((ran.status ?? 1) !== 0 || errors.length > 0) {
+          failures.push(`${item.id} (${errors.length})\n${errors.join("\n") || (ran.stderr ?? "").trim()}`);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    assert.equal(failures.length, 0, failures.join("\n\n"));
   });
 
   it("counts every powershell toolArgv in the body sources", () => {

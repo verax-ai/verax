@@ -848,6 +848,8 @@ export type PlanOpts = {
   veraxRootExists?: boolean;
   /** `install.json` written by a previous verax install. */
   markerExists?: boolean;
+  /** The marker records `createdTask`, so this install may update `Verax Body`. */
+  scheduledTaskOwned?: boolean;
   /** Junction, symlink, or other reparse point. Named in the refusal. */
   reparsePath?: string;
   /** Injected `icacls` text for the Node tree. A user write ACE refuses. */
@@ -1827,7 +1829,7 @@ function parentModuleCreateBody(dirs: readonly string[], sid: string): string {
     `[Console]::Out.WriteLine(('${PARENT_MODULE_CREATED}' + $p))`,
     "}",
     "}",
-  ].join(" ");
+  ].join("\n");
 }
 
 /** Reparse point or a file inside the folder. Both refuse; the folder is not deleted here. */
@@ -1839,7 +1841,7 @@ function parentModuleConfirmBody(dirs: readonly string[]): string {
     "if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('refusing: parent module directory ' + $p + ' is outside the install tree and is a reparse point') }",
     "if ([IO.Directory]::GetFileSystemEntries($p).Length -ne 0) { throw ('refusing: parent module directory ' + $p + ' is outside the install tree and is not empty') }",
     "}",
-  ].join(" ");
+  ].join("\n");
 }
 
 function createdParentModules(stdout: string, planned: readonly string[]): string[] {
@@ -1884,6 +1886,10 @@ function applyParentModuleLocks(
   if (existing.length > 0) {
     const pre = call(parentModulePowerShell(parentModuleConfirmBody(existing)));
     if (parentModuleScriptFailed(pre)) return { error: parentModuleScriptError(pre) };
+    for (const dir of existing) {
+      const reason = parentModuleSddlRefusal(dir, call);
+      if (reason) return { error: reason.endsWith("\n") ? reason : `${reason}\n` };
+    }
   }
   const ran = call(parentModulePowerShell(parentModuleCreateBody(paths, sid)));
   const created = createdParentModules(ran.stdout ?? "", paths);
@@ -1915,6 +1921,14 @@ function applyParentModuleLocks(
     return { error: parentModuleScriptError(post) };
   }
   return { ok: true, created };
+}
+
+/** Read the SDDL and judge it before `/setowner`, so a standard user's folder is not taken. */
+function parentModuleSddlRefusal(dir: string, call: ToolExec): string | null {
+  const read = call(windowsSddlArgv(dir));
+  const blob = `${read.stdout ?? ""}\n${read.stderr ?? ""}`;
+  const text = (read.status ?? 1) === 0 && blob.trim() !== "" ? blob : null;
+  return parentModuleAclRefusal(dir, text);
 }
 
 function parentModuleScriptFailed(ran: ExecResult): boolean {
@@ -2438,8 +2452,12 @@ function windowsAccountOps(password: string, create: boolean, tempDir: string): 
   return [powershellStdin(windowsAccountBody(create, tempDir), password, tempDir)];
 }
 
-function windowsTaskBody(nodeBin: string, cliBin: string, envFile: string, logFile: string): string {
+function windowsTaskBody(nodeBin: string, cliBin: string, envFile: string, logFile: string, force: boolean): string {
   const argument = `"${cliBin}" serve --env-file "${envFile}" --log-file "${logFile}" --clear-stale-lock`;
+  const register = [
+    "Register-ScheduledTask -TaskName 'Verax Body' -Action $action -Trigger @($trigger, $watch) -User $sid -Password $plain -RunLevel Limited -Settings $settings",
+    force ? "-Force" : "",
+  ].filter((part) => part !== "").join(" ");
   return [
     psModuleImports([
       "ScheduledTasks",
@@ -2455,13 +2473,13 @@ function windowsTaskBody(nodeBin: string, cliBin: string, envFile: string, logFi
     // Without these the task is stopped after three days and on battery, and does not start on battery.
     "$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries",
     "$sid = (Get-LocalUser -Name 'verax-svc').SID.Value",
-    "Register-ScheduledTask -TaskName 'Verax Body' -Action $action -Trigger @($trigger, $watch) -User $sid -Password $plain -RunLevel Limited -Settings $settings -Force",
+    register,
     "Start-ScheduledTask -TaskName 'Verax Body'",
   ].join("; ");
 }
 
-function windowsTaskOp(password: string, nodeBin: string, cliBin: string, envFile: string, logFile: string, tempDir: string): PlanOp {
-  return powershellStdin(windowsTaskBody(nodeBin, cliBin, envFile, logFile), password, tempDir);
+function windowsTaskOp(password: string, nodeBin: string, cliBin: string, envFile: string, logFile: string, tempDir: string, force: boolean): PlanOp {
+  return powershellStdin(windowsTaskBody(nodeBin, cliBin, envFile, logFile, force), password, tempDir);
 }
 
 /** Module import lines, then `command` unchanged. */
@@ -2527,6 +2545,17 @@ export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
         "C:\\Program Files\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js",
         "C:\\ProgramData\\Verax\\state\\body.env",
         "C:\\ProgramData\\Verax\\state\\body.log",
+        false,
+      )),
+    },
+    {
+      id: "scheduled-task-owned",
+      script: powerShellScript(windowsTaskBody(
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Program Files\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js",
+        "C:\\ProgramData\\Verax\\state\\body.env",
+        "C:\\ProgramData\\Verax\\state\\body.log",
+        true,
       )),
     },
     {
@@ -3002,8 +3031,13 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
           "-user",
           "root",
           "-o",
+          "(",
+          "!",
+          "-type",
+          "l",
           "-perm",
           "/022",
+          ")",
           ")",
           "-print",
           "-quit",
@@ -3134,7 +3168,7 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
       { op: "place-token", path: paths.tokenPath },
       grantFile(paths.tokenPath, tokenWho.principal, "R"),
     );
-    ops.push(windowsTaskOp(winPassword, opts.execPath, cliBin, envFile, logFile, tempDir));
+    ops.push(windowsTaskOp(winPassword, opts.execPath, cliBin, envFile, logFile, tempDir, opts.scheduledTaskOwned === true));
   } else if (platform === "linux" && posixIds) {
     const tokenDir = path.posix.dirname(paths.tokenPath);
     ops.push(
@@ -4844,17 +4878,84 @@ function stampAccountSid(contents: string, sid: string): string {
   }
 }
 
-/** Parent `node_modules` folders this run created, so a later full uninstall can remove them. */
+function markerRecord(text: string | null): { parentModuleDirs?: unknown; createdTask?: unknown } | null {
+  if (text === null) return null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return parsed as { parentModuleDirs?: unknown; createdTask?: unknown };
+  } catch {
+    return null;
+  }
+}
+
+function parentModuleDirsIn(record: { parentModuleDirs?: unknown } | null): string[] {
+  if (!record || !Array.isArray(record.parentModuleDirs)) return [];
+  return record.parentModuleDirs.filter((dir): dir is string => typeof dir === "string" && parentModuleDirRecord(dir));
+}
+
+function mergeParentModuleDirs(lists: readonly (readonly string[])[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const list of lists) {
+    for (const dir of list) {
+      if (!parentModuleDirRecord(dir)) continue;
+      const key = dir.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(dir);
+    }
+  }
+  return out;
+}
+
+/** Parent `node_modules` folders this install recorded, including those a previous marker already named. */
 function stampParentModuleDirs(contents: string, dirs: readonly string[]): string {
-  const kept = dirs.filter(parentModuleDirRecord);
-  if (kept.length === 0) return contents;
   try {
     const parsed = JSON.parse(contents) as Record<string, unknown>;
+    const kept = mergeParentModuleDirs([parentModuleDirsIn(parsed), dirs]);
+    if (kept.length === 0) return contents;
     parsed.parentModuleDirs = kept;
     return `${JSON.stringify(parsed, null, 2)}\n`;
   } catch {
     return contents;
   }
+}
+
+/** The scheduled task was registered by this install, so a later install may pass `-Force`. */
+function stampCreatedTask(contents: string): string {
+  try {
+    const parsed = JSON.parse(contents) as Record<string, unknown>;
+    if (parsed.createdTask === true) return contents;
+    parsed.createdTask = true;
+    return `${JSON.stringify(parsed, null, 2)}\n`;
+  } catch {
+    return contents;
+  }
+}
+
+function writeCreatedTask(markerPath: string): void {
+  let text = "";
+  try {
+    text = readFileSync(markerPath, "utf8");
+  } catch {
+    return;
+  }
+  const next = stampCreatedTask(text);
+  if (next === text) return;
+  try {
+    writeFileSync(markerPath, next);
+  } catch {
+    // The task is already registered. The flag only changes the next install's -Force.
+  }
+}
+
+function registrationNamesExistingTask(argv: readonly string[], ran: ExecResult): boolean {
+  const script = [...argv].reverse().find((arg) => arg.includes("Register-ScheduledTask")) ?? "";
+  if (script === "") return false;
+  if (/Register-ScheduledTask\b[^;]*-Force/.test(script)) return false;
+  const text = `${ran.stdout ?? ""}\n${ran.stderr ?? ""}`;
+  return /already exists|800700B7/i.test(text);
 }
 
 /** An absolute Windows path with no `..`. Anything else is not a folder this install recorded. */
@@ -5046,6 +5147,10 @@ async function execute(
       if (powershellScriptStep(resolved, step.stdin)) {
         const failed = (ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "");
         if (failed && !step.optional) {
+          if (registrationNamesExistingTask(resolved, ran)) {
+            io.stderr.write(`refusing: scheduled task ${TASK_NAME} already exists and was not created by verax install\n`);
+            return finish(EX_CONFIG);
+          }
           // The script prints the SID only after New-LocalUser succeeded, so a later failure leaves the account.
           if (/VERAX_SVC_SID:S-1-/i.test(ran.stdout ?? "")) rememberCreatedAccount(created, resolved);
           if (step.rollbackDir) rmSync(step.rollbackDir, { recursive: true, force: true });
@@ -5060,6 +5165,9 @@ async function execute(
           const printed = /VERAX_SVC_SID:(S-1-[0-9-]+)/i.exec(ran.stdout ?? "");
           if (printed?.[1]) winSid = printed[1].toUpperCase();
           rememberCreatedAccount(created, resolved);
+          if (resolved.some((arg) => arg.includes("Register-ScheduledTask"))) {
+            writeCreatedTask(path.win32.join(path.win32.dirname(plan.stateDir), "install.json"));
+          }
         }
         continue;
       }
@@ -5166,7 +5274,10 @@ async function execute(
           markerPrior = { path: step.path, prior };
         }
         if (winSid !== "") contents = stampAccountSid(contents, winSid);
-        if (created.parentModules.length > 0) contents = stampParentModuleDirs(contents, created.parentModules);
+        const priorRecord = markerRecord(markerPrior.prior);
+        const carriedModules = mergeParentModuleDirs([parentModuleDirsIn(priorRecord), created.parentModules]);
+        if (carriedModules.length > 0) contents = stampParentModuleDirs(contents, carriedModules);
+        if (priorRecord?.createdTask === true) contents = stampCreatedTask(contents);
         if (platform === "linux") contents = stampLinuxAccountIds(contents, created);
       }
       mkdirSync(path.dirname(step.path), { recursive: true });
@@ -5404,8 +5515,9 @@ function markerFlags(file: string): {
   accountGid?: number;
   accountSid?: string;
   parentModuleDirs: string[];
+  createdTask: boolean;
 } {
-  const empty = { createdAccount: false, createdUser: false, createdGroup: false, parentModuleDirs: [] as string[] };
+  const empty = { createdAccount: false, createdUser: false, createdGroup: false, parentModuleDirs: [] as string[], createdTask: false };
   try {
     const parsed = JSON.parse(readFileSync(file, "utf8")) as {
       createdAccount?: unknown;
@@ -5415,6 +5527,7 @@ function markerFlags(file: string): {
       accountGid?: unknown;
       accountSid?: unknown;
       parentModuleDirs?: unknown;
+      createdTask?: unknown;
     };
     const uid = typeof parsed.accountUid === "number" && Number.isInteger(parsed.accountUid) ? parsed.accountUid : undefined;
     const gid = typeof parsed.accountGid === "number" && Number.isInteger(parsed.accountGid) ? parsed.accountGid : undefined;
@@ -5426,6 +5539,7 @@ function markerFlags(file: string): {
       createdAccount: parsed.createdAccount === true,
       createdUser: parsed.createdUser === true,
       createdGroup: parsed.createdGroup === true,
+      createdTask: parsed.createdTask === true,
       parentModuleDirs,
       ...(uid !== undefined ? { accountUid: uid } : {}),
       ...(gid !== undefined ? { accountGid: gid } : {}),
@@ -6369,6 +6483,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
   }
   let veraxRootExists = false;
   let markerExists = false;
+  let scheduledTaskOwned = false;
   let reparsePath: string | undefined;
   let linuxState: PlanOpts["linuxState"];
   let linuxCode: PlanOpts["linuxCode"];
@@ -6383,8 +6498,10 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     const root = path.win32.dirname(stateDir);
     const marker = path.win32.join(root, "install.json");
     markerExists = ourMarker(marker);
+    const priorMarker = markerFlags(marker);
+    scheduledTaskOwned = priorMarker.createdTask;
     const probed = exec(toolArgv("net", ["user", VERAX_SVC], "win32"));
-    winAccount = { exists: probed.status === 0, createdByUs: markerFlags(marker).createdAccount };
+    winAccount = { exists: probed.status === 0, createdByUs: priorMarker.createdAccount };
     try {
       lstatSync(root);
       veraxRootExists = true;
@@ -6476,6 +6593,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     stateExists: exists,
     veraxRootExists,
     markerExists,
+    scheduledTaskOwned,
     reparsePath,
     linuxState,
     linuxCode,

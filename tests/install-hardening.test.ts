@@ -1,5 +1,7 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -202,7 +204,8 @@ describe("parent module directories", () => {
           if (blob.includes(".Sddl")) {
             const matched = blob.match(/LiteralPath '([^']*)'/);
             const target = (matched?.[1] ?? "").replace(/''/g, "'");
-            return { status: 0, stdout: `${outsideParent(target) ? plantedSddl : serviceAcl(target)}\n`, stderr: "" };
+            const planted = outsideParent(target) && !existsSync(target);
+            return { status: 0, stdout: `${planted ? plantedSddl : serviceAcl(target)}\n`, stderr: "" };
           }
           if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
@@ -727,7 +730,8 @@ describe("install hardening c2", () => {
     const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
     const threat = readFileSync(join(repoRoot, "docs/THREAT_MODEL.md"), "utf8");
     assert.match(readme, /separate administrator session/);
-    assert.match(readme, /sudo \/usr\/bin\/node \/usr\/lib\/node_modules\/npm\/bin\/npm-cli\.js/);
+    assert.match(readme, /<node prefix>\/lib\/node_modules\/npm\/bin\/npm-cli\.js/);
+    assert.match(readme, /root-owned Node such as `\/opt\/verax-node\/<dir>\/bin\/node`/);
     assert.equal(readme.includes("the clean shell is the control"), false);
     assert.match(readme, /extra measure/);
     assert.match(threat, /separate administrator session/);
@@ -752,6 +756,279 @@ describe("install hardening c2", () => {
     assert.ok(found.argv.includes("-quit"));
   });
 });
+
+describe("install hardening c3", () => {
+  function taskScript(owned: boolean): string {
+    const plan = planInstall("win32", winEnv, { ...winOpts, ...(owned ? { scheduledTaskOwned: true } : {}) });
+    if (!plan.ok) throw new Error(plan.message);
+    const task = plan.ops.find((op) => op.op === "argv" && op.argv.some((arg) => arg.includes("Register-ScheduledTask")));
+    if (!task || task.op !== "argv") throw new Error("missing scheduled task registration");
+    return task.argv[task.argv.length - 1] ?? "";
+  }
+
+  it("registers a first install without -Force", () => {
+    assert.doesNotMatch(taskScript(false), /Register-ScheduledTask\b[^;]*-Force/);
+  });
+
+  it("keeps -Force when the marker says this install owns the task", () => {
+    assert.match(taskScript(true), /Register-ScheduledTask\b[^;]*-Force/);
+  });
+
+  it("refuses a task that appears before a first install's registration", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-task-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const err: string[] = [];
+    const scripts: string[] = [];
+    try {
+      const code = await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        exec: (argv, stdin) => {
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const out: Record<string, string> = {};
+            for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+            return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+          }
+          if (blob.includes("Register-ScheduledTask")) {
+            scripts.push(blob);
+            return { status: 1, stdout: "", stderr: "Register-ScheduledTask : Cannot create a file when that file already exists.\n" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes(".Sddl")) {
+            const matched = blob.match(/LiteralPath '([^']*)'/);
+            const target = (matched?.[1] ?? "").replace(/''/g, "'");
+            return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+          }
+          if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          if (argv.includes("install") && argv.includes("--prefix")) {
+            stageBody(argv, winOpts.bodyVersion);
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      });
+      const text = err.join("");
+      assert.equal(scripts.length, 1, text);
+      assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
+      assert.equal(code, 78, text);
+      assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("carries the previous marker's parentModuleDirs across reinstall", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-marker-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const kept = join(programFiles, "node_modules");
+    const markerPath = join(programData, "Verax", "install.json");
+    const err: string[] = [];
+    const scripts: string[] = [];
+    mkdirSync(join(programData, "Verax"), { recursive: true });
+    mkdirSync(kept, { recursive: true });
+    writeFileSync(
+      markerPath,
+      `${JSON.stringify({ version: "0.3.0", codeDir: join(programFiles, "Verax"), parentModuleDirs: [kept], createdTask: true })}\n`,
+    );
+    const port = await freePort();
+    let healthListening = false;
+    const health = createHttpServer((req, res) => {
+      if (req.url !== "/healthz") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const nonceFile = join(programData, "Verax", "state", "install-health-nonce");
+      let nonce = "";
+      try {
+        nonce = readFileSync(nonceFile, "utf8").trim();
+      } catch {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, nonce }));
+    });
+    const ensureHealth = (): void => {
+      if (healthListening) return;
+      healthListening = true;
+      health.listen(port, "127.0.0.1");
+    };
+    try {
+      const code = await runInstall(["install", "--port", String(port)], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        healthTimeoutMs: 10_000,
+        exec: (argv, stdin) => {
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const out: Record<string, string> = {};
+            for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+            return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+          }
+          if (blob.includes("Register-ScheduledTask")) {
+            scripts.push(blob);
+            ensureHealth();
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes(".Sddl")) {
+            const matched = blob.match(/LiteralPath '([^']*)'/);
+            const target = (matched?.[1] ?? "").replace(/''/g, "'");
+            return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+          }
+          if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          if (argv.includes("install") && argv.includes("--prefix")) {
+            stageBody(argv, winOpts.bodyVersion);
+            return { status: 0, stdout: "", stderr: "" };
+          }
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      });
+      assert.equal(code, 0, err.join(""));
+      const written = JSON.parse(readFileSync(markerPath, "utf8")) as { parentModuleDirs?: string[]; createdTask?: boolean };
+      assert.ok(written.parentModuleDirs?.some((dir) => dir.toLowerCase() === kept.toLowerCase()), JSON.stringify(written.parentModuleDirs));
+      assert.match(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
+    } finally {
+      await new Promise<void>((resolve) => health.close(() => resolve()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("judges an existing parent folder before setowner", async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-owner-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const folder = join(programFiles, "node_modules");
+    const err: string[] = [];
+    const order: string[] = [];
+    mkdirSync(folder, { recursive: true });
+    try {
+      const code = await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        exec: (argv, stdin) => {
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const out: Record<string, string> = {};
+            for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+            return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes(".Sddl")) {
+            const matched = blob.match(/LiteralPath '([^']*)'/);
+            const target = (matched?.[1] ?? "").replace(/''/g, "'");
+            order.push(`sddl ${target}`);
+            const planted = target.toLowerCase() === folder.toLowerCase();
+            return { status: 0, stdout: `${planted ? plantedSddl : serviceAcl(target)}\n`, stderr: "" };
+          }
+          if (systemToolName(argv[0] ?? "") === "icacls" && argv.includes("/setowner")) order.push(`setowner ${argv[1] ?? ""}`);
+          if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      });
+      const text = err.join("");
+      const owned = order.filter((line) => line.toLowerCase().includes(folder.toLowerCase()));
+      assert.equal(code, 78, text);
+      assert.match(text, /is not administrator-owned/);
+      assert.equal(owned.some((line) => line.startsWith("setowner")), false, owned.join("\n"));
+      assert.ok(owned.some((line) => line.startsWith("sddl")), owned.join("\n") || text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("plans a find that does not treat a symlink mode as group-writable", () => {
+    const plan = planInstall("linux", linuxEnv, linuxOpts);
+    if (!plan.ok) throw new Error(plan.message);
+    const found = plan.ops.find((op) => op.op === "argv" && systemToolName(op.argv[0] ?? "") === "find" && op.argv.includes(plan.codeDir));
+    if (!found || found.op !== "argv") throw new Error("missing find");
+    const typeAt = found.argv.indexOf("-type");
+    const permAt = found.argv.indexOf("/022");
+    assert.deepEqual(found.argv.slice(typeAt - 1, permAt + 1), ["!", "-type", "l", "-perm", "/022"]);
+  });
+
+  it("runs the planned find over a root-owned symlink and a group-writable file", { skip: process.platform === "win32" ? "POSIX find read-back is not run on Windows" : false }, (t) => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-find-")));
+    const posixRoot = root.replaceAll("\\", "/");
+    try {
+      const plan = planInstall("linux", linuxEnv, { ...linuxOpts, posixRoot });
+      if (!plan.ok) throw new Error(plan.message);
+      const found = plan.ops.find((op) => op.op === "argv" && systemToolName(op.argv[0] ?? "") === "find" && op.argv.includes(plan.codeDir));
+      if (!found || found.op !== "argv") throw new Error("missing find");
+      const file = join(plan.codeDir, "plain");
+      mkdirSync(plan.codeDir, { recursive: true });
+      writeFileSync(file, "x");
+      symlinkSync("plain", join(plan.codeDir, "link"));
+      chmodSync(file, 0o644);
+      const chowned = spawnSync("chown", ["-R", "root:root", plan.codeDir], { encoding: "utf8" });
+      if ((chowned.status ?? 1) !== 0) {
+        t.skip("the find read-back needs a root-owned tree");
+        return;
+      }
+      const runFind = (): string => {
+        const ran = spawnSync(found.argv[0] ?? "find", found.argv.slice(1), { encoding: "utf8" });
+        assert.equal(ran.status ?? 1, 0, ran.stderr ?? "");
+        return (ran.stdout ?? "").trim();
+      };
+      assert.equal(runFind(), "");
+      chmodSync(file, 0o664);
+      assert.notEqual(runFind(), "");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+function stageBody(argv: readonly string[], version: string): void {
+  if (!argv.includes("install") || !argv.includes("--prefix")) return;
+  const codeDir = argv[argv.indexOf("--prefix") + 1];
+  if (!codeDir) return;
+  const pkgDir = join(codeDir, "node_modules", "@verax-ai", "body");
+  mkdirSync(pkgDir, { recursive: true });
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@verax-ai/body", version }));
+  writeFileSync(
+    join(codeDir, "package-lock.json"),
+    JSON.stringify({
+      packages: {
+        "node_modules/@verax-ai/body": {
+          resolved: `https://registry.npmjs.org/@verax-ai/body/-/body-${version}.tgz`,
+        },
+      },
+    }),
+  );
+}
 
 function existsAfter(dir: string): boolean {
   try {
