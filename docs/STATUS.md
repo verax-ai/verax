@@ -872,8 +872,10 @@ record public key (`keys/record.public.pem`, or `VERAX_KEYS_DIR` when
 that is set). `verax doctor` does the same as a `model-incident:<eventId>`
 check.
 
-A decision's model `digest` is a hash Verax computed for that decision,
-or null. `source` is `measured` only for that hash. A missing weights
+A decision's model `digest` is a hash Verax computed for that row,
+or null. `source` is `measured` only when that row's digest was computed
+for that row. A model carried from an earlier row when the gate returns
+nothing is `declared` with `digest` null. A missing weights
 file is not stored as the pinned digest with `measured`.
 
 A roster path that names no file is still no model declaration. A file
@@ -883,6 +885,10 @@ parser (including another brain's `state`) stops start with
 the roster, or this process's last good read had a brain that declared
 a model. Otherwise the inventory door still serves null plus the reason.
 While running, that failed read refuses only those brains.
+`verax approve` builds a fresh gate, so it has no last good read. When
+the roster is invalid and a manifest in `models/` names the brain,
+approve refuses that brain until the operator pins again. A missing
+roster file stays no declaration.
 
 `verax explain` shows a model only from the inputs row whose canonical
 hash is the decision's signed `inputsHash`. A row changed after signing

@@ -546,7 +546,9 @@ async function approvePendingUnlocked(opts: {
   }
   const carried: DecisionModel | undefined = view
     ? { id: view.id, digest: view.digest, source: view.source }
-    : prior?.model;
+    : prior?.model
+      ? { id: prior.model.id, digest: null, source: "declared" }
+      : undefined;
   const allowRef = opts.nonce();
   const inputs: DecisionInputs = {
     principal: prior?.principal ?? { brain: snap.brain, scopes: [] },

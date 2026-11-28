@@ -14,7 +14,9 @@ import { fileURLToPath } from "node:url";
 
 import { canonical } from "@cedulon/core";
 import { parseInventory } from "../packages/inventory/src/index.ts";
+import { runApprove } from "../packages/body/src/approve-cli.ts";
 import { runDoctor } from "../packages/body/src/doctor.ts";
+import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { escapeOperatorLine } from "../packages/body/src/downstream-pin.ts";
 import { runExplain } from "../packages/body/src/explain-cli.ts";
 import { createModelGate, hashWeightsFile, runModelPin, type ModelGate } from "../packages/body/src/model-pin.ts";
@@ -869,5 +871,133 @@ describe("model pin", () => {
     assert.equal(code, 0, explained);
     assert.match(explained, /^model unverified\n/);
     assert.equal(explained.includes("EVIL-MODEL"), false, explained);
+  });
+});
+
+describe("model pin c4", () => {
+  const spendPolicy = {
+    version: 1,
+    default: "deny",
+    rules: [
+      {
+        id: "spend-true",
+        tool: "spend",
+        requires: ["verax:pay"],
+        mode: "approve",
+        text: "Spends need operator approval.",
+        spend: { maxAmountMinor: 200_000, currency: "TRY", payees: ["true-ads"], dailyMaxMinor: 300_000 },
+      },
+    ],
+  };
+  const payer = { brain: "brain-1", scopes: new Set(["verax:pay"]) };
+
+  async function approveHeld(opts: {
+    declareModel: boolean;
+    breakRoster: "json" | "missing" | "none";
+    changeWeights: boolean;
+  }): Promise<{ code: number; err: string; out: string; stateDir: string }> {
+    const dir = temp();
+    const weights = join(dir, "w.bin");
+    writeFileSync(weights, "hello");
+    const model = opts.declareModel ? { id: "local-1", weights: "w.bin" } : undefined;
+    const roster = writeRoster(dir, [agent("brain-1", model)]);
+    if (opts.declareModel) {
+      const accepted = await pin(roster, "brain-1", "yes");
+      assert.equal(accepted.code, 0, accepted.text);
+      applyPin(roster, "brain-1", printedPin(accepted.text));
+    }
+    const stateDir = temp();
+    const policyPath = join(stateDir, "policy.json");
+    writeFileSync(policyPath, JSON.stringify(spendPolicy));
+    const signers = loadOrCreateSigners(stateDir);
+    const ledger = new FileLedger(stateDir);
+    ledgers.push(ledger);
+    const gate = createModelGate({ inventoryFile: roster, stateDir });
+    if (opts.breakRoster === "none") await gate.assertStart();
+    const proxy = createProxy({
+      policy: loadPolicy(spendPolicy),
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => "pay-1",
+      ...(opts.declareModel ? { modelIdentity: (brain: string) => gate.identity(brain) } : {}),
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    const held = await proxy.call(
+      { name: "spend", arguments: { amountMinor: 100, currency: "TRY", payee: "true-ads", reference: "r1" } },
+      payer,
+    );
+    assert.match(held.content[0]?.text ?? "", /deferred:approval-required:pay-1/);
+    if (opts.declareModel) {
+      const prior = await proxy.inputsLog.get("pay-1");
+      assert.equal(prior?.model?.source, "measured");
+      assert.equal(typeof prior?.model?.digest, "string");
+    }
+    ledger.close();
+    if (opts.breakRoster === "json") breakOneJsonCharacter(roster);
+    if (opts.breakRoster === "missing") rmSync(roster);
+    if (opts.changeWeights) writeFileSync(weights, "other-bytes");
+    const err: string[] = [];
+    const out: string[] = [];
+    const code = await runApprove(
+      ["approve", stateDir, "pay-1"],
+      (line) => err.push(line),
+      (line) => out.push(line),
+      { isTTY: true, ask: async () => "100" },
+      { elevated: () => false, env: { ...process.env, VERAX_POLICY_FILE: policyPath, VERAX_INVENTORY_FILE: roster } },
+    );
+    return { code, err: err.join(""), out: out.join(""), stateDir };
+  }
+
+  async function allowModel(stateDir: string): Promise<{ source?: string; digest?: string | null; id?: string }> {
+    const ledger = new FileLedger(stateDir);
+    ledgers.push(ledger);
+    try {
+      const allow = (await ledger.decisions()).find((row) => row.claims.reasonCode === "approved-by-operator");
+      if (!allow) assert.fail("missing approved-by-operator decision");
+      const inputs = await inputsLogFor(ledger).get(String(allow.claims.ref));
+      return {
+        source: inputs?.model?.source,
+        digest: inputs?.model?.digest,
+        id: inputs?.model?.id,
+      };
+    } finally {
+      ledger.close();
+    }
+  }
+
+  it("refuses approve when the roster is broken and a manifest names the brain", async () => {
+    const changed = await approveHeld({ declareModel: true, breakRoster: "json", changeWeights: true });
+    assert.equal(changed.code, 1, changed.err + changed.out);
+    assert.match(changed.err, /model-roster-invalid/);
+    const same = await approveHeld({ declareModel: true, breakRoster: "json", changeWeights: false });
+    assert.equal(same.code, 1, same.err + same.out);
+    assert.match(same.err, /model-roster-invalid/);
+  });
+
+  it("does not call a carried digest measured when the gate returns nothing", async () => {
+    const changed = await approveHeld({ declareModel: true, breakRoster: "missing", changeWeights: true });
+    assert.equal(changed.code, 0, changed.err + changed.out);
+    const changedModel = await allowModel(changed.stateDir);
+    assert.equal(changedModel.source, "declared");
+    assert.equal(changedModel.digest, null);
+    assert.equal(changedModel.id, "local-1");
+    const same = await approveHeld({ declareModel: true, breakRoster: "missing", changeWeights: false });
+    assert.equal(same.code, 0, same.err + same.out);
+    const sameModel = await allowModel(same.stateDir);
+    assert.equal(sameModel.source, "declared");
+    assert.equal(sameModel.digest, null);
+  });
+
+  it("still approves when a broken roster has no manifest", async () => {
+    const dir = temp();
+    const roster = writeRoster(dir, [agent("brain-1")]);
+    breakOneJsonCharacter(roster);
+    const stateDir = temp();
+    const gate = createModelGate({ inventoryFile: roster, stateDir });
+    await gate.assertStart();
+    const approved = await approveHeld({ declareModel: false, breakRoster: "json", changeWeights: false });
+    assert.equal(approved.code, 0, approved.err + approved.out);
   });
 });

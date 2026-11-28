@@ -330,6 +330,28 @@ export function createModelGate(opts: {
     return entries.some((entry) => entry.isFile() && MANIFEST_FILE.test(entry.name));
   }
 
+  /** Brains named by a manifest in `models/`. A fresh gate has no last good read. */
+  function manifestBrains(): Set<string> {
+    const brains = new Set<string>();
+    let entries: { isFile(): boolean; name: string }[];
+    try {
+      entries = readdirSync(join(dirname(opts.inventoryFile), "models"), { withFileTypes: true });
+    } catch {
+      return brains;
+    }
+    const folder = join(dirname(opts.inventoryFile), "models");
+    for (const entry of entries) {
+      if (!entry.isFile() || !MANIFEST_FILE.test(entry.name)) continue;
+      try {
+        const parsed = JSON.parse(readFileSync(join(folder, entry.name), "utf8")) as { brain?: unknown };
+        if (typeof parsed.brain === "string" && parsed.brain !== "") brains.add(parsed.brain);
+      } catch {
+        // An unreadable manifest names nobody.
+      }
+    }
+    return brains;
+  }
+
   function writePointer(): void {
     if (opts.inventoryFile.includes("\n") || opts.inventoryFile.includes("\r")) return;
     mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
@@ -398,7 +420,8 @@ export function createModelGate(opts: {
     const doc = loadRoster();
     if (doc.status === "missing") return null;
     if (doc.status === "invalid") {
-      if (!declaredModels.has(brain)) return null;
+      const pinnedHere = declaredModels.has(brain) || (declaredModels.size === 0 && manifestBrains().has(brain));
+      if (!pinnedHere) return null;
       return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
     }
     remember(doc.value);
