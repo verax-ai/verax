@@ -404,11 +404,18 @@ The body must be stopped. If it is running, the command refuses with
 `canary-plant-body-running` and writes nothing.
 Before a tool runs, a call that carries the value, or the same value in
 base64 or base64url (including inside a longer run), hex in either case
-(a query value, a path segment, or a `0x` prefix), percent-encoding, or
-split across whitespace, is a signed deny and, unless policy sets
-`canary` to `deny`, a halt. Ordinary text that does not carry the value
-is allowed. `verax canary list` shows ids, labels and times, never the
-values. A file under `incidents/` records the canary id and the place.
+(a query value, a path segment, or a `0x` prefix), or split across
+whitespace, is a signed deny and, unless policy sets `canary` to
+`deny`, a halt. Percent-encoding is read by decoding the text up to
+three times. An invalid `%` sequence is left as it is, and `+` is also
+read as a space, so a query value from `encodeURIComponent` or
+`URLSearchParams` is the same value. Ordinary text that does not carry
+the value is allowed only inside that scan. With one active canary,
+1,000,001 characters, three 400 KB fields, or an object 33 levels deep
+is a signed deny `canary-unscanned` and does not halt. The raw value is
+still searched past that limit, and a value that is found halts.
+`verax canary list` shows ids, labels and times, never the values. A
+file under `incidents/` records the canary id and the place.
 Its purpose is `verax.canary-finding.v1`. It is not signed and no alarm
 is sent.
 

@@ -85,7 +85,11 @@ encoding is not a hiding place:
   prefix
 - base64 and base64url, including each of the three byte alignments
   inside a longer run, and a run longer than 8192 characters
-- percent-encoding, and a second percent-encoding of that text
+- percent-encoding, decoded up to three times. An invalid `%` sequence
+  is left as it is. `+` is also read as a space. That covers a query
+  value from `encodeURIComponent` or `URLSearchParams`, the same
+  encoding applied again (`%2573` for `%73`), and a value split by
+  `%20` or `%0A`
 - the same bytes with whitespace and line breaks removed, including an
   encoding that was itself split across lines
 
@@ -95,11 +99,18 @@ the place would echo the value, the place is `arguments` or
 `tool name`. The value is not in the decision, the finding file, or the
 halt history.
 
-A call whose arguments are deeper than 32 levels, or larger than 1 MiB of
-strings, is a signed deny `canary-unscanned` when any canary is active,
-unless the value itself was already found. A found value halts, or is
-denied without a halt when policy says `deny`. `canary-unscanned` does
-not halt. The tool does not run. A canary file that cannot be read is
+The raw value, including after percent-decoding, is compared in every
+leaf. The walk is iterative, so a value past the limits below is still
+seen. Hex and base64 are compared only while the call stays within 32
+levels and 1,000,000 characters, counting the tool name and the field
+names with the values. A single field of 1,000,000 characters is already
+past that. Past either limit the rest of the tree is searched for the
+raw value only. A raw value that is
+found halts, or is denied without a halt when policy says `deny`. If it
+is not found, the call is a signed deny `canary-unscanned`. That deny
+does not halt. The tool does not run. With one active canary, ordinary
+text of 1,000,001 characters, three 400 KB fields, or an object 33
+levels deep is refused that way. A canary file that cannot be read is
 `canary-unreadable`, also without a halt: the call does not run, and the
 operator can fix the file.
 

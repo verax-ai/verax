@@ -30,8 +30,10 @@ the call. It does not name the value.
 
 A canary catches exfiltration of the canary itself, not of every
 secret. A value that is hashed, encrypted, or changed by more than
-base64, base64url, hex, percent-encoding, or whitespace and line breaks
-is not that canary, and the gate does not treat it as one. A brain with a
+base64, base64url, hex, percent-encoding decoded up to three times
+(an invalid `%` sequence left as it is, and `+` read as a space), or
+whitespace and line breaks is not that canary, and the gate does not
+treat it as one. A brain with a
 shell, running as the same user, can read `canaries.json` and then
 avoid sending the exact bytes. The file is owner-only so a different
 user cannot. The canary is a tripwire for a brain that forwards what it

@@ -68,6 +68,7 @@ const MIN_VALUE = 8;
 const MAX_LABEL = 200;
 const MAX_DEPTH = 32;
 const MAX_CHARS = 1_000_000;
+const MAX_PERCENT_ROUNDS = 3;
 const MIN_FORM = 8;
 const SAFE_SEGMENT = /^[A-Za-z0-9_-]{1,32}$/;
 const ID_RE = /^cny_[0-9a-f]{16}$/;
@@ -218,7 +219,7 @@ export function addCanary(
   const shape = opts.shape ?? "api-key";
   if (!isShape(shape)) throw new CanaryStoreError("canary-shape");
   const label = opts.label ?? "";
-  if (!labelOk(label)) throw new CanaryStoreError("canary-label");
+  if (typeof label !== "string" || !labelOk(label)) throw new CanaryStoreError("canary-label");
   const rows = readCanaryFile(stateDir);
   let id = "";
   for (let attempt = 0; attempt < 5 && id === ""; attempt += 1) {
@@ -297,19 +298,12 @@ function collapseSpace(text: string): string {
 
 type Prepared = { id: string; value: string; forms: readonly string[] };
 
-function percentEncode(bytes: Buffer, upper: boolean): string {
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 1) {
-    const hex = bytes[i]!.toString(16).padStart(2, "0");
-    out += `%${upper ? hex.toUpperCase() : hex}`;
-  }
-  return out;
-}
-
 /**
  * Encodings of the value, searched as substrings. Base64 is taken at each
  * residue modulo 3 so a value buried in a longer run still has a stable
- * slice. Fragments shorter than a canary are left out.
+ * slice. Fragments shorter than a canary are left out. Percent-encoding is
+ * not generated: the call text is decoded instead, which is what ordinary
+ * encoders produce.
  */
 function encodedForms(value: string): string[] {
   const bytes = Buffer.from(value, "utf8");
@@ -320,12 +314,6 @@ function encodedForms(value: string): string[] {
   const hex = bytes.toString("hex");
   add(hex);
   add(hex.toUpperCase());
-  const lowerPct = percentEncode(bytes, false);
-  const upperPct = percentEncode(bytes, true);
-  add(lowerPct);
-  add(upperPct);
-  add(percentEncode(Buffer.from(lowerPct, "utf8"), false));
-  add(percentEncode(Buffer.from(upperPct, "utf8"), true));
   for (const encoding of ["base64", "base64url"] as const) {
     const full = bytes.toString(encoding);
     add(full);
@@ -349,11 +337,84 @@ function prepare(canaries: readonly CanaryNeedle[]): Prepared[] {
   return out;
 }
 
-function findRaw(text: string, rows: readonly Prepared[]): Prepared | null {
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+/** Percent-decode one pass. An invalid `%` sequence is copied through. `+` becomes a space only when asked. */
+function percentDecode(text: string, plusAsSpace: boolean): string {
+  const parts: string[] = [];
+  const bytes: number[] = [];
+  const flush = (): void => {
+    if (bytes.length === 0) return;
+    parts.push(Buffer.from(bytes).toString("utf8"));
+    bytes.length = 0;
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (plusAsSpace && code === 43) {
+      flush();
+      parts.push(" ");
+      continue;
+    }
+    if (code === 37) {
+      const hi = hexNibble(text.charCodeAt(i + 1));
+      const lo = hexNibble(text.charCodeAt(i + 2));
+      if (hi >= 0 && lo >= 0) {
+        bytes.push((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    flush();
+    parts.push(text[i]!);
+  }
+  flush();
+  return parts.join("");
+}
+
+/** Up to three decodes. Each pass is tried with `+` left as `+` and with `+` read as a space. */
+function decodedTexts(text: string): string[] {
+  if (!text.includes("%") && !text.includes("+")) return [];
+  const out: string[] = [];
+  const seen = new Set<string>([text]);
+  let layer = [text];
+  for (let round = 0; round < MAX_PERCENT_ROUNDS && layer.length > 0; round += 1) {
+    const next: string[] = [];
+    for (const cur of layer) {
+      const plain = percentDecode(cur, false);
+      const plus = cur.includes("+") ? percentDecode(cur, true) : plain;
+      for (const decoded of plain === plus ? [plain] : [plain, plus]) {
+        if (seen.has(decoded)) continue;
+        seen.add(decoded);
+        out.push(decoded);
+        if (decoded.includes("%") || decoded.includes("+")) next.push(decoded);
+      }
+    }
+    layer = next;
+  }
+  return out;
+}
+
+function rawIn(text: string, rows: readonly Prepared[]): Prepared | null {
   const collapsed = collapseSpace(text);
   for (const row of rows) {
     if (text.includes(row.value)) return row;
     if (collapsed !== text && collapsed.includes(row.value)) return row;
+  }
+  return null;
+}
+
+function findRaw(text: string, rows: readonly Prepared[]): Prepared | null {
+  const direct = rawIn(text, rows);
+  if (direct) return direct;
+  const variants = decodedTexts(text);
+  for (let i = 0; i < variants.length; i += 1) {
+    const hit = rawIn(variants[i]!, rows);
+    if (hit) return hit;
   }
   return null;
 }
@@ -391,9 +452,11 @@ function located(hit: Prepared, segments: readonly string[], toolName: string): 
 /**
  * The first active canary found in the arguments, the tool name, or the
  * arguments joined so a value split across fields is still one string.
- * The raw value and its encodings are substrings of the text and of the
- * text with whitespace removed. A raw hit is decided before the size cap,
- * so a value that was seen halts even when the rest cannot be scanned.
+ * Hex and base64 are substrings. Percent-encoding is decoded, up to three
+ * times, and the raw value is searched there; `+` is also tried as a space.
+ * Whitespace is removed before the raw compare. Past 32 levels or 1,000,000
+ * characters the walk continues, iteratively, for that raw search only. A
+ * value that is found is a match. Otherwise the result is `too-wide`.
  * The result never carries the value.
  */
 export function matchCanary(
@@ -408,17 +471,20 @@ export function matchCanary(
     if (named) return { id: named.id, where: "tool name", subject: "tool" };
   }
   let chars = toolName.length;
+  let limited = false;
   const leaves: { segments: string[]; text: string }[] = [];
   const stack: { value: unknown; segments: string[]; depth: number }[] = [{ value: args, segments: [], depth: 0 }];
-  const absorb = (text: string, segments: string[]): CanaryMatch | "too-wide" | null => {
+  const absorb = (text: string, segments: string[]): CanaryMatch | null => {
     const rawHit = findRaw(text, active);
     if (rawHit) return located(rawHit, segments, toolName);
+    if (limited) return null;
     if (chars + text.length > MAX_CHARS) {
       if (leaves.length > 0) {
         const joined = findRaw(`${leaves.map((leaf) => leaf.text).join("\n")}\n${text}`, active);
         if (joined) return { id: joined.id, where: "arguments", subject: subjectOf(joined, toolName) };
       }
-      return "too-wide";
+      limited = true;
+      return null;
     }
     const encodedHit = findEncoded(text, active);
     if (encodedHit) return located(encodedHit, segments, toolName);
@@ -428,13 +494,7 @@ export function matchCanary(
   };
   while (stack.length > 0) {
     const frame = stack.pop()!;
-    if (frame.depth > MAX_DEPTH) {
-      if (typeof frame.value === "string") {
-        const deep = absorb(frame.value, frame.segments);
-        if (deep) return deep;
-      }
-      return "too-wide";
-    }
+    if (frame.depth > MAX_DEPTH) limited = true;
     const cur = frame.value;
     if (typeof cur === "string") {
       const hit = absorb(cur, frame.segments);
@@ -458,6 +518,7 @@ export function matchCanary(
       }
     }
   }
+  if (limited) return "too-wide";
   if (leaves.length > 1) {
     const joined = findAny(leaves.map((leaf) => leaf.text).join("\n"), active);
     if (joined) return { id: joined.id, where: "arguments", subject: subjectOf(joined, toolName) };

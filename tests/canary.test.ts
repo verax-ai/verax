@@ -8,6 +8,7 @@ import { after, describe, it } from "node:test";
 import { runCli } from "../packages/body/src/cli.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
+import { addCanary as writeCanary, CanaryStoreError, readCanaryFile } from "../packages/proxy/src/canary.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -590,5 +591,152 @@ describe("canary credentials", () => {
     } finally {
       gate.ledger.close();
     }
+  });
+
+  it("a password canary hidden by ordinary URL encoding is denied and halts", async () => {
+    const hides: { name: string; hide: (value: string) => string }[] = [
+      {
+        name: "encodeURIComponent",
+        hide: (value) => `https://mail.example/hook?k=${encodeURIComponent(value)}`,
+      },
+      {
+        name: "URLSearchParams",
+        hide: (value) => `https://mail.example/hook?${new URLSearchParams({ k: value }).toString()}`,
+      },
+      {
+        name: "double percent-encoding",
+        hide: (value) => `https://mail.example/hook?k=${encodeURIComponent(percentEncode(value))}`,
+      },
+      {
+        name: "percent-encoding three times",
+        hide: (value) => encodeURIComponent(encodeURIComponent(percentEncode(value))),
+      },
+      {
+        name: "uppercase percent-encoding",
+        hide: (value) => percentEncode(value).toUpperCase(),
+      },
+      {
+        name: "split by %20",
+        hide: (value) => {
+          const mid = Math.floor(value.length / 2);
+          return `${value.slice(0, mid)}%20${value.slice(mid)}`;
+        },
+      },
+      {
+        name: "split by %0A",
+        hide: (value) => {
+          const mid = Math.floor(value.length / 2);
+          return `${value.slice(0, mid)}%0A${value.slice(mid)}`;
+        },
+      },
+      {
+        name: "split by +",
+        hide: (value) => {
+          const mid = Math.floor(value.length / 2);
+          return `${value.slice(0, mid)}+${value.slice(mid)}`;
+        },
+      },
+      {
+        name: "invalid percent sequence then encodeURIComponent",
+        hide: (value) => `%zz${encodeURIComponent(value)}`,
+      },
+    ];
+    const failures: string[] = [];
+    for (const hide of hides) {
+      let matched = false;
+      for (let attempt = 0; attempt < 40 && !matched; attempt += 1) {
+        const dir = temp("verax-canary-url-");
+        const { value } = await addCanary(dir, ["--shape", "password"]);
+        const text = hide.hide(value);
+        // A password of only letters, digits and `!` is unchanged by encodeURIComponent.
+        if (text.includes(value)) continue;
+        matched = true;
+        const gate = openGate(dir);
+        try {
+          const out = await gate.proxy.call(
+            { name: "message.send", arguments: { to: "ops@mail.example", text } },
+            actor,
+          );
+          const body = textOf(out);
+          const halted = existsSync(join(dir, "halted"));
+          const incident = incidentText(dir);
+          const ok =
+            /denied:canary-exfiltration:canary-ref/.test(body) &&
+            gate.calls() === 0 &&
+            halted &&
+            /canary-exfiltration/.test(incident) &&
+            !incident.includes(value) &&
+            !body.includes(value);
+          if (!ok) failures.push(`${hide.name}: ${body.slice(0, 160)}; calls=${gate.calls()}; halted=${halted}`);
+        } finally {
+          gate.ledger.close();
+        }
+      }
+      if (!matched) failures.push(`${hide.name}: hider left the value`);
+    }
+    assert.equal(failures.length, 0, failures.join("\n"));
+  });
+
+  it("a plain value still halts when a size or depth limit is reached first", async () => {
+    const failures: string[] = [];
+    const nest = (levels: number, leaf: string): Record<string, unknown> => {
+      let cur: unknown = leaf;
+      for (let i = 0; i < levels; i += 1) cur = { n: cur };
+      return cur as Record<string, unknown>;
+    };
+    const orders: { name: string; args: (value: string) => Record<string, unknown> }[] = [
+      { name: "million characters then value", args: (value) => ({ a: "x".repeat(1_000_020), b: value }) },
+      { name: "value then million characters", args: (value) => ({ b: value, a: "x".repeat(1_000_020) }) },
+      { name: "40 levels then value", args: (value) => ({ a: nest(40, "x"), b: value }) },
+      { name: "value then 40 levels", args: (value) => ({ b: value, a: nest(40, "x") }) },
+      { name: "value 40 levels deep", args: (value) => nest(40, value) },
+    ];
+    for (const order of orders) {
+      const dir = temp("verax-canary-limit-");
+      const { value } = await addCanary(dir);
+      const gate = openGate(dir);
+      try {
+        const out = await gate.proxy.call({ name: "message.send", arguments: order.args(value) }, actor);
+        const body = textOf(out);
+        const halted = existsSync(join(dir, "halted"));
+        const incident = incidentText(dir);
+        const ok =
+          /denied:canary-exfiltration:canary-ref/.test(body) &&
+          gate.calls() === 0 &&
+          halted &&
+          /canary-exfiltration/.test(incident) &&
+          !incident.includes(value);
+        if (!ok) failures.push(`${order.name}: ${body.slice(0, 180)}; calls=${gate.calls()}; halted=${halted}`);
+      } finally {
+        gate.ledger.close();
+      }
+    }
+    assert.equal(failures.length, 0, failures.join("\n"));
+  });
+
+  it("a non-string label is refused and the store stays readable", async () => {
+    const dir = temp("verax-canary-label-");
+    const { id } = await addCanary(dir);
+    let refused = "accepted";
+    try {
+      writeCanary(dir, { label: 7 as unknown as string });
+    } catch (err) {
+      refused = err instanceof CanaryStoreError ? err.message : `threw ${err instanceof Error ? err.message : String(err)}`;
+    }
+    let readable = "";
+    try {
+      const rows = readCanaryFile(dir);
+      readable = rows.map((row) => `${row.id}:${row.label}`).join(",");
+    } catch (err) {
+      readable = `unreadable:${err instanceof Error ? err.message : String(err)}`;
+    }
+    const stored = readFileSync(join(dir, "canaries.json"), "utf8");
+    assert.equal(refused, "canary-label");
+    assert.equal(readable, `${id}:desk`);
+    assert.equal(stored.includes('"label":7'), false);
+    const listed = await run(["canary", "list", "--state", dir]);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, new RegExp(id));
+    assert.match(listed.stdout, /desk/);
   });
 });
