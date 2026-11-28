@@ -368,6 +368,33 @@ true.
   read fail closed.
 - Doctor and heartbeat: `verax doctor` names what is missing or stale before
   the first call finds out.
+- Downstream HTTP: an HTTP downstream must require a credential that only
+  the Verax service holds, set in `headers`. A body without a JWKS file
+  refuses one that has no credential in `headers`, that answers one
+  `initialize` sent with none of those headers
+  (`downstream-http-credential-required:<prefix>`), or whose probe cannot
+  decide (`downstream-http-credential-undecided:<prefix>`). A body with a
+  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (`verax
+  install` writes it into `verax.env`). The probe's `initialize` is the one
+  the real connection sends: the same client name and version, the same
+  capabilities, the same protocol version, and the same `Accept` and
+  `Content-Type`, with none of the configured headers. It reads the stream
+  as it arrives and counts only the message whose `id` is its request. A JSON-RPC `result` is enough
+  (`"error": null` counts), and a 2xx that times out after the headers,
+  passes 1 MiB before that message, or does not parse, is refused as
+  `downstream-http-credential-required`. Only 401 and 403 count as the child
+  refusing the probe. Any other status, a JSON-RPC `error`, a connection
+  error, or a timeout before the headers is
+  `downstream-http-credential-undecided`. `"unauthenticated":
+  "acknowledged"` is the only way to attach it anyway, and that field is
+  part of the pin. `verax doctor --env-file` loads the file the way `verax
+  serve --env-file` does, fails when the probe sees a result or cannot
+  decide, and warns for an acknowledgement. Doctor does not open `verax.env`
+  unless the flag names it. `verax init --local` does not write
+  `VERAX_INSTALLED` and only warns; at attach that warning is one line on
+  stderr. The probe shows that the downstream refuses an unauthenticated
+  `initialize` identical to the one Verax sends. It cannot check where else
+  the downstream's own credential is stored.
 
 ### Watch for silence
 

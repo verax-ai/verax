@@ -8,7 +8,7 @@ import { runApprove } from "./approve-cli.ts";
 import { attachBodyLog } from "./body-log.ts";
 import { bodyVersion } from "./body-version.ts";
 import { runDemo } from "./demo.ts";
-import { doctorBodyLog, doctorExit, runDoctor } from "./doctor.ts";
+import { doctorBodyLog, doctorExit, downstreamCredentialChecks, runDoctor } from "./doctor.ts";
 import { runDownstreamPin } from "./downstream-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
 import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
@@ -45,7 +45,11 @@ Usage: verax <command> [options]
   uninstall [--keep-state]
                        stop that body and remove its code. Needs an elevated shell
                        and the same administrator-owned copy.
-  doctor [--json]      check the configuration this process would run with
+  doctor [--json] [--env-file <file>]
+                       check the configuration this process would run with.
+                       --env-file loads that file the way serve does. An install
+                       keeps VERAX_DOWNSTREAM in verax.env; doctor does not open
+                       that file unless this flag names it.
   downstream pin --file <file> --prefix <prefix>
                        list that child's tools once and, after a typed yes,
                        write a manifest beside the document. The document is not edited.
@@ -361,6 +365,19 @@ async function dispatchCli(
     await new Promise(() => {});
   }
   if (argv[0] === "doctor") {
+    const fileFlag = argv.indexOf("--env-file");
+    if (fileFlag !== -1) {
+      const file = argv[fileFlag + 1];
+      if (!file || file.startsWith("-")) {
+        stderr.write("verax doctor --env-file <file>\n");
+        return 78;
+      }
+      const loaded = loadEnvFile(file, env);
+      if (!loaded.ok) {
+        stderr.write(`${terminalText(loaded.reason)}\n`);
+        return 78;
+      }
+    }
     const json = argv.includes("--json");
     const target = doctorStateTarget(env);
     if (target && directoryAccess(target) === "unreadable") {
@@ -370,6 +387,7 @@ async function dispatchCli(
     const nodeLabel = process.platform === "linux" ? linuxNodeLabelCheck() : null;
     const checks = [
       ...runDoctor(env, process.argv),
+      ...(await downstreamCredentialChecks(env)),
       ...liveInstalledChecks(),
       ...(process.platform === "linux" ? [linuxSelinuxCheck()] : []),
       ...(nodeLabel ? [nodeLabel] : []),

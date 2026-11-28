@@ -9,7 +9,7 @@ import { DISPLAY_ESCAPE_CLASS, effectDescriptor, samePublicKey, sha256Canonical,
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { CallToolResultSchema, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, LATEST_PROTOCOL_VERSION, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Principal, ToolCall, ToolResult } from "@verax-ai/proxy";
 
 export type DownstreamToolFn = (
@@ -37,6 +37,13 @@ export type DownstreamSpec = {
   url?: string;
   /** HTTP: headers the operator sends to the child, such as its own bearer. */
   headers?: Record<string, string>;
+  /**
+   * HTTP only. The operator wrote that this child may be called with no
+   * credential. Absent, a body that enforces the check refuses a child that
+   * has no `headers`, that answers an initialize without them, or whose
+   * probe cannot decide.
+   */
+  unauthenticated?: "acknowledged";
   timeoutMs?: number;
   /**
    * stdio only. The operator wrote that this child runs as the same user
@@ -257,6 +264,13 @@ export function parseDownstreamJson(raw: string, bodyPublicKeyPems: readonly str
     }
     spec.pins = rec.pins;
   }
+  if (rec.unauthenticated !== undefined) {
+    // The value is not echoed: a document can put anything in this field.
+    if (spec.url === undefined || rec.unauthenticated !== "acknowledged") {
+      throw new Error(`downstream-unauthenticated-invalid:${spec.prefix}`);
+    }
+    spec.unauthenticated = "acknowledged";
+  }
   assertStdioTrusted(spec);
   return spec;
 }
@@ -370,6 +384,298 @@ function collectStderr(stderr: Readable, chunks: Buffer[]): void {
  * document — the body's own bearer is never forwarded, for the same
  * confused-deputy reason the stdio child does not inherit `VERAX_*`.
  */
+/** A non-empty header value is the credential the probe must not send. */
+export function downstreamHasCredential(spec: DownstreamSpec): boolean {
+  if (spec.headers === undefined) return false;
+  return Object.values(spec.headers).some((value) => value.trim() !== "");
+}
+
+/** What the headerless initialize came back as. Only 401 and 403 are `refused`. */
+export type HttpProbeOutcome = "answered" | "refused" | "undecided";
+
+/**
+ * Installed attach refuses this HTTP child. An acknowledgement is the only
+ * way past it. No header, or a JSON-RPC result (a 2xx the probe could not
+ * read counts the same way), is `downstream-http-credential-required`. Any
+ * other outcome is `downstream-http-credential-undecided`. A 401 or 403 with
+ * a header is not a finding.
+ */
+export function httpCredentialFinding(
+  spec: DownstreamSpec,
+  outcome: HttpProbeOutcome,
+): { id: string; detail: string } | null {
+  if (spec.url === undefined || spec.unauthenticated === "acknowledged") return null;
+  const prefix = spec.prefix;
+  const required = `downstream-http-credential-required:${prefix}`;
+  const notSeen =
+    `child ${prefix} was not seen to refuse an initialize sent with no credential. ` +
+    "An agent that can reach it can call it with no decision record.";
+  if (!downstreamHasCredential(spec)) {
+    return {
+      id: required,
+      detail: outcome === "answered" ? notSeen : `child ${prefix} has no credential in headers.`,
+    };
+  }
+  if (outcome === "answered") return { id: required, detail: notSeen };
+  if (outcome === "undecided") {
+    return {
+      id: `downstream-http-credential-undecided:${prefix}`,
+      detail:
+        `child ${prefix}: the probe could not decide whether an initialize sent with no credential was refused. ` +
+        "An agent that can reach it can call it with no decision record.",
+    };
+  }
+  return null;
+}
+
+/**
+ * Local mode only warns. `verax install` sets `installed` (`VERAX_INSTALLED=1`
+ * in verax.env). A JWKS file without that flag is `verax init --local`, not an install.
+ */
+export function httpCredentialIsLocal(input: { jwksFile?: string | null; installed?: boolean }): boolean {
+  const file = typeof input.jwksFile === "string" ? input.jwksFile.trim() !== "" : Boolean(input.jwksFile);
+  return file && input.installed !== true;
+}
+
+const PROBE_BODY_CAP = 1024 * 1024;
+/**
+ * The first request id a new SDK client uses. `Protocol` starts at 0.
+ * Only a message carrying this id is the probe's.
+ */
+const PROBE_ID = 0;
+/**
+ * The live HTTP connection (`openDownstream`). The probe's `initialize` is
+ * built from this same client, so a child cannot answer one and refuse the
+ * other. `StreamableHTTPClientTransport.send` sets the two header values.
+ */
+const HTTP_DOWNSTREAM_CLIENT_INFO = { name: "verax-downstream", version: "0.0.0" };
+const HTTP_DOWNSTREAM_ACCEPT = "application/json, text/event-stream";
+const HTTP_DOWNSTREAM_CONTENT_TYPE = "application/json";
+
+function httpDownstreamClient(): Client {
+  return new Client({ name: HTTP_DOWNSTREAM_CLIENT_INFO.name, version: HTTP_DOWNSTREAM_CLIENT_INFO.version });
+}
+
+/**
+ * The object `Client.connect` hands to `Protocol.request` for that client.
+ * Field order is the SDK's: the request fields, then `jsonrpc`, then `id`.
+ */
+function httpDownstreamInitializeMessage(): {
+  method: "initialize";
+  params: {
+    protocolVersion: typeof LATEST_PROTOCOL_VERSION;
+    capabilities: Record<string, never>;
+    clientInfo: { name: string; version: string };
+  };
+  jsonrpc: "2.0";
+  id: number;
+} {
+  return {
+    method: "initialize",
+    params: {
+      protocolVersion: LATEST_PROTOCOL_VERSION,
+      capabilities: {},
+      clientInfo: { name: HTTP_DOWNSTREAM_CLIENT_INFO.name, version: HTTP_DOWNSTREAM_CLIENT_INFO.version },
+    },
+    jsonrpc: "2.0",
+    id: PROBE_ID,
+  };
+}
+
+type ProbeBodyCall = "answered" | "rpc-error" | "no-decision";
+type ProbeClass = "answered" | "rpc-error" | "ignore";
+
+/**
+ * A JSON-RPC result for the probe's id, including `"error": null`. An error
+ * on that id is not a refusal. Any other id, or a value that is not an
+ * object, is ignored so the decision does not depend on neighbouring messages.
+ */
+function classifyProbeValue(value: unknown): ProbeClass {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return "ignore";
+  const msg = value as { id?: unknown; error?: unknown };
+  if (msg.id !== PROBE_ID) return "ignore";
+  if ("result" in msg && msg.error == null) return "answered";
+  if ("error" in msg && msg.error != null) return "rpc-error";
+  return "ignore";
+}
+
+/** Index of the next LF or bare CR. A CRLF is one break. */
+function lineBreak(text: string): { at: number; next: number } | null {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 0x0a) return { at: i, next: i + 1 };
+    if (c === 0x0d) return { at: i, next: text.charCodeAt(i + 1) === 0x0a ? i + 2 : i + 1 };
+  }
+  return null;
+}
+
+/**
+ * Reads a 2xx until the message whose id is the probe's request. A result
+ * returns immediately, including one whose stream stays open. An error on
+ * that id is not a refusal. A message for another id is skipped, including
+ * when the next chunk has not arrived yet. Past the cap, on a timeout, or
+ * when that message never arrives, a 2xx counts as answered: the child was
+ * not seen to refuse.
+ */
+class ProbeBody {
+  private buf = "";
+  private total = 0;
+  private readonly decoder = new TextDecoder();
+  private readonly sse: boolean;
+  private readonly max: number;
+  constructor(sse: boolean, max: number) {
+    this.sse = sse;
+    this.max = max;
+  }
+
+  push(chunk: Uint8Array, eof: boolean): ProbeBodyCall | "pending" {
+    const room = this.max - this.total;
+    if (room > 0 && chunk.byteLength > 0) {
+      const slice = chunk.byteLength > room ? chunk.subarray(0, room) : chunk;
+      this.total += slice.byteLength;
+      this.buf += this.decoder.decode(slice, { stream: true });
+    }
+    const end = eof || this.total >= this.max;
+    if (end) this.buf += this.decoder.decode();
+    return this.sse ? this.scanSse(end) : this.scanJson(end);
+  }
+
+  private scanJson(end: boolean): ProbeBodyCall | "pending" {
+    const trimmed = this.buf.trim();
+    if (trimmed === "") return end ? "no-decision" : "pending";
+    try {
+      const call = classifyProbeValue(JSON.parse(trimmed));
+      if (call === "answered" || call === "rpc-error") return call;
+      return "no-decision";
+    } catch {
+      return end ? "no-decision" : "pending";
+    }
+  }
+
+  private scanSse(end: boolean): ProbeBodyCall | "pending" {
+    const lines: string[] = [];
+    let rest = this.buf;
+    while (rest.length > 0) {
+      const br = lineBreak(rest);
+      if (br === null) break;
+      lines.push(rest.slice(0, br.at));
+      rest = rest.slice(br.next);
+    }
+    if (end && rest.length > 0) {
+      lines.push(rest);
+      rest = "";
+    }
+    this.buf = rest;
+    for (const line of lines) {
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "" || payload === "[DONE]") continue;
+      let call: ProbeClass;
+      try {
+        call = classifyProbeValue(JSON.parse(payload));
+      } catch {
+        continue;
+      }
+      if (call === "answered" || call === "rpc-error") return call;
+    }
+    return end ? "no-decision" : "pending";
+  }
+}
+
+async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
+  if (res.body === null) return "no-decision";
+  const sse = ((res.headers.get("content-type") ?? "").split(";")[0] ?? "").trim().toLowerCase() === "text/event-stream";
+  const reader = res.body.getReader();
+  const probe = new ProbeBody(sse, max);
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      const call = probe.push(value ?? new Uint8Array(), done);
+      if (call !== "pending") return call;
+      if (done) return "no-decision";
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+}
+
+/**
+ * One `initialize`, the same one `httpDownstreamClient` sends, and none of
+ * the operator's headers. When the answer carries `Mcp-Session-Id`, one
+ * `DELETE` for that session, again with none of those headers. A JSON-RPC
+ * result means the child is reachable with no credential. A 2xx the probe
+ * cannot read counts the same way. Only 401 and 403 are a refusal. Every
+ * other outcome (another status, a JSON-RPC error, a connection error, a
+ * timeout before the headers) is undecided. Header values are not sent and
+ * are not written into an error.
+ */
+export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpProbeOutcome> {
+  if (spec.url === undefined) return "refused";
+  const url = spec.url;
+  const timeoutMs = spec.timeoutMs ?? 10_000;
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        accept: HTTP_DOWNSTREAM_ACCEPT,
+        "content-type": HTTP_DOWNSTREAM_CONTENT_TYPE,
+      },
+      body: JSON.stringify(httpDownstreamInitializeMessage()),
+    });
+  } catch {
+    return "undecided";
+  }
+  const sessionId = res.headers.get("mcp-session-id");
+  let outcome: HttpProbeOutcome;
+  try {
+    outcome = await probeCall(res);
+  } finally {
+    if (sessionId) await deleteProbeSession(url, sessionId, timeoutMs);
+  }
+  return outcome;
+}
+
+/** The credential decision. The session, if the server opened one, is closed by the caller. */
+async function probeCall(res: Response): Promise<HttpProbeOutcome> {
+  if (res.status === 401 || res.status === 403) {
+    await res.body?.cancel().catch(() => undefined);
+    return "refused";
+  }
+  if (res.status < 200 || res.status >= 300) {
+    await res.body?.cancel().catch(() => undefined);
+    return "undecided";
+  }
+  try {
+    const body = await readProbe(res, PROBE_BODY_CAP);
+    return body === "rpc-error" ? "undecided" : "answered";
+  } catch {
+    // A 2xx that timed out or broke after the headers was not seen to refuse.
+    return "answered";
+  }
+}
+
+/**
+ * Streamable HTTP ends a session with `DELETE` and `Mcp-Session-Id`.
+ * The configured headers stay off this request. A failure here does not
+ * change the credential decision: the initialize was already classified.
+ */
+async function deleteProbeSession(url: string, sessionId: string, timeoutMs: number): Promise<void> {
+  try {
+    const res = await fetch(url, {
+      method: "DELETE",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { "mcp-session-id": sessionId },
+    });
+    await res.body?.cancel().catch(() => undefined);
+  } catch {
+    /* the initialize outcome stands */
+  }
+}
+
 function httpTransport(spec: DownstreamSpec, overflow: Overflow): StreamableHTTPClientTransport {
   if (spec.url === undefined) throw new Error("downstream-url-invalid");
   return new StreamableHTTPClientTransport(new URL(spec.url), {
@@ -474,6 +780,7 @@ type PinnedManifest = {
   prefix: unknown;
   selected: unknown;
   tools: Record<string, unknown>;
+  unauthenticated: "acknowledged" | null;
 };
 
 function manifestInvalid(prefix: string): never {
@@ -506,7 +813,12 @@ function readPinnedManifest(prefix: string, pins: string, definitionsDir: string
   const rec = parsed as Record<string, unknown>;
   if (rec.v !== 1) manifestInvalid(prefix);
   if (rec.tools === null || typeof rec.tools !== "object" || Array.isArray(rec.tools)) manifestInvalid(prefix);
-  return { prefix: rec.prefix, selected: rec.selected, tools: rec.tools as Record<string, unknown> };
+  let unauthenticated: "acknowledged" | null = null;
+  if (rec.unauthenticated !== undefined && rec.unauthenticated !== null) {
+    if (rec.unauthenticated !== "acknowledged") manifestInvalid(prefix);
+    unauthenticated = "acknowledged";
+  }
+  return { prefix: rec.prefix, selected: rec.selected, tools: rec.tools as Record<string, unknown>, unauthenticated };
 }
 
 /** Both absent (no `tools`, and `selected` null or missing) is the same selection. */
@@ -728,7 +1040,7 @@ export async function openDownstream(
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
   const transport = spec.url !== undefined ? httpTransport(spec, overflow) : stdioTransport(spec);
-  const client = new Client({ name: "verax-downstream", version: "0.0.0" });
+  const client = httpDownstreamClient();
   // Closing the transport ends every call still waiting on this child at once,
   // an event stream included, instead of at its timeout.
   overflow.detach = () => void transport.close().catch(() => undefined);
@@ -815,7 +1127,11 @@ export async function openDownstream(
   if (spec.pins !== undefined) {
     try {
       const manifest = readPinnedManifest(spec.prefix, spec.pins, opts?.definitionsDir);
-      if (manifest.prefix !== spec.prefix || !sameSelection(spec.tools, manifest.selected)) {
+      if (
+        manifest.prefix !== spec.prefix ||
+        !sameSelection(spec.tools, manifest.selected) ||
+        manifest.unauthenticated !== (spec.unauthenticated ?? null)
+      ) {
         throw new Error(`downstream-manifest-mismatch:${spec.prefix}`);
       }
       assertPinnedDefinitions(spec, offered, manifest.tools);

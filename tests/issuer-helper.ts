@@ -86,6 +86,7 @@ export async function startDevIssuer(bindPort: number, audience: string): Promis
     },
     close: () =>
       new Promise((resolve, reject) => {
+        server.closeAllConnections();
         server.close((err) => (err ? reject(err) : resolve()));
       }),
   };

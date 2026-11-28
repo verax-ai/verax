@@ -197,17 +197,39 @@ describe("verax serve with a downstream child whose error carries controls", () 
     it(`a child failing ${fail}: one escaped line, no stack, exit 78`, { timeout: 45_000 }, async (t) => {
       if (skipIfElevated(t)) return;
       const run = await serveAgainst(await hostileHttpChild(fail));
-      const shown = JSON.stringify(run.stderr.slice(0, 600));
+      const shown = JSON.stringify(run.stderr.slice(0, 800));
       assert.deepEqual(rawCodePointsIn(run.stderr), [], `raw on the terminal: ${shown}`);
       const lines = linesOf(run.stderr);
       assert.equal(lines.some((line) => /^\s+at /.test(line)), false, `a stack trace was printed: ${shown}`);
-      assert.equal(lines.length, 1, `expected one line: ${shown}`);
-      assert.match(lines[0]!, /^downstream-attach-failed:rea:/);
-      for (const esc of ESCAPED) assert.ok(lines[0]!.includes(esc), `${esc} missing from ${shown}`);
+      // Local mode keeps the attach and writes the credential warning first.
+      // No header on this child, so the id is -required. The warning is escaped
+      // on its own; the child's text stays on the attach line.
+      const warning = `verax-body: ${terminalText!("rea")}: ${terminalText!("downstream-http-credential-required:rea")}`;
+      assert.equal(lines.length, 2, `expected the warning and one attach line: ${shown}`);
+      assert.equal(lines[0], warning, `warning line: ${shown}`);
+      assert.equal(terminalText!(warning), warning, `warning line not escaped: ${shown}`);
+      assert.deepEqual(rawCodePointsIn(lines[0]!), [], `warning line not escaped: ${shown}`);
+      assert.match(lines[1]!, /^downstream-attach-failed:rea:/);
+      for (const esc of ESCAPED) assert.ok(lines[1]!.includes(esc), `${esc} missing from ${shown}`);
+      assert.equal(lines[0]!.includes("boom"), false, `child text landed on the warning: ${shown}`);
       assert.equal(run.signal, null, `ended by signal ${run.signal}`);
       assert.equal(run.code, 78, `exit ${run.code}: ${shown}`);
     });
   }
+
+  it("the local-mode warning line escapes the prefix and the finding id", () => {
+    assert.equal(typeof terminalText, "function");
+    const src = readFileSync(join(root, "packages", "body", "src", "server.ts"), "utf8");
+    const needle = "process.stderr.write(`verax-body: ${terminalText(spec.prefix)}: ${terminalText(finding.id)}\\n`)";
+    assert.ok(src.includes(needle), "warning write does not pass prefix and finding id through terminalText");
+    const prefix = `rea${cp(0x202e)}`;
+    const id = `downstream-http-credential-required:${cp(0x1b)}id`;
+    const line = `verax-body: ${terminalText!(prefix)}: ${terminalText!(id)}`;
+    assert.equal(line, terminalText!(`verax-body: ${prefix}: ${id}`));
+    assert.deepEqual(rawCodePointsIn(line), []);
+    assert.ok(line.includes("\\u202e"), line);
+    assert.ok(line.includes("\\u001b"), line);
+  });
 
   it("a downstream document that cannot be read: one escaped line, exit 78", { timeout: 45_000 }, async (t) => {
     if (skipIfElevated(t)) return;
