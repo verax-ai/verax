@@ -60,7 +60,10 @@ const spendPolicy = {
 const ARGUMENT_REASON = "the rule reads arguments the record does not keep";
 const DISK_REASON = "the policy's disk limit depends on free space the record does not keep";
 const DEPTH_REASON = "the policy's data-class depth check depends on arguments the record does not keep";
-const TIME_REASON = "the record's timestamp is outside ±8.64e15";
+const TIME_REASON = "the record's timestamp is outside -8.64e15..8.64e15";
+const SNAPSHOT_REASON = "the recorded policy snapshot is missing or unreadable, so the disk limit cannot be compared";
+const TENANT_GATE_REASON =
+  "the tenant gate can still refuse memory.get or audit.explain with tenant-mismatch, and it reads arguments the record does not keep";
 
 const denyAllPolicy = {
   version: 1,
@@ -108,6 +111,54 @@ const looseDiskPolicy = {
   rules: [
     { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs the read scope." },
   ],
+};
+
+const hugeDiskPolicy = {
+  version: 1,
+  default: "deny",
+  limits: { diskFreeBytes: 2 ** 50 },
+  rules: [
+    { id: "memory-get", tool: "memory.get", requires: ["verax:read"], text: "Reading memory needs the read scope." },
+  ],
+};
+
+const openGetPolicy = {
+  version: 1,
+  default: "deny",
+  rules: [{ id: "memory-get", tool: "memory.get", requires: [], text: "Reading memory." }],
+};
+
+const holdExplainPolicy = {
+  version: 1,
+  default: "deny",
+  rules: [
+    {
+      id: "audit-explain",
+      tool: "audit.explain",
+      requires: [],
+      mode: "approve",
+      text: "Explaining a decision waits for an operator.",
+    },
+  ],
+};
+
+const explainScopePolicy = {
+  version: 1,
+  default: "deny",
+  rules: [
+    {
+      id: "audit-explain",
+      tool: "audit.explain",
+      requires: ["verax:read"],
+      text: "Reading an explanation needs the read scope.",
+    },
+  ],
+};
+
+const openPutPolicy = {
+  version: 1,
+  default: "deny",
+  rules: [{ id: "memory-put", tool: "memory.put", requires: [], text: "Writing memory." }],
 };
 
 function nestedArguments(levels: number): Record<string, unknown> {
@@ -322,7 +373,21 @@ describe("verax policy rehearse", () => {
         },
       ]);
       const policyFile = join(dir, "spend.json");
-      writeFileSync(policyFile, `${JSON.stringify(spendPolicy)}\n`);
+      const otherSpend = {
+        version: 1,
+        default: "deny",
+        rules: [
+          {
+            id: "spend-cap",
+            tool: "spend",
+            requires: ["verax:spend"],
+            mode: "approve",
+            text: "A larger payment waits for an operator.",
+            spend: { maxAmountMinor: 2000, currency: "USD", payees: ["shop"] },
+          },
+        ],
+      };
+      writeFileSync(policyFile, `${JSON.stringify(otherSpend)}\n`);
       const before = treeDigest(dir);
       const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
       assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
@@ -643,7 +708,7 @@ describe("verax policy rehearse", () => {
     }
   });
 
-  it("counts a timestamp outside ±8.64e15 as not rehearsable and does not throw", async () => {
+  it("counts a timestamp outside -8.64e15..8.64e15 as not rehearsable and does not throw", async () => {
     const dir = tempDir();
     try {
       writeState(dir, basePolicy, [
@@ -763,6 +828,254 @@ describe("verax policy rehearse", () => {
       assert.deepEqual(report.skipped, []);
     } finally {
       rmSync(looser, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an allow as not rehearsable when the recorded policy snapshot is gone", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, tightDiskPolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at },
+      ]);
+      rmSync(join(dir, "policies", `${loadPolicy(tightDiskPolicy).hash}.json`));
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(basePolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0, ran.stdout);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [SNAPSHOT_REASON]: 1 });
+      assert.equal(report.skipped[0]!.id, "get-1");
+      assert.equal(report.skipped[0]!.reason, SNAPSHOT_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an allow as not rehearsable when the recorded policy snapshot is broken", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, tightDiskPolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at },
+      ]);
+      const snap = join(dir, "policies", `${loadPolicy(tightDiskPolicy).hash}.json`);
+      writeFileSync(snap, "{\n");
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(basePolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      assert.equal(readFileSync(snap, "utf8"), "{\n");
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0, ran.stdout);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [SNAPSHOT_REASON]: 1 });
+      assert.equal(report.skipped[0]!.id, "get-1");
+      assert.equal(report.skipped[0]!.reason, SNAPSHOT_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an allow as not rehearsable when the snapshot is gone and the new disk limit is 2^50", async () => {
+    const dir = tempDir();
+    try {
+      assert.equal(loadPolicy(hugeDiskPolicy).limits.diskFreeBytes, 2 ** 50);
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, tightDiskPolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at },
+      ]);
+      rmSync(join(dir, "policies", `${loadPolicy(tightDiskPolicy).hash}.json`));
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(hugeDiskPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0, ran.stdout);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [SNAPSHOT_REASON]: 1 });
+      assert.equal(report.skipped[0]!.id, "get-1");
+      assert.equal(report.skipped[0]!.reason, SNAPSHOT_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts a rate-limited policy's own ledger as unchanged", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, ratePolicy, [
+        { id: "get-1", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at },
+        { id: "get-2", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at: at + 1 },
+        { id: "get-3", tool: "memory.get", brain: "brain-1", scopes: ["verax:read"], at: at + 2 },
+        {
+          id: "put-1",
+          tool: "memory.put",
+          brain: "brain-1",
+          scopes: ["verax:memory"],
+          at: at + 3,
+          decision: "deny",
+          reason: "no-rule",
+        },
+        {
+          id: "get-4",
+          tool: "memory.get",
+          brain: "brain-1",
+          scopes: [],
+          at: at + 4,
+          decision: "deny",
+          reason: "scope-missing",
+        },
+      ]);
+      const policyFile = join(dir, "same.json");
+      writeFileSync(policyFile, `${JSON.stringify(ratePolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: unknown[];
+      };
+      assert.equal(report.unchanged, 5, ran.stdout);
+      assert.deepEqual(report.changes, {});
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.skipped, []);
+      assert.deepEqual(report.notRehearsable, {});
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts a memory.get deny as not rehearsable when the new policy drops the scope", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, basePolicy, [
+        {
+          id: "get-1",
+          tool: "memory.get",
+          brain: "brain-1",
+          scopes: [],
+          at,
+          decision: "deny",
+          reason: "scope-missing",
+        },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(openGetPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0, ran.stdout);
+      assert.deepEqual(report.changes, {}, ran.stdout);
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [TENANT_GATE_REASON]: 1 });
+      assert.equal(report.skipped[0]!.id, "get-1");
+      assert.equal(report.skipped[0]!.reason, TENANT_GATE_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    const putDir = tempDir();
+    try {
+      writeState(putDir, basePolicy, [
+        {
+          id: "put-1",
+          tool: "memory.put",
+          brain: "brain-1",
+          scopes: [],
+          at: Date.UTC(2026, 10, 27, 12, 0, 0),
+          decision: "deny",
+          reason: "scope-missing",
+        },
+      ]);
+      const policyFile = join(putDir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(openPutPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", putDir]);
+      assert.equal(ran.status, 1, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        skipped: unknown[];
+        changed: { tool: string; from: string; to: string }[];
+      };
+      assert.equal(report.unchanged, 0);
+      assert.deepEqual(report.changes, { "deny -> allow": 1 });
+      assert.deepEqual(report.skipped, []);
+      assert.equal(report.changed[0]!.tool, "memory.put");
+      assert.equal(report.changed[0]!.from, "deny");
+      assert.equal(report.changed[0]!.to, "allow");
+    } finally {
+      rmSync(putDir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts an audit.explain deny as not rehearsable when the new policy would hold it", async () => {
+    const dir = tempDir();
+    try {
+      const at = Date.UTC(2026, 10, 27, 12, 0, 0);
+      writeState(dir, explainScopePolicy, [
+        {
+          id: "explain-1",
+          tool: "audit.explain",
+          brain: "brain-1",
+          scopes: [],
+          at,
+          decision: "deny",
+          reason: "scope-missing",
+        },
+      ]);
+      const policyFile = join(dir, "next.json");
+      writeFileSync(policyFile, `${JSON.stringify(holdExplainPolicy)}\n`);
+      const ran = await run(["policy", "rehearse", "--policy", policyFile, "--json", dir]);
+      assert.equal(ran.status, 0, `${ran.status} ${ran.stderr}${ran.stdout}`);
+      const report = JSON.parse(ran.stdout) as {
+        unchanged: number;
+        changes: Record<string, number>;
+        notRehearsable: Record<string, number>;
+        changed: unknown[];
+        skipped: { id: string; reason: string }[];
+      };
+      assert.equal(report.unchanged, 0, ran.stdout);
+      assert.deepEqual(report.changes, {}, ran.stdout);
+      assert.deepEqual(report.changed, []);
+      assert.deepEqual(report.notRehearsable, { [TENANT_GATE_REASON]: 1 });
+      assert.equal(report.skipped[0]!.id, "explain-1");
+      assert.equal(report.skipped[0]!.reason, TENANT_GATE_REASON);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

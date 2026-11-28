@@ -313,13 +313,18 @@ the same verdict at the same stage. It is not an independent audit of the body.
 reads the ledger and re-evaluates each recorded decision under that policy.
 It writes nothing and runs no tool. The table lists how many decisions stay
 the same and how many move, for example allow to deny or allow to held
-(`held` is the ledger's defer). A decision the rehearsal cannot reproduce
-is counted as not rehearsable, never as changed or unchanged: a rule
-that needs an argument, a counter, free space or text the record does not
-keep; a data-class policy, because arguments deeper than 64 are refused
-and the record does not keep them; a higher disk limit than the recorded
-policy; or a timestamp outside ±8.64e15. Exit 0 when no rehearsed decision
-changes, 1 when a rehearsed decision changes, and 2 on usage or a read error.
+(`held` is the ledger's defer). When the rehearsed policy's hash is the
+hash on the record, the decision is unchanged. Otherwise a decision the
+rehearsal cannot reproduce is counted as not rehearsable, never as changed or
+unchanged: a rule that needs an argument, a counter, free space or text
+the record does not keep; an allow or a hold under a data-class policy,
+because arguments deeper than 64 are refused and the record does not keep
+them; a higher disk limit than the recorded policy; an allow or a hold
+whose recorded policy snapshot is missing or unreadable; a deny for
+memory.get or audit.explain that would become an allow or a hold, because
+the tenant gate reads arguments the record does not keep; or a timestamp
+outside -8.64e15..8.64e15. Exit 0 when no rehearsed decision changes,
+1 when a rehearsed decision changes, and 2 on usage or a read error.
 
 A rehearsal shows what the recorded calls would get. It says nothing about
 calls that were never made. The detail is in

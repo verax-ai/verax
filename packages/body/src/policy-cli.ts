@@ -17,12 +17,16 @@ const USAGE = `usage: verax policy rehearse --policy <file> [--since <duration>]
   <stateDir>        ledger directory. Nothing in it is written. No tool runs.
 
 held is the ledger's defer. A decision that stays allow, deny or held is
-unchanged, including when the rule id differs. A decision the rehearsal
-cannot reproduce is not rehearsable: it is not counted as unchanged or as
-changed. That includes a rule that needs an argument, a counter, free
-space or argument text the record does not keep, a data-class policy
-whose depth check reads arguments the record does not keep, a higher disk
-limit than the recorded policy, and a timestamp outside ±8.64e15.
+unchanged, including when the rule id differs. When the rehearsed policy's
+hash is the hash on the record, the decision is unchanged. Otherwise a
+decision the rehearsal cannot reproduce is not rehearsable: it is not counted as
+unchanged or as changed. That includes a rule that needs an argument, a
+counter, free space or argument text the record does not keep, an allow or
+a hold under a data-class policy whose depth check reads arguments the
+record does not keep, a higher disk limit than the recorded policy, an
+allow or a hold whose recorded policy snapshot is missing or unreadable, a
+deny for memory.get or audit.explain that would become an allow or a hold,
+and a timestamp outside -8.64e15..8.64e15.
 
 Exit 0 when no rehearsed decision changes. Decisions that cannot be
 rehearsed are counted on their own and do not change this exit code.

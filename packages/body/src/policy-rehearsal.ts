@@ -27,7 +27,10 @@ const TEXT_REASON = "the policy reads argument text the record does not keep";
 const COUNTER_REASON = "the policy's rate or daily limit depends on counters the record does not keep";
 const DISK_REASON = "the policy's disk limit depends on free space the record does not keep";
 const DEPTH_REASON = "the policy's data-class depth check depends on arguments the record does not keep";
-const TIME_REASON = "the record's timestamp is outside ±8.64e15";
+const TIME_REASON = "the record's timestamp is outside -8.64e15..8.64e15";
+const SNAPSHOT_REASON = "the recorded policy snapshot is missing or unreadable, so the disk limit cannot be compared";
+const TENANT_GATE_REASON =
+  "the tenant gate can still refuse memory.get or audit.explain with tenant-mismatch, and it reads arguments the record does not keep";
 
 /** `Date` throws outside this. A record past it is not rehearsable. */
 const TIME_LIMIT_MS = 8.64e15;
@@ -491,17 +494,33 @@ export function rehearsePolicy(stateDir: string, policy: Policy, opts: RehearseO
       skip("the inputs row does not keep the declared inputs");
       continue;
     }
+    // The policy that wrote the record is the one under rehearsal. The
+    // decision stands: re-evaluating it would call a rate limit, a missing
+    // argument or a depth check "not rehearsable".
+    if (typeof claims.policyHash === "string" && claims.policyHash === policy.hash) {
+      unchanged += 1;
+      continue;
+    }
     const rehearsed = verdictOf(next, claims.subject, principal, inputs.inputs);
     if (!rehearsed.ok) {
       skip(rehearsed.reason);
       continue;
     }
-    const prior = snapshotFor(claims.policyHash);
+    const open = rehearsed.verdict.decision === "allow" || rehearsed.verdict.decision === "defer";
     if (
-      prior &&
-      (rehearsed.verdict.decision === "allow" || rehearsed.verdict.decision === "defer") &&
-      next.policy.limits.diskFreeBytes > prior.policy.limits.diskFreeBytes
+      open &&
+      recordedDecision === "deny" &&
+      (claims.subject === "memory.get" || claims.subject === "audit.explain")
     ) {
+      skip(TENANT_GATE_REASON);
+      continue;
+    }
+    const prior = snapshotFor(claims.policyHash);
+    if (open && prior === null) {
+      skip(SNAPSHOT_REASON);
+      continue;
+    }
+    if (open && prior !== null && next.policy.limits.diskFreeBytes > prior.policy.limits.diskFreeBytes) {
       skip(DISK_REASON);
       continue;
     }
