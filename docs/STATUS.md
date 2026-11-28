@@ -879,7 +879,10 @@ file is not stored as the pinned digest with `measured`.
 A roster path that names no file is still no model declaration. A file
 that is present and unreadable, not JSON, or rejected by the roster
 parser (including another brain's `state`) stops start with
-`model-roster-invalid`.
+`model-roster-invalid` only when a manifest file is in `models/` beside
+the roster, or this process's last good read had a brain that declared
+a model. Otherwise the inventory door still serves null plus the reason.
+While running, that failed read refuses only those brains.
 
 `verax explain` shows a model only from the inputs row whose canonical
 hash is the decision's signed `inputsHash`. A row changed after signing

@@ -29,8 +29,12 @@ posted.
 
 A roster file that is missing is no model declaration. A roster file
 that exists and cannot be read, is not JSON, or does not parse,
-including another brain's `state`, stops the start with
-`model-roster-invalid`.
+including another brain's `state`, stays absence with its reason unless
+model pinning is in use. Pinning is in use when a manifest file is in
+the `models/` directory beside the roster, or this process's last good
+read had a brain that declared a model. Then the start stops with
+`model-roster-invalid`. While running, that failed read refuses only
+the brains that declared a model in the last good read.
 
 `verax verify` and `verax doctor` read each model incident and say
 whether its signature verifies. `verax explain` shows the identifier,

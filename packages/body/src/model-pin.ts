@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, chmodSync, mkdirSync, readFileSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
@@ -26,8 +26,13 @@ import { raiseModelIncident } from "./model-incident.ts";
  *
  * A missing roster file is no declaration. A roster file that exists and
  * cannot be read, is not JSON, or does not parse — including another brain's
- * `state` — stops start with `model-roster-invalid`. A later read that fails
- * the same way refuses the call instead of recording it with no model.
+ * `state` — stops start with `model-roster-invalid` only when model pinning
+ * is in use: a content-addressed manifest is present in the `models/`
+ * directory beside the roster, or this process's last good read had a brain
+ * that declared a model. Otherwise the break is absence, with its reason,
+ * and the inventory door still serves null plus that reason. While running,
+ * the same break refuses only the brains that declared a model in the last
+ * good read. A later read that is merely missing stays no declaration.
  *
  * A hosted model has no weights file. The pin records the identifier only.
  * Verax cannot measure a hosted model.
@@ -35,6 +40,7 @@ import { raiseModelIncident } from "./model-incident.ts";
 
 const PIN_RE = /^sha256:([0-9a-f]{64})$/;
 const SHA_RE = /^[0-9a-f]{64}$/;
+const MANIFEST_FILE = /^[0-9a-f]{64}\.json$/;
 const POINTER = "model-inventory.path";
 
 export type ModelPinIO = {
@@ -297,10 +303,31 @@ export function createModelGate(opts: {
   const hashFile = opts.hashFile ?? hashWeightsFile;
   const cache = new Map<string, FileCache>();
   const noted = new Set<string>();
+  let declaredModels = new Set<string>();
   let force = false;
 
   function loadRoster(): RosterRead {
     return readRoster(opts.inventoryFile);
+  }
+
+  /** Brain ids that carried a `model` on the last document that parsed. */
+  function remember(value: Inventory): void {
+    const next = new Set<string>();
+    for (const agent of value.agents) {
+      if (agent.model !== undefined) next.add(agent.id);
+    }
+    declaredModels = next;
+  }
+
+  /** `verax model pin` writes `models/<sha256>.json` beside the roster. */
+  function manifestOnDisk(): boolean {
+    let entries: { isFile(): boolean; name: string }[];
+    try {
+      entries = readdirSync(join(dirname(opts.inventoryFile), "models"), { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    return entries.some((entry) => entry.isFile() && MANIFEST_FILE.test(entry.name));
   }
 
   function writePointer(): void {
@@ -371,8 +398,10 @@ export function createModelGate(opts: {
     const doc = loadRoster();
     if (doc.status === "missing") return null;
     if (doc.status === "invalid") {
+      if (!declaredModels.has(brain)) return null;
       return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
     }
+    remember(doc.value);
     const agent = doc.value.agents.find((item) => item.id === brain);
     if (agent?.model === undefined) return null;
     const model = agent.model;
@@ -417,7 +446,11 @@ export function createModelGate(opts: {
       try {
         const doc = loadRoster();
         if (doc.status === "missing") return;
-        if (doc.status === "invalid") throw new Error(rosterRefusal(doc.reason));
+        if (doc.status === "invalid") {
+          if (declaredModels.size > 0 || manifestOnDisk()) throw new Error(rosterRefusal(doc.reason));
+          return;
+        }
+        remember(doc.value);
         const findings: string[] = [];
         for (const agent of doc.value.agents) {
           if (agent.model?.pin === undefined) continue;

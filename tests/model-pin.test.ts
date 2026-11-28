@@ -119,6 +119,15 @@ function breakOneJsonCharacter(file: string): void {
   writeFileSync(file, `${text.slice(0, at)};${text.slice(at + 1)}`);
 }
 
+/** A content-addressed file in `models/`, which is what `verax model pin` writes. */
+function plantManifest(dir: string): void {
+  const folder = join(dir, "models");
+  mkdirSync(folder, { recursive: true });
+  const body = "{\"v\":1}\n";
+  const digest = createHash("sha256").update(body).digest("hex");
+  writeFileSync(join(folder, `${digest}.json`), body);
+}
+
 async function closeServer(server: Server): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     server.close((err) => (err ? reject(err) : resolve()));
@@ -146,8 +155,37 @@ async function assertStartRefused(inventoryFile: string, stateDir: string, patte
     if (err instanceof assert.AssertionError) throw err;
     assert.match(err instanceof Error ? err.message : String(err), pattern);
   } finally {
-    if (server) await closeServer(server);
-    await issuer.close();
+    try {
+      if (server) await closeServer(server);
+    } finally {
+      await issuer.close();
+    }
+  }
+}
+
+/** Start must open. A listen that throws still closes the issuer. */
+async function assertStartOpens(inventoryFile: string, stateDir: string): Promise<void> {
+  const issuer = await startDevIssuer(0, audience);
+  let server: Server | undefined;
+  try {
+    server = await listen({
+      issuer: issuer.issuer,
+      jwksUrl: issuer.jwksUrl,
+      audience,
+      stateDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+      policyFile,
+      tlsTerminated: false,
+      inventoryFile,
+    });
+    assert.equal(typeof (server.address() as { port: number }).port, "number");
+  } finally {
+    try {
+      if (server) await closeServer(server);
+    } finally {
+      await issuer.close();
+    }
   }
 }
 
@@ -526,8 +564,10 @@ describe("model pin", () => {
   it("a one-character JSON error in the roster stops start with model-roster-invalid", async () => {
     const dir = temp();
     const file = writeRoster(dir, [agent("brain-1", { id: "local-1" })]);
+    const accepted = await pin(file, "brain-1", "yes");
+    assert.equal(accepted.code, 0);
     breakOneJsonCharacter(file);
-    await assertStartRefused(file, temp(), /model-roster-invalid/);
+    await assertStartRefused(file, temp(), /model-roster-invalid:json/);
   });
 
   it("an invalid state on another agent stops start with model-roster-invalid", async () => {
@@ -535,29 +575,48 @@ describe("model pin", () => {
     const other = agent("brain-2");
     other.state = "not-a-state";
     const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" }), other]);
+    plantManifest(dir);
     await assertStartRefused(file, temp(), /model-roster-invalid/);
+  });
+
+  it("a broken roster with no model manifest starts", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1" })]);
+    mkdirSync(join(dir, "models"));
+    writeFileSync(join(dir, "models", "notes.txt"), "not a manifest");
+    breakOneJsonCharacter(file);
+    await assertStartOpens(file, temp());
+  });
+
+  it("an invalid state with no model manifest does not stop start", async () => {
+    const dir = temp();
+    const other = agent("brain-2");
+    other.state = "not-a-state";
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" }), other]);
+    await assertStartOpens(file, temp());
+  });
+
+  it("a broken roster with a model manifest present stops start with model-roster-invalid", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1" })]);
+    plantManifest(dir);
+    breakOneJsonCharacter(file);
+    await assertStartRefused(file, temp(), /model-roster-invalid:json/);
+  });
+
+  it("a BOM and an empty roster without pins start", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1")]);
+    writeFileSync(file, `\uFEFF${readFileSync(file, "utf8")}`, "utf8");
+    await assertStartOpens(file, temp());
+    const empty = join(dir, "empty.json");
+    writeFileSync(empty, "");
+    await assertStartOpens(empty, temp());
   });
 
   it("a missing roster starts as before", async () => {
     const stateDir = temp();
-    const issuer = await startDevIssuer(0, audience);
-    const server = await listen({
-      issuer: issuer.issuer,
-      jwksUrl: issuer.jwksUrl,
-      audience,
-      stateDir,
-      bindHost: "127.0.0.1",
-      bindPort: 0,
-      policyFile,
-      tlsTerminated: false,
-      inventoryFile: join(stateDir, "absent-roster.json"),
-    });
-    try {
-      assert.equal(typeof (server.address() as { port: number }).port, "number");
-    } finally {
-      await closeServer(server);
-      await issuer.close();
-    }
+    await assertStartOpens(join(stateDir, "absent-roster.json"), stateDir);
   });
 
   it("a roster that cannot be reread after start refuses with model-roster-invalid", async () => {
@@ -573,6 +632,103 @@ describe("model pin", () => {
     assert.notEqual(after, null);
   });
 
+  it("a half-written roster refuses only the brains that declared a model", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [
+      agent("brain-1", { id: "local-1" }),
+      agent("brain-2"),
+    ]);
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    breakOneJsonCharacter(file);
+
+    const pinned = await gate.identity("brain-1");
+    assert.match(pinned?.refusal ?? "", /model-roster-invalid:json/);
+    assert.equal(await gate.identity("brain-2"), null);
+    assert.equal(await gate.identity("brain-not-listed"), null);
+    await assert.rejects(() => gate.assertStart(), /model-roster-invalid:json/);
+
+    let ran = 0;
+    const ledger = new MemoryLedger();
+    const proxy = openProxy(ledger, (brain) => gate.identity(brain), () => {
+      ran += 1;
+    });
+    const refused = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0]?.text ?? "", /model-roster-invalid:json/);
+    assert.equal(ran, 0);
+    const allowed = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-2"));
+    assert.equal(allowed.isError, false);
+    assert.equal(ran, 1);
+    const stranger = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-not-listed"));
+    assert.equal(stranger.isError, false);
+    assert.equal(ran, 2);
+
+    const decisions = await ledger.decisions();
+    const denied = decisions.find((row) => row.claims.reasonCode.startsWith("model-roster-invalid"));
+    assert.ok(denied);
+    assert.equal(denied.claims.reasonCode, "model-roster-invalid:json");
+    const deniedRef = denied.claims.ref;
+    assert.equal(typeof deniedRef, "string");
+    const deniedInputs = await inputsLogFor(ledger).get(deniedRef!);
+    assert.ok(deniedInputs);
+    assert.equal("model" in deniedInputs, false);
+  });
+
+  it("a half-written roster with no model fields does not refuse any brain", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1"), agent("brain-2")]);
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    breakOneJsonCharacter(file);
+    assert.equal(await gate.identity("brain-1"), null);
+    assert.equal(await gate.identity("brain-not-listed"), null);
+    await gate.assertStart();
+
+    let ran = 0;
+    const ledger = new MemoryLedger();
+    const proxy = openProxy(ledger, (brain) => gate.identity(brain), () => {
+      ran += 1;
+    });
+    assert.equal((await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"))).isError, false);
+    assert.equal((await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-not-listed"))).isError, false);
+    assert.equal(ran, 2);
+  });
+
+  it("a brain that dropped its model is not refused when the roster is then half-written", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1" }), agent("brain-2")]);
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    writeRoster(dir, [agent("brain-1"), agent("brain-2")]);
+    assert.equal(await gate.identity("brain-1"), null);
+    breakOneJsonCharacter(file);
+    assert.equal(await gate.identity("brain-1"), null);
+    assert.equal(await gate.identity("brain-2"), null);
+  });
+
+  it("a manifest does not refuse brains that declared no model, and a later start still stops", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1")]);
+    plantManifest(dir);
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    breakOneJsonCharacter(file);
+    assert.equal(await gate.identity("brain-1"), null);
+    assert.equal(await gate.identity("brain-not-listed"), null);
+    await assert.rejects(() => gate.assertStart(), /model-roster-invalid:json/);
+  });
+
+  it("a roster deleted after start is no declaration", async () => {
+    const dir = temp();
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1" })]);
+    const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
+    await gate.assertStart();
+    rmSync(file);
+    assert.equal(await gate.identity("brain-1"), null);
+    await gate.assertStart();
+  });
+
   it("a startup weights mismatch is a signed incident the webhook receives and verify and doctor show", async () => {
     const dir = temp();
     const weights = join(dir, "w.bin");
@@ -585,6 +741,7 @@ describe("model pin", () => {
     const stateDir = temp();
     const hook = await alarmCatcher();
     const issuer = await startDevIssuer(0, audience);
+    let server: Server | undefined;
     try {
       await assert.rejects(
         () =>
@@ -599,6 +756,9 @@ describe("model pin", () => {
             tlsTerminated: false,
             inventoryFile: file,
             alarmWebhookUrl: hook.url,
+          }).then((opened) => {
+            server = opened;
+            return opened;
           }),
         /model-weights-changed:brain-1/,
       );
@@ -643,8 +803,15 @@ describe("model pin", () => {
       assert.match(incident.detail, /model-weights-changed/);
       assert.match(incident.detail, /signature verifies/);
     } finally {
-      await hook.close();
-      await issuer.close();
+      try {
+        if (server) await closeServer(server);
+      } finally {
+        try {
+          await issuer.close();
+        } finally {
+          await hook.close();
+        }
+      }
     }
   });
 
