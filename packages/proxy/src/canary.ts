@@ -463,13 +463,17 @@ function located(hit: Prepared, segments: readonly string[], toolName: string): 
 /**
  * The first active canary found in the arguments, the tool name, or the
  * arguments joined so a value split across fields is still one string.
- * Hex and base64 are substrings of the text and of each percent-decoded
- * variant, including that variant with whitespace removed. Percent-encoding
- * is decoded up to three times; an invalid `%` sequence is left as it is,
- * and `+` is also tried as a space. A number leaf is read as `String(value)`.
- * Past 32 levels or 1,000,000 characters the walk continues, iteratively,
- * for the raw search only. A value that is found is a match. Otherwise the
- * result is `too-wide`. The result never carries the value.
+ * String leaves are joined on their own, so a number sitting between two
+ * halves is not part of that string. A second join includes number leaves,
+ * so a secret split into two JSON numbers is still one string. The string
+ * join is searched first. Hex and base64 are substrings of the text and of
+ * each percent-decoded variant, including that variant with whitespace
+ * removed. Percent-encoding is decoded up to three times; an invalid `%`
+ * sequence is left as it is, and `+` is also tried as a space. A number
+ * leaf is read as `String(value)`. Past 32 levels or 1,000,000 characters
+ * the walk continues, iteratively, for the raw search only. A value that
+ * is found is a match. Otherwise the result is `too-wide`. The result
+ * never carries the value.
  */
 export function matchCanary(
   args: Record<string, unknown>,
@@ -484,24 +488,33 @@ export function matchCanary(
   }
   let chars = toolName.length;
   let limited = false;
-  const leaves: { segments: string[]; text: string }[] = [];
+  const leaves: { text: string; number: boolean }[] = [];
+  const joinedHit = (rows: { text: string; number: boolean }[], encoded: boolean): CanaryMatch | null => {
+    const search = encoded ? findAny : findRaw;
+    const pick = (includeNumbers: boolean): CanaryMatch | null => {
+      const parts = rows.filter((row) => includeNumbers || !row.number);
+      if (parts.length < 2) return null;
+      const hit = search(parts.map((row) => row.text).join("\n"), active);
+      if (!hit) return null;
+      return { id: hit.id, where: "arguments", subject: subjectOf(hit, toolName) };
+    };
+    return pick(false) ?? pick(true);
+  };
   const stack: { value: unknown; segments: string[]; depth: number }[] = [{ value: args, segments: [], depth: 0 }];
-  const absorb = (text: string, segments: string[]): CanaryMatch | null => {
+  const absorb = (text: string, segments: string[], number: boolean): CanaryMatch | null => {
     const rawHit = findRaw(text, active);
     if (rawHit) return located(rawHit, segments, toolName);
     if (limited) return null;
     if (chars + text.length > MAX_CHARS) {
-      if (leaves.length > 0) {
-        const joined = findRaw(`${leaves.map((leaf) => leaf.text).join("\n")}\n${text}`, active);
-        if (joined) return { id: joined.id, where: "arguments", subject: subjectOf(joined, toolName) };
-      }
+      const hit = joinedHit([...leaves, { text, number }], false);
+      if (hit) return hit;
       limited = true;
       return null;
     }
     const encodedHit = findEncoded(text, active);
     if (encodedHit) return located(encodedHit, segments, toolName);
     chars += text.length;
-    leaves.push({ segments, text });
+    leaves.push({ text, number });
     return null;
   };
   while (stack.length > 0) {
@@ -509,12 +522,12 @@ export function matchCanary(
     if (frame.depth > MAX_DEPTH) limited = true;
     const cur = frame.value;
     if (typeof cur === "string") {
-      const hit = absorb(cur, frame.segments);
+      const hit = absorb(cur, frame.segments, false);
       if (hit) return hit;
       continue;
     }
     if (typeof cur === "number") {
-      const hit = absorb(String(cur), frame.segments);
+      const hit = absorb(String(cur), frame.segments, true);
       if (hit) return hit;
       continue;
     }
@@ -529,17 +542,15 @@ export function matchCanary(
       const keys = Object.keys(rec);
       for (let i = keys.length - 1; i >= 0; i -= 1) {
         const key = keys[i]!;
-        const keyHit = absorb(key, frame.segments);
+        const keyHit = absorb(key, frame.segments, false);
         if (keyHit) return keyHit;
         stack.push({ value: rec[key], segments: [...frame.segments, key], depth: frame.depth + 1 });
       }
     }
   }
   if (limited) return "too-wide";
-  if (leaves.length > 1) {
-    const joined = findAny(leaves.map((leaf) => leaf.text).join("\n"), active);
-    if (joined) return { id: joined.id, where: "arguments", subject: subjectOf(joined, toolName) };
-  }
+  const joined = joinedHit(leaves, true);
+  if (joined) return joined;
   return null;
 }
 

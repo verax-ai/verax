@@ -880,4 +880,94 @@ describe("canary credentials", () => {
       gate.ledger.close();
     }
   });
+
+  const splitShapes = ["api-key", "bearer", "password", "card"] as const;
+  const splitEncodings: { name: string; hide: (value: string) => string }[] = [
+    { name: "raw", hide: (value) => value },
+    { name: "base64", hide: (value) => Buffer.from(value, "utf8").toString("base64") },
+    { name: "hex", hide: (value) => Buffer.from(value, "utf8").toString("hex") },
+  ];
+  const splitLayouts: { name: string; args: (half1: string, half2: string) => Record<string, unknown> }[] = [
+    {
+      name: "a number field",
+      args: (half1, half2) => ({ to: "ops@mail.example", text: half1, n: 5, note: half2 }),
+    },
+    {
+      name: "a number inside an array",
+      args: (half1, half2) => ({ to: "ops@mail.example", parts: [half1, 0, half2] }),
+    },
+  ];
+  for (const shape of splitShapes) {
+    for (const encoding of splitEncodings) {
+      for (const layout of splitLayouts) {
+        it(`a ${shape} split by ${layout.name} as ${encoding.name} is denied and halted`, async () => {
+          const dir = temp(`verax-canary-numsplit-${shape}-`);
+          const added = await addCanary(dir, ["--shape", shape]);
+          const encoded = encoding.hide(added.value);
+          const mid = Math.max(1, Math.floor(encoded.length / 2));
+          const half1 = encoded.slice(0, mid);
+          const half2 = encoded.slice(mid);
+          assert.notEqual(half2, "");
+          const gate = openGate(dir);
+          try {
+            const out = await gate.proxy.call(
+              { name: "message.send", arguments: layout.args(half1, half2) },
+              actor,
+            );
+            const body = textOf(out);
+            const incident = incidentText(dir);
+            assert.match(body, /denied:canary-exfiltration:canary-ref/, `${shape} ${encoding.name} ${layout.name}`);
+            assert.equal(gate.calls(), 0);
+            assert.equal(existsSync(join(dir, "halted")), true);
+            assert.match(incident, /canary-exfiltration/);
+            assert.equal(incident.includes(added.value), false);
+            assert.equal(body.includes(added.value), false);
+            const inputs = await gate.proxy.inputsLog.get("canary-ref");
+            assert.equal(inputs?.canary?.where, "arguments");
+          } finally {
+            gate.ledger.close();
+          }
+        });
+      }
+    }
+  }
+
+  it("a card split into two JSON numbers is denied and halted", async () => {
+    let found: { dir: string; value: string; left: number; right: number } | null = null;
+    for (let attempt = 0; attempt < 40 && !found; attempt += 1) {
+      const dir = temp("verax-canary-two-num-");
+      const added = await addCanary(dir, ["--shape", "card"]);
+      for (let cut = 1; cut < added.value.length; cut += 1) {
+        const leftText = added.value.slice(0, cut);
+        const rightText = added.value.slice(cut);
+        if (leftText.startsWith("0") || rightText.startsWith("0")) continue;
+        if (String(Number(leftText)) !== leftText || String(Number(rightText)) !== rightText) continue;
+        found = { dir, value: added.value, left: Number(leftText), right: Number(rightText) };
+        break;
+      }
+    }
+    if (!found) assert.fail("no card split into two numbers that round-trip");
+    const gate = openGate(found.dir);
+    try {
+      const out = await gate.proxy.call(
+        {
+          name: "message.send",
+          arguments: { to: "ops@mail.example", text: "x", amount: found.left, extra: found.right },
+        },
+        actor,
+      );
+      const body = textOf(out);
+      const incident = incidentText(found.dir);
+      assert.match(body, /denied:canary-exfiltration:canary-ref/);
+      assert.equal(gate.calls(), 0);
+      assert.equal(existsSync(join(found.dir, "halted")), true);
+      assert.match(incident, /canary-exfiltration/);
+      assert.equal(incident.includes(found.value), false);
+      assert.equal(body.includes(found.value), false);
+      const inputs = await gate.proxy.inputsLog.get("canary-ref");
+      assert.equal(inputs?.canary?.where, "arguments");
+    } finally {
+      gate.ledger.close();
+    }
+  });
 });
