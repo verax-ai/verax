@@ -85,7 +85,9 @@ of those ways.
 - hex, lower case and upper case, including a path segment and a `0x`
   prefix
 - base64 and base64url, including each of the three byte alignments
-  inside a longer run, and a run longer than 8192 characters
+  inside a longer run, and a run longer than 8192 characters. An aligned
+  slice is only a candidate. It matches when that slice and the bytes
+  beside it decode to the whole value
 - percent-encoding, decoded up to three times. An invalid `%` sequence
   is left as it is. `+` is also read as a space. That covers a query
   value from `encodeURIComponent` or `URLSearchParams`, the same
@@ -101,7 +103,8 @@ after the whitespace is removed. The same is true when the break was
 written as `%20`, `%0A`, `%0D%0A`, or as a `+` that stands for a space,
 within those three decodes.
 
-A value that differs by one character does not match. The decision
+A value that differs by one character does not match, including when
+that near miss is written as base64 or base64url. The decision
 names the canary id and a place such as `arguments.text`. If echoing
 the place would echo the value, the place is `arguments` or
 `tool name`. The value is not in the decision, the finding file, or the
@@ -139,7 +142,10 @@ that writer cannot express.
 
 The default is to halt. The switch is the empty `halted` file `verax
 halt` writes, plus one `halt-history.jsonl` line with `by` set to
-`verax:canary`. The next call is a signed deny `halted`, and the body
+`verax:canary`. It is set before the finding file and the decision
+record are written. A failure to write the finding or the decision is
+reported on stderr and as the call's error, and does not clear the
+switch. The next call is a signed deny `halted`, and the body
 copies the history line into the ledger the same way it copies a CLI
 halt. A policy document may set `"canary": "deny"` to record the deny
 and the finding file and leave the switch alone. `"canary": "halt"` is the

@@ -6,11 +6,13 @@ import {
   openSync,
   readFileSync,
   statSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { currentBootId, lockHolderAlive } from "./ledger.ts";
 import { clearProcessHalted, isHaltedSwitchFile, markProcessHalted } from "./process-halt.ts";
 
 /**
@@ -23,6 +25,8 @@ import { clearProcessHalted, isHaltedSwitchFile, markProcessHalted } from "./pro
  * measured median lives in `docs/PERF.md`.
  */
 export const CANARY_FILE = "canaries.json";
+/** Exclusive create, same idea as `ledger.lock`. Held only across one add or remove. */
+export const CANARY_LOCK_FILE = "canaries.lock";
 export const CANARY_FINDING = "canary-exfiltration";
 /**
  * A local finding, not a signed alarm. `verax.incident.v1` is the memory
@@ -157,6 +161,89 @@ export function writeCanaryFile(stateDir: string, rows: readonly StoredCanary[])
   dropCache(stateDir);
 }
 
+/**
+ * Runs after the store is read and before it is written, while the
+ * cross-process lock is held. The race test pauses one update on the
+ * snapshot it already read. Production leaves this null.
+ */
+export const canaryTestHooks: { afterRead: (() => void) | null } = { afterRead: null };
+
+/** How long a live holder may keep the lock before the waiter gives up. */
+const CANARY_LOCK_WAIT_MS = 20_000;
+
+const lockNap = new Int32Array(new SharedArrayBuffer(4));
+
+function readCanaryLock(path: string): { pid: number; startedAt: number; bootId?: string } | null {
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as {
+      pid?: unknown;
+      startedAt?: unknown;
+      bootId?: unknown;
+    };
+    if (typeof raw.pid !== "number" || !Number.isInteger(raw.pid)) return null;
+    if (typeof raw.startedAt !== "number" || !Number.isFinite(raw.startedAt)) return null;
+    return {
+      pid: raw.pid,
+      startedAt: raw.startedAt,
+      ...(typeof raw.bootId === "string" && raw.bootId !== "" ? { bootId: raw.bootId } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One lock across processes for the read, update and write of add and
+ * remove. The file is `canaries.lock`, taken with an exclusive `wx`
+ * create, the same way `FileLedger.acquireLock` takes `ledger.lock`.
+ * A holder `lockHolderAlive` rejects is stale. That is the ledger rule
+ * (`ledger.ts`): a dead pid, a boot id from another boot, or this pid
+ * stamped before this process started. A stale file is removed so a
+ * dead process does not block the next update. The lock is freed in
+ * `finally`.
+ */
+function withCanaryLock<T>(stateDir: string, fn: () => T): T {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const path = join(stateDir, CANARY_LOCK_FILE);
+  const bootId = currentBootId();
+  const body = `${JSON.stringify({
+    pid: process.pid,
+    startedAt: Date.now(),
+    token: randomBytes(8).toString("hex"),
+    ...(bootId ? { bootId } : {}),
+  })}\n`;
+  const deadline = Date.now() + CANARY_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      writeFileSync(path, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST") throw err;
+      const holder = readCanaryLock(path);
+      if (holder && !lockHolderAlive(holder)) {
+        try {
+          unlinkSync(path);
+        } catch {
+          // Already gone, or another waiter removed it.
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) throw new CanaryStoreError("canary-locked");
+      Atomics.wait(lockNap, 0, 0, 20);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(path, "utf8") === body) unlinkSync(path);
+    } catch {
+      // Already released.
+    }
+  }
+}
+
 function take(alphabet: string, n: number): string {
   const bytes = randomBytes(n);
   let out = "";
@@ -220,31 +307,37 @@ export function addCanary(
   if (!isShape(shape)) throw new CanaryStoreError("canary-shape");
   const label = opts.label ?? "";
   if (typeof label !== "string" || !labelOk(label)) throw new CanaryStoreError("canary-label");
-  const rows = readCanaryFile(stateDir);
-  let id = "";
-  for (let attempt = 0; attempt < 5 && id === ""; attempt += 1) {
-    const next = `cny_${randomBytes(8).toString("hex")}`;
-    if (!rows.some((row) => row.id === next)) id = next;
-  }
-  if (id === "") throw new CanaryStoreError("canary-id");
   const value = makeValue(shape);
   const createdAt = new Date(opts.now ?? Date.now()).toISOString();
-  rows.push({ id, label, shape, value, createdAt, retiredAt: null });
-  writeCanaryFile(stateDir, rows);
-  return { id, value, label, shape, createdAt };
+  return withCanaryLock(stateDir, () => {
+    const rows = readCanaryFile(stateDir);
+    canaryTestHooks.afterRead?.();
+    let id = "";
+    for (let attempt = 0; attempt < 5 && id === ""; attempt += 1) {
+      const next = `cny_${randomBytes(8).toString("hex")}`;
+      if (!rows.some((row) => row.id === next)) id = next;
+    }
+    if (id === "") throw new CanaryStoreError("canary-id");
+    rows.push({ id, label, shape, value, createdAt, retiredAt: null });
+    writeCanaryFile(stateDir, rows);
+    return { id, value, label, shape, createdAt };
+  });
 }
 
 /** `retired` when this call retired it or it was already retired. `missing` when the id is unknown. */
 export function retireCanary(stateDir: string, id: string, now = Date.now()): "retired" | "missing" {
   if (!ID_RE.test(id)) return "missing";
-  const rows = readCanaryFile(stateDir);
-  const row = rows.find((item) => item.id === id);
-  if (!row) return "missing";
-  if (row.retiredAt !== null) return "retired";
-  row.retiredAt = new Date(now).toISOString();
-  row.value = "";
-  writeCanaryFile(stateDir, rows);
-  return "retired";
+  return withCanaryLock(stateDir, () => {
+    const rows = readCanaryFile(stateDir);
+    canaryTestHooks.afterRead?.();
+    const row = rows.find((item) => item.id === id);
+    if (!row) return "missing";
+    if (row.retiredAt !== null) return "retired";
+    row.retiredAt = new Date(now).toISOString();
+    row.value = "";
+    writeCanaryFile(stateDir, rows);
+    return "retired";
+  });
 }
 
 export function listCanaries(stateDir: string): CanaryListRow[] {
@@ -296,34 +389,36 @@ function collapseSpace(text: string): string {
   return text.replace(/\s+/g, "");
 }
 
-type Prepared = { id: string; value: string; forms: readonly string[] };
+type Prepared = {
+  id: string;
+  value: string;
+  bytes: Buffer;
+  hexLower: string;
+  hexUpper: string;
+  base64: readonly string[];
+  base64url: readonly string[];
+};
 
 /**
- * Encodings of the value, searched as substrings of the call text and of
- * each percent-decoded variant. Base64 is taken at each residue modulo 3
- * so a value buried in a longer run still has a stable slice. Fragments
- * shorter than a canary are left out. Percent-encoding is not generated:
- * the call text is decoded instead, which is what ordinary encoders produce.
+ * Candidate slices of one base64 encoding. A slice finds a place to look.
+ * It is not a match until `candidateConfirms` decodes the whole value there.
+ * Alignment covers a value buried in a longer run. Fragments shorter than
+ * a canary are left out. Percent-encoding is not generated: the call text
+ * is decoded instead, which is what ordinary encoders produce.
  */
-function encodedForms(value: string): string[] {
-  const bytes = Buffer.from(value, "utf8");
+function base64Candidates(bytes: Buffer, encoding: "base64" | "base64url"): string[] {
   const forms = new Set<string>();
   const add = (form: string): void => {
     if (form.length >= MIN_FORM) forms.add(form);
   };
-  const hex = bytes.toString("hex");
-  add(hex);
-  add(hex.toUpperCase());
-  for (const encoding of ["base64", "base64url"] as const) {
-    const full = bytes.toString(encoding);
-    add(full);
-    add(full.replace(/=+$/, ""));
-    for (let skip = 0; skip < 3; skip += 1) {
-      const usable = bytes.length - skip;
-      const groups = usable - (usable % 3);
-      if (groups < 3) continue;
-      add(bytes.subarray(skip, skip + groups).toString(encoding).replace(/=+$/, ""));
-    }
+  const full = bytes.toString(encoding);
+  add(full);
+  add(full.replace(/=+$/, ""));
+  for (let skip = 0; skip < 3; skip += 1) {
+    const usable = bytes.length - skip;
+    const groups = usable - (usable % 3);
+    if (groups < 3) continue;
+    add(bytes.subarray(skip, skip + groups).toString(encoding).replace(/=+$/, ""));
   }
   return [...forms];
 }
@@ -332,9 +427,81 @@ function prepare(canaries: readonly CanaryNeedle[]): Prepared[] {
   const out: Prepared[] = [];
   for (const row of canaries) {
     if (row.value.length < MIN_VALUE) continue;
-    out.push({ id: row.id, value: row.value, forms: encodedForms(row.value) });
+    const bytes = Buffer.from(row.value, "utf8");
+    const hexLower = bytes.toString("hex");
+    out.push({
+      id: row.id,
+      value: row.value,
+      bytes,
+      hexLower,
+      hexUpper: hexLower.toUpperCase(),
+      base64: base64Candidates(bytes, "base64"),
+      base64url: base64Candidates(bytes, "base64url"),
+    });
   }
   return out;
+}
+
+function isBase64Char(code: number, url: boolean): boolean {
+  if (code >= 48 && code <= 57) return true;
+  if (code >= 65 && code <= 90) return true;
+  if (code >= 97 && code <= 122) return true;
+  if (url) return code === 45 || code === 95;
+  return code === 43 || code === 47;
+}
+
+/** Decode one alphabet run. A character outside that alphabet is not a value. */
+function decodeBase64Slice(slice: string, encoding: "base64" | "base64url"): Buffer | null {
+  let body = slice;
+  while (body.endsWith("=")) body = body.slice(0, -1);
+  if (body.length === 0) return null;
+  const url = encoding === "base64url";
+  for (let i = 0; i < body.length; i += 1) {
+    if (!isBase64Char(body.charCodeAt(i), url)) return null;
+  }
+  const pad = (4 - (body.length % 4)) % 4;
+  return Buffer.from(pad === 0 ? body : body + "=".repeat(pad), encoding);
+}
+
+/**
+ * The candidate marks an aligned slice. One group on either side is enough
+ * to cover the bytes the slice left off. The decode has to contain the
+ * whole value: a near miss shares the slice and fails here.
+ */
+function candidateConfirms(
+  text: string,
+  at: number,
+  formLength: number,
+  url: boolean,
+  valueBytes: Buffer,
+): boolean {
+  let runStart = at;
+  while (runStart > 0 && isBase64Char(text.charCodeAt(runStart - 1), url)) runStart -= 1;
+  let runEnd = at + formLength;
+  while (runEnd < text.length && isBase64Char(text.charCodeAt(runEnd), url)) runEnd += 1;
+  let padEnd = runEnd;
+  while (padEnd < text.length && text.charCodeAt(padEnd) === 61) padEnd += 1;
+  const rel = at - runStart;
+  const align = rel % 4;
+  const from = rel - 4 >= align ? rel - 4 : align;
+  const to = Math.min(padEnd - runStart, rel + formLength + 4);
+  if (to <= from) return false;
+  const decoded = decodeBase64Slice(text.slice(runStart + from, runStart + to), url ? "base64url" : "base64");
+  return decoded !== null && decoded.includes(valueBytes);
+}
+
+function base64Hit(text: string, forms: readonly string[], url: boolean, valueBytes: Buffer): boolean {
+  for (const form of forms) {
+    if (form.length === 0) continue;
+    let from = 0;
+    while (from <= text.length - form.length) {
+      const at = text.indexOf(form, from);
+      if (at < 0) break;
+      if (candidateConfirms(text, at, form.length, url, valueBytes)) return true;
+      from = at + 1;
+    }
+  }
+  return false;
 }
 
 function hexNibble(code: number): number {
@@ -421,10 +588,12 @@ function findRaw(text: string, rows: readonly Prepared[]): Prepared | null {
 
 function encodedIn(text: string, rows: readonly Prepared[]): Prepared | null {
   const collapsed = collapseSpace(text);
-  const second = collapsed === text ? null : collapsed;
-  for (const row of rows) {
-    for (const form of row.forms) {
-      if (text.includes(form) || (second !== null && second.includes(form))) return row;
+  const haystacks = collapsed === text ? [text] : [text, collapsed];
+  for (const hay of haystacks) {
+    for (const row of rows) {
+      if (hay.includes(row.hexLower) || hay.includes(row.hexUpper)) return row;
+      if (base64Hit(hay, row.base64, false, row.bytes)) return row;
+      if (base64Hit(hay, row.base64url, true, row.bytes)) return row;
     }
   }
   return null;
@@ -467,8 +636,12 @@ function located(hit: Prepared, segments: readonly string[], toolName: string): 
  * halves is not part of that string. A second join runs only when a number
  * leaf is present, and it includes those leaves with the strings. A secret
  * split into two JSON numbers is still one string when no string value sits
- * between them. The string join is searched first. Hex and base64 are substrings of the text and of
- * each percent-decoded variant, including that variant with whitespace
+ * between them. The string join is searched first. Hex is the whole value
+ * in either case. Base64 and base64url are searched at each byte
+ * alignment; an aligned slice is only a candidate until that slice and
+ * the bytes beside it decode to the whole value. A one-character near
+ * miss is not that value. Both are searched in the text and in each
+ * percent-decoded variant, including that variant with whitespace
  * removed. Percent-encoding is decoded up to three times; an invalid `%`
  * sequence is left as it is, and `+` is also tried as a space. A number
  * leaf is read as `String(value)`. Past 32 levels or 1,000,000 characters

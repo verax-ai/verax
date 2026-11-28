@@ -1,14 +1,22 @@
 import { strict as assert } from "node:assert";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
-import { addCanary as writeCanary, CanaryStoreError, readCanaryFile } from "../packages/proxy/src/canary.ts";
+import {
+  CANARY_LOCK_FILE,
+  addCanary as writeCanary,
+  CanaryStoreError,
+  loadActiveCanaries,
+  matchCanary,
+  readCanaryFile,
+} from "../packages/proxy/src/canary.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -969,5 +977,287 @@ describe("canary credentials", () => {
     } finally {
       gate.ledger.close();
     }
+  });
+
+  function flipLast(value: string): string {
+    const chars = [...value];
+    const last = chars.length - 1;
+    chars[last] = chars[last] === "0" ? "1" : "0";
+    return chars.join("");
+  }
+
+  const nearEncodings: { name: string; hide: (value: string) => string }[] = [
+    { name: "raw", hide: (value) => value },
+    { name: "base64", hide: (value) => Buffer.from(value, "utf8").toString("base64") },
+    { name: "base64url", hide: (value) => Buffer.from(value, "utf8").toString("base64url") },
+    { name: "hex", hide: (value) => Buffer.from(value, "utf8").toString("hex") },
+  ];
+
+  for (const shape of ["bearer", "password", "card"] as const) {
+    it(`a ${shape} one character off is clean as raw, base64 and base64url, and the exact value is caught`, async () => {
+      let dir = "";
+      let id = "";
+      let value = "";
+      let near = "";
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        dir = temp(`verax-canary-near-${shape}-`);
+        const added = writeCanary(dir, { shape, label: "desk" });
+        id = added.id;
+        value = added.value;
+        near = flipLast(value);
+        if (nearEncodings.every((encoding) => !encoding.hide(near).includes(value))) break;
+      }
+      assert.notEqual(near, value);
+      const loaded = loadActiveCanaries(dir);
+      assert.equal(loaded.ok, true);
+      if (!loaded.ok) return;
+      for (const encoding of nearEncodings) {
+        const hiddenNear = encoding.hide(near);
+        const hiddenExact = encoding.hide(value);
+        assert.equal(
+          matchCanary({ text: hiddenNear }, loaded.canaries, "message.send"),
+          null,
+          `${shape} ${encoding.name} near miss`,
+        );
+        const hit = matchCanary({ text: hiddenExact }, loaded.canaries, "message.send");
+        assert.equal(typeof hit, "object", `${shape} ${encoding.name} exact`);
+        assert.equal(hit && typeof hit === "object" ? hit.id : hit, id, `${shape} ${encoding.name} exact id`);
+      }
+      const nearGate = openGate(
+        dir,
+        POLICY,
+        nearEncodings.map((_, index) => `near-${shape}-${index}`),
+      );
+      try {
+        for (const encoding of nearEncodings) {
+          const out = await nearGate.proxy.call(
+            { name: "message.send", arguments: { to: "ops@mail.example", text: encoding.hide(near) } },
+            actor,
+          );
+          assert.equal(textOf(out), "sent", `${shape} ${encoding.name} near miss ran`);
+        }
+        assert.equal(nearGate.calls(), nearEncodings.length);
+        assert.equal(existsSync(join(dir, "halted")), false, `${shape} near miss halted`);
+        assert.equal(incidentText(dir), "");
+      } finally {
+        nearGate.ledger.close();
+      }
+      for (const encoding of nearEncodings) {
+        const exactDir = temp(`verax-canary-exact-${shape}-`);
+        copyFileSync(join(dir, "canaries.json"), join(exactDir, "canaries.json"));
+        const gate = openGate(exactDir);
+        try {
+          const out = await gate.proxy.call(
+            { name: "message.send", arguments: { to: "ops@mail.example", text: encoding.hide(value) } },
+            actor,
+          );
+          const body = textOf(out);
+          assert.match(body, /denied:canary-exfiltration:canary-ref/, `${shape} ${encoding.name} exact`);
+          assert.equal(gate.calls(), 0, `${shape} ${encoding.name} tool ran`);
+          assert.equal(existsSync(join(exactDir, "halted")), true, `${shape} ${encoding.name} did not halt`);
+          const incident = incidentText(exactDir);
+          assert.match(incident, /canary-exfiltration/);
+          assert.equal(incident.includes(value), false);
+          assert.equal(body.includes(value), false);
+        } finally {
+          gate.ledger.close();
+        }
+      }
+    });
+  }
+
+  it("a failed decision record write still halts", async () => {
+    const dir = temp("verax-canary-eio-");
+    const { value } = writeCanary(dir, { label: "desk" });
+    const ledger = new FileLedger(dir);
+    (ledger as unknown as { appendDecisionChained: () => Promise<void> }).appendDecisionChained = async () => {
+      throw Object.assign(new Error("EIO"), { code: "EIO" });
+    };
+    let inner = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(POLICY),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: tickingNow(1_700_000_000_000, 10),
+      nonce: queuedNonce(["canary-ref"]),
+      inner: async () => {
+        inner += 1;
+        return { content: [{ type: "text", text: "sent" }], isError: false };
+      },
+    });
+    const stderr: string[] = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      stderr.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return originalWrite(chunk);
+    }) as typeof process.stderr.write;
+    try {
+      await assert.rejects(
+        () =>
+          proxy.call({ name: "message.send", arguments: { to: "ops@mail.example", text: value } }, actor),
+        (err: unknown) => {
+          assert.ok(err instanceof Error, "the call did not error");
+          assert.match(err.message, /decision record write failed/);
+          assert.match(err.message, /EIO/);
+          return true;
+        },
+      );
+      assert.equal(inner, 0);
+      assert.equal(existsSync(join(dir, "halted")), true);
+      assert.match(stderr.join(""), /decision record write failed/);
+      assert.match(stderr.join(""), /EIO/);
+    } finally {
+      process.stderr.write = originalWrite;
+      ledger.close();
+    }
+  });
+
+  type RaceChild = {
+    sawStall: Promise<void>;
+    done: Promise<{ code: number | null; stdout: string; stderr: string }>;
+    kill: () => void;
+  };
+
+  function startCanaryChild(
+    dir: string,
+    env: { op: "add" | "remove"; label?: string; id?: string; stallMs?: number },
+  ): RaceChild {
+    const script = fileURLToPath(new URL("./canary-race-child.ts", import.meta.url));
+    const stallMs = env.stallMs ?? 0;
+    let stdout = "";
+    let stderr = "";
+    let settleStall: () => void = () => {};
+    let failStall: (err: Error) => void = () => {};
+    const sawStall = new Promise<void>((resolve, reject) => {
+      settleStall = resolve;
+      failStall = reject;
+    });
+    const timer =
+      stallMs > 0
+        ? setTimeout(() => {
+            failStall(new Error(`canary race child did not stall stdout=${stdout} stderr=${stderr}`));
+          }, 15_000)
+        : null;
+    if (stallMs === 0) settleStall();
+    const child: ChildProcess = spawn(process.execPath, ["--experimental-strip-types", script], {
+      env: {
+        ...process.env,
+        VERAX_CANARY_DIR: dir,
+        VERAX_CANARY_OP: env.op,
+        VERAX_CANARY_LABEL: env.label ?? "",
+        VERAX_CANARY_ID: env.id ?? "",
+        VERAX_CANARY_STALL_MS: stallMs > 0 ? String(stallMs) : "",
+      },
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      stdout += chunk;
+      if (stallMs > 0 && stdout.includes("stalling")) {
+        if (timer) clearTimeout(timer);
+        settleStall();
+      }
+    });
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const done = new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      child.on("error", (err) => {
+        if (timer) clearTimeout(timer);
+        failStall(err);
+        reject(err);
+      });
+      child.on("exit", (code) => {
+        if (timer) clearTimeout(timer);
+        if (stallMs > 0 && !stdout.includes("stalling")) {
+          failStall(new Error(`exited ${code} before stall stdout=${stdout} stderr=${stderr}`));
+        }
+        resolve({ code, stdout, stderr });
+      });
+    });
+    void done.catch(() => undefined);
+    return {
+      sawStall,
+      done,
+      kill: () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill();
+      },
+    };
+  }
+
+  function racedLine(stdout: string): string {
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && line !== "stalling");
+    return lines[lines.length - 1] ?? "";
+  }
+
+  it("two adds at once both stay", { timeout: 30_000 }, async () => {
+    const dir = temp("verax-canary-two-add-");
+    const slow = startCanaryChild(dir, { op: "add", label: "a", stallMs: 3000 });
+    const pending = [slow];
+    try {
+      await slow.sawStall;
+      const fast = startCanaryChild(dir, { op: "add", label: "b" });
+      pending.push(fast);
+      const [first, second] = await Promise.all(pending.map((child) => child.done));
+      assert.equal(first?.code, 0, first?.stderr);
+      assert.equal(second?.code, 0, second?.stderr);
+      const ids = new Set([racedLine(first?.stdout ?? ""), racedLine(second?.stdout ?? "")]);
+      const rows = readCanaryFile(dir);
+      assert.equal(rows.length, 2, rows.map((row) => row.id).join(","));
+      for (const id of ids) {
+        assert.match(id, /^cny_[0-9a-f]{16}$/);
+        assert.ok(rows.some((row) => row.id === id && row.retiredAt === null), id);
+      }
+      assert.equal(existsSync(join(dir, CANARY_LOCK_FILE)), false);
+    } finally {
+      for (const child of pending) child.kill();
+      await Promise.allSettled(pending.map((child) => child.done));
+    }
+  });
+
+  it("an add beside a remove keeps both results", { timeout: 30_000 }, async () => {
+    const dir = temp("verax-canary-add-remove-");
+    const existing = writeCanary(dir, { label: "old" });
+    const slow = startCanaryChild(dir, { op: "remove", id: existing.id, stallMs: 3000 });
+    const pending = [slow];
+    try {
+      await slow.sawStall;
+      const fast = startCanaryChild(dir, { op: "add", label: "new" });
+      pending.push(fast);
+      const [removed, added] = await Promise.all(pending.map((child) => child.done));
+      assert.equal(removed?.code, 0, removed?.stderr);
+      assert.equal(added?.code, 0, added?.stderr);
+      assert.equal(racedLine(removed?.stdout ?? ""), "retired");
+      const created = racedLine(added?.stdout ?? "");
+      const rows = readCanaryFile(dir);
+      assert.equal(rows.length, 2, rows.map((row) => `${row.id}:${row.retiredAt ?? "active"}`).join(","));
+      const old = rows.find((row) => row.id === existing.id);
+      const neu = rows.find((row) => row.id === created);
+      assert.equal(old?.retiredAt !== null && old?.retiredAt !== undefined, true);
+      assert.equal(neu?.retiredAt, null);
+      assert.equal(existsSync(join(dir, CANARY_LOCK_FILE)), false);
+    } finally {
+      for (const child of pending) child.kill();
+      await Promise.allSettled(pending.map((child) => child.done));
+    }
+  });
+
+  it("a lock left by a dead process does not block the next add", () => {
+    const dir = temp("verax-canary-stale-lock-");
+    writeFileSync(
+      join(dir, CANARY_LOCK_FILE),
+      `${JSON.stringify({ pid: 2_147_483_646, startedAt: Date.now() })}\n`,
+      "utf8",
+    );
+    const created = writeCanary(dir, { label: "desk" });
+    assert.match(created.id, /^cny_[0-9a-f]{16}$/);
+    assert.equal(readCanaryFile(dir).some((row) => row.id === created.id), true);
+    assert.equal(existsSync(join(dir, CANARY_LOCK_FILE)), false);
   });
 });

@@ -780,32 +780,8 @@ export function createProxy(deps: ProxyDeps) {
           return denied("canary-unscanned", ref);
         }
         const enforcement = deps.policy.canary === "deny" ? "deny" : "halt";
-        try {
-          writeCanaryIncident(stateDir, {
-            id: matched.id,
-            where: matched.where,
-            enforcement,
-            observedAt: timestampMs,
-          });
-        } catch (err) {
-          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
-          process.stderr.write(`verax-proxy: canary incident: ${terminalText(message)}\n`);
-        }
-        const ref = deps.nonce();
-        await writeRecord({
-          decision: "deny",
-          reasonCode: CANARY_FINDING,
-          ref,
-          requestHash,
-          inputs: {
-            principal: resolved.inputs.principal,
-            inputs: [],
-            canary: { finding: CANARY_FINDING, id: matched.id, where: matched.where },
-          },
-          effectHash: null,
-          subject: matched.subject,
-          timestampMs,
-        });
+        // The switch goes on before either write. A failed finding or
+        // decision record must not leave the agent running.
         if (enforcement === "halt") {
           try {
             haltForCanary(stateDir, timestampMs);
@@ -816,6 +792,43 @@ export function createProxy(deps: ProxyDeps) {
             persistHaltedSwitch(stateDir);
           }
         }
+        const failures: string[] = [];
+        const reportWrite = (note: string): void => {
+          process.stderr.write(`verax-proxy: ${terminalText(note)}\n`);
+          failures.push(note);
+        };
+        try {
+          writeCanaryIncident(stateDir, {
+            id: matched.id,
+            where: matched.where,
+            enforcement,
+            observedAt: timestampMs,
+          });
+        } catch (err) {
+          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+          reportWrite(`canary finding write failed: ${message}`);
+        }
+        const ref = deps.nonce();
+        try {
+          await writeRecord({
+            decision: "deny",
+            reasonCode: CANARY_FINDING,
+            ref,
+            requestHash,
+            inputs: {
+              principal: resolved.inputs.principal,
+              inputs: [],
+              canary: { finding: CANARY_FINDING, id: matched.id, where: matched.where },
+            },
+            effectHash: null,
+            subject: matched.subject,
+            timestampMs,
+          });
+        } catch (err) {
+          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+          reportWrite(`canary decision record write failed: ${message}`);
+        }
+        if (failures.length > 0) throw new Error(failures.join("; "));
         return denied(CANARY_FINDING, ref);
       }
       {
