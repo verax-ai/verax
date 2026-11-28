@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ import { runCli } from "../packages/body/src/cli.ts";
 import {
   ELEVATED_LOADER_ENV,
   codeDirFor,
+  defaultExec,
   elevatedPreloadRefusal,
   installTreeRoot,
   installedServiceModuleRefusal,
@@ -21,10 +23,12 @@ import {
   powerShellScript,
   runInstall,
   runUninstall,
+  systemToolEnv,
   systemToolName,
   windowsParentModuleLockPaths,
   windowsPowerShellScripts,
   type PlanOp,
+  type ToolExec,
 } from "../packages/body/src/install.ts";
 
 const adminSddl = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
@@ -149,6 +153,25 @@ describe("parent module directories", () => {
     assert.equal(held, null);
   });
 
+  it("refuses the same parent ACL when the installed service uses custom machine roots", () => {
+    const parent = "D:\\Apps\\node_modules";
+    const reads: string[] = [];
+    const reason = installedServiceModuleRefusal("D:\\Apps\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js", "win32", {
+      exec: () => ({
+        status: 0,
+        stdout: "ProgramFilesDir=D:\\Apps\nProgramData=E:\\ServiceData\nSystemDrive=C:\n",
+        stderr: "",
+      }),
+      exists: (dir) => dir === parent,
+      sddl: (dir) => {
+        reads.push(dir);
+        return { status: 0, text: plantedSddl };
+      },
+    });
+    assert.deepEqual(reads, [parent]);
+    assert.equal(reason, `${parentModuleAclRefusal(parent, plantedSddl)}; the service will not start`);
+  });
+
   it("serve and the default command return 78 before the server listens", async () => {
     const reason = "refusing: parent module directory C:\\node_modules is outside the install tree and is not administrator-owned; the service will not start";
     for (const argv of [["serve"], []] as const) {
@@ -210,7 +233,12 @@ describe("parent module directories", () => {
           }
           if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
-          if (blob.includes("CreateDirectory")) return { status: 0, stdout: "", stderr: "" };
+          if (blob.includes("CreateDirectory")) {
+            const created = windowsParentModuleLockPaths(join(programFiles, "Verax"))
+              .filter((dir) => !existsSync(dir))
+              .map((dir) => `VERAX_PARENT_MODULE_CREATED:${dir}`);
+            return { status: 0, stdout: created.join("\n"), stderr: "" };
+          }
           return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
         },
         io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
@@ -458,7 +486,6 @@ describe("install hardening c2", () => {
     const programData = join(root, "data");
     const programFiles = join(root, "files");
     const parent = join(programFiles, "node_modules");
-    mkdirSync(parent, { recursive: true });
     try {
       const code = await runInstall(["install", "--port", String(await freePort())], {
         platform: "win32",
@@ -476,7 +503,10 @@ describe("install hardening c2", () => {
             return { status: 0, stdout: JSON.stringify(out), stderr: "" };
           }
           if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
-          if (blob.includes("CreateDirectory")) return { status: 0, stdout: `VERAX_PARENT_MODULE_CREATED:${parent}\n`, stderr: "" };
+          if (blob.includes("CreateDirectory")) {
+            mkdirSync(parent);
+            return { status: 0, stdout: `VERAX_PARENT_MODULE_CREATED:${parent}\n`, stderr: "" };
+          }
           if (blob.includes(".Sddl")) {
             const matched = blob.match(/LiteralPath '([^']*)'/);
             const target = (matched?.[1] ?? "").replace(/''/g, "'");
@@ -798,7 +828,7 @@ describe("install hardening c3", () => {
           }
           if (blob.includes("Register-ScheduledTask")) {
             scripts.push(blob);
-            return { status: 1, stdout: "", stderr: "Register-ScheduledTask : Cannot create a file when that file already exists.\n" };
+            return { status: 1, stdout: "", stderr: "HRESULT 0x800700b7,Register-ScheduledTask\n" };
           }
           if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
           if (blob.includes(".Sddl")) {
@@ -1166,6 +1196,168 @@ describe("install hardening c4", () => {
       assert.doesNotMatch(stderr, /UInt32/);
     },
   );
+});
+
+describe("install hardening c7", () => {
+  async function runWindowsInstallDouble(
+    prefix: string,
+    override: (argv: readonly string[], programFiles: string) => ReturnType<ToolExec> | undefined,
+  ): Promise<{ code: number; stderr: string }> {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const err: string[] = [];
+    try {
+      const code = await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        moduleDirExists: () => false,
+        exec: (argv, stdin) => {
+          const response = override(argv, programFiles);
+          if (response) return response;
+          const blob = argv.join("\n");
+          if (stdin && stdin.startsWith("[")) {
+            const files = JSON.parse(stdin) as string[];
+            return { status: 0, stdout: JSON.stringify(Object.fromEntries(files.map((file) => [file, serviceAcl(file)]))), stderr: "" };
+          }
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes(".Sddl")) {
+            const target = (blob.match(/LiteralPath '([^']*)'/)?.[1] ?? "").replace(/''/g, "'");
+            return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+          }
+          if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+          const tool = systemToolName(argv[0] ?? "");
+          if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+          if (tool === "net" || tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          stageBody(argv, winOpts.bodyVersion);
+          return { status: 0, stdout: "", stderr: "" };
+        },
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      });
+      return { code, stderr: err.join("") };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  it("refuses a parent that appeared during creation before changing its owner or grants", async () => {
+    const changes: string[] = [];
+    let appeared = false;
+    let payload = "";
+    const result = await runWindowsInstallDouble("verax-c7-parent-", (argv, programFiles) => {
+      const dir = join(programFiles, "node_modules");
+      const blob = argv.join("\n");
+      if (blob.includes("CreateDirectory")) {
+        appeared = true;
+        mkdirSync(dir);
+        payload = join(dir, "keep.txt");
+        writeFileSync(payload, "keep");
+        return { status: 0, stdout: `VERAX_PARENT_MODULE_EXISTED:${dir}\n`, stderr: "" };
+      }
+      if (appeared && blob.includes("GetFileSystemEntries") && blob.includes(dir)) {
+        return { status: 1, stdout: "", stderr: `refusing: parent module directory ${dir} is outside the install tree and is not empty\n` };
+      }
+      if (argv[1] === dir && systemToolName(argv[0] ?? "") === "icacls") {
+        changes.push(...argv.slice(2));
+      }
+      return undefined;
+    });
+    assert.ok(payload, "the create step did not run");
+    assert.equal(result.code, 78, result.stderr);
+    assert.match(result.stderr, /parent module directory .+ is outside the install tree and is not empty/);
+    assert.deepEqual(changes, []);
+  });
+
+  it("leaves files in a parent created by this run if rollback finds it nonempty", async () => {
+    let payload = "";
+    let retained = false;
+    const result = await runWindowsInstallDouble("verax-c7-parent-rollback-", (argv, programFiles) => {
+      const dir = join(programFiles, "node_modules");
+      const blob = argv.join("\n");
+      if (blob.includes("CreateDirectory")) {
+        mkdirSync(dir);
+        payload = join(dir, "keep.txt");
+        writeFileSync(payload, "keep");
+        return { status: 0, stdout: `VERAX_PARENT_MODULE_CREATED:${dir}\n`, stderr: "" };
+      }
+      if (payload !== "" && blob.includes("GetFileSystemEntries") && blob.includes(dir)) {
+        return { status: 1, stdout: "", stderr: `refusing: parent module directory ${dir} is outside the install tree and is not empty\n` };
+      }
+      if (payload !== "" && systemToolName(argv[0] ?? "") === "net" && argv.includes("/delete")) {
+        retained = existsSync(payload);
+      }
+      return undefined;
+    });
+    assert.equal(result.code, 78, result.stderr);
+    assert.match(result.stderr, /is not empty/);
+    assert.equal(retained, true);
+  });
+
+  async function failWindowsTaskStart(message: string): Promise<{ code: number; stderr: string; registered: boolean }> {
+    let registered = false;
+    let attemptedStart = false;
+    const result = await runWindowsInstallDouble("verax-c7-task-start-", (argv) => {
+      const blob = argv.join("\n");
+      if (blob.includes("Register-ScheduledTask")) registered = true;
+      if (blob.includes("Start-ScheduledTask")) {
+        assert.equal(registered, true);
+        attemptedStart = true;
+        return { status: 1, stdout: "", stderr: `${message}\n` };
+      }
+      if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete") && argv.includes("Verax Body")) {
+        registered = false;
+      }
+      return undefined;
+    });
+    assert.equal(attemptedStart, true, result.stderr);
+    return { ...result, registered };
+  }
+
+  it("rolls back a registered task when its start fails", async () => {
+    const result = await failWindowsTaskStart("Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask");
+    assert.equal(result.code, 1, result.stderr);
+    assert.equal(result.registered, false);
+  });
+
+  it("reports a task start error containing already exists without diagnosing a registration conflict", async () => {
+    const message = "A file already exists.";
+    const result = await failWindowsTaskStart(`${message}\nHRESULT 0x800700b7,Start-ScheduledTask`);
+    assert.equal(result.code, 1, result.stderr);
+    assert.ok(result.stderr.includes(message), result.stderr);
+    assert.doesNotMatch(result.stderr, /was not created by verax install/);
+  });
+
+  it("passes only the planned environment to the Linux find child", { skip: process.platform === "darwin" }, (t) => {
+    const marker = "VERAX_TEST_CALLER_FIND_MARKER";
+    const plan = planInstall("linux", linuxEnv, linuxOpts);
+    if (!plan.ok) throw new Error(plan.message);
+    const find = plan.ops.find((op) => op.op === "argv" && systemToolName(op.argv[0] ?? "") === "find");
+    if (!find || find.op !== "argv") throw new Error("missing find");
+    const planned = systemToolEnv("linux", "/var/lib/verax/install-tmp");
+    const environments: (NodeJS.ProcessEnv | undefined)[] = [];
+    const spawn = t.mock.method(childProcess, "spawnSync", (_file: string, _args: readonly string[], options?: { env?: NodeJS.ProcessEnv }) => {
+      environments.push(options?.env);
+      return { status: 0, stdout: "", stderr: "" };
+    });
+    const previous = process.env[marker];
+    process.env[marker] = "caller";
+    syncBuiltinESMExports();
+    try {
+      assert.equal(defaultExec(find.argv, undefined, planned).status, 0);
+      assert.equal(environments[0]?.[marker], undefined);
+      assert.deepEqual(environments, [planned]);
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+      if (previous === undefined) delete process.env[marker];
+      else process.env[marker] = previous;
+    }
+  });
 });
 
 function stageBody(argv: readonly string[], version: string): void {

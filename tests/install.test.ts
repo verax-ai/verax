@@ -417,7 +417,10 @@ describe("verax install plan", () => {
     assert.match(tr, /--clear-stale-lock/);
     assert.match(tr, /--log-file/);
     assert.match(tr, /body\.log/);
-    assert.match(tr, /Start-ScheduledTask/);
+    assert.doesNotMatch(tr, /Start-ScheduledTask/);
+    const start = win.ops[win.ops.indexOf(task) + 1];
+    assert.ok(start && start.op === "argv");
+    assert.match(start.argv.join(" "), /Start-ScheduledTask -TaskName 'Verax Body'/);
     assert.equal(tr.includes("AppData"), false);
     assert.equal(tr.includes("\\Verax\\node.exe"), false);
 
@@ -1542,7 +1545,6 @@ describe("verax install plan", () => {
     assert.match(taskScript, /-RepetitionInterval \(New-TimeSpan -Minutes 5\)/);
     assert.match(taskScript, /-Trigger @\(\$trigger, \$watch\)/);
     assert.doesNotMatch(taskScript, /MultipleInstances/);
-    assert.match(taskScript, /Start-ScheduledTask -TaskName 'Verax Body'/);
     assert.equal(accountScript.includes(password), false);
     assert.equal(taskScript.includes(password), false);
     for (const op of win.ops) {

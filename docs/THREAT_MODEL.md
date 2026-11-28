@@ -68,25 +68,29 @@ grant, and an ACL read-back to each parent `node_modules` on the resolution
 path, whether that folder already existed or this install creates it. A
 folder this install creates is born with a protected security descriptor
 (Administrators and SYSTEM full control, the service read and execute, no
-inherited access), and install refuses it when it is a reparse point or is
-not empty after that lock. An existing parent folder that is a reparse point
-or is not empty is refused too, before its owner is changed. The service
-refuses to start when such a directory is a reparse point, is not empty, is
+inherited access). Install moves it into place without replacing an existing
+path. A parent folder that already exists or appears during creation must
+pass the reparse-point, emptiness and ACL checks before install changes its
+owner or grants. Install checks those conditions again after applying the
+ACL. Rollback removes only empty parent folders created by that install.
+The service refuses to start when such a directory is a reparse point, is not empty, is
 not administrator-owned, or a non-administrator can change it, including
-through an inheritable allow. That start check applies only to an entry
-under the installed service code
-directory, so a person's own `npm install -g` is left alone. A directory
-created after the process has already started is seen at the next start. On
+through an inheritable allow. The start check uses the machine's registered
+`ProgramFiles` and `ProgramData` roots and applies to the installed service
+code directory. A directory created after the process has already started
+is seen at the next start. On
 Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after
-npm. Install reads it back with `find`: a path not owned by root is refused,
-and so is a path that is not a symbolic link and is group- or other-writable.
+npm. Install reads it back with `find` in the restricted system-tool
+environment. A path not owned by root is refused, and so is a path that is
+not a symbolic link and is group- or other-writable.
 A symbolic link's own mode is not that test. The mode on the tree is explicit
 so a 077 umask does not leave it unreadable to the service. A scheduled task
 named `Verax Body` is refused when the code directory does not exist yet and
 the task is already present, marker or no marker. Registration does not pass `-Force`, on a first install or on one that
 follows uninstall, so a task created after the missing check is refused
-by registration itself. An administrator, or
-root, is outside this model: they can change the ACL, the task, the unit, or
+by registration itself. If start fails after registration, rollback removes
+the task this install registered. An administrator or root can change the
+ACL, the task, the unit, or
 the launch daemon. An elevated terminal the operator leaves open for the
 agent is also outside it.
 

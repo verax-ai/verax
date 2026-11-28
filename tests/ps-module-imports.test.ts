@@ -89,6 +89,7 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "account-update": "Set-LocalUser",
   "scheduled-task": "Register-ScheduledTask",
   "scheduled-task-owned": "Register-ScheduledTask",
+  "scheduled-task-start": "Start-ScheduledTask",
   "parent-module-lock": null,
   "parent-module-confirm": null,
   "desktop-local-account-sids": null,
@@ -199,8 +200,8 @@ describe("PowerShell module imports", () => {
     assert.equal(update.includes("New-LocalUser"), false);
     const created = planCommands();
     const existing = planCommands({ exists: true, createdByUs: true });
-    assert.equal(created.length, 2);
-    assert.equal(existing.length, 2);
+    assert.equal(created.length, 3);
+    assert.equal(existing.length, 3);
     assert.match(created.join("\n"), /\bNew-LocalUser\b/);
     assert.equal(existing.join("\n").includes("New-LocalUser"), false);
     assert.match(existing.join("\n"), /\bSet-LocalUser\b/);
@@ -255,11 +256,11 @@ describe("PowerShell module imports", () => {
     const root = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "body", "src");
     const install = readFileSync(join(root, "install.ts"), "utf8");
     const desktop = readFileSync(join(root, "desktop.ts"), "utf8");
-    // readWindowsMachineRoots, windowsSddlArgv, windowsSddlBatchArgv, powershellStdin,
+    // readWindowsMachineRoots, windowsSddlArgv, windowsSddlBatchArgv, windowsPowerShellArgv,
     // ownerModeLine, execute service SID, directoryOwnerSid, ProfileImagePath, windowsServiceSid,
-    // windowsTaskLookup, windowsFileOwner, parentModuleCreateArgv, and desktop localAccountSids.
+    // windowsTaskLookup, windowsFileOwner, and desktop localAccountSids.
     // A new call site has to join windowsPowerShellScripts.
-    assert.equal(powershellToolCalls(install), 12, install);
+    assert.equal(powershellToolCalls(install), 11, install);
     assert.equal(powershellToolCalls(desktop), 1, desktop);
   });
 });
