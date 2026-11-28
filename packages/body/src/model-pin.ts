@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, appendFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
@@ -68,7 +68,7 @@ type ModelManifest = {
   approval?: { id: string; atMs: number };
 };
 
-type WeightsStat = Pick<ReturnType<typeof statSync>, "size" | "mtimeMs" | "ctimeMs" | "dev" | "ino">;
+type WeightsStat = Pick<Stats, "size" | "mtimeMs" | "ctimeMs" | "dev" | "ino">;
 type FileCache = { stat: WeightsStat; digest: string };
 type RefusedModel = ModelView & { refusal: string };
 type PinState = {
