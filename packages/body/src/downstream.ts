@@ -63,6 +63,11 @@ export type DownstreamSpec = {
    * comparing definitions.
    */
   pins?: string;
+  /**
+   * Child tool name to labels. A key that is present is a label, including
+   * an empty list (neither). A missing key is unlabelled.
+   */
+  labels?: Readonly<Record<string, readonly ("reads-untrusted" | "egress")[]>>;
 };
 
 export type DownstreamTool = {
@@ -139,6 +144,28 @@ export function extraToolNameOk(name: string): boolean {
  * The operator wrote `"trust": "same-user"` on a stdio child. Missing ack
  * refuses start. One rule, two call sites — do not duplicate the predicate.
  */
+function parseDownstreamLabels(
+  raw: unknown,
+  tools: readonly string[] | undefined,
+): Readonly<Record<string, readonly ("reads-untrusted" | "egress")[]>> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("downstream-labels-invalid");
+  }
+  const out: Record<string, ("reads-untrusted" | "egress")[]> = {};
+  for (const [name, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!CHILD_TOOL_RE.test(name)) throw new Error("downstream-labels-invalid");
+    if (tools !== undefined && !tools.includes(name)) throw new Error(`downstream-labels-unknown:${name}`);
+    if (!Array.isArray(value)) throw new Error("downstream-labels-invalid");
+    const labels: ("reads-untrusted" | "egress")[] = [];
+    for (const item of value) {
+      if (item !== "reads-untrusted" && item !== "egress") throw new Error("downstream-labels-invalid");
+      if (!labels.includes(item)) labels.push(item);
+    }
+    out[name] = labels;
+  }
+  return out;
+}
+
 function assertStdioTrusted(spec: DownstreamSpec): void {
   if (spec.command !== undefined && spec.trust !== "same-user") {
     // The prefix is the operator's own name for the child and names WHICH entry
@@ -263,6 +290,9 @@ export function parseDownstreamJson(raw: string, bodyPublicKeyPems: readonly str
       throw new Error(`downstream-pins-invalid:${spec.prefix}`);
     }
     spec.pins = rec.pins;
+  }
+  if (rec.labels !== undefined) {
+    spec.labels = parseDownstreamLabels(rec.labels, spec.tools);
   }
   if (rec.unauthenticated !== undefined) {
     // The value is not echoed: a document can put anything in this field.

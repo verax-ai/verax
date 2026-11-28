@@ -7,6 +7,8 @@ export type { PolicyParseOptions } from "./policy.ts";
 export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
 export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 export { explain } from "./explain.ts";
+export { unlabelledDownstreamNames } from "./tool-labels.ts";
+export { appendTaintClearLine } from "./session-taint.ts";
 export {
   approvalArgsBound,
   approvalDispatchArgs,

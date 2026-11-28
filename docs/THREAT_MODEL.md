@@ -39,6 +39,28 @@ avoid sending the exact bytes. The file is owner-only so a different
 user cannot. The canary is a tripwire for a brain that forwards what it
 read.
 
+## session taint
+
+A result can steer the next call. Verax does not read the text of that
+result. It remembers that this token's session (the SHA-256 of the tenant
+key and the `jti`) received a result
+from a tool labelled `reads-untrusted`, and it holds a later egress call
+for an operator. The default labels are `message.read` as
+`reads-untrusted`, and `message.send` and `spend` as egress. An unlabelled
+downstream tool is treated as both. The record names the call that tainted
+the session. The operator clears it with `verax taint clear`; nothing the
+agent sends is a clear.
+
+This follows sessions this body can see. An agent that splits the work
+across sessions, or across tokens it controls, never presents one tainted
+session, and the gate has nothing to hold. Content a tainted session
+writes with `memory.put` does not carry the taint: a later session that
+reads it with `memory.get` starts clean. An egress call that is decided
+before the untrusted call returns is not held. Content is still not
+filtered. A shell that can write the state directory can append the clear
+file, the same way it can throw the halt switch; that shell is the case
+below, not a new one.
+
 ## a brain with a shell
 
 The brain is assumed to speak MCP only. An agent that also has a shell or

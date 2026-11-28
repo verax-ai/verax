@@ -114,6 +114,11 @@ const ALLOWED = new Set([
   "readCanaryFile",
   "retireCanary",
   "writeCanaryFile",
+  // Doctor names a downstream tool nobody labelled. The CLI clear appends
+  // the line the body later signs. Both stay on this package so body does
+  // not grow a second copy of the label table or the clear file.
+  "unlabelledDownstreamNames",
+  "appendTaintClearLine",
 ]);
 
 describe("B1 exports map", () => {
