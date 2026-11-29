@@ -444,6 +444,21 @@ weights file is not recorded as the pinned digest with `measured`.
 
 For a hosted model Verax records the operator's declaration and cannot see which weights answered.
 
+## Tool description scan
+
+When `verax downstream pin` lists a child, and again when a downstream attaches,
+the body scans each tool's name, its description and every string in its input schema.
+The list is fixed. It flags phrases that address the model, another tool's name from this child
+or another attached child, `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address,
+and a description longer than 2048 UTF-8 bytes. Without `toolDescriptionFindings` on the policy, or with
+`"toolDescriptionFindings": "record"`, the body attaches and writes one stderr line per child
+with the finding count and ids. `"toolDescriptionFindings": "refuse"` on the policy
+stops the attach unless the child's `ackFindings` lists every finding id. The pin manifest records
+`descriptionRules` and `findings`. A manifest from before this list has no
+`findings` field; that is read as none. The scan cannot prove a description is safe. Other words for
+the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not
+scanned. Rule list 1 is in [docs/design/tool-pinning.md](docs/design/tool-pinning.md).
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in
