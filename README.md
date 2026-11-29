@@ -382,10 +382,12 @@ types `yes`. The roster is not edited. The operator copies the printed
 `"pin": "sha256:..."` line onto that brain. A hosted model has no
 weights file, so the pin records the identifier only.
 
-Verax hashes a pinned weights file when it starts, and again when the
-file's size or modification time changes. It does not hash the file on
-every decision while both are unchanged. If the bytes no longer match
-the pin, or the pin manifest does not match the declaration, Verax
+Verax hashes a pinned weights file when it starts, and again on a later
+check when the file's identity, size, modification time or change time
+differs from its last measurement. It does not hash the file on every
+decision while those are unchanged. If the file is missing or cannot be
+read, changes while it is hashed, or its bytes no longer match the pin,
+or the pin manifest does not match the declaration, Verax
 writes a signed `verax.model-incident.v1` envelope with the record key
 and refuses that brain's decisions until the operator pins again. The
 finding is `model-weights-changed:<brain>` or `model-pin-invalid:<brain>`.
@@ -396,7 +398,10 @@ brains. This is not a `verax.incident.v1` record: that purpose stays a
 global memory-integrity halt. When an alarm webhook is configured, the
 same envelope is posted through the alarm outbox. A mismatch already
 present at start stops the start, as `downstream-definition-changed`
-does, after the envelope is signed and posted.
+does. Before that, Verax tries to write the signed envelope. When it is
+written and an alarm webhook is set, the envelope goes to the outbox and
+Verax tries one delivery. An envelope that was not delivered stays in
+the outbox.
 
 A roster file that is missing is no model declaration. A roster file
 that exists and cannot be read, is not JSON, or does not parse,
@@ -406,7 +411,9 @@ the `models/` directory beside the roster, this process's last good
 read had a brain that declared a model, or the state directory records
 a verified pin or a pin refusal. Then the start stops with
 `model-roster-invalid`. While running, that failed read refuses
-the brains that declared a model in the last good read. Other brains,
+a brain that declared a model in the last good read or has a recorded
+pin refusal, and, before the first good read, a brain with a recorded
+pin or a manifest in `models/` that names it. Other brains,
 including a brain the roster does not name, are recorded with no model
 unless that call carries a measured digest from the signed defer.
 `verax approve` builds a fresh gate, so it has no last good read. When
@@ -443,6 +450,24 @@ nothing is `declared` with `digest` null. A missing or unreadable
 weights file is not recorded as the pinned digest with `measured`.
 
 For a hosted model Verax records the operator's declaration and cannot see which weights answered.
+
+## Tool description scan
+
+When `verax downstream pin` lists a child, and again when a downstream attaches,
+the body scans each selected tool's name, its description, and every key and string value in its
+input schema. The list is fixed. It flags phrases that address the model, another tool's name from
+this child or another child, `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address,
+and a description longer than 2048 UTF-8 bytes. At pin time the other children's names come from
+their configured tool lists or from manifests whose digest checks; at attach they are the tools
+actually attached. Without `toolDescriptionFindings` on the policy, or with
+`"toolDescriptionFindings": "record"`, the body attaches and writes one stderr line per child
+with the finding count and ids. `"toolDescriptionFindings": "refuse"` on the policy
+stops the body's start unless each child's `ackFindings` lists every finding id. The pin manifest records
+`descriptionRules` and `findings`. A manifest from before this list has no
+`findings` field; a later pin reads that as none when it compares findings, and attach
+computes the findings from the live tools. The scan cannot prove a description is safe. Other words for
+the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not
+scanned. Rule list 1 is in [docs/design/tool-pinning.md](docs/design/tool-pinning.md).
 
 ## What the body does beyond the gate
 
