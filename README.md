@@ -398,9 +398,10 @@ brains. This is not a `verax.incident.v1` record: that purpose stays a
 global memory-integrity halt. When an alarm webhook is configured, the
 same envelope is posted through the alarm outbox. A mismatch already
 present at start stops the start, as `downstream-definition-changed`
-does. Before that, Verax tries to write the signed envelope and, when an
-alarm webhook is set, tries one delivery. An envelope that was not
-delivered stays in the outbox.
+does. Before that, Verax tries to write the signed envelope. When it is
+written and an alarm webhook is set, the envelope goes to the outbox and
+Verax tries one delivery. An envelope that was not delivered stays in
+the outbox.
 
 A roster file that is missing is no model declaration. A roster file
 that exists and cannot be read, is not JSON, or does not parse,
@@ -410,7 +411,9 @@ the `models/` directory beside the roster, this process's last good
 read had a brain that declared a model, or the state directory records
 a verified pin or a pin refusal. Then the start stops with
 `model-roster-invalid`. While running, that failed read refuses
-the brains that declared a model in the last good read. Other brains,
+a brain that declared a model in the last good read or has a recorded
+pin refusal, and, before the first good read, a brain with a recorded
+pin or a manifest in `models/` that names it. Other brains,
 including a brain the roster does not name, are recorded with no model
 unless that call carries a measured digest from the signed defer.
 `verax approve` builds a fresh gate, so it has no last good read. When
