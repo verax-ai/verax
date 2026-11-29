@@ -99,12 +99,66 @@ is named for it, or the panel. An elevated CLI `approve` stays as a
 fallback and has to be run from a separate administrator account, not the
 agent's own account elevated, because a same-user elevated shell inherits
 that user's environment variables and PowerShell profile, which the agent
-can set. Clear `NODE_OPTIONS` in that shell (`Remove-Item Env:NODE_OPTIONS`).
-The code check does not see a preload that already ran. Start that other
-account's copy from a PowerShell opened with `-NoProfile` (Run as
-administrator). An administrator, or root, is outside this model: they can change the ACL,
-the task, the unit, or the launch daemon. An elevated terminal the operator
-leaves open for the agent is also outside it.
+can set. Elevated install, approve, and uninstall refuse `NODE_OPTIONS`, a
+preload flag (`--require`, `-r`, `--import`, `--loader`, `--experimental-loader`),
+`NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
+`LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `OPENSSL_CONF`,
+`OPENSSL_MODULES`, `OPENSSL_ENGINES`, and `NODE_COMPILE_CACHE` when one of those
+is still set. The check does not see a preload that already ran and then
+cleared its own name. On Windows start that other account's PowerShell with
+`-NoProfile` and clear `NODE_OPTIONS` (`Remove-Item Env:NODE_OPTIONS`). On
+Linux and macOS use a separate administrator session: a local console, or
+ssh as an administrator, not a shell the agent's account controls. Sudo the
+full path of a root-owned Node, not `sudo node` and not `env node`. `env -i`
+is an extra measure, not the control.
+
+Install on Windows applies an administrator owner, a service read-execute
+grant, and an ACL read-back to each parent `node_modules` on the resolution
+path, whether that folder already existed or this install creates it. A
+folder this install creates is born with a protected security descriptor
+(Administrators and SYSTEM full control, the service read and execute, no
+inherited access). Install moves it into place without replacing an existing
+path. A parent folder that already exists or appears during creation must
+pass the reparse-point, emptiness and ACL checks before install changes its
+owner or grants. Install checks those conditions again after applying the
+ACL. Rollback removes only empty parent folders created by that install.
+The service refuses to start when such a directory is a reparse point, is not empty, is
+not administrator-owned, or a non-administrator can change it, including
+through an inheritable allow. The start check uses the machine's registered
+`ProgramFiles` and `ProgramData` roots and applies to the installed service
+code directory. The process is that service when its account name is
+`verax-svc`, the account the scheduled task already uses. That name is the
+process's own user name, read without starting a program. `whoami` is used
+only when that read throws. Knowing the name does not require the root
+query. When that query errors, returns an empty value, or omits
+ProgramData, a published tree outside the canonical Program Files install
+stops instead of skipping its parent-module check when the process is that
+account. It also stops when neither the process name nor `whoami` yields a
+name, except a user-level npm install (`%APPDATA%\npm\node_modules\@verax-ai\body`)
+and a project install (that package under a `\Users\<name>\` directory).
+Those two still start when the name cannot be read. A process whose name is
+not `verax-svc` is not stopped by that root-query failure. A directory created after the process has already started
+is seen at the next start. On
+Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after
+npm. Install reads it back with `find` in the restricted system-tool
+environment. A path not owned by root is refused, and so is a path that is
+not a symbolic link and is group- or other-writable.
+A symbolic link's own mode is not that test. The mode on the tree is explicit
+so a 077 umask does not leave it unreadable to the service. A scheduled task
+named `Verax Body` is refused when the code directory does not exist yet and
+the task is already present, marker or no marker. Registration does not pass `-Force`, on a first install or on one that
+follows uninstall, so a task created after the missing check is refused
+by registration itself. If start fails after registration, rollback removes
+the task this install registered. After the delete it asks whether the task
+is still present. When the task remains, rollback reports the delete error
+and the `schtasks /Delete` the operator must run before `verax install` can
+proceed. A later install that still finds the task names that same command.
+When the query cannot be read, rollback does not claim the task is still
+registered: it says the task could not be confirmed removed and names
+`schtasks /Query`. An administrator or root can change the
+ACL, the task, the unit, or
+the launch daemon. An elevated terminal the operator leaves open for the
+agent is also outside it.
 
 Outside the model means Verax does not prevent what they do. They can read
 the keys, stop the body and the witness, and rewrite or delete the state

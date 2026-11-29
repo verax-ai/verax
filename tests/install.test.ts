@@ -219,6 +219,19 @@ function sddlStdout(argv: readonly string[], stdin?: string): string | null {
   return `${winServiceAcl(target)}\n`;
 }
 
+/** An exact `missing` answer. A SID or an empty PowerShell stdout is not "no task". */
+function absentVeraxTask(argv: readonly string[]): ExecResult | null {
+  if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
+  return null;
+}
+
+/** `stat -c %U|%a|%n` after Linux `chmod -R go-w`. Other stat forms keep the caller's answer. */
+function codeTreeStat(argv: readonly string[]): ExecResult | null {
+  if (systemToolName(argv[0] ?? "") !== "stat") return null;
+  if (!argv.some((arg) => arg.includes("%a"))) return null;
+  return { status: 0, stdout: `root|755|${argv[argv.length - 1] ?? ""}\n`, stderr: "" };
+}
+
 function stageRegistryInstall(argv: readonly string[], version: string): void {
   if (!argv.includes("install") || !argv.includes("--prefix")) return;
   const codeDir = argv[argv.indexOf("--prefix") + 1];
@@ -404,7 +417,10 @@ describe("verax install plan", () => {
     assert.match(tr, /--clear-stale-lock/);
     assert.match(tr, /--log-file/);
     assert.match(tr, /body\.log/);
-    assert.match(tr, /Start-ScheduledTask/);
+    assert.doesNotMatch(tr, /Start-ScheduledTask/);
+    const start = win.ops[win.ops.indexOf(task) + 1];
+    assert.ok(start && start.op === "argv");
+    assert.match(start.argv.join(" "), /Start-ScheduledTask -TaskName 'Verax Body'/);
     assert.equal(tr.includes("AppData"), false);
     assert.equal(tr.includes("\\Verax\\node.exe"), false);
 
@@ -492,6 +508,8 @@ describe("verax install plan", () => {
           if (tool === "ps") return { status: 0, stdout: "system_u:system_r:init_t:s0\n", stderr: "" };
           if (tool === "systemctl" && argv.includes("MainPID")) return { status: 0, stdout: "4242\n", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           stageRegistryInstall(argv, "0.3.0");
           return { status: 0, stdout: "", stderr: "" };
         },
@@ -559,6 +577,8 @@ describe("verax install plan", () => {
       if (tool === "getent" && argv[1] === "group") {
         return { status: group ? 0 : 2, stdout: group ? "verax:x:999:\n" : "", stderr: group ? "" : "getent: group verax does not exist\n" };
       }
+      const held = codeTreeStat(argv);
+      if (held) return held;
       if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
       stageRegistryInstall(argv, "0.3.0");
       return { status: 0, stdout: "", stderr: "" };
@@ -727,6 +747,8 @@ describe("verax install plan", () => {
           if (tool === "getenforce") return { status: 0, stdout: "Enforcing\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:bin_t:s0\n", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
           stageRegistryInstall(argv, "0.3.0");
           return { status: 0, stdout: "", stderr: "" };
@@ -780,6 +802,8 @@ describe("verax install plan", () => {
           if (tool === "getenforce") return { status: 0, stdout: "Permissive\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:lib_t:s0\n", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
           stageRegistryInstall(argv, "0.3.0");
           return { status: 0, stdout: "", stderr: "" };
@@ -1327,6 +1351,8 @@ describe("verax install plan", () => {
           const tool = systemToolName(argv[0] ?? "");
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
+          const task = absentVeraxTask(argv);
+          if (task) return task;
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (tool === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
             return { status: 2, stdout: "", stderr: "not found\n" };
@@ -1335,6 +1361,8 @@ describe("verax install plan", () => {
           if (tool === "dscl" && argv.includes("-read")) return { status: 1, stdout: "", stderr: "" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (tool === "icacls" && argv.length === 2) return { status: 0, stdout: winServiceAcl(argv[1] ?? ""), stderr: "" };
+          const held = codeTreeStat(argv);
+          if (held) return held;
           stageRegistryInstall(argv, layout.bodyVersion);
           return { status: 0, stdout: "", stderr: "" };
         },
@@ -1408,6 +1436,8 @@ describe("verax install plan", () => {
           const tool = systemToolName(argv[0] ?? "");
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
+          const task = absentVeraxTask(argv);
+          if (task) return task;
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (tool === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
             return { status: 2, stdout: "", stderr: "not found\n" };
@@ -1458,6 +1488,8 @@ describe("verax install plan", () => {
           if (profile) return profile;
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
+          const task = absentVeraxTask(argv);
+          if (task) return task;
           if (systemToolName(argv[0] ?? "") === "powershell" && argv.some((arg) => arg.includes("New-LocalUser"))) {
             seen = (stdin ?? "").replace(/\r?\n$/, "");
             return { status: 1, stdout: "", stderr: `add failed ${seen}\n` };
@@ -1513,7 +1545,6 @@ describe("verax install plan", () => {
     assert.match(taskScript, /-RepetitionInterval \(New-TimeSpan -Minutes 5\)/);
     assert.match(taskScript, /-Trigger @\(\$trigger, \$watch\)/);
     assert.doesNotMatch(taskScript, /MultipleInstances/);
-    assert.match(taskScript, /Start-ScheduledTask -TaskName 'Verax Body'/);
     assert.equal(accountScript.includes(password), false);
     assert.equal(taskScript.includes(password), false);
     for (const op of win.ops) {
@@ -1574,6 +1605,8 @@ describe("verax install plan", () => {
         codeProbe: () => false,
       layout: winOpts,
       exec: (argv, stdin) => {
+        const task = absentVeraxTask(argv);
+        if (task) return task;
         const paths = sddlBatchPaths(stdin);
         if (paths) return { status: 0, stdout: sddlJson(paths, () => nodejs), stderr: "" };
         if (argv.join(" ").includes(".Sddl")) return { status: 0, stdout: `${nodejs}\n`, stderr: "" };
@@ -1897,6 +1930,8 @@ describe("verax install plan", () => {
       exec: (argv, stdin) => {
         const sddl = sddlStdout(argv, stdin);
         if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
+        const task = absentVeraxTask(argv);
+        if (task) return task;
         if (systemToolName(argv[0] ?? "") === "powershell" && argv.some((arg) => arg.includes("New-LocalUser"))) {
           password = stdin ?? "";
           return { status: 0, stdout: stdin ?? "", stderr: `${PS_ERROR_MARK} secedit exited 1\n` };
@@ -1942,6 +1977,8 @@ describe("verax install plan", () => {
         exec: (argv, stdin) => {
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
+          const task = absentVeraxTask(argv);
+          if (task) return task;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "powershell" && argv.some((arg) => arg.includes("New-LocalUser"))) {
             return { status: 1, stdout: accountStdout, stderr: `${PS_ERROR_MARK} secedit exited 1\n` };
@@ -2194,6 +2231,8 @@ describe("verax install plan", () => {
           const tool = systemToolName(argv[0] ?? "");
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
+          const task = absentVeraxTask(argv);
+          if (task) return task;
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (tool === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
             return { status: 2, stdout: "", stderr: "not found\n" };
@@ -3251,6 +3290,8 @@ describe("verax uninstall", () => {
           if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (tool === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
+          const task = absentVeraxTask(argv);
+          if (task) return task;
           if (tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           return { status: 0, stdout: "", stderr: "" };
         },
