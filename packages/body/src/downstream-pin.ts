@@ -141,9 +141,13 @@ function showDifference(
     say(out, escapeLine(`named manifest sha256:${digest} is not an object`));
     return;
   }
-  const rec = parsed as { prefix?: unknown; selected?: unknown; tools?: unknown };
+  const rec = parsed as { prefix?: unknown; selected?: unknown; tools?: unknown; unauthenticated?: unknown };
   if (rec.prefix !== spec.prefix) {
     say(out, escapeLine(`manifest prefix differs from ${spec.prefix}`));
+  }
+  const manifestAck = rec.unauthenticated === "acknowledged" ? "acknowledged" : null;
+  if (manifestAck !== (spec.unauthenticated ?? null)) {
+    say(out, escapeLine("manifest acknowledgement differs from the document"));
   }
   try {
     if (canonical(rec.selected ?? null) !== canonical(spec.tools ?? null)) {
@@ -265,7 +269,13 @@ export async function runDownstreamPin(
     return 1;
   }
   if (answer !== "yes") return 1;
-  const manifest = { v: 1, prefix: spec.prefix, selected: spec.tools ?? null, tools };
+  const manifest = {
+    v: 1,
+    prefix: spec.prefix,
+    selected: spec.tools ?? null,
+    tools,
+    ...(spec.unauthenticated === "acknowledged" ? { unauthenticated: "acknowledged" as const } : {}),
+  };
   let written: { ok: true; digest: string } | { ok: false; reason: string };
   try {
     written = writeManifest(dirname(input.file), manifest);

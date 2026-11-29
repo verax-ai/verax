@@ -15,6 +15,7 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 // Every module cli.ts imports, from source, so the check does not need a build.
 const BODY_MODULES = [
   "approve-cli",
+  "canary-cli",
   "body-log",
   "demo",
   "doctor",

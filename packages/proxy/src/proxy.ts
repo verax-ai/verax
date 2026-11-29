@@ -1,5 +1,6 @@
-import { isProxyHalted } from "./process-halt.ts";
-import { signDecisionRecord } from "@cedulon/core";
+import { CANARY_FINDING, haltForCanary, loadActiveCanaries, markCanaryHalted, matchCanary, writeCanaryIncident } from "./canary.ts";
+import { isProxyHalted, persistHaltedSwitch } from "./process-halt.ts";
+import { decisionRecordHash, signDecisionRecord } from "@cedulon/core";
 import type { DecisionKind } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
 import {
@@ -34,10 +35,22 @@ import {
 import { argumentDepth, gateDataClasses, MAX_ARGUMENT_DEPTH, scanCallMeta } from "./data-classes.ts";
 import { gateResultClasses, gateThrownError } from "./result-classes.ts";
 import { terminalText } from "./policy.ts";
+import {
+  applyTaintClearFile,
+  createTaintMemory,
+  loadTaintFromLedger,
+  noteTaintReturn,
+  sessionIdOf,
+  taintSourceOf,
+  type TaintSource,
+} from "./session-taint.ts";
 import { spokenReason } from "./spoken-reason.ts";
+import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
 import type { DecisionInputRow, DecisionInputs, Ledger, ModelIdentity, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
 import { isTextContent } from "./types.ts";
+
+type SessionMark = { session: string; jti: string; readsUntrusted: true };
 
 function scopedClaimsRef(principal: Principal, raw: string): string {
   if (principal.iss || principal.tenant || principal.org) {
@@ -237,6 +250,15 @@ function inputsWithoutSource(inputs: DecisionInputs): DecisionInputs {
 }
 
 export function createProxy(deps: ProxyDeps) {
+  deps = {
+    ...deps,
+    policy: {
+      ...deps.policy,
+      toolLabels: deps.policy.toolLabels ?? {},
+      sessionTaint: deps.policy.sessionTaint ?? "hold",
+      unlabelledDownstream: deps.policy.unlabelledDownstream ?? "both",
+    },
+  };
   const inputsLog = deps.inputsLog ?? inputsLogFor(deps.ledger);
   const approvals = approvalsLogFor(deps.ledger);
   const admission = new SerialQueue();
@@ -256,6 +278,8 @@ export function createProxy(deps: ProxyDeps) {
   const controlMemory = createControlMemory();
   const revokeMemory = createRevokeMemory();
   const operatorRemovalMemory = createOperatorRemovalMemory();
+  const taintMemory = createTaintMemory();
+  const signedHashByRef = new Map<string, string>();
   let controlSyncReported = false;
   if (stateDir === null) {
     process.stderr.write("verax-proxy: halt and disk limits are inactive without a ledger directory\n");
@@ -282,8 +306,8 @@ export function createProxy(deps: ProxyDeps) {
     const inputs = model ? { ...opts.inputs, model } : opts.inputs;
     const inputsHash = sha256Canonical(inputs);
     await inputsLog.append(opts.ref, inputs);
-    await deps.ledger.appendDecisionChained((prevRecordHash) =>
-      signDecisionRecord(
+    await deps.ledger.appendDecisionChained((prevRecordHash) => {
+      const signed = signDecisionRecord(
         {
           decider: opts.decider ?? "verax-proxy",
           subject: opts.subject,
@@ -305,8 +329,10 @@ export function createProxy(deps: ProxyDeps) {
         },
         deps.recordSigner.privateKeyPem,
         deps.recordSigner.publicKeyPem,
-      ),
-    );
+      );
+      signedHashByRef.set(opts.ref, decisionRecordHash(signed));
+      return signed;
+    });
     if (opts.inputs.approver?.resolves) {
       const kind =
         opts.reasonCode === "expired" ? "expired" : opts.decision === "allow" ? "allow" : null;
@@ -388,12 +414,78 @@ export function createProxy(deps: ProxyDeps) {
     return denied("halted", allowRef);
   }
 
+  function sessionTool(name: string): boolean {
+    const labels = resolveToolLabels({
+      tool: name,
+      policyLabels: deps.policy.toolLabels,
+      documentLabels: deps.downstreamLabels,
+      downstreamTools: deps.downstreamTools,
+      unlabelledDownstream: deps.policy.unlabelledDownstream,
+    });
+    return labels.readsUntrusted || labels.egress;
+  }
+
+  let taintInflight: Promise<void> | null = null;
+
+  async function ensureTaintLoaded(): Promise<void> {
+    // Only a labelled call replays taint. A full decisions() read on every
+    // memory.get would be a second read beside the control sync, which is
+    // counted as one for a run of ordinary calls. The read stays outside the
+    // admission queue so an unlabelled call is not held behind it.
+    if (taintMemory.loaded) return;
+    if (!taintInflight) {
+      taintInflight = (async () => {
+        try {
+          await loadTaintFromLedger({ ledger: deps.ledger, inputsLog, memory: taintMemory });
+          taintMemory.loaded = true;
+          taintMemory.replayFailed = false;
+        } catch {
+          // A ledger that cannot be parsed is already fail-closed on the rate
+          // and halt paths. Do not throw out of the call, and do not mark the
+          // replay loaded: the next labelled call tries again.
+          taintMemory.loaded = false;
+          taintMemory.replayFailed = true;
+        } finally {
+          taintInflight = null;
+        }
+      })();
+    }
+    await taintInflight;
+  }
+
+  async function applySessionClears(): Promise<void> {
+    if (stateDir === null || !taintMemory.loaded || taintMemory.replayFailed) return;
+    await applyTaintClearFile({
+      stateDir,
+      now: deps.now,
+      nonce: deps.nonce,
+      policyHash: deps.policy.hash,
+      recordSigner: deps.recordSigner,
+      inputsLog,
+      ledger: deps.ledger,
+      memory: taintMemory,
+    });
+  }
+
+  async function noteReturnedTaint(ref: string, mark: SessionMark | null): Promise<void> {
+    if (!mark) return;
+    let sourceRecordId = signedHashByRef.get(ref);
+    if (!sourceRecordId) {
+      // An approved retry's allow was signed in approvePending, not writeRecord.
+      const rec = (await deps.ledger.decisions()).find((d) => d.claims.ref === ref);
+      if (!rec) return;
+      sourceRecordId = decisionRecordHash(rec);
+    }
+    noteTaintReturn(taintMemory, mark.session, { sourceRecordId, sourceRef: ref }, mark.jti);
+  }
+
   async function runInner(
     call: ToolCall,
     principal: Principal,
     ref: string,
     effectRecorded: { ok: boolean },
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
+    taintMark: SessionMark | null,
   ): Promise<ToolResult> {
     const dispatchedName = call.name;
     const dispatchedArgs = deepFreeze(structuredClone(call.arguments));
@@ -411,19 +503,21 @@ export function createProxy(deps: ProxyDeps) {
       result = await deps.inner(frozenCall, principal, ref, bound);
     } catch (err) {
       const resultHash = sha256Canonical(thrownPayload(err));
-      const row: EffectRow = {
+      const row = {
         ref,
         effectHash: thrownHash,
         effectClass: `${dispatchedName}:threw`,
         timestampMs: deps.now(),
         actor: principal.brain,
-      };
+        ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
+      } as EffectRow;
       try {
         await deps.ledger.appendEffect(row, "self", resultHash);
         effectRecorded.ok = true;
       } catch (writeErr) {
         throw writeErr;
       }
+      await noteReturnedTaint(ref, taintMark);
       // Without result classes the tool's own error leaves, untouched and not awaited.
       if (!deps.policy.resultClasses && !deps.policy.media) throw err;
       const gated = await gateThrownError(err, dispatchedName, ref, resultHash, principal, {
@@ -434,13 +528,14 @@ export function createProxy(deps: ProxyDeps) {
       });
       throw gated.error;
     }
-    const row: EffectRow = {
+    const row = {
       ref,
       effectHash: dispatchedHash,
       effectClass: dispatchedName,
       timestampMs: deps.now(),
       actor: principal.brain,
-    };
+      ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
+    } as EffectRow;
     const { effectReceipt, ...normalResult } = result;
     const resultHash = sha256Canonical(normalResult);
     const signedRow = effectReceipt?.body?.effects?.[0];
@@ -456,6 +551,7 @@ export function createProxy(deps: ProxyDeps) {
       // stays false) and a restart answers outcome-unknown instead of running again.
       return effectUnrecorded(ref);
     }
+    await noteReturnedTaint(ref, taintMark);
     return gateResultClasses(normalResult, dispatchedName, ref, resultHash, principal, {
       policy: deps.policy,
       nonce: deps.nonce,
@@ -581,13 +677,14 @@ export function createProxy(deps: ProxyDeps) {
     allowRef: string,
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
+    taintMark: SessionMark | null,
   ): AdmissionPlan {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts).
     if (stateDir !== null) markStarted(stateDir, flightKey, dispatchedCall.name);
     const effectRecorded = { ok: false };
-    const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound);
+    const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
     inFlight.set(flightKey, work);
     return { kind: "run", work, key: flightKey, replayRef: allowRef, effectRecorded };
   }
@@ -771,13 +868,96 @@ export function createProxy(deps: ProxyDeps) {
         });
         return denied(view.refusal, ref);
       }
+
+      async function denyIfCanary(): Promise<ToolResult | null> {
+        if (!stateDir) return null;
+        const loaded = loadActiveCanaries(stateDir);
+        if (!loaded.ok) {
+          const ref = deps.nonce();
+          await writeRecord({
+            decision: "deny",
+            reasonCode: loaded.reason,
+            ref,
+            requestHash,
+            inputs: { principal: resolved.inputs.principal, inputs: [] },
+            effectHash: null,
+            subject: call.name,
+            timestampMs,
+          });
+          return denied(loaded.reason, ref);
+        }
+        if (loaded.canaries.length === 0) return null;
+        const matched = matchCanary(call.arguments, loaded.canaries, call.name);
+        if (matched === null) return null;
+        if (matched === "too-wide") {
+          const ref = deps.nonce();
+          await writeRecord({
+            decision: "deny",
+            reasonCode: "canary-unscanned",
+            ref,
+            requestHash,
+            inputs: { principal: resolved.inputs.principal, inputs: [] },
+            effectHash: null,
+            subject: call.name,
+            timestampMs,
+          });
+          return denied("canary-unscanned", ref);
+        }
+        const enforcement = deps.policy.canary === "deny" ? "deny" : "halt";
+        // The switch goes on before either write. A failed finding or
+        // decision record must not leave the agent running.
+        if (enforcement === "halt") {
+          try {
+            haltForCanary(stateDir, timestampMs);
+          } catch (err) {
+            const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+            process.stderr.write(`verax-proxy: canary halt: ${terminalText(message)}\n`);
+            markCanaryHalted(stateDir);
+            persistHaltedSwitch(stateDir);
+          }
+        }
+        const failures: string[] = [];
+        const reportWrite = (note: string): void => {
+          process.stderr.write(`verax-proxy: ${terminalText(note)}\n`);
+          failures.push(note);
+        };
+        try {
+          writeCanaryIncident(stateDir, {
+            id: matched.id,
+            where: matched.where,
+            enforcement,
+            observedAt: timestampMs,
+          });
+        } catch (err) {
+          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+          reportWrite(`canary finding write failed: ${message}`);
+        }
+        const ref = deps.nonce();
+        try {
+          await writeRecord({
+            decision: "deny",
+            reasonCode: CANARY_FINDING,
+            ref,
+            requestHash,
+            inputs: {
+              principal: resolved.inputs.principal,
+              inputs: [],
+              canary: { finding: CANARY_FINDING, id: matched.id, where: matched.where },
+            },
+            effectHash: null,
+            subject: matched.subject,
+            timestampMs,
+          });
+        } catch (err) {
+          const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+          reportWrite(`canary decision record write failed: ${message}`);
+        }
+        if (failures.length > 0) throw new Error(failures.join("; "));
+        return denied(CANARY_FINDING, ref);
+      }
       {
         const halted = await denyIfHalted();
         if (halted) return halted;
-      }
-      {
-        const refused = await denyIfModelChanged(preMetaInputs);
-        if (refused) return refused;
       }
       if (stateDir && diskProbe.freeBytes(stateDir) < deps.policy.limits.diskFreeBytes) {
         const ref = deps.nonce();
@@ -794,14 +974,22 @@ export function createProxy(deps: ProxyDeps) {
         return denied("ledger-disk-low", ref);
       }
       const given = readRef(call.arguments);
+      const labelled = sessionTool(dispatched.name);
+      if (labelled) await ensureTaintLoaded();
 
       const plan = await admission.enqueue(async (): Promise<AdmissionPlan> => {
         // A halt that landed while this call waited must be on the chain before the deny.
         if (stateDir) await syncControlRecords();
+        // The replay already ran outside this queue. The clear file writes, so it stays here.
+        if (labelled) await applySessionClears();
         // A call that waited here behind another admission reads the halt flag again.
         {
           const halted = await denyIfHalted();
           if (halted) return { kind: "done", result: halted };
+        }
+        {
+          const caught = await denyIfCanary();
+          if (caught) return { kind: "done", result: caught };
         }
         {
           const refused = await denyIfModelChanged(preMetaInputs);
@@ -1084,7 +1272,13 @@ export function createProxy(deps: ProxyDeps) {
                     result: await recordHaltedAfterAllow(allow.ref, toRun, principal),
                   };
                 }
-                return launchInner(toRun, principal, allow.ref, scopedRef, boundRows);
+                const liveJti = typeof principal.jti === "string" && principal.jti.length > 0 ? principal.jti : undefined;
+                const liveId = liveJti ? sessionIdOf(principal) : null;
+                const taintMark: SessionMark | null =
+                  liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
+                    ? { session: liveId, jti: liveJti, readsUntrusted: true }
+                    : null;
+                return launchInner(toRun, principal, allow.ref, scopedRef, boundRows, taintMark);
               }
               return { kind: "done", result: deferred(given) };
             }
@@ -1180,6 +1374,55 @@ export function createProxy(deps: ProxyDeps) {
         const modelView = await deps.modelIdentity?.(principal.brain) ?? null;
         const refused = await denyIfModelChanged(preMetaInputs, modelView);
         if (refused) return { kind: "done", result: refused };
+        const session = sessionIdOf(principal);
+        const rawJti = session && typeof principal.jti === "string" ? principal.jti : null;
+        const labels = resolveToolLabels({
+          tool: dispatched.name,
+          policyLabels: deps.policy.toolLabels,
+          documentLabels: deps.downstreamLabels,
+          downstreamTools: deps.downstreamTools,
+          unlabelledDownstream: deps.policy.unlabelledDownstream,
+        });
+        if (session && rawJti && (labels.readsUntrusted || labels.egress)) {
+          recordInputs = {
+            ...recordInputs,
+            session: rawJti,
+            toolLabels: {
+              ...(labels.readsUntrusted ? { readsUntrusted: true as const } : {}),
+              ...(labels.egress ? { egress: true as const } : {}),
+            },
+          };
+        }
+        // An egress call in a tainted session is held, unless the policy says deny.
+        // A call the policy already refused stays refused. A call it already holds
+        // stays held, and the record still names the source.
+        if (session && labels.egress && taintMemory.replayFailed && decision === "allow") {
+          decision = deps.policy.sessionTaint === "deny" ? "deny" : "defer";
+          reasonCode = "taint-unreadable";
+        }
+        let tainted: TaintSource | null = null;
+        if (session && labels.egress && !taintMemory.replayFailed && (decision === "allow" || decision === "defer")) {
+          tainted = taintSourceOf(taintMemory, session);
+          if (tainted) {
+            const rule = deps.policy.rule(verdict.rule);
+            recordInputs = {
+              ...recordInputs,
+              sessionTaint: {
+                sourceRecordId: tainted.sourceRecordId,
+                sourceRef: tainted.sourceRef,
+                rule: verdict.rule,
+                ruleText: rule?.text ?? null,
+              },
+            };
+            if (deps.policy.sessionTaint === "deny") {
+              decision = "deny";
+              reasonCode = "session-tainted";
+            } else if (decision === "allow") {
+              decision = "defer";
+              reasonCode = "session-tainted";
+            }
+          }
+        }
         const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
         // What the brain is told: its own `_ref`, so a retry carries the same key back.
         const shown = typeof given === "string" ? given : ref;
@@ -1232,7 +1475,9 @@ export function createProxy(deps: ProxyDeps) {
         if (stateDir && isProxyHalted(stateDir)) {
           return { kind: "done", result: await recordHaltedAfterAllow(ref, forwarded, principal) };
         }
-        return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs);
+        const taintMark: SessionMark | null =
+          session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
+        return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
       });
 
       if (plan.kind === "done") return plan.result;

@@ -136,7 +136,7 @@ it("signs the expected and measured digests on a model refusal and shows both in
   assert.ok(verifyLine?.includes(measuredDigest) && verifyLine.includes(expectedDigest), verifyLine);
 
   const explained: string[] = [];
-  assert.equal(await runExplain([stateDir, ref], (line) => explained.push(line)), 0, explained.join(""));
+  assert.equal(await runExplain([stateDir, ref], { write: (out: string) => explained.push(out) }, { write: (out: string) => explained.push(out) }), 0, explained.join(""));
   const explainLine = explained.find((line) => line.startsWith(`model ${modelId} `));
   assert.ok(explainLine?.includes(measuredDigest) && explainLine.includes(expectedDigest), explained.join(""));
 });

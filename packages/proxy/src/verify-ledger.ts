@@ -14,8 +14,9 @@
  *               its recorded `effectHash` equals the row's `effectHash`, and
  *               the row carries an attestation and a witness receipt that both
  *               verify under one effect key. The signed COSE payload is
- *               `{ ref, effectHash, witnessClass, resultHash }`, compared after
- *               decode, and the receipt's effect (`body.effects[0]`, every
+ *               `{ ref, effectHash, witnessClass, resultHash }`, plus `session`
+ *               and `sessionId` when the row carries `receivingSession`, compared
+ *               after decode, and the receipt's effect (`body.effects[0]`, every
  *               field the writer put there) must be that same row. A
  *               `third-party` row instead needs a one-row receipt verified
  *               under `thirdPartyPublicKeyPems` supplied by the reader, equal
@@ -90,8 +91,10 @@
  *
  * Control records are a further statement. An allow whose subject is
  * `verax.halt` opens a halt window; an allow whose subject is `verax.resume`
- * closes it. An allow whose subject does not start with `verax.` while a
- * window is open is `allow-while-halted <ref>` and `ok` is false. A deny
+ * closes it. An allow whose subject is `verax.taint-clear` is the operator
+ * clearing a session taint: it does not open or close a window, and it is
+ * not `allow-while-halted`. Any other allow while a window is open is
+ * `allow-while-halted <ref>` and `ok` is false. A deny
  * whose reason is `halted` and which sits outside every window is the
  * warning `halted-deny-without-halt-record <ref>` and does not change `ok`.
  * A ledger with no control record says so, and that sentence is not a violation.
@@ -412,6 +415,7 @@ type EffectOnDisk = {
   resultHash?: unknown;
   attestation?: { coseHex?: unknown };
   receipt?: SignedEffectExtract;
+  receivingSession?: { jti?: unknown; sessionId?: unknown };
 };
 
 function isPublicKeyPem(pem: unknown): pem is string {
@@ -442,9 +446,10 @@ function noteEd25519(pem: string | null | undefined, problems: string[]): void {
 
 /**
  * The writer signs `{ ref, effectHash, witnessClass, resultHash }` as COSE
- * Sign1 and a one-row extract. A row with either missing is not bound. Both
- * must verify under the key the caller settled on for this row's witness
- * class — never a key this row brought by itself.
+ * Sign1 and a one-row extract. When the row carries `receivingSession`, the
+ * payload also has `session` and `sessionId`. A row with either signature
+ * missing is not bound. Both must verify under the key the caller settled
+ * on for this row's witness class — never a key this row brought by itself.
  */
 function effectSignatureCoversRow(effect: EffectOnDisk, effectKey: string | null): boolean {
   const coseHex = effect.attestation?.coseHex;
@@ -458,11 +463,21 @@ function effectSignatureCoversRow(effect: EffectOnDisk, effectKey: string | null
   if (typeof ref !== "string" || typeof effectHash !== "string" || typeof witnessClass !== "string") {
     return false;
   }
+  const receiving = effect.receivingSession;
+  const sessionBound =
+    receiving &&
+    typeof receiving.jti === "string" &&
+    receiving.jti !== "" &&
+    typeof receiving.sessionId === "string" &&
+    receiving.sessionId !== ""
+      ? { session: receiving.jti, sessionId: receiving.sessionId }
+      : null;
   const expected = canonical({
     ref,
     effectHash,
     witnessClass,
     resultHash: typeof effect.resultHash === "string" ? effect.resultHash : null,
+    ...(sessionBound ?? {}),
   });
   let decodedPayload: unknown;
   try {
@@ -1296,13 +1311,16 @@ function controlStatement(records: readonly SignedDecisionRecord[]): {
     const decision = record.claims?.decision;
     const reason = record.claims?.reasonCode;
     const ref = typeof record.claims?.ref === "string" ? record.claims.ref : "?";
-    // Only the two control subjects, with the control effect class, open or
-    // close a window. Any other allow inside one is a violation, including a
-    // downstream tool whose prefix happens to be "verax".
+    // Halt and resume open or close a window. A taint clear is a control
+    // allow and is not a tool that ran during the halt. Any other allow
+    // inside a window is a violation, including a downstream tool whose
+    // prefix happens to be "verax".
     const control = record.claims?.effectClass === "verax.control";
     const halt = control && decision === "allow" && subject === "verax.halt";
     const resume = control && decision === "allow" && subject === "verax.resume";
-    if (halt || resume) controlRecords += 1;
+    const taintClear = control && decision === "allow" && subject === "verax.taint-clear";
+    if (halt || resume || taintClear) controlRecords += 1;
+    if (taintClear) continue;
     if (halt) {
       if (!open) windows += 1;
       open = true;

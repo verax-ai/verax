@@ -4,6 +4,7 @@ import type { SignedDecisionRecord } from "@cedulon/core";
 import { approvalsLogFor, type ApprovalsLog } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { taintOnInputs } from "./session-taint.ts";
 import { lookupResolvedBy } from "./ledger.ts";
 import { loadCheckpoints } from "./checkpoints.ts";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
@@ -437,6 +438,12 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       source: pinSource,
     },
     ...(report.scope ? { scope: report.scope } : {}),
+    ...(inputsDoc &&
+    typeof record.claims.inputsHash === "string" &&
+    sha256Canonical(inputsDoc) === record.claims.inputsHash &&
+    taintOnInputs(inputsDoc)
+      ? { sessionTaint: taintOnInputs(inputsDoc) }
+      : {}),
     finding: {
       code,
       label: guarantee === "conditional" || conditions.length > 0 ? "conditional" : null,

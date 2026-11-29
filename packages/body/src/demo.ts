@@ -127,6 +127,9 @@ function writeConariumDownstream(stateDir: string, child: { command: string; arg
     args: [...child.args],
     trust: "same-user",
     timeoutMs: CONARIUM_TIMEOUT_MS,
+    // The operator labelled this demonstration child as neither. An unlabelled
+    // child is reads-untrusted and egress, and the second query would be held.
+    labels: { query: [], list_tables: [] },
   };
   writeFileSync(path, `${JSON.stringify(document, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   return path;

@@ -614,9 +614,7 @@ describe("model pin", () => {
     assert.equal(shown.includes(ESC), false, JSON.stringify(shown));
 
     let explained = "";
-    const explainCode = await runExplain([ledgerDir, ref!], (s) => {
-      explained += s;
-    });
+    const explainCode = await runExplain([ledgerDir, ref!], { write: (out: string) => (explained += out) }, { write: (out: string) => (explained += out) });
     assert.equal(explainCode, 0, explained);
     assert.ok(explained.includes(escapeOperatorLine(`model ${id} digest ${digest} measured`)), explained);
     assert.equal(explained.includes(ESC), false, JSON.stringify(explained));
@@ -932,9 +930,7 @@ describe("model pin", () => {
     assert.notEqual(edited, raw);
     writeFileSync(inputsPath, edited);
     let explained = "";
-    const code = await runExplain([ledgerDir, ref!], (line) => {
-      explained += line;
-    });
+    const code = await runExplain([ledgerDir, ref!], { write: (out: string) => (explained += out) }, { write: (out: string) => (explained += out) });
     assert.equal(code, 0, explained);
     assert.match(explained, /^model unverified\n/);
     assert.equal(explained.includes("EVIL-MODEL"), false, explained);
@@ -1206,9 +1202,7 @@ describe("model pin c5", () => {
     assert.equal(row?.digest, null);
     assert.equal(row?.id, "local-1");
     let explained = "";
-    const code = await runExplain([expired.stateDir, "exp-1"], (line) => {
-      explained += line;
-    });
+    const code = await runExplain([expired.stateDir, "exp-1"], { write: (out: string) => (explained += out) }, { write: (out: string) => (explained += out) });
     assert.equal(code, 0, explained);
     assert.match(explained, /model local-1 digest none declared/);
   });

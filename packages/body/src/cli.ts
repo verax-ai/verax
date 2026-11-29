@@ -8,13 +8,14 @@ import { runApprove } from "./approve-cli.ts";
 import { attachBodyLog } from "./body-log.ts";
 import { bodyVersion } from "./body-version.ts";
 import { runDemo } from "./demo.ts";
-import { doctorBodyLog, doctorExit, runDoctor } from "./doctor.ts";
+import { doctorBodyLog, doctorExit, downstreamCredentialChecks, runDoctor } from "./doctor.ts";
 import { runDownstreamPin } from "./downstream-pin.ts";
 import { runExplain } from "./explain-cli.ts";
 import { runModelPin } from "./model-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
 import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
 import { runHalt, runResume } from "./halt.ts";
+import { runTaint } from "./taint-cli.ts";
 import { main } from "./main.ts";
 import { runOperator } from "./operator-cli.ts";
 import { runAnchor } from "./anchor-cli.ts";
@@ -24,8 +25,10 @@ import { runVerify } from "./verify-cli.ts";
 import { clearStaleLockAtStart, runUnlock } from "./unlock.ts";
 import { runWitness } from "./witness.ts";
 import { runWatch } from "./watch.ts";
+import { runCanary } from "./canary-cli.ts";
 import { runMemoryRehead } from "./memory-rehead-cli.ts";
 import { runMemoryReattest } from "./memory-reattest-cli.ts";
+import { runPolicy } from "./policy-cli.ts";
 
 const HELP = `verax - the body an agent asks before it acts, and the ledger it answers from.
 
@@ -47,7 +50,11 @@ Usage: verax <command> [options]
   uninstall [--keep-state]
                        stop that body and remove its code. Needs an elevated shell
                        and the same administrator-owned copy.
-  doctor [--json]      check the configuration this process would run with
+  doctor [--json] [--env-file <file>]
+                       check the configuration this process would run with.
+                       --env-file loads that file the way serve does. An install
+                       keeps VERAX_DOWNSTREAM in verax.env; doctor does not open
+                       that file unless this flag names it.
   downstream pin --file <file> --prefix <prefix>
                        list that child's tools once and, after a typed yes,
                        write a manifest beside the document. The document is not edited.
@@ -55,9 +62,6 @@ Usage: verax <command> [options]
                        hash that brain's weights file, or record a hosted
                        model by its identifier, and after a typed yes write
                        a manifest beside the roster. The roster is not edited.
-  explain <stateDir> <ref>
-                       read one decision: its model identifier, the digest
-                       or none, and whether that digest was measured
   demo [--keep]        run a loopback body against a temporary ledger and print what it recorded
        [--with-conarium]  also fetch Conarium with npx, attach it as a child, and put a masked read through the gate
   approve <args>       approve a waiting request from this machine.
@@ -76,6 +80,11 @@ Usage: verax <command> [options]
   report <stateDir> --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--out <file.html>] [--json]
                        period counts from the ledger offline: decisions, approvals,
                        checkpoints, and the same verification verdict as verify
+  policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>
+                       re-evaluate recorded decisions under a policy that is not
+                       switched on. Writes nothing and runs no tool.
+                       Exit 0 when no rehearsed decision changes, 1 when a decision changes,
+                       2 on usage or a read error.
   anchor <stateDir> --service <url>
                        register each checkpoint's hash with a transparency service
                        someone else runs and keep its receipt for verify --anchor-key
@@ -83,6 +92,14 @@ Usage: verax <command> [options]
   watch <stateDir> [--max-silence 30s] [--once] [--on-silence halt|exec] [--exec <command>]
                        halt on silence; --url <https://host/healthz> --token-file <path>
                        reports remotely (remote halt is out of scope)
+  explain <stateDir> <ref>
+                       prints the decision, the reason and the model: its
+                       identifier, the digest or none, and whether that digest
+                       was measured. When the inputs name a taint source, also
+                       the source and the rule
+  taint clear <stateDir> --session <jti>
+                       clear that token's session taint. The body signs the
+                       clear the next time it syncs. A tool call cannot do this.
   halt <stateDir>      stop the body from allowing anything further
   resume <stateDir>    lift a halt; who and when go to halt-history.jsonl
   unlock [--force] <stateDir>   clear a stale ledger lock
@@ -92,6 +109,14 @@ Usage: verax <command> [options]
   memory rehead <stateDir>
                        write a signed head from the current commit chain.
                        The body must be stopped.
+  canary add [--state <dir>] [--label <text>] [--shape api-key|bearer|password|card]
+                       create a canary and print the value once. State is --state or VERAX_STATE_DIR.
+  canary list [--state <dir>]
+                       ids, labels and creation times. Never the values.
+  canary remove [--state <dir>] <id>
+                       retire one canary. It no longer matches.
+  canary plant memory [--state <dir>] [--iss <iss>] [--sub <sub>] <id>
+                       write that canary into memory as an ordinary note, through the memory store.
 
   --help, -h           print this
   --version, -v        print the version
@@ -119,15 +144,15 @@ export type CliHooks = {
 /**
  * Left to run, these read a help flag as a path or as an argument: `verax
  * witness --help` started a witness in a new directory named `--help`. verify,
- * report, anchor and watch print their own usage.
+ * report, anchor, watch, explain and taint print their own usage.
  */
 const ANSWERED_BY_HELP = new Set([
   "approve",
+  "canary",
   "demo",
   "desktop",
   "doctor",
   "downstream",
-  "explain",
   "halt",
   "init",
   "install",
@@ -396,6 +421,19 @@ async function dispatchCli(
     await new Promise(() => {});
   }
   if (argv[0] === "doctor") {
+    const fileFlag = argv.indexOf("--env-file");
+    if (fileFlag !== -1) {
+      const file = argv[fileFlag + 1];
+      if (!file || file.startsWith("-")) {
+        stderr.write("verax doctor --env-file <file>\n");
+        return 78;
+      }
+      const loaded = loadEnvFile(file, env);
+      if (!loaded.ok) {
+        stderr.write(`${terminalText(loaded.reason)}\n`);
+        return 78;
+      }
+    }
     const json = argv.includes("--json");
     const target = doctorStateTarget(env);
     if (target && directoryAccess(target) === "unreadable") {
@@ -405,6 +443,7 @@ async function dispatchCli(
     const nodeLabel = process.platform === "linux" ? linuxNodeLabelCheck() : null;
     const checks = [
       ...runDoctor(env, process.argv),
+      ...(await downstreamCredentialChecks(env)),
       ...liveInstalledChecks(),
       ...(process.platform === "linux" ? [linuxSelinuxCheck()] : []),
       ...(nodeLabel ? [nodeLabel] : []),
@@ -426,6 +465,12 @@ async function dispatchCli(
   if (argv[0] === "verify") {
     return runVerify(argv.slice(1), (s) => stdout.write(`${s}\n`));
   }
+  if (argv[0] === "explain") {
+    return runExplain(argv.slice(1), stdout, stderr);
+  }
+  if (argv[0] === "taint") {
+    return runTaint(argv.slice(1), stdout, stderr);
+  }
   if (argv[0] === "report") {
     return runReport(argv.slice(1), (s) => stdout.write(`${s}\n`));
   }
@@ -442,9 +487,6 @@ async function dispatchCli(
   if (argv[0] === "model") {
     return runModelCli(argv.slice(1), stdout, stderr);
   }
-  if (argv[0] === "explain") {
-    return runExplain(argv.slice(1), (s) => stdout.write(s));
-  }
   if (argv[0] === "witness") {
     const stateDir = argv[1];
     if (!stateDir) {
@@ -455,11 +497,17 @@ async function dispatchCli(
     await runWitness(stateDir);
     return 0;
   }
+  if (argv[0] === "canary") {
+    return runCanary(argv.slice(1), stdout, stderr, env);
+  }
   if (argv[0] === "memory") {
     if (argv[1] === "rehead") {
       return runMemoryRehead(argv.slice(1), stdout, stderr, env);
     }
     return runMemoryReattest(argv.slice(1), stdout, stderr, env);
+  }
+  if (argv[0] === "policy") {
+    return runPolicy(argv.slice(1), stdout, stderr);
   }
   const head = argv[0];
   if (head !== undefined && !head.startsWith("--")) {

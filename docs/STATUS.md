@@ -9,10 +9,10 @@ are stated separately before the historical record. Everything under
 commit that added it, not the tree today, and an early phase says things
 that later phases replaced. Read the matrix first.
 
-## Capability matrix — 0.9.0
+## Capability matrix — 0.10.0
 
 Released on npm as `@verax-ai/body`, `@verax-ai/proxy` and
-`@verax-ai/inventory` 0.9.0, and in the MCP registry as
+`@verax-ai/inventory` 0.10.0, and in the MCP registry as
 `io.github.verax-ai/verax`. `Since` is the earliest published version
 whose tree already carried that row's guard, read off the `v0.1.1` tag
 and the `0.1.0` release commit, so a customer can tell a capability that
@@ -50,6 +50,10 @@ what that test covers, not a wider claim.
 | SCRAPI registration | 0.9.0 | With an x5chain, `verax anchor` and `verax witness` register each checkpoint over SCRAPI as a Signed Statement (RFC 9943) and keep the receipt. | Resolve the did:x509 in `verify`; the service does when it registers. Only one SCRAPI service has been tried, with a permissive registration policy. | `anchor-scrapi`, `signed-statement`, `ccf-receipt` |
 | Period report | 0.9.0 | `verax report <stateDir> --from --to` reads a ledger offline and counts only what `verax verify` attested, for a stated window. | Show argument values, payee names, amounts, prompts or operator names. | `report` |
 | RS256 agent tokens | 0.9.0 | An agent token may be RS256 as well as ES256 or EdDSA; an RSA key under 2048 bits, HS256, PS256, RS256 against an EC key and `alg: none` are refused. An audience that is not an http(s) URL gets a 401 with a plain Bearer challenge. | Change operator credentials, which stay a passkey or the CLI at the machine. | `auth-rs256-audience` |
+| Canary | 0.10.0 | `verax canary add` creates a credential-shaped value (an API key, a bearer token, a password, or a 16-digit number that does not pass the Luhn check the card detector uses), stores it in `canaries.json` with owner-only permissions, and prints the value once. `verax canary list` prints the id, the label and the creation time, and does not print the value. `verax canary remove` retires one. `verax canary plant memory` writes it through the memory store as an ordinary note. The body must be stopped: while it holds the ledger lock the command refuses with `canary-plant-body-running` and writes nothing. Before a tool runs, the gate compares every active canary with the call arguments, which are also the body `message.send` is about to queue, an egress call is about to hand off, and a downstream call is about to forward. It matches the exact value, and that value written as hex in any letter case, as base64 or base64url at any of the three byte alignments (including a longer run). Percent-encoding is decoded up to three times (an invalid `%` sequence left as it is, and `+` read as a space). The hex and base64 forms are searched in each decoded form, and in that form with whitespace and line breaks removed, so a percent-encoded space or line break does not hide an encoding. A JSON number is read as its decimal digits. Ordinary text is allowed only inside that scan. With one active canary, 1,000,001 characters, three 400 KB fields, or an object 33 levels deep is a signed deny `canary-unscanned` and does not halt. The raw value is still searched past that limit, and a value that is found halts. A match is a signed deny `canary-exfiltration`, a local finding file naming the canary id and the place in the call, and, unless the policy sets `canary` to `deny`, the same halt switch `verax halt` writes. The finding file's purpose is `verax.canary-finding.v1`. It is not signed and no alarm is sent. The decision and the finding file do not contain the value. A later call is a signed deny `halted`. | Catch a secret that was not planted. See a value that was hashed, encrypted, or changed by more than those encodings. Stop a tool that has already returned. Print the value again from `canary list`, or copy it into the decision. A canary catches exfiltration of the canary itself, not of every secret. | `canary`, `canary-perf` |
+| Session taint | 0.10.0 | After a tool labelled `reads-untrusted` returns, the gate holds an egress call in the same tenant and JWT `jti` for an operator. The decision names the source record, and `verax taint clear` queues a clear that the body signs at its next sync. | Carry taint across sessions or through stored memory; hold an egress call decided before the untrusted call returns. | `session-taint`, `session-taint-http` |
+| Policy rehearsal | 0.10.0 | `verax policy rehearse --policy <file>` reads the ledger and re-evaluates each recorded decision under that policy. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does, 2 on usage or a read error. `held` is the ledger's defer. When the rehearsed policy's hash is the hash on the record, the decision is unchanged. Otherwise a decision the rehearsal cannot reproduce is counted as not rehearsable, never as changed or unchanged: a rule that needs an argument, a counter, free space or text the record does not keep; a data-class policy, because the proxy refuses arguments deeper than 64 before any rule and the record does not keep them; a higher disk limit than the recorded policy, which the proxy checks before any rule; an allow or a hold whose recorded policy snapshot is missing or unreadable; a deny for memory.get or audit.explain that would become an allow or a hold, because the tenant gate reads arguments the record does not keep; or a timestamp outside -8.64e15..8.64e15. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
+| HTTP downstream credential | 0.10.0 | On attach and on `verax doctor --env-file`, one MCP `initialize` is sent to each HTTP child with no configured headers, using the protocol version the real connection sends. The probe reads the stream as it arrives and counts only the message whose `id` is that request. A body with no JWKS file refuses; a body with a JWKS file refuses when `VERAX_INSTALLED=1` (written by `verax install`). It refuses a child with no credential header, one that returns a JSON-RPC result (`"error": null` counts), or a 2xx the probe cannot read (timeout after the headers, 1 MiB cap, or bytes that are not that message) as `downstream-http-credential-required`. Any other outcome is `downstream-http-credential-undecided`: a status other than 401 or 403, a JSON-RPC `error`, a connection error, or a timeout before the headers. Only 401 and 403 allow attach when a header is set. An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. `verax doctor --env-file` loads the file the way `verax serve --env-file` does and does not open `verax.env` on its own. Local mode (`verax init --local`) only warns, including one line on stderr at attach. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. A non-empty header counts as a credential; the probe is what decides the call. | `downstream-http-credential` |
 
 What stays unproven for every row above: none of it has run against a
 paying customer's production traffic. The pilot drills in
@@ -623,7 +627,7 @@ it into JSON text, so the agent saw the base64 bytes as text.
 ### Upgrading an installed service from 0.8.0, 0.8.1 or 0.8.2 on Windows
 
 Update the command first, in an elevated shell:
-`npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.9.0`.
+`npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.10.0`.
 `verax uninstall --keep-state` keeps the service account only from 0.8.1 on. Run
 the rest from that copy, because `--prefix` does not change `PATH`:
 `& "$env:ProgramFiles\verax-cli\verax.cmd" uninstall --keep-state`, which stops
@@ -832,9 +836,50 @@ The container image is built on `node:24-alpine` with `apk upgrade`.
 
 Guards: `auth-rs256-audience`.
 
+## Policy rehearsal — since 0.10.0
+
+Use `verax policy rehearse --policy <file>` to compare a proposed policy
+with decisions already recorded in the ledger.
+
+Guard: `policy-rehearsal`.
+
+## HTTP downstream credential — since 0.10.0
+
+A body without a JWKS file refuses an HTTP downstream that has no
+credential in `headers`, that answers one
+`initialize` sent with none of those headers
+(`downstream-http-credential-required:<prefix>`), or whose probe cannot
+decide (`downstream-http-credential-undecided:<prefix>`). A body with a
+JWKS file refuses in the same cases when `VERAX_INSTALLED=1`. The probe
+sends the protocol version the real connection sends, reads the stream as
+it arrives, and counts only the message whose `id` is its request. A
+JSON-RPC `result` is enough (`"error": null` counts), and a 2xx that times
+out after the headers, passes 1 MiB before that message, or does not parse,
+is refused the same way. Only 401 and 403 count as the child refusing the
+probe. Any other status, a JSON-RPC `error`, a connection error, or a
+timeout before the headers is undecided. `"unauthenticated":
+"acknowledged"` is the only way to attach it anyway, and that field is part
+of the pin. `verax install` writes `VERAX_INSTALLED=1` into `verax.env`.
+`verax doctor --env-file <file>` loads that file the way `verax serve
+--env-file` does, fails when the probe sees a result or cannot decide, and
+warns for an acknowledgement. Doctor does not open `verax.env` unless the
+flag names it. `verax init --local` does not write `VERAX_INSTALLED` and
+only warns; at attach that warning is one line on stderr.
+
+Guard: `downstream-http-credential`.
+
+## Session taint — since 0.10.0
+
+One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. The body refuses a token with none, so every call through the served body is tracked, and any other `jti` is a session. An in-process `proxy.call` without a `jti` is not tracked. The same `jti` under two tenants is two sessions, and one clear does not open both. After a call labelled `reads-untrusted` returns, an egress call in that session is held for an operator. The default labels are `message.read` (`reads-untrusted`), `message.send` and `spend` (`egress`); `memory.get`, `memory.put` and `audit.explain` have neither. An unlabelled downstream tool is both, unless the policy says `unlabelledDownstream: "neither"` or names the tool. `verax doctor` lists the unlabelled ones. The held or denied decision's inputs name the record id of the call that tainted the session. `verax explain` prints that source and the rule. `verax taint clear` appends a line the body signs on its next sync; a tool call cannot clear it.
+
+Taint follows sessions this body can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. An egress call decided before the untrusted call returns is not held. A new `jti` starts clean. Restarting the process does not.
+
+Guard: `session-taint`.
+
 ## Model incident
 
-Not in the 0.9.0 matrix. A pinned weights file that does not match its
+Not in a release: the matrix above is 0.10.0, and this section is the
+tree after that release. A pinned weights file that does not match its
 pin, or a pin manifest that does not match the roster, writes
 `<stateDir>/model-incidents/<eventId>.json`. The file stays after the
 alarm is delivered. `verax verify` and `verax doctor` read it.

@@ -208,6 +208,7 @@ function signedEffectFields(
 ): Pick<LedgerEffect, "receipt" | "attestation"> {
   if (!signer) return {};
   const clean = asEffectRow(row);
+  const receiving = receivingSessionOf(row);
   const receipt = signEffectExtract(
     {
       deciderId: "verax-proxy",
@@ -225,6 +226,7 @@ function signedEffectFields(
       effectHash: clean.effectHash,
       witnessClass,
       resultHash: resultHash ?? null,
+      ...(receiving ? { session: receiving.jti, sessionId: receiving.sessionId } : {}),
     }),
     "utf8",
   );
@@ -242,6 +244,13 @@ function asEffectRow(row: EffectRow): EffectRow {
     timestampMs: row.timestampMs,
     ...(row.actor !== undefined ? { actor: row.actor } : {}),
   };
+}
+
+function receivingSessionOf(row: EffectRow): { jti: string; sessionId: string } | undefined {
+  const extra = (row as EffectRow & { receivingSession?: { jti?: unknown; sessionId?: unknown } }).receivingSession;
+  if (!extra || typeof extra.jti !== "string" || extra.jti === "") return undefined;
+  if (typeof extra.sessionId !== "string" || extra.sessionId === "") return undefined;
+  return { jti: extra.jti, sessionId: extra.sessionId };
 }
 
 function asStoredEffect(
@@ -262,6 +271,8 @@ function asStoredEffect(
     ...signedEffectFields(row, witnessClass, resultHash, signer),
   };
   if (resultHash !== undefined) stored.resultHash = resultHash;
+  const receiving = receivingSessionOf(row);
+  if (receiving) stored.receivingSession = receiving;
   return stored;
 }
 
@@ -307,7 +318,11 @@ function noteReauth(map: Map<string, string>, row: DecisionIndexRow): void {
 
 function noteCounted(times: number[], row: DecisionIndexRow): void {
   // A halt or resume is not a tool call. Counting it would spend the rate budget on the switch.
-  if (row.reasonCode === "operator-halt" || row.reasonCode === "operator-resume") return;
+  // A halt, a resume, or a session-taint clear is not a tool call. Counting it
+  // would spend the rate budget on the operator's command.
+  if (row.reasonCode === "operator-halt" || row.reasonCode === "operator-resume" || row.reasonCode === "taint-cleared") {
+    return;
+  }
   if (row.decision === "allow" || row.decision === "defer") times.push(row.timestampMs);
 }
 
