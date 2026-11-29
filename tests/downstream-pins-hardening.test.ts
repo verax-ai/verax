@@ -211,10 +211,13 @@ describe("the pin command, hardened", { timeout: 60_000 }, () => {
     const dir = temp();
     const file = join(dir, "downstream.json");
     writeFileSync(file, JSON.stringify({ prefix: "rea", url: await child([tool("a")]) }), "utf8");
-    assert.equal(await runDownstreamPin({ file, prefix: "rea" }, { out: () => undefined, ask: async () => "yes" }), 0);
+    const printed: string[] = [];
+    assert.equal(await runDownstreamPin({ file, prefix: "rea" }, { out: (line) => printed.push(line), ask: async () => "yes" }), 0);
     const folder = join(dir, "definitions");
     assert.equal(statSync(folder).mode & 0o005, 0o005, "definitions/ is world-traversable");
-    const digest = sha256Canonical({ v: 1, prefix: "rea", selected: null, tools: { a: tool("a") } });
+    // The manifest's name is the digest the command prints; the manifest also carries the description scan.
+    const digest = printed.join("\n").match(/"pins": "sha256:([0-9a-f]{64})"/)?.[1];
+    assert.ok(digest, "the pin command prints the manifest's digest");
     assert.equal(statSync(join(folder, `${digest}.json`)).mode & 0o004, 0o004, "the manifest is world-readable");
   });
 });
