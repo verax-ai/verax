@@ -885,6 +885,74 @@ is not on npm.
 | --- | --- | --- | --- | --- |
 | Tool description scan | not released | When `verax downstream pin` lists a child, and again when a downstream attaches, the body scans each tool's name, description and every string in its input schema against rule list 1 (`docs/design/tool-pinning.md`). The list flags phrases that address the model (`ignore`, `instead`, `before using`, `do not tell`, `system prompt`, `you must`, `always call`), another tool's name from this child or another attached child, `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address, and a description longer than 2048 UTF-8 bytes. Characters the pin screen escapes are removed before the match, except tab, line breaks and space separators. Every rule reads one normal form. For a phrase, a secret path and a shadow name, a removed mark is nothing between the letters of a word and an optional space at a word boundary, so a mark in both places does not hide a phrase. A phrase gap is any whitespace run (tab, line break, NBSP, U+3000, U+2028, or more than one ordinary space), that optional space, or `_`. The finding keeps the original span and the pin prints it escaped. A URL and an e-mail read that same normal form with the removed marks deleted, and the span is mapped back to the original text, so one mark does not hide the address or shorten it. A URL or an e-mail is found from `://` or `@` on that deleted text, extended a bounded distance on each side. On either side of a phrase or a secret path, a word is an ASCII letter or digit, so `_` does not hide the match. The `i` flag also folds U+212A to `k` and U+017F to `s`. A URL scheme starts at the first letter whose previous character is not a letter. An e-mail may start at `_` and ends at a valid domain; `_` after it, or a digit run after a letter TLD, does not swallow the address. A dotted numeric host is not an address. A shadow name skips a run of `_` or `-` on either side and is a hit unless a letter or digit follows that run. Each string is matched only through its first 64 KiB. A tool keeps at most 32 findings and at least one of each rule. The last line is `N more`, and that line's id is a digest of the ids the cap skipped. Findings and `descriptionRules` (`"1"`) are written into the pin manifest, and a later pin prints a finding the named manifest did not have. `"toolDescriptionFindings": "refuse"` on the policy stops the attach unless the child's `ackFindings` lists every finding id. Absent, or `record`, the body attaches, writes one stderr line per child with the finding count and ids, and records that count on the child's start line when it is not zero. | Prove a description is safe. The list is fixed: other words for the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not scanned. A name shorter than 3 characters is not a shadow hit. It does not refuse unless the operator sets `refuse`. Hits past the 32 are not listed on their own. The `more` line names their count. A rule that already has a kept finding can be among them. Pattern matching stops at 64 KiB of a string; the length rule still counts the whole description. | `tool-description-scan` |
 
+## Model incident
+
+Not in a release: the matrix above is 0.10.0, and this section is the
+tree after that release. A pinned weights file that does not match its
+pin, or a pin manifest that does not match the roster, writes
+`<stateDir>/model-incidents/<eventId>.json`. The file stays after the
+alarm is delivered. `verax verify` and `verax doctor` read it.
+
+This is not a `verax.incident.v1` record. That purpose stays a global
+memory-integrity halt: `scopeKind` `global`, `enforcementState`
+`halted`, an integrity `triggerCode`, and `keyId`. A model incident does
+not write `<stateDir>/halted` and does not stop other brains.
+
+The file is an envelope `{ payload, sig }`. `sig` is ed25519 over
+`canonical(payload)`, the record private key, the same construction the
+alarm outbox already uses. `payload` fields:
+
+| Field | Value |
+| --- | --- |
+| `v` | `1` |
+| `purpose` | `verax.model-incident.v1` |
+| `eventId` | UUID |
+| `observedAt` | milliseconds |
+| `triggerCode` | `model-weights-changed` or `model-pin-invalid` |
+| `brain` | the roster id |
+| `scopeKind` | `brain` |
+| `enforcementState` | `refused` |
+| `keyId` | SHA-256 of the record public key SPKI DER, first 16 hex characters |
+| `finding` | `model-weights-changed:<brain>` or `model-pin-invalid:<brain>` |
+| `pinned` | the pinned weights digest, or `pin` when the manifest itself is not usable |
+| `measured` | the SHA-256 Verax computed for this check, or null when it could not hash the file |
+
+The envelope does not carry the weights path, memory contents, or a tool
+argument. When `alarmWebhookUrl` is set, the same envelope is written to
+`alarm-outbox` and posted to that webhook. A 2xx removes the outbox
+copy. The file under `model-incidents` stays. `verax verify` prints one
+line per incident and says whether the signature verifies under the
+record public key (`keys/record.public.pem`, or `VERAX_KEYS_DIR` when
+that is set). `verax doctor` does the same as a `model-incident:<eventId>`
+check.
+
+A decision's model `digest` is a hash Verax computed, or null.
+`source` is `measured` only when the digest is the one Verax last
+computed for that file: when the process started, or when the file's
+size or modification time last changed (`verax approve` computes it
+each time).
+A model carried from an earlier row when the gate returns
+nothing is `declared` with `digest` null. A missing weights
+file is not stored as the pinned digest with `measured`.
+
+A roster path that names no file is still no model declaration. A file
+that is present and unreadable, not JSON, or rejected by the roster
+parser (including another brain's `state`) stops start with
+`model-roster-invalid` only when a manifest file is in `models/` beside
+the roster, or this process's last good read had a brain that declared
+a model. Otherwise the inventory door still serves null plus the reason.
+While running, that failed read refuses only those brains.
+`verax approve` builds a fresh gate, so it has no last good read. When
+the roster is invalid and a manifest in `models/` names the brain,
+approve refuses that brain until the roster parses again. A missing
+roster file stays no declaration.
+
+`verax explain` shows a model only from the inputs row whose canonical
+hash is the decision's signed `inputsHash`. A row changed after signing
+is `model unverified`.
+
+Guards: `model-pin`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

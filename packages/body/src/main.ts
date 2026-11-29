@@ -71,7 +71,7 @@ export async function main(
       process.stderr.write(`${terminalText(err.message)}\n`);
       process.exit(err.code);
     }
-    if (err instanceof Error && err.message.startsWith("downstream-")) {
+    if (err instanceof Error && (err.message.startsWith("downstream-") || err.message.startsWith("model-"))) {
       process.stderr.write(`${terminalText(err.message)}\n`);
       endProcess(EX_CONFIG);
       return;

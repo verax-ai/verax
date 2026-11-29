@@ -38,6 +38,7 @@ import { auditExplain } from "./tools/audit.ts";
 import { messageRead, messageSend } from "./tools/message.ts";
 import { spendAuthorize } from "./tools/spend.ts";
 import { requestWitnessCheckpoint, requestWitnessSign } from "./witness.ts";
+import type { ModelGate } from "./model-pin.ts";
 
 export type BoundInput = { id: string; versionHash: string };
 
@@ -74,6 +75,8 @@ export type BodyServices = {
   memoryStore: MemoryStore;
   stopAlarms: () => Promise<void>;
   keysDir?: string;
+  /** Roster model check. Absent when the body was not given an inventory file. */
+  modelIdentity?: ModelGate["identity"];
 };
 
 function isLegacyExplainPin(value: string): boolean {
@@ -119,6 +122,7 @@ export function createBodyServices(opts: {
   headDir?: string;
   alarmWebhookUrl?: string;
   alarmRetryMs?: number;
+  modelGate?: ModelGate;
 } & (
   | { policyFile: string; policySnapshot?: never }
   | { policyFile?: never; policySnapshot: BodyPolicySnapshot }
@@ -259,6 +263,7 @@ export function createBodyServices(opts: {
     nonce,
     inner,
     resolveInput: (id, principal) => readMemoryMeta(opts.stateDir, id, principal, store, onIntegrity),
+    ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
     ...(extraNames.length > 0 ? { downstreamTools: new Set(extraNames) } : {}),
     ...(opts.downstreamLabels !== undefined ? { downstreamLabels: opts.downstreamLabels } : {}),
     checkTenantMismatch: async (call, principal) => {
@@ -294,5 +299,6 @@ export function createBodyServices(opts: {
     memoryStore: store,
     stopAlarms,
     ...(opts.keysDir ? { keysDir: opts.keysDir } : {}),
+    ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
   };
 }

@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import type { Server } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -18,25 +19,32 @@ async function withBody(
   const stateDir = mkdtempSync(join(tmpdir(), "verax-inv-http-"));
   const audience = "http://127.0.0.1/verax-test";
   const issuer = await startDevIssuer(0, audience);
-  const server = await listen({
-    issuer: issuer.issuer,
-    jwksUrl: issuer.jwksUrl,
-    audience,
-    stateDir,
-    bindHost: "127.0.0.1",
-    bindPort: 0,
-    policyFile,
-    tlsTerminated: false,
-    inventoryFile,
-  });
-  const port = (server.address() as { port: number }).port;
+  let server: Server | undefined;
   try {
+    server = await listen({
+      issuer: issuer.issuer,
+      jwksUrl: issuer.jwksUrl,
+      audience,
+      stateDir,
+      bindHost: "127.0.0.1",
+      bindPort: 0,
+      policyFile,
+      tlsTerminated: false,
+      inventoryFile,
+    });
+    const port = (server.address() as { port: number }).port;
     await fn(`http://127.0.0.1:${port}`, (scope) => issuer.sign({ scope }));
   } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
-    await issuer.close();
+    const opened = server;
+    try {
+      if (opened) {
+        await new Promise<void>((resolve, reject) => {
+          opened.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    } finally {
+      await issuer.close();
+    }
   }
 }
 
@@ -90,6 +98,31 @@ describe("GET /api/inventory", () => {
     const broken = join(dir, "broken.json");
     writeFileSync(broken, "{", "utf8");
     await withBody(broken, async (base, sign) => {
+      const audit = await sign("verax:read verax:audit");
+      const res = await fetch(`${base}/api/inventory`, {
+        headers: { authorization: `Bearer ${audit}` },
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { inventory: null, reason: "invalid-json" });
+    });
+  });
+
+  it("a BOM and an empty roster without pins are absence with a reason", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-inv-bom-"));
+    const bom = join(dir, "bom.json");
+    writeFileSync(bom, `\uFEFF${readFileSync(sample, "utf8")}`, "utf8");
+    await withBody(bom, async (base, sign) => {
+      const audit = await sign("verax:read verax:audit");
+      const res = await fetch(`${base}/api/inventory`, {
+        headers: { authorization: `Bearer ${audit}` },
+      });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { inventory: null, reason: "invalid-json" });
+    });
+
+    const empty = join(dir, "empty.json");
+    writeFileSync(empty, "", "utf8");
+    await withBody(empty, async (base, sign) => {
       const audit = await sign("verax:read verax:audit");
       const res = await fetch(`${base}/api/inventory`, {
         headers: { authorization: `Bearer ${audit}` },

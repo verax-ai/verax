@@ -17,9 +17,11 @@
  * unattested. A record, effect or witness key cannot be a third-party pin.
  */
 import { readFileSync } from "node:fs";
+import { modelIncidentLine, modelIncidentRecord, readModelIncidents } from "./model-incident.ts";
 
 import { terminalLines, terminalText, verifyLedger, type VerifyResult } from "@verax-ai/proxy";
 import { verifyApprovalSignatures, type ApprovalSignatureReport } from "./approval-signature.ts";
+import { escapeOperatorLine } from "./downstream-pin.ts";
 import { verifyControlSignatures, type ControlSignatureReport } from "./control-signature.ts";
 import { directoryAccess, unreadableSentence } from "./install.ts";
 import { readStartSummary, startLines, type StartSummary } from "./heartbeat.ts";
@@ -285,6 +287,7 @@ export function renderVerify(
   approval: ApprovalSignatureReport = APPROVAL_NOT_CHECKED,
   control: ControlSignatureReport = CONTROL_NOT_CHECKED,
   starts?: StartSummary,
+  modelIncidents: readonly string[] = [],
 ): string {
   const lines: string[] = [];
   lines.push(`ledger        ${r.directory}`);
@@ -345,6 +348,12 @@ export function renderVerify(
   lines.push(r.index.line);
   lines.push(r.effectCompleteness);
   lines.push(r.inputs.line);
+  for (const model of r.models ?? []) {
+    const digest = model.digest === null ? "none" : model.digest;
+    const expected = model.expectedDigest === undefined ? "" : ` expected ${model.expectedDigest}`;
+    lines.push(escapeOperatorLine(`model ${model.ref} ${model.id} digest ${digest} ${model.source}${expected}`));
+  }
+  for (const incident of modelIncidents) lines.push(incident);
   if (r.tail.checkpoint) {
     const head = r.tail.checkpoint.chainHeadHash ?? "(no head hash)";
     const holds =
@@ -505,6 +514,9 @@ export async function runVerify(
     out(terminalText(unreadableSentence(dir, "verify")));
     return 77;
   }
+  const modelIncidents = readModelIncidents(dir, process.env.VERAX_KEYS_DIR);
+  const modelIncidentLines = modelIncidents.map(modelIncidentLine);
+  const modelIncidentJson = modelIncidents.map(modelIncidentRecord);
 
   let result: VerifyResult;
   try {
@@ -558,9 +570,14 @@ export async function runVerify(
       approvalSignatures: APPROVAL_NOT_CHECKED,
       controlSignatures: CONTROL_NOT_CHECKED,
       starts,
+      ...(modelIncidentJson.length > 0 ? { modelIncidents: modelIncidentJson } : {}),
     };
     // Human lines are escaped in renderVerify. JSON keeps the breaks it wrote.
-    out(json ? terminalLines(JSON.stringify(failedReport, null, 2)) : renderVerify(failed, APPROVAL_NOT_CHECKED, CONTROL_NOT_CHECKED, starts));
+    out(
+      json
+        ? terminalLines(JSON.stringify(failedReport, null, 2))
+        : renderVerify(failed, APPROVAL_NOT_CHECKED, CONTROL_NOT_CHECKED, starts, modelIncidentLines),
+    );
     return EX_VERIFY_FAILED;
   }
   const completed = await completeVerify(dir, result, {
@@ -575,12 +592,13 @@ export async function runVerify(
     approvalSignatures: completed.approval,
     controlSignatures: completed.control,
     starts: completed.starts,
+    ...(modelIncidentJson.length > 0 ? { modelIncidents: modelIncidentJson } : {}),
   };
   // Human lines are escaped in renderVerify. JSON keeps the breaks it wrote.
   out(
     json
       ? terminalLines(JSON.stringify(reported, null, 2))
-      : renderVerify(completed.result, completed.approval, completed.control, completed.starts),
+      : renderVerify(completed.result, completed.approval, completed.control, completed.starts, modelIncidentLines),
   );
   return completed.result.ok ? 0 : EX_VERIFY_FAILED;
 }

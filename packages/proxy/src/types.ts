@@ -280,9 +280,43 @@ export type ApprovalSignature = {
   rpId: string;
 };
 
+/**
+ * The model a brain's decision was made under. `digest` is the SHA-256
+ * Verax last computed for the weights file (when the process started, or
+ * when the file's identity, size or timestamps last changed; `verax approve`
+ * computes it each time), or null when it did not hash a file. It is never a pinned
+ * digest Verax did not compute. `source` is `measured` only when `digest`
+ * is that hash. A hosted model, an unpinned file, and a weights file that
+ * could not be hashed are
+ * `declared` with `digest` null. A model carried from an earlier row when
+ * the gate returns nothing is `declared` with `digest` null.
+ */
+export type DecisionModel = {
+  id: string;
+  digest: string | null;
+  source: "measured" | "declared";
+  /** Expected weights SHA-256 when known on a model refusal. */
+  expectedDigest?: string;
+};
+
+/** What the body knows about one brain's model at the moment of a decision. */
+export type ModelIdentity = DecisionModel & { refusal: string | null };
+
+/**
+ * Model fields from the signed defer row that matches the decision being
+ * approved. A measured digest is pin evidence when a fresh gate cannot read
+ * the roster and has neither a manifest nor a persisted pin.
+ */
+export type ModelPinEvidence = {
+  source?: "measured" | "declared";
+  digest?: string | null;
+};
+
 export type DecisionInputs = {
   principal: { brain: string; scopes: string[]; iss?: string; tenant?: string; org?: string };
   inputs: DecisionInputRow[];
+  /** Present only when the roster declares a model for this brain. */
+  model?: DecisionModel;
   approver?: {
     id: string;
     via: ApprovalChannel | "proxy";
@@ -358,6 +392,11 @@ export type ProxyDeps = {
   resolveInput?: (id: string, principal?: Principal) => Promise<ResolvedInput | null>;
   /** True when the call names another tenant's memory id or decision ref. */
   checkTenantMismatch?: (call: ToolCall, principal: Principal) => Promise<boolean>;
+  /**
+   * Roster lookup for the brain on this call. Absent, decisions are written
+   * exactly as before. A refusal is a signed deny; the tool does not run.
+   */
+  modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
   /** Prefixed downstream tool names attached for this process. */
   downstreamTools?: ReadonlySet<string>;
   /**
@@ -406,6 +445,13 @@ export type ExplainPair = {
 
 export type ExplainResult = {
   record: SignedDecisionRecord;
+  /** The model on the inputs row this record's `inputsHash` names, when that row matches. */
+  model?: DecisionModel;
+  /**
+   * An inputs row for this ref carries a model, and no row matches the signed
+   * `inputsHash`. The model on the unmatched row is not this record's.
+   */
+  modelUnverified?: boolean;
   effect: LedgerEffect | null;
   pair?: ExplainPair;
   finding: ExplainFinding;

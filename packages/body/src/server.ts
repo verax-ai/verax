@@ -33,6 +33,7 @@ import { agentsWindow } from "./agents.ts";
 import { copyDefinition } from "./definitions.ts";
 import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
+import { createModelGate, type ModelGate } from "./model-pin.ts";
 import { createBodyServices, loadBodyPolicy, TOOL_NAMES } from "./wiring.ts";
 import {
   httpCredentialFinding,
@@ -509,8 +510,28 @@ function downstreamLabelArgs(
 
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
+  // Keys first: a weights mismatch signs its incident with the record key
+  // and posts it, when a webhook is configured, before the throw. Listen
+  // does not open. A file that changes after a clean start is refused on
+  // the next decision, without hashing while the size and modification time
+  // are unchanged. A roster that is missing is no declaration. A roster
+  // that exists and cannot be parsed throws model-roster-invalid only when
+  // a manifest is in models/ beside it, the last good read had a model, or
+  // the state directory records a verified pin or a pin refusal.
   const keysDir = resolveKeysDir(config.stateDir, config.keysDir);
   const signers = loadOrCreateSigners(config.stateDir, keysDir);
+  const inventoryFile = config.inventoryFile?.trim() ?? "";
+  let modelGate: ModelGate | undefined;
+  if (inventoryFile !== "") {
+    modelGate = createModelGate({
+      inventoryFile,
+      stateDir: config.stateDir,
+      publicKeyPem: signers.recordSigner.publicKeyPem,
+      privateKeyPem: signers.recordSigner.privateKeyPem,
+      ...(config.alarmWebhookUrl ? { alarmWebhookUrl: config.alarmWebhookUrl } : {}),
+    });
+    await modelGate.assertStart();
+  }
   const bodyPublicKeyPems = [signers.recordSigner.publicKeyPem, signers.effectSigner.publicKeyPem];
   if (config.downstreamFile) {
     try {
@@ -556,6 +577,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
       ...(config.alarmWebhookUrl ? { alarmWebhookUrl: config.alarmWebhookUrl } : {}),
       ...(config.alarmRetryMs !== undefined ? { alarmRetryMs: config.alarmRetryMs } : {}),
       ...(extraTools.length > 0 ? { extraTools } : {}),
+      ...(modelGate ? { modelGate } : {}),
       ...downstreamLabelArgs(downstreamSpecs),
     });
   } catch (err) {

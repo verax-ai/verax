@@ -65,6 +65,11 @@ function escapeLine(text: string): string {
   return escapeVisible(text.replace(/\\/g, "\\\\"));
 }
 
+/** Paths and names on the pin listing. A backslash is doubled, then the display class is escaped. */
+export function escapeOperatorLine(text: string): string {
+  return escapeLine(text);
+}
+
 export function renderToolEntry(entry: unknown): string {
   let encoded: string;
   try {
