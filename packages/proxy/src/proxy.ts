@@ -18,6 +18,7 @@ import { diskProbe } from "./disk.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "./in-flight-log.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { inputsLogFor } from "./inputs.ts";
+import { modelForDecision } from "./model-record.ts";
 import { controlUnchanged, createControlMemory, syncHaltControl } from "./control-sync.ts";
 import { createOperatorRemovalMemory, operatorRemovalUnchanged, syncOperatorRemovalControl } from "./operator-removal-sync.ts";
 import { createRevokeMemory, revokeUnchanged, syncRevokeControl } from "./revoke-sync.ts";
@@ -46,7 +47,7 @@ import {
 import { spokenReason } from "./spoken-reason.ts";
 import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
-import type { DecisionInputRow, DecisionInputs, Ledger, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
+import type { DecisionInputRow, DecisionInputs, Ledger, ModelIdentity, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
 import { isTextContent } from "./types.ts";
 
 type SessionMark = { session: string; jti: string; readsUntrusted: true };
@@ -294,9 +295,17 @@ export function createProxy(deps: ProxyDeps) {
     subject: string;
     timestampMs: number;
     decider?: string;
+    modelView?: ModelIdentity | null;
   }): Promise<void> {
-    const inputsHash = sha256Canonical(opts.inputs);
-    await inputsLog.append(opts.ref, opts.inputs);
+    const view = opts.modelView !== undefined
+      ? opts.modelView
+      : opts.inputs.model === undefined
+        ? await deps.modelIdentity?.(opts.inputs.principal.brain) ?? null
+        : null;
+    const model = modelForDecision(view);
+    const inputs = model ? { ...opts.inputs, model } : opts.inputs;
+    const inputsHash = sha256Canonical(inputs);
+    await inputsLog.append(opts.ref, inputs);
     await deps.ledger.appendDecisionChained((prevRecordHash) => {
       const signed = signDecisionRecord(
         {
@@ -803,6 +812,7 @@ export function createProxy(deps: ProxyDeps) {
               approvals,
               inputsLog,
               budgetGuard,
+              ...(deps.modelIdentity ? { modelIdentity: deps.modelIdentity } : {}),
             });
           });
         }
@@ -841,6 +851,24 @@ export function createProxy(deps: ProxyDeps) {
         });
         return denied("halted", ref);
       }
+      async function denyIfModelChanged(inputs: DecisionInputs, checked?: ModelIdentity | null): Promise<ToolResult | null> {
+        const view = checked !== undefined ? checked : await deps.modelIdentity?.(principal.brain);
+        if (!view?.refusal) return null;
+        const ref = deps.nonce();
+        await writeRecord({
+          decision: "deny",
+          reasonCode: view.refusal,
+          ref,
+          requestHash,
+          inputs,
+          effectHash: null,
+          subject: call.name,
+          timestampMs,
+          modelView: view,
+        });
+        return denied(view.refusal, ref);
+      }
+
       async function denyIfCanary(): Promise<ToolResult | null> {
         if (!stateDir) return null;
         const loaded = loadActiveCanaries(stateDir);
@@ -962,6 +990,10 @@ export function createProxy(deps: ProxyDeps) {
         {
           const caught = await denyIfCanary();
           if (caught) return { kind: "done", result: caught };
+        }
+        {
+          const refused = await denyIfModelChanged(preMetaInputs);
+          if (refused) return { kind: "done", result: refused };
         }
         if (tooDeep) {
           const reasonCode = "data-class-unscanned";
@@ -1232,6 +1264,8 @@ export function createProxy(deps: ProxyDeps) {
                     }
                   }
                 }
+                const refused = await denyIfModelChanged(preMetaInputs);
+                if (refused) return { kind: "done", result: refused };
                 if (stateDir && isProxyHalted(stateDir)) {
                   return {
                     kind: "done",
@@ -1336,6 +1370,10 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
+        // Bind the final gate result to both the signed row and dispatch.
+        const modelView = await deps.modelIdentity?.(principal.brain) ?? null;
+        const refused = await denyIfModelChanged(preMetaInputs, modelView);
+        if (refused) return { kind: "done", result: refused };
         const session = sessionIdOf(principal);
         const rawJti = session && typeof principal.jti === "string" ? principal.jti : null;
         const labels = resolveToolLabels({
@@ -1398,6 +1436,7 @@ export function createProxy(deps: ProxyDeps) {
           effectHash: allow ? sha256Canonical(effectDescriptor(forwarded.name, forwarded.arguments)) : null,
           subject: call.name,
           timestampMs,
+          modelView,
         });
         if (typeof given === "string") {
           noteTenantRef(deps.ledger, tenantKey(principal), given);

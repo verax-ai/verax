@@ -59,6 +59,13 @@ An agent's `state` is one of `live`, `stale`, `failed`, `unmonitored`,
 know. An orphan is a pulse the roster does not name: the record and the fact
 have come apart.
 
+An agent may also carry an optional `model` object: `id` is the model
+identifier, `weights` is the path when that model's weights are a local
+file, and `pin` is `sha256:<digest>` after `verax model pin`. A roster that
+omits `model` parses as before. A hosted model omits `weights`. For a
+hosted model Verax records the operator's declaration and cannot see
+which weights answered.
+
 ## License
 
 Apache-2.0.

@@ -1,6 +1,7 @@
 /**
  * `verax explain <stateDir> <ref>` reads a ledger without taking its lock.
  * A running body holds `ledger.lock`; this command has to work beside it.
+ * The model line uses the same escapes as `verax model pin`.
  */
 import { readFileSync, statSync } from "node:fs";
 
@@ -12,11 +13,15 @@ import {
   type Ledger,
   type LedgerEffect,
 } from "@verax-ai/proxy";
+import { escapeOperatorLine } from "./downstream-pin.ts";
 
 const USAGE = `usage: verax explain <stateDir> <ref>
 
-  Prints the decision and the reason. When the inputs name a taint source,
-  also prints the rule and the record id of the call that tainted the session.
+  Prints the model line, the decision and the reason. The model line is the
+  model identifier, the digest or none, and whether that digest was measured,
+  read from the inputs row the decision signed; "model unverified" when that
+  row changed after signing. When the inputs name a taint source, also prints
+  the rule and the record id of the call that tainted the session.
   Does not take the ledger lock.
 `;
 
@@ -117,6 +122,15 @@ export async function runExplain(
   }
   try {
     const result = await explain(readOnlyLedger(stateDir), ref);
+    if (result.modelUnverified) {
+      stdout.write("model unverified\n");
+    } else if (result.model) {
+      const digest = result.model.digest === null ? "none" : result.model.digest;
+      const expected = result.model.expectedDigest === undefined ? "" : ` expected ${result.model.expectedDigest}`;
+      stdout.write(`${escapeOperatorLine(`model ${result.model.id} digest ${digest} ${result.model.source}${expected}`)}\n`);
+    } else {
+      stdout.write("model none\n");
+    }
     const claims = result.record.claims;
     stdout.write(`ref: ${terminalText(String(claims.ref ?? ref))}\n`);
     stdout.write(`decision: ${terminalText(String(claims.decision ?? ""))}\n`);

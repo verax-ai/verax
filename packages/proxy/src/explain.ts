@@ -9,6 +9,7 @@ import { lookupResolvedBy } from "./ledger.ts";
 import { loadCheckpoints } from "./checkpoints.ts";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
 import type { ExplainOpts, ExplainPair, ExplainResult, ExplainWarning, InputsLog, Ledger, LedgerEffect } from "./types.ts";
+import { decisionModelFrom } from "./model-record.ts";
 import { resultRecordIsMismatch } from "./verify-ledger.ts";
 
 async function pairFor(
@@ -216,15 +217,23 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     throw new Error(`explain-unknown-ref:${ref}`);
   }
   const inputsLog = opts?.inputsLog ?? inputsLogFor(ledger);
-  // The row inputsHash names. When none does, the last row for the ref is
-  // read so a tampered row is an inputs-hash-mismatch, not a missing document.
-  const inputsDoc = !record.claims.ref
-    ? null
-    : typeof record.claims.inputsHash === "string"
-      ? ((await inputsMatchingHash(inputsLog, record.claims.ref, record.claims.inputsHash)) ??
-        (await inputsLog.get(record.claims.ref)))
-      : await inputsLog.get(record.claims.ref);
+  const inputsRef = typeof record.claims.ref === "string" ? record.claims.ref : "";
+  const signedHash = typeof record.claims.inputsHash === "string" ? record.claims.inputsHash : null;
+  const matched =
+    inputsRef !== "" && signedHash !== null ? await inputsMatchingHash(inputsLog, inputsRef, signedHash) : null;
+  // When none matches, the last row for the ref is read so a tampered row is
+  // an inputs-hash-mismatch, not a missing document. The model is not taken
+  // from that row: only the row the signed inputsHash names can carry one.
+  const inputsDoc =
+    inputsRef === ""
+      ? null
+      : signedHash !== null
+        ? (matched ?? (await inputsLog.get(inputsRef)))
+        : await inputsLog.get(inputsRef);
   const resultOf = typeof inputsDoc?.resultOf === "string" ? inputsDoc.resultOf : undefined;
+  const model = decisionModelFrom(matched);
+  const modelUnverified =
+    model === null && signedHash !== null && matched === null && decisionModelFrom(inputsDoc) !== null;
   const effect =
     effects.find((e) => e.row.ref === (resultOf ?? ref) && e.row.effectClass !== "duplicate-effect") ?? null;
   const userExtract = opts?.extract;
@@ -414,6 +423,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   }
   return {
     record,
+    ...(model ? { model } : {}),
+    ...(modelUnverified ? { modelUnverified: true } : {}),
     effect,
     pair: await pairFor(ledger, decisions, record, inputsLog, approvals),
     witnessClass,

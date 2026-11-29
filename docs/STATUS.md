@@ -876,6 +876,74 @@ Taint follows sessions this body can see. An agent that splits work across sessi
 
 Guard: `session-taint`.
 
+## Model incident
+
+Not in a release: the matrix above is 0.10.0, and this section is the
+tree after that release. A pinned weights file that does not match its
+pin, or a pin manifest that does not match the roster, writes
+`<stateDir>/model-incidents/<eventId>.json`. The file stays after the
+alarm is delivered. `verax verify` and `verax doctor` read it.
+
+This is not a `verax.incident.v1` record. That purpose stays a global
+memory-integrity halt: `scopeKind` `global`, `enforcementState`
+`halted`, an integrity `triggerCode`, and `keyId`. A model incident does
+not write `<stateDir>/halted` and does not stop other brains.
+
+The file is an envelope `{ payload, sig }`. `sig` is ed25519 over
+`canonical(payload)`, the record private key, the same construction the
+alarm outbox already uses. `payload` fields:
+
+| Field | Value |
+| --- | --- |
+| `v` | `1` |
+| `purpose` | `verax.model-incident.v1` |
+| `eventId` | UUID |
+| `observedAt` | milliseconds |
+| `triggerCode` | `model-weights-changed` or `model-pin-invalid` |
+| `brain` | the roster id |
+| `scopeKind` | `brain` |
+| `enforcementState` | `refused` |
+| `keyId` | SHA-256 of the record public key SPKI DER, first 16 hex characters |
+| `finding` | `model-weights-changed:<brain>` or `model-pin-invalid:<brain>` |
+| `pinned` | the pinned weights digest, or `pin` when the manifest itself is not usable |
+| `measured` | the SHA-256 Verax computed for this check, or null when it could not hash the file |
+
+The envelope does not carry the weights path, memory contents, or a tool
+argument. When `alarmWebhookUrl` is set, the same envelope is written to
+`alarm-outbox` and posted to that webhook. A 2xx removes the outbox
+copy. The file under `model-incidents` stays. `verax verify` prints one
+line per incident and says whether the signature verifies under the
+record public key (`keys/record.public.pem`, or `VERAX_KEYS_DIR` when
+that is set). `verax doctor` does the same as a `model-incident:<eventId>`
+check.
+
+A decision's model `digest` is a hash Verax computed, or null.
+`source` is `measured` only when the digest is the one Verax last
+computed for that file: when the process started, or when the file's
+size or modification time last changed (`verax approve` computes it
+each time).
+A model carried from an earlier row when the gate returns
+nothing is `declared` with `digest` null. A missing weights
+file is not stored as the pinned digest with `measured`.
+
+A roster path that names no file is still no model declaration. A file
+that is present and unreadable, not JSON, or rejected by the roster
+parser (including another brain's `state`) stops start with
+`model-roster-invalid` only when a manifest file is in `models/` beside
+the roster, or this process's last good read had a brain that declared
+a model. Otherwise the inventory door still serves null plus the reason.
+While running, that failed read refuses only those brains.
+`verax approve` builds a fresh gate, so it has no last good read. When
+the roster is invalid and a manifest in `models/` names the brain,
+approve refuses that brain until the roster parses again. A missing
+roster file stays no declaration.
+
+`verax explain` shows a model only from the inputs row whose canonical
+hash is the decision's signed `inputsHash`. A row changed after signing
+is `model unverified`.
+
+Guards: `model-pin`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a
