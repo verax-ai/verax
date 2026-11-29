@@ -27,8 +27,9 @@ import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
-import type { ApprovalChannel, ApprovalSignature, DecisionInputs, InputsLog, Ledger, Policy, RecordSigner } from "./types.ts";
+import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, ModelPinEvidence, Policy, RecordSigner } from "./types.ts";
 
 export type ApprovalRow = {
   ref: string;
@@ -382,6 +383,8 @@ export async function approvePending(opts: {
     | { ok: true }
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
+  /** When the roster declares a model, a mismatch refuses this approval. */
+  modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
 }): Promise<ApproveResult> {
   return approvalLockFor(opts.ledger).enqueue(() => approvePendingUnlocked(opts));
 }
@@ -429,6 +432,7 @@ async function approvePendingUnlocked(opts: {
     | { ok: true }
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
+  modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
 }): Promise<ApproveResult> {
   if (approvalsHalted(opts.ledger)) return { ok: false, reason: "halted" };
   const inputsLog = opts.inputsLog ?? inputsLogFor(opts.ledger);
@@ -460,11 +464,17 @@ async function approvePendingUnlocked(opts: {
   }
   if (opts.now() > snap.expiresAtMs) {
     const expireRef = opts.nonce();
-    const prior = await inputsLog.get(opts.ref);
+    // The gate is not asked. The model is the signed defer's, never the
+    // ref's last inputs line, and it is not signed as measured.
+    const prior = signed.inputs;
+    const carried: DecisionModel | undefined = prior?.model
+      ? { id: prior.model.id, digest: null, source: "declared" }
+      : undefined;
     const inputs: DecisionInputs = {
       principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
       inputs: prior?.inputs ?? [],
       approver: approverInputs(opts),
+      ...(carried ? { model: carried } : {}),
     };
     const inputsHash = sha256Canonical(inputs);
     await inputsLog.append(expireRef, inputs);
@@ -499,15 +509,66 @@ async function approvePendingUnlocked(opts: {
     const guarded = await opts.budgetGuard(snap);
     if (!guarded.ok) return guarded;
   }
-  const allowRef = opts.nonce();
   // The class counts the allow signs come from the signed defer, not from the
   // approvals row, which nothing signs.
   const prior = signed.inputs ?? (await inputsLog.get(opts.ref));
+  const brain = prior?.principal.brain ?? snap.brain;
+  // The signed row, not a later inputs line, is the pin evidence an older
+  // build did not persist. A measured digest keeps the request pending while
+  // the roster cannot be read.
+  const signedModel = signed.inputs?.model;
+  const evidence: ModelPinEvidence | undefined =
+    signedModel?.source === "measured" ? { source: "measured", digest: signedModel.digest } : undefined;
+  const view = opts.modelIdentity ? await opts.modelIdentity(brain, evidence) : null;
+  const refusal = view?.refusal;
+  if (refusal) {
+    // The roster can be repaired and the same request considered again.
+    if (refusal.startsWith("model-roster-invalid:")) return { ok: false, reason: refusal };
+    const denyRef = opts.nonce();
+    const refusedModel = modelForDecision(view);
+    const refused: DecisionInputs = {
+      principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
+      inputs: prior?.inputs ?? [],
+      approver: approverInputs(opts),
+      ...(refusedModel ? { model: refusedModel } : {}),
+    };
+    const refusedHash = sha256Canonical(refused);
+    await inputsLog.append(denyRef, refused);
+    await opts.ledger.appendDecisionChained((prevRecordHash) =>
+      signDecisionRecord(
+        {
+          decider: "verax-operator",
+          subject: defer.subject,
+          requestHash: defer.requestHash,
+          policyHash: opts.policyHash,
+          inputsHash: refusedHash,
+          decision: "deny",
+          reasonCode: refusal,
+          ref: denyRef,
+          effectHash: null,
+          effectClass: defer.subject,
+          timestampMs: opts.now(),
+          nonce: denyRef,
+          prevRecordHash,
+        },
+        opts.recordSigner.privateKeyPem,
+        opts.recordSigner.publicKeyPem,
+      ),
+    );
+    return { ok: false, reason: refusal };
+  }
+  const carried: DecisionModel | undefined = view
+    ? modelForDecision(view)
+    : prior?.model
+      ? { id: prior.model.id, digest: null, source: "declared" }
+      : undefined;
+  const allowRef = opts.nonce();
   const inputs: DecisionInputs = {
     principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
     inputs: prior?.inputs ?? [],
     approver: approverInputs(opts),
     ...(signed.inputs?.dataClasses !== undefined ? { dataClasses: signed.inputs.dataClasses } : {}),
+    ...(carried ? { model: carried } : {}),
     ...(prior?.session !== undefined ? { session: prior.session } : {}),
     ...(prior?.toolLabels !== undefined ? { toolLabels: prior.toolLabels } : {}),
   };

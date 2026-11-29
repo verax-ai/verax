@@ -421,7 +421,7 @@ function incidentPayload(opts: {
   };
 }
 
-function tryLoadRecordKeys(
+export function tryLoadRecordKeys(
   stateDir: string,
   keysDir?: string | null,
 ): { publicKeyPem: string; privateKeyPem: string } | null {

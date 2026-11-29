@@ -7,6 +7,18 @@
  */
 export type InventoryState = "live" | "stale" | "failed" | "unmonitored" | "retired" | "unknown";
 
+/**
+ * The model this brain runs. Absent on a roster written before the field
+ * existed. `weights` is the operator's path to a local file; a hosted model
+ * omits it. `pin` is `sha256:<digest>` of the manifest `verax model pin`
+ * wrote, after the operator copies that line.
+ */
+export type InventoryModel = {
+  id: string;
+  weights?: string;
+  pin?: string;
+};
+
 export type InventoryAgent = {
   id: string;
   label: string;
@@ -16,6 +28,7 @@ export type InventoryAgent = {
   lastRunMs: number | null;
   state: InventoryState;
   note?: string;
+  model?: InventoryModel;
 };
 
 export type InventoryGroup = { id: string; label: string };
@@ -84,6 +97,30 @@ function parseGroup(value: unknown, path: string): { ok: true; value: InventoryG
   return { ok: true, value: { id: id.value, label: label.value } };
 }
 
+const MODEL_PIN_RE = /^sha256:[0-9a-f]{64}$/;
+
+function parseModel(
+  value: unknown,
+  path: string,
+): { ok: true; value: InventoryModel } | { ok: false; reason: string } {
+  if (!isRecord(value)) return { ok: false, reason: `invalid:${path}` };
+  const id = nonEmptyString(value.id, `${path}.id`);
+  if (!id.ok) return id;
+  const model: InventoryModel = { id: id.value };
+  if (value.weights !== undefined) {
+    const weights = nonEmptyString(value.weights, `${path}.weights`);
+    if (!weights.ok) return weights;
+    model.weights = weights.value;
+  }
+  if (value.pin !== undefined) {
+    if (typeof value.pin !== "string" || !MODEL_PIN_RE.test(value.pin)) {
+      return { ok: false, reason: `invalid:${path}.pin` };
+    }
+    model.pin = value.pin;
+  }
+  return { ok: true, value: model };
+}
+
 function parseAgent(value: unknown, path: string): { ok: true; value: InventoryAgent } | { ok: false; reason: string } {
   if (!isRecord(value)) return { ok: false, reason: `invalid:${path}` };
   const id = nonEmptyString(value.id, `${path}.id`);
@@ -111,6 +148,11 @@ function parseAgent(value: unknown, path: string): { ok: true; value: InventoryA
   if (value.note !== undefined) {
     if (typeof value.note !== "string") return { ok: false, reason: `invalid:${path}.note` };
     agent.note = value.note;
+  }
+  if (value.model !== undefined) {
+    const model = parseModel(value.model, `${path}.model`);
+    if (!model.ok) return model;
+    agent.model = model.value;
   }
   return { ok: true, value: agent };
 }

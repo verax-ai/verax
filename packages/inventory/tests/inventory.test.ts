@@ -47,6 +47,53 @@ describe("parseInventory", () => {
     if (!off.ok) assert.equal(off.reason, "invalid:agents[0].state");
   });
 
+  it("leaves a roster with no model field unchanged", () => {
+    const ok = parseInventory(sample);
+    assert.equal(ok.ok, true);
+    if (!ok.ok) return;
+    for (const row of ok.value.agents) assert.equal("model" in row, false);
+
+    const built = parseInventory({ takenAtMs: 1, source: "x", groups: [], agents: [agent()], orphans: [] });
+    assert.equal(built.ok, true);
+    if (built.ok) assert.equal("model" in built.value.agents[0]!, false);
+  });
+
+  it("reads an optional model and refuses a broken one", () => {
+    const hosted = parseInventory({
+      takenAtMs: 1,
+      source: "x",
+      groups: [],
+      agents: [agent({ model: { id: "hosted-1" } })],
+      orphans: [],
+    });
+    assert.equal(hosted.ok, true);
+    if (hosted.ok) assert.deepEqual(hosted.value.agents[0]?.model, { id: "hosted-1" });
+
+    const pin = `sha256:${"ab".repeat(32)}`;
+    const local = parseInventory({
+      takenAtMs: 1,
+      source: "x",
+      groups: [],
+      agents: [agent({ model: { id: "local-1", weights: "weights.bin", pin } })],
+      orphans: [],
+    });
+    assert.equal(local.ok, true);
+    if (local.ok) {
+      assert.equal(local.value.agents[0]?.model?.weights, "weights.bin");
+      assert.equal(local.value.agents[0]?.model?.pin, pin);
+    }
+
+    const broken = parseInventory({
+      takenAtMs: 1,
+      source: "x",
+      groups: [],
+      agents: [agent({ model: { id: "local-1", pin: "sha256:nope" } })],
+      orphans: [],
+    });
+    assert.equal(broken.ok, false);
+    if (!broken.ok) assert.equal(broken.reason, "invalid:agents[0].model.pin");
+  });
+
   it("refuses two agents or two groups under one id", () => {
     const agents = parseInventory({
       takenAtMs: 1,
