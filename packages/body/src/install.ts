@@ -5372,7 +5372,7 @@ async function execute(
           ...(step.operatorDoor ? ["--operator-door", step.operatorDoor] : []),
         ],
         io,
-        { quiet: true, noOwnerGrant: step.noOwnerGrant, env: installEnv },
+        { quiet: true, noOwnerGrant: step.noOwnerGrant, env: installEnv, installed: true },
       );
       if (code !== 0) return finish(code);
       continue;

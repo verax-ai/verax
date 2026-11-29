@@ -307,6 +307,30 @@ at `vectors-v1` with verifiers of their own and posted the results:
 A matching run shows that another verifier reads these encodings and reaches
 the same verdict at the same stage. It is not an independent audit of the body.
 
+## Rehearse a policy before switching it on
+
+`verax policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>`
+reads the ledger and re-evaluates each recorded decision under that policy.
+It writes nothing and runs no tool. The table lists how many decisions stay
+the same and how many move, for example allow to deny or allow to held
+(`held` is the ledger's defer). When the rehearsed policy's hash is the
+hash on the record, the decision is unchanged. Otherwise a decision the
+rehearsal cannot reproduce is counted as not rehearsable, never as changed or
+unchanged: a rule that needs an argument, a counter, free space or text
+the record does not keep; a data-class policy, because the proxy refuses
+arguments deeper than 64 before any rule and the record does not keep
+them; a higher disk limit than the recorded policy, which the proxy checks
+before any rule; an allow or a hold
+whose recorded policy snapshot is missing or unreadable; a deny for
+memory.get or audit.explain that would become an allow or a hold, because
+the tenant gate reads arguments the record does not keep; or a timestamp
+outside -8.64e15..8.64e15. Exit 0 when no rehearsed decision changes,
+1 when a rehearsed decision changes, and 2 on usage or a read error.
+
+A rehearsal shows what the recorded calls would get. It says nothing about
+calls that were never made. The detail is in
+[docs/design/policy-rehearsal.md](docs/design/policy-rehearsal.md).
+
 ## Install
 
 ```sh
@@ -339,6 +363,14 @@ The policy decides which of these a token's scopes may call;
 | `message.send` | Writes to the outbox; reaches only hosts the policy allow-lists. |
 | `spend` | Authorizes a payment and records it, under a cap, a payee list and a daily limit from the policy; held for an operator when the policy says so. The body does not move money. |
 
+## Session taint
+
+One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. Every call through the served body does: the body refuses a token with none, and every other `jti` is a session, including a long one or one with a control character. An in-process caller of `proxy.call` without a `jti` is not tracked. After `message.read` returns, a later `message.send` or `spend` on that same session is held for an operator, even when the rule would allow the send. `spend` was already held; the record then also names the call that tainted the session. `verax taint clear <stateDir> --session <jti>` clears the session that `jti` names when only one session has it. The same `jti` on another tenant is a different session, and one clear does not open both. The body signs that clear on its next sync. A tool call cannot clear it. `verax explain <stateDir> <ref>` prints the decision and the reason. When that call's inputs name a taint source, it also prints the source and the rule.
+
+`memory.get`, `memory.put` and `audit.explain` do not taint a session and are not egress. A downstream tool nobody labelled is treated as both, and `verax doctor` names it. The operator can label a tool in the policy (`toolLabels`) or in the downstream document (`labels`), including an empty list.
+
+This follows sessions Verax can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. The design is [docs/design/session-taint.md](docs/design/session-taint.md).
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in
@@ -368,6 +400,33 @@ true.
   read fail closed.
 - Doctor and heartbeat: `verax doctor` names what is missing or stale before
   the first call finds out.
+- Downstream HTTP: an HTTP downstream must require a credential that only
+  the Verax service holds, set in `headers`. A body without a JWKS file
+  refuses one that has no credential in `headers`, that answers one
+  `initialize` sent with none of those headers
+  (`downstream-http-credential-required:<prefix>`), or whose probe cannot
+  decide (`downstream-http-credential-undecided:<prefix>`). A body with a
+  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (`verax
+  install` writes it into `verax.env`). The probe's `initialize` is the one
+  the real connection sends: the same client name and version, the same
+  capabilities, the same protocol version, and the same `Accept` and
+  `Content-Type`, with none of the configured headers. It reads the stream
+  as it arrives and counts only the message whose `id` is its request. A JSON-RPC `result` is enough
+  (`"error": null` counts), and a 2xx that times out after the headers,
+  passes 1 MiB before that message, or does not parse, is refused as
+  `downstream-http-credential-required`. Only 401 and 403 count as the child
+  refusing the probe. Any other status, a JSON-RPC `error`, a connection
+  error, or a timeout before the headers is
+  `downstream-http-credential-undecided`. `"unauthenticated":
+  "acknowledged"` is the only way to attach it anyway, and that field is
+  part of the pin. `verax doctor --env-file` loads the file the way `verax
+  serve --env-file` does, fails when the probe sees a result or cannot
+  decide, and warns for an acknowledgement. Doctor does not open `verax.env`
+  unless the flag names it. `verax init --local` does not write
+  `VERAX_INSTALLED` and only warns; at attach that warning is one line on
+  stderr. The probe shows that the downstream refuses an unauthenticated
+  `initialize` identical to the one Verax sends. It cannot check where else
+  the downstream's own credential is stored.
 
 ### Watch for silence
 
@@ -393,6 +452,38 @@ environment, without a shell. Quote executable/arguments containing spaces.
 one JSON line per silence episode and recovery, polling at `max-silence/3`.
 Run it where the operator chooses; a same-host watcher shares that host's
 trust and is not independent evidence if both ledger and watcher vanish.
+
+### Canary
+
+`verax canary add` prints a fake credential once and stores it
+owner-only under the state directory. Put that value where an agent
+would look: an environment file, a document it can read, or
+`verax canary plant memory <id>`, which writes an ordinary memory note.
+The body must be stopped. If it is running, the command refuses with
+`canary-plant-body-running` and writes nothing.
+Before a tool runs, a call that carries the value, or the same value in
+base64 or base64url (including inside a longer run), hex in any letter case
+(a query value, a path segment, or a `0x` prefix), or split across
+whitespace, is a signed deny and, unless policy sets `canary` to
+`deny`, a halt. A JSON number is read as its decimal digits, including
+a number in an array; digits that do not survive that conversion are a
+different value. Percent-encoding is read by decoding the text up to
+three times. An invalid `%` sequence is left as it is, and `+` is also
+read as a space. The raw value and the hex and base64 forms are searched
+in each decoded form, and in that form with whitespace removed, so a
+query value from `encodeURIComponent` or `URLSearchParams` is still the
+value when a percent-encoded space or line break splits an encoding.
+Ordinary text that does not carry the value is allowed only inside that
+scan. With one active canary,
+1,000,001 characters, three 400 KB fields, or an object 33 levels deep
+is a signed deny `canary-unscanned` and does not halt. The raw value is
+still searched past that limit, and a value that is found halts.
+`verax canary list` shows ids, labels and times, never the values. A
+file under `incidents/` records the canary id and the place.
+Its purpose is `verax.canary-finding.v1`. It is not signed and no alarm
+is sent.
+
+A canary catches exfiltration of the canary itself, not of every secret.
 
 ## Connect a client
 

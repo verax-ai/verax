@@ -193,6 +193,11 @@ export type InitLocalOpts = {
   noOwnerGrant?: boolean;
   /** Install mode. Defaults to process.env. SUDO_USER names the POSIX owner. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * Install path. Writes `VERAX_INSTALLED=1` into verax.env so the credential
+   * check refuses. `verax init --local` leaves the line unset and only warns.
+   */
+  installed?: boolean;
   /** Test hook. A throw here runs the rollback after the issuer directory exists and before any file is written. */
   beforeWrite?: () => void;
 };
@@ -312,6 +317,7 @@ async function runInitLocalBody(
     `VERAX_STATE_DIR=${stateDir}`,
     `VERAX_POLICY_FILE=${policyDest}`,
     `VERAX_BIND=127.0.0.1:${parsed.port}`,
+    ...(opts.installed ? ["VERAX_INSTALLED=1"] : []),
     ...(parsed.operatorDoor ? [`VERAX_OPERATOR_DOOR=${parsed.operatorDoor.origin}`] : []),
     "",
   ].join("\n");

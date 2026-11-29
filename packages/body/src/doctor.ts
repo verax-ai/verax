@@ -3,10 +3,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
-import { indexCoverage, listPieceFiles } from "@verax-ai/proxy";
+import { indexCoverage, listPieceFiles, loadPolicy, unlabelledDownstreamNames } from "@verax-ai/proxy";
 import { loadConfig, isLoopbackHost } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
-import { parseDownstreamDocument } from "./downstream.ts";
+import { httpCredentialFinding, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
 import { lockHolderAlive, lockState } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 import { pendingAnchors } from "./anchor-cli.ts";
@@ -300,6 +300,31 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
           });
         }
       }
+      let policyLabels: Readonly<Record<string, readonly ("reads-untrusted" | "egress")[]>> = {};
+      let unlabelledMode: "both" | "neither" = "both";
+      const policyPath = env.VERAX_POLICY_FILE?.trim() ?? "";
+      if (policyPath !== "") {
+        try {
+          const policy = loadPolicy(JSON.parse(readFileSync(policyPath, "utf8")));
+          policyLabels = policy.toolLabels ?? {};
+          unlabelledMode = policy.unlabelledDownstream ?? "both";
+        } catch {
+          // A policy this process cannot read is already a failed start. Doctor
+          // does not invent labels for it.
+        }
+      }
+      for (const name of unlabelledDownstreamNames(specs, policyLabels)) {
+        const prefixOnly = !name.includes(".");
+        const detail =
+          unlabelledMode === "neither"
+            ? prefixOnly
+              ? `${name} has no tool list, so a tool it does not label is unlabelled. The policy says an unlabelled downstream tool is neither reads-untrusted nor egress.`
+              : `${name} has no reads-untrusted or egress label in the downstream document or the policy`
+            : prefixOnly
+              ? `${name} has no tool list, so a tool it does not label is unlabelled and is treated as reads-untrusted and egress`
+              : `${name} has no label in the downstream document or the policy, so it is treated as reads-untrusted and egress`;
+        checks.push({ id: `downstream-unlabelled:${name}`, level: "warn", detail });
+      }
     } catch (err) {
       checks.push({
         id: "downstream-document",
@@ -311,6 +336,52 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
 
   checks.push(...jwksFileChecks(env, stateDir));
 
+  return checks;
+}
+
+/**
+ * One initialize per HTTP child, with none of its headers. `verax doctor`
+ * appends these to `runDoctor`. An acknowledged child is a warning. A child
+ * with no credential, or one the probe saw answer, fails
+ * `downstream-http-credential-required`. Any other outcome except 401 and
+ * 403 fails `downstream-http-credential-undecided`. Local mode, a JWKS file
+ * without `VERAX_INSTALLED=1`, only warns. A body with no JWKS file is not
+ * local mode. A child that refuses the probe (401 or 403) and carries a
+ * header adds nothing. Header values are not written here.
+ */
+export async function downstreamCredentialChecks(env: NodeJS.ProcessEnv): Promise<DoctorCheck[]> {
+  const downstreamPath = env.VERAX_DOWNSTREAM?.trim() ?? "";
+  if (downstreamPath === "") return [];
+  let specs: DownstreamSpec[];
+  try {
+    specs = parseDownstreamDocument(readFileSync(downstreamPath, "utf8"));
+  } catch {
+    return [];
+  }
+  const local = httpCredentialIsLocal({
+    jwksFile: env.VERAX_JWKS_FILE,
+    installed: env.VERAX_INSTALLED?.trim() === "1",
+  });
+  const checks: DoctorCheck[] = [];
+  for (const spec of specs) {
+    if (spec.url === undefined) continue;
+    const outcome = await probeHttpDownstream(spec);
+    if (spec.unauthenticated === "acknowledged") {
+      checks.push({
+        id: `downstream-http-unauthenticated:${spec.prefix}`,
+        level: "warn",
+        detail: `child ${spec.prefix} is acknowledged as unauthenticated. An agent that can reach it can call it with no decision record.`,
+      });
+      continue;
+    }
+    const finding = httpCredentialFinding(spec, outcome);
+    if (!finding) continue;
+    checks.push({
+      id: finding.id,
+      level: local ? "warn" : "fail",
+      detail: finding.detail,
+    });
+  }
   return checks;
 }
 

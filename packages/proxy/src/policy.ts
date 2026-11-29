@@ -2,6 +2,7 @@ import { parseIJson } from "@cedulon/core";
 import { dataClassMapHasLocal, parseDataClassMap } from "./data-classes.ts";
 import { defaultDiskFreeBytes } from "./disk.ts";
 import { sha256Canonical } from "./hash.ts";
+import { parseToolLabelMap } from "./tool-labels.ts";
 import type {
   DataClassChoice,
   MediaConfig,
@@ -10,6 +11,7 @@ import type {
   PolicyEvalCtx,
   PolicyLimits,
   Principal,
+  ToolLabelName,
   ResultClassChoice,
   ToolCall,
   TranscriberConfig,
@@ -59,6 +61,14 @@ export type PolicyDocument = {
   localTools?: readonly string[];
   fileTypes?: { block: readonly string[] };
   scanCharCap?: number;
+  /** Absent: a canary match halts. `deny` records the deny and does not flip the switch. */
+  canary?: "halt" | "deny";
+  /** Operator labels. A present key replaces the built-in default for that tool. */
+  toolLabels?: Readonly<Record<string, readonly ToolLabelName[]>>;
+  /** Absent means hold. */
+  sessionTaint?: "hold" | "deny";
+  /** Absent means an unlabelled downstream tool is both labels. */
+  unlabelledDownstream?: "both" | "neither";
   rules: PolicyRule[];
 };
 
@@ -107,7 +117,19 @@ export const HOST_EXTRACTORS: Record<string, (args: Record<string, unknown>) => 
 
 const DEFAULT_APPROVAL_TTL_MS = 86_400_000;
 
-const DOCUMENT_KEYS = new Set(["version", "default", "rules", "egress", "approvalTtlMs", "limits", "requireInputs"]);
+const DOCUMENT_KEYS = new Set([
+  "version",
+  "default",
+  "rules",
+  "egress",
+  "approvalTtlMs",
+  "limits",
+  "requireInputs",
+  "canary",
+  "toolLabels",
+  "sessionTaint",
+  "unlabelledDownstream",
+]);
 const DOCUMENT_KEYS_V2 = new Set([
   ...DOCUMENT_KEYS,
   "dataClasses",
@@ -394,6 +416,21 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
     }
     document.requireInputs = true;
   }
+  if (rec.toolLabels !== undefined) {
+    document.toolLabels = parseToolLabelMap(rec.toolLabels, "policy-tool-labels");
+  }
+  if (rec.sessionTaint !== undefined) {
+    if (rec.sessionTaint !== "hold" && rec.sessionTaint !== "deny") {
+      throw new Error("policy-session-taint");
+    }
+    document.sessionTaint = rec.sessionTaint;
+  }
+  if (rec.unlabelledDownstream !== undefined) {
+    if (rec.unlabelledDownstream !== "both" && rec.unlabelledDownstream !== "neither") {
+      throw new Error("policy-unlabelled-downstream");
+    }
+    document.unlabelledDownstream = rec.unlabelledDownstream;
+  }
   if (version === 2) {
     if (rec.dataClasses !== undefined) {
       document.dataClasses = parseDataClassMap(rec.dataClasses);
@@ -426,6 +463,10 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
     if (localUsed && (document.localTools === undefined || document.localTools.length === 0)) {
       throw new Error("policy-data-class-local-tools");
     }
+  }
+  if (rec.canary !== undefined) {
+    if (rec.canary !== "halt" && rec.canary !== "deny") throw new Error("policy-canary");
+    document.canary = rec.canary === "halt" ? "halt" : "deny";
   }
   rejectDuplicateRules(document.rules);
   return document;
@@ -608,6 +649,10 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     approvalTtlMs: document.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,
     limits,
     ...(document.requireInputs ? { requireInputs: true as const } : {}),
+    ...(document.canary !== undefined ? { canary: document.canary } : {}),
+    toolLabels: document.toolLabels ?? {},
+    sessionTaint: document.sessionTaint ?? "hold",
+    unlabelledDownstream: document.unlabelledDownstream ?? "both",
     ...(document.version === 2
       ? {
           ...(document.dataClasses !== undefined ||
