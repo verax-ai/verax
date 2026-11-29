@@ -398,8 +398,9 @@ brains. This is not a `verax.incident.v1` record: that purpose stays a
 global memory-integrity halt. When an alarm webhook is configured, the
 same envelope is posted through the alarm outbox. A mismatch already
 present at start stops the start, as `downstream-definition-changed`
-does, after the envelope is signed and one delivery is tried. An
-envelope that was not delivered stays in the outbox.
+does. Before that, Verax tries to write the signed envelope and, when an
+alarm webhook is set, tries one delivery. An envelope that was not
+delivered stays in the outbox.
 
 A roster file that is missing is no model declaration. A roster file
 that exists and cannot be read, is not JSON, or does not parse,
@@ -460,7 +461,8 @@ actually attached. Without `toolDescriptionFindings` on the policy, or with
 with the finding count and ids. `"toolDescriptionFindings": "refuse"` on the policy
 stops the body's start unless each child's `ackFindings` lists every finding id. The pin manifest records
 `descriptionRules` and `findings`. A manifest from before this list has no
-`findings` field; that is read as none. The scan cannot prove a description is safe. Other words for
+`findings` field; a later pin reads that as none when it compares findings, and attach
+computes the findings from the live tools. The scan cannot prove a description is safe. Other words for
 the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not
 scanned. Rule list 1 is in [docs/design/tool-pinning.md](docs/design/tool-pinning.md).
 
