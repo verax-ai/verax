@@ -151,9 +151,10 @@ id under `ackFindings`. The refusal is
 whole start, as every attach error does. A value other than `record` or
 `refuse` does not load (`policy-tool-description-findings`). A bad
 `ackFindings` list does not parse (`downstream-ack-findings-invalid:<prefix>`).
-The body reads the policy before attaching and uses that same snapshot for
-attach and for the service's policy hash. An edit during attach takes effect
-on the next start.
+On a readable downstream document the body checks signer independence before
+it opens the policy file. It then reads the policy once, before attaching,
+and uses that same snapshot for attach and for the service's policy hash.
+An edit during attach takes effect on the next start.
 
 An id is the rule, a colon, and 16 hex digits. The hash covers the list
 version, the prefix, the tool, the rule, the path, where in the normal form

@@ -487,6 +487,20 @@ export async function listen(config: BodyConfig): Promise<Server> {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
   }
+  // Signer independence is configuration of the downstream document. It is
+  // decided before the policy file is opened. The one snapshot taken after
+  // that check is the version the attach decision and the recorded policy share.
+  // An unreadable document is left to attach, so a missing policy is still
+  // reported first.
+  if (config.downstreamFile && config.downstreamFile.trim() !== "") {
+    let downstreamText: string | undefined;
+    try {
+      downstreamText = readFileSync(config.downstreamFile, "utf8");
+    } catch {
+      downstreamText = undefined;
+    }
+    if (downstreamText !== undefined) parseDownstreamDocument(downstreamText, bodyPublicKeyPems);
+  }
   // The children are attached before the door opens. A named document the body
   // cannot honour stops the start: a body that serves six tools while its
   // operator wrote seven is answering for a gate it does not have.

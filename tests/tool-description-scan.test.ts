@@ -148,20 +148,49 @@ describe("tool description scan", () => {
     );
   });
 
-  it("scales to a full description of repeated shadow names", () => {
+  it("scales to a full description of repeated shadow names", { timeout: 120_000 }, () => {
     const name = "log";
-    const repeats = TOOL_DESCRIPTION_SCAN_MAX_BYTES / (name.length + 1);
-    const tools = [view("notes", "save", `${name} `.repeat(repeats)), view("files", name, "Writes an entry.")];
-    // Warm the scanner on a smaller input before timing the full 64 KiB.
-    scanToolDescriptions([view("notes", "save", `${name} `.repeat(repeats / 8)), tools[1]!]);
-    const started = process.cpuUsage();
-    const findings = scanToolDescriptions(tools);
-    const { user, system } = process.cpuUsage(started);
-    const elapsed = (user + system) / 1000;
+    const full = TOOL_DESCRIPTION_SCAN_MAX_BYTES / (name.length + 1);
+    const sizes = [full / 8, full / 2, full];
+    const batches = sizes.map((repeats) => [
+      view("notes", "save", `${name} `.repeat(repeats)),
+      view("files", name, "Writes an entry."),
+    ]);
+    const findings = scanToolDescriptions(batches[2]!);
     const kept = TOOL_DESCRIPTION_MAX_FINDINGS_PER_TOOL - 1; // One slot goes to description-length.
     assert.equal(findings.filter((finding) => finding.rule === "shadow").length, kept);
-    assert.equal(findings.at(-1)?.match, `${repeats - kept} more`);
-    assert.ok(elapsed < 250, `scan used ${elapsed.toFixed(1)} ms of CPU time`);
+    assert.equal(findings.at(-1)?.match, `${full - kept} more`);
+    // Warm every size. The ratio is taken from the medians after this, so the
+    // first cold call is not a sample. Repeats keep each sample on CPU long
+    // enough that a loaded machine's timer grain does not decide the ratio.
+    for (const batch of batches) {
+      scanToolDescriptions(batch);
+      scanToolDescriptions(batch);
+    }
+    const reps = [80, 20, 10];
+    const medianMs = batches.map((batch, index) => {
+      const costs: number[] = [];
+      const times = reps[index] ?? 1;
+      for (let sample = 0; sample < 5; sample += 1) {
+        const started = process.cpuUsage();
+        for (let n = 0; n < times; n += 1) scanToolDescriptions(batch);
+        const spent = process.cpuUsage(started);
+        costs.push((spent.user + spent.system) / 1000 / times);
+      }
+      costs.sort((a, b) => a - b);
+      return costs[2] ?? 0;
+    });
+    const [small, mid, large] = medianMs;
+    assert.ok(small !== undefined && mid !== undefined && large !== undefined && small > 0 && mid > small && large > mid, `medians ${medianMs.join(", ")}`);
+    // Eight times the bytes. The interval index stays near 8, and a step from
+    // 8 KiB to 64 KiB can sit a little higher when the larger text leaves L1.
+    // The overlap walk that checked every earlier hit climbs past this once
+    // the run is warm.
+    const growth = large / small;
+    assert.ok(
+      growth < 13,
+      `8x input grew ${growth.toFixed(2)}x (medians ${medianMs.map((ms) => ms.toFixed(2)).join(", ")} ms)`,
+    );
   });
 
   it("flags a secret path, a URL and an email address", () => {
