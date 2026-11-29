@@ -86,6 +86,7 @@ describe("attack R3", () => {
       }),
     );
     const exec = (argv: string[], stdin?: string): ExecResult => {
+      if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       const line = argv.join(" ");
       if (line.includes("reparsepoint")) return { status: 1, stdout: "", stderr: "not a reparse" };
       if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) {
@@ -134,6 +135,7 @@ describe("attack R3", () => {
     writeFileSync(join(verax, "install.json"), JSON.stringify({ version: "0.3.0", codeDir: join(files, "Verax") }));
     let rootReads = 0;
     const exec = (argv: string[], stdin?: string): ExecResult => {
+      if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       const line = argv.join(" ");
       if (line.includes("reparsepoint")) return { status: 1, stdout: "", stderr: "not a reparse" };
       if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) {
@@ -261,6 +263,7 @@ describe("attack R3", () => {
     const verax = join(data, "Verax");
     const err: string[] = [];
     const exec = (argv: string[], stdin?: string): ExecResult => {
+      if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       if (argv.includes("/setowner") && argv[1] === verax) {
         mkdirSync(join(verax, "keys"));
         return { status: 0, stdout: "", stderr: "" };
