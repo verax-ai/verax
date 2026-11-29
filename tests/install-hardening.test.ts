@@ -200,7 +200,12 @@ describe("parent module directories", () => {
     for (const item of cases) {
       let reads = 0;
       const reason = installedServiceModuleRefusal(entry, "win32", {
-        exec: () => ({ status: item.status, stdout: item.stdout, stderr: item.stderr }),
+        exec: (argv) => {
+          if (systemToolName(argv[0] ?? "") === "whoami") {
+            return { status: 0, stdout: "desktop\\verax-svc\n", stderr: "" };
+          }
+          return { status: item.status, stdout: item.stdout, stderr: item.stderr };
+        },
         exists: () => true,
         sddl: () => {
           reads += 1;
@@ -211,6 +216,40 @@ describe("parent module directories", () => {
       assert.match(reason ?? "", item.pattern, item.name);
       assert.match(reason ?? "", /the service will not start/, item.name);
     }
+  });
+
+  it("does not refuse a user-level or project install when the machine root query fails", () => {
+    const entries = [
+      "C:\\Users\\op\\AppData\\Roaming\\npm\\node_modules\\@verax-ai\\body\\dist\\cli.js",
+      "C:\\Users\\op\\proj\\node_modules\\@verax-ai\\body\\dist\\cli.js",
+    ];
+    for (const entry of entries) {
+      let reads = 0;
+      const reason = installedServiceModuleRefusal(entry, "win32", {
+        exec: () => ({ status: 1, stdout: "", stderr: "registry failed\n" }),
+        exists: () => true,
+        sddl: () => {
+          reads += 1;
+          return { status: 0, text: plantedSddl };
+        },
+      });
+      assert.equal(reads, 0, entry);
+      assert.equal(reason, null, entry);
+    }
+    let reads = 0;
+    const operator = installedServiceModuleRefusal("D:\\Apps\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js", "win32", {
+      exec: (argv) => {
+        if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "desktop\\operator\n", stderr: "" };
+        return { status: 1, stdout: "", stderr: "registry failed\n" };
+      },
+      exists: () => true,
+      sddl: () => {
+        reads += 1;
+        return { status: 0, text: plantedSddl };
+      },
+    });
+    assert.equal(reads, 0);
+    assert.equal(operator, null);
   });
 
   it("serve and the default command return 78 before the server listens", async () => {
@@ -1386,6 +1425,84 @@ describe("install hardening c7", () => {
     assert.match(result.stderr, /schtasks exit 1: Access is denied/);
     assert.match(result.stderr, /scheduled task Verax Body is still registered/);
     assert.match(result.stderr, /before running verax install again/);
+  });
+
+  it("reports a delete that failed with no error text when the task is still present", async () => {
+    const failures: { status: number | null; stderr: string }[] = [
+      { status: 1, stderr: "" },
+      { status: null, stderr: "" },
+    ];
+    for (const failed of failures) {
+      let deletes = 0;
+      const result = await runWindowsInstallDouble("verax-c9-task-delete-empty-", (argv) => {
+        const blob = argv.join("\n");
+        if (blob.includes("Start-ScheduledTask")) {
+          return { status: 1, stdout: "", stderr: "Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask\n" };
+        }
+        if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+          deletes += 1;
+          return { status: failed.status, stdout: "", stderr: failed.stderr };
+        }
+        if (blob.includes("Schedule.Service") && deletes > 0) {
+          return { status: 0, stdout: "present\n", stderr: "" };
+        }
+        return undefined;
+      });
+      assert.equal(deletes > 0, true, result.stderr);
+      assert.match(result.stderr, /schtasks exit 1/, `status ${String(failed.status)}`);
+      assert.match(result.stderr, /scheduled task Verax Body is still registered/);
+      assert.match(result.stderr, /schtasks \/Delete/);
+    }
+  });
+
+  it("does not report an unreadable task query as still registered", async () => {
+    const queries: { status: number; stdout: string }[] = [
+      { status: 1, stdout: "" },
+      { status: 0, stdout: "" },
+    ];
+    for (const query of queries) {
+      let deletes = 0;
+      const result = await runWindowsInstallDouble("verax-c9-task-query-", (argv) => {
+        const blob = argv.join("\n");
+        if (blob.includes("Start-ScheduledTask")) {
+          return { status: 1, stdout: "", stderr: "Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask\n" };
+        }
+        if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+          deletes += 1;
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (blob.includes("Schedule.Service") && deletes > 0) {
+          return { status: query.status, stdout: query.stdout, stderr: "" };
+        }
+        return undefined;
+      });
+      assert.equal(deletes > 0, true, result.stderr);
+      assert.match(result.stderr, /could not be confirmed removed/);
+      assert.match(result.stderr, /schtasks \/Query/);
+      assert.doesNotMatch(result.stderr, /still registered/);
+    }
+  });
+
+  it("reports the delete failure when the task cannot be confirmed removed", async () => {
+    let deletes = 0;
+    const result = await runWindowsInstallDouble("verax-c9-task-delete-unreadable-", (argv) => {
+      const blob = argv.join("\n");
+      if (blob.includes("Start-ScheduledTask")) {
+        return { status: 1, stdout: "", stderr: "Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask\n" };
+      }
+      if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+        deletes += 1;
+        return { status: 1, stdout: "", stderr: "" };
+      }
+      if (blob.includes("Schedule.Service") && deletes > 0) {
+        return { status: 1, stdout: "", stderr: "" };
+      }
+      return undefined;
+    });
+    assert.equal(deletes > 0, true, result.stderr);
+    assert.match(result.stderr, /schtasks exit 1/);
+    assert.match(result.stderr, /could not be confirmed removed/);
+    assert.doesNotMatch(result.stderr, /still registered/);
   });
 
   it("reports a task start error containing already exists without diagnosing a registration conflict", async () => {

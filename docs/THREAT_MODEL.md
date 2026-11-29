@@ -77,9 +77,13 @@ The service refuses to start when such a directory is a reparse point, is not em
 not administrator-owned, or a non-administrator can change it, including
 through an inheritable allow. The start check uses the machine's registered
 `ProgramFiles` and `ProgramData` roots and applies to the installed service
-code directory. When that query errors, returns an empty value, or omits
+code directory. The process is that service when it runs as `verax-svc`, the
+account the scheduled task already uses; knowing that does not require the
+root query. When that query errors, returns an empty value, or omits
 ProgramData, a published tree outside the canonical Program Files install
-stops instead of skipping its parent-module check. A directory created after the process has already started
+stops instead of skipping its parent-module check when the process is that
+account. A user-level npm install and a project install are not that account,
+so the same failure does not stop them. A directory created after the process has already started
 is seen at the next start. On
 Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after
 npm. Install reads it back with `find` in the restricted system-tool
@@ -94,7 +98,10 @@ by registration itself. If start fails after registration, rollback removes
 the task this install registered. After the delete it asks whether the task
 is still present. When the task remains, rollback reports the delete error
 and the `schtasks /Delete` the operator must run before `verax install` can
-proceed. A later install that still finds the task names that same command. An administrator or root can change the
+proceed. A later install that still finds the task names that same command.
+When the query cannot be read, rollback does not claim the task is still
+registered: it says the task could not be confirmed removed and names
+`schtasks /Query`. An administrator or root can change the
 ACL, the task, the unit, or
 the launch daemon. An elevated terminal the operator leaves open for the
 agent is also outside it.

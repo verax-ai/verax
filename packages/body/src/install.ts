@@ -1706,7 +1706,8 @@ type ServiceCodeDirs = { dirs: string[]; unverified: string | null };
 /**
  * Code directories whose parent `node_modules` the service start check owns.
  * `unverified` is set when the machine roots cannot be read. The canonical
- * Program Files tree is still checked; any other published tree is not skipped.
+ * Program Files tree is still listed. Another published tree is refused only
+ * in `installedServiceModuleRefusal`, and only for the service account.
  */
 function installedServiceCodeDirs(exec: ToolExec, listed?: readonly string[]): ServiceCodeDirs {
   if (listed) return { dirs: listed.map((dir) => path.win32.normalize(dir)), unverified: null };
@@ -1734,10 +1735,32 @@ function installedServiceCodeDirs(exec: ToolExec, listed?: readonly string[]): S
 }
 
 /**
- * Installed Windows service only. A user-level npm install, a dev path, and a missing
- * directory return null and do not read an ACL. The check runs only for an entry under
- * the installed code directory. A parent `node_modules` that is a reparse point, is not
- * empty, or is not administrator-owned refuses start.
+ * This process is the installed service when it runs as `verax-svc`.
+ * The scheduled task already logs on as that account, so the decision does not
+ * need the machine-root query. A failed `whoami` is not that account.
+ */
+function windowsRunningAsServiceAccount(exec: ToolExec): boolean {
+  let ran: ExecResult;
+  try {
+    ran = exec(toolArgv("whoami", [], "win32"));
+  } catch {
+    return false;
+  }
+  if ((ran.status ?? 1) !== 0) return false;
+  const line = `${ran.stdout ?? ""}`.split(/\r?\n/).map((item) => item.trim()).find((item) => item !== "") ?? "";
+  const name = line.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  return name === VERAX_SVC;
+}
+
+/**
+ * Installed Windows service only. A user-level npm install, a project install,
+ * a dev path, and a missing directory return null and do not read an ACL, even
+ * when the machine-root query fails. The process is the service when it runs
+ * as `verax-svc`; that does not use the root query. Only that account stays
+ * closed when the roots cannot be read, so a custom service root still refuses.
+ * The check runs for an entry under a known code directory. A parent
+ * `node_modules` that is a reparse point, is not empty, or is not
+ * administrator-owned refuses start.
  */
 export function installedServiceModuleRefusal(
   entry: string,
@@ -1759,7 +1782,11 @@ export function installedServiceModuleRefusal(
   const found = installedServiceCodeDirs(exec, opts?.serviceCodeDirs);
   const underKnown = found.dirs.some((dir) => isUnderOrEqual(normalized, dir, "win32"));
   if (!underKnown) {
-    if (found.unverified !== null && opts?.serviceCodeDirs === undefined) {
+    if (
+      found.unverified !== null
+      && opts?.serviceCodeDirs === undefined
+      && windowsRunningAsServiceAccount(exec)
+    ) {
       const detail = found.unverified.replace(/\s+/g, " ").trim().replace(/\.$/, "");
       return `${detail}; the service will not start`;
     }
@@ -4997,6 +5024,10 @@ function windowsTaskStillRegistered(): string {
   return `scheduled task ${TASK_NAME} is still registered. Delete it with schtasks /Delete /TN "${TASK_NAME}" /F before running verax install again\n`;
 }
 
+function windowsTaskRemovalUnconfirmed(): string {
+  return `scheduled task ${TASK_NAME} could not be confirmed removed; check with schtasks /Query /TN "${TASK_NAME}"\n`;
+}
+
 function rollbackCreatedThisRun(
   created: CreatedThisRun,
   plan: { codeDir: string; stateDir: string },
@@ -5018,9 +5049,10 @@ function rollbackCreatedThisRun(
     ignore(toolArgv("schtasks", ["/End", "/TN", TASK_NAME], "win32"));
     const argv = toolArgv("schtasks", ["/Delete", "/TN", TASK_NAME, "/F"], "win32");
     const ran = call(argv);
-    if (windowsTaskState(call) !== "missing") {
-      if ((ran.status ?? 1) !== 0 && !removalAlreadyGone(argv, ran)) reportToolFailure(io, argv, ran);
-      io.stderr.write(windowsTaskStillRegistered());
+    const state = windowsTaskState(call);
+    if (state !== "missing") {
+      if ((ran.status ?? 1) !== 0) reportToolFailure(io, argv, ran);
+      io.stderr.write(state === "present" ? windowsTaskStillRegistered() : windowsTaskRemovalUnconfirmed());
     }
   }
   if (created.linuxUser) {
