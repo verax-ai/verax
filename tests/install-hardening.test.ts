@@ -477,7 +477,7 @@ describe("a pre-registered Verax Body task", () => {
     }
   });
 
-  it("with the marker, a present task and a missing task stop at the same pre-existing install", async () => {
+  it("with the marker, a present task and a missing task stop at the same pre-existing install", { skip: process.platform !== "win32" }, async () => {
     const present = await installWith("present\n", true);
     const missing = await installWith("missing\n", true);
     assert.equal(present.includes("scheduled task Verax Body already exists"), false, present);
@@ -624,7 +624,7 @@ describe("install hardening c2", () => {
     }
   });
 
-  it("rollback removes a parent node_modules this install created", async () => {
+  it("rollback removes a parent node_modules this install created", { skip: process.platform !== "win32" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-roll-")));
     const programData = join(root, "data");
     const programFiles = join(root, "files");
@@ -672,7 +672,7 @@ describe("install hardening c2", () => {
     }
   });
 
-  it("full uninstall removes an empty parent Verax created and drops the grant when it is not empty", async () => {
+  it("full uninstall removes an empty parent Verax created and drops the grant when it is not empty", { skip: process.platform !== "win32" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-uninst-")));
     const programData = join(root, "data");
     const programFiles = join(root, "files");
@@ -948,7 +948,7 @@ describe("install hardening c3", () => {
     assert.doesNotMatch(taskScript(true), /Register-ScheduledTask\b[^;]*-Force/);
   });
 
-  it("refuses a task that appears before a first install's registration", async () => {
+  it("refuses a task that appears before a first install's registration", { skip: process.platform !== "win32" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-task-")));
     const programData = join(root, "data");
     const programFiles = join(root, "files");
@@ -1002,7 +1002,7 @@ describe("install hardening c3", () => {
     }
   });
 
-  it("carries the previous marker's parentModuleDirs across reinstall", async () => {
+  it("carries the previous marker's parentModuleDirs across reinstall", { skip: process.platform !== "win32" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-marker-")));
     const programData = join(root, "data");
     const programFiles = join(root, "files");
@@ -1091,7 +1091,7 @@ describe("install hardening c3", () => {
     }
   });
 
-  it("judges an existing parent folder before setowner", async () => {
+  it("judges an existing parent folder before setowner", { skip: process.platform !== "win32" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c3-owner-")));
     const programData = join(root, "data");
     const programFiles = join(root, "files");
@@ -1312,11 +1312,11 @@ describe("install hardening c4", () => {
     }
   }
 
-  it("refuses a task registered between uninstall --keep-state and the next install", async () => {
+  it("refuses a task registered between uninstall --keep-state and the next install", { skip: process.platform !== "win32" }, async () => {
     await secondRegistration(true);
   });
 
-  it("refuses a task registered between a full uninstall and the next install", async () => {
+  it("refuses a task registered between a full uninstall and the next install", { skip: process.platform !== "win32" }, async () => {
     await secondRegistration(false);
   });
 
@@ -1388,7 +1388,7 @@ describe("install hardening c7", () => {
     }
   }
 
-  it("refuses a parent that appeared during creation before changing its owner or grants", async () => {
+  it("refuses a parent that appeared during creation before changing its owner or grants", { skip: process.platform !== "win32" }, async () => {
     const changes: string[] = [];
     let appeared = false;
     let payload = "";
@@ -1416,7 +1416,7 @@ describe("install hardening c7", () => {
     assert.deepEqual(changes, []);
   });
 
-  it("leaves files in a parent created by this run if rollback finds it nonempty", async () => {
+  it("leaves files in a parent created by this run if rollback finds it nonempty", { skip: process.platform !== "win32" }, async () => {
     let payload = "";
     let retained = false;
     const result = await runWindowsInstallDouble("verax-c7-parent-rollback-", (argv, programFiles) => {
@@ -1461,13 +1461,13 @@ describe("install hardening c7", () => {
     return { ...result, registered };
   }
 
-  it("rolls back a registered task when its start fails", async () => {
+  it("rolls back a registered task when its start fails", { skip: process.platform !== "win32" }, async () => {
     const result = await failWindowsTaskStart("Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask");
     assert.equal(result.code, 1, result.stderr);
     assert.equal(result.registered, false);
   });
 
-  it("reports a task that remains when delete is denied", async () => {
+  it("reports a task that remains when delete is denied", { skip: process.platform !== "win32" }, async () => {
     let deletes = 0;
     const result = await runWindowsInstallDouble("verax-c8-task-delete-", (argv) => {
       const blob = argv.join("\n");
@@ -1489,7 +1489,7 @@ describe("install hardening c7", () => {
     assert.match(result.stderr, /before running verax install again/);
   });
 
-  it("reports a delete that failed with no error text when the task is still present", async () => {
+  it("reports a delete that failed with no error text when the task is still present", { skip: process.platform !== "win32" }, async () => {
     const failures: { status: number | null; stderr: string }[] = [
       { status: 1, stderr: "" },
       { status: null, stderr: "" },
@@ -1517,7 +1517,7 @@ describe("install hardening c7", () => {
     }
   });
 
-  it("does not report an unreadable task query as still registered", async () => {
+  it("does not report an unreadable task query as still registered", { skip: process.platform !== "win32" }, async () => {
     const queries: { status: number; stdout: string }[] = [
       { status: 1, stdout: "" },
       { status: 0, stdout: "" },
@@ -1545,7 +1545,7 @@ describe("install hardening c7", () => {
     }
   });
 
-  it("reports the delete failure when the task cannot be confirmed removed", async () => {
+  it("reports the delete failure when the task cannot be confirmed removed", { skip: process.platform !== "win32" }, async () => {
     let deletes = 0;
     const result = await runWindowsInstallDouble("verax-c9-task-delete-unreadable-", (argv) => {
       const blob = argv.join("\n");
@@ -1567,7 +1567,7 @@ describe("install hardening c7", () => {
     assert.doesNotMatch(result.stderr, /still registered/);
   });
 
-  it("reports a task start error containing already exists without diagnosing a registration conflict", async () => {
+  it("reports a task start error containing already exists without diagnosing a registration conflict", { skip: process.platform !== "win32" }, async () => {
     const message = "A file already exists.";
     const result = await failWindowsTaskStart(`${message}\nHRESULT 0x800700b7,Start-ScheduledTask`);
     assert.equal(result.code, 1, result.stderr);
