@@ -200,6 +200,9 @@ describe("parent module directories", () => {
     for (const item of cases) {
       let reads = 0;
       const reason = installedServiceModuleRefusal(entry, "win32", {
+        userName: () => {
+          throw new Error("userinfo-unavailable");
+        },
         exec: (argv) => {
           if (systemToolName(argv[0] ?? "") === "whoami") {
             return { status: 0, stdout: "desktop\\verax-svc\n", stderr: "" };
@@ -218,6 +221,63 @@ describe("parent module directories", () => {
     }
   });
 
+  it("refuses when exec fails for every command, except the two developer layouts with no account name", () => {
+    const custom = "D:\\Apps\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js";
+    const layouts = [
+      "C:\\Users\\op\\AppData\\Roaming\\npm\\node_modules\\@verax-ai\\body\\dist\\cli.js",
+      "C:\\Users\\op\\proj\\node_modules\\@verax-ai\\body\\dist\\cli.js",
+    ];
+    const failures: { name: string; exec: ToolExec }[] = [
+      {
+        name: "throws",
+        exec: () => {
+          throw new Error("spawn EPERM");
+        },
+      },
+      { name: "status null", exec: () => ({ status: null, stdout: "", stderr: "" }) },
+      { name: "status 78", exec: () => ({ status: 78, stdout: "", stderr: "" }) },
+      { name: "status 1", exec: () => ({ status: 1, stdout: "", stderr: "" }) },
+      { name: "status 0 empty", exec: () => ({ status: 0, stdout: "", stderr: "" }) },
+    ];
+    for (const failure of failures) {
+      let reads = 0;
+      const sddl = (): { status: number; text: string } => {
+        reads += 1;
+        return { status: 0, text: plantedSddl };
+      };
+      const service = installedServiceModuleRefusal(custom, "win32", {
+        exec: failure.exec,
+        userName: () => "verax-svc",
+        exists: () => true,
+        sddl,
+      });
+      assert.equal(reads, 0, `service ${failure.name}`);
+      assert.match(service ?? "", /the service will not start/, `service ${failure.name}`);
+      const unknown = installedServiceModuleRefusal(custom, "win32", {
+        exec: failure.exec,
+        userName: () => {
+          throw new Error("userinfo-unavailable");
+        },
+        exists: () => true,
+        sddl,
+      });
+      assert.equal(reads, 0, `unknown ${failure.name}`);
+      assert.match(unknown ?? "", /the service will not start/, `unknown ${failure.name}`);
+      for (const layout of layouts) {
+        const started = installedServiceModuleRefusal(layout, "win32", {
+          exec: failure.exec,
+          userName: () => {
+            throw new Error("userinfo-unavailable");
+          },
+          exists: () => true,
+          sddl,
+        });
+        assert.equal(reads, 0, `${layout} ${failure.name}`);
+        assert.equal(started, null, `${layout} ${failure.name}`);
+      }
+    }
+  });
+
   it("does not refuse a user-level or project install when the machine root query fails", () => {
     const entries = [
       "C:\\Users\\op\\AppData\\Roaming\\npm\\node_modules\\@verax-ai\\body\\dist\\cli.js",
@@ -226,6 +286,7 @@ describe("parent module directories", () => {
     for (const entry of entries) {
       let reads = 0;
       const reason = installedServiceModuleRefusal(entry, "win32", {
+        userName: () => "operator",
         exec: () => ({ status: 1, stdout: "", stderr: "registry failed\n" }),
         exists: () => true,
         sddl: () => {
@@ -238,6 +299,7 @@ describe("parent module directories", () => {
     }
     let reads = 0;
     const operator = installedServiceModuleRefusal("D:\\Apps\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js", "win32", {
+      userName: () => "operator",
       exec: (argv) => {
         if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "desktop\\operator\n", stderr: "" };
         return { status: 1, stdout: "", stderr: "registry failed\n" };

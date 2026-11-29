@@ -77,13 +77,18 @@ The service refuses to start when such a directory is a reparse point, is not em
 not administrator-owned, or a non-administrator can change it, including
 through an inheritable allow. The start check uses the machine's registered
 `ProgramFiles` and `ProgramData` roots and applies to the installed service
-code directory. The process is that service when it runs as `verax-svc`, the
-account the scheduled task already uses; knowing that does not require the
-root query. When that query errors, returns an empty value, or omits
+code directory. The process is that service when its account name is
+`verax-svc`, the account the scheduled task already uses. That name is the
+process's own user name, read without starting a program. `whoami` is used
+only when that read throws. Knowing the name does not require the root
+query. When that query errors, returns an empty value, or omits
 ProgramData, a published tree outside the canonical Program Files install
 stops instead of skipping its parent-module check when the process is that
-account. A user-level npm install and a project install are not that account,
-so the same failure does not stop them. A directory created after the process has already started
+account. It also stops when neither the process name nor `whoami` yields a
+name, except a user-level npm install (`%APPDATA%\npm\node_modules\@verax-ai\body`)
+and a project install (that package under a `\Users\<name>\` directory).
+Those two still start when the name cannot be read. A process whose name is
+not `verax-svc` is not stopped by that root-query failure. A directory created after the process has already started
 is seen at the next start. On
 Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after
 npm. Install reads it back with `find` in the restricted system-tool

@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { get } from "node:http";
 import { createServer as createNetServer } from "node:net";
+import { userInfo as osUserInfo } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
@@ -1734,30 +1735,64 @@ function installedServiceCodeDirs(exec: ToolExec, listed?: readonly string[]): S
   return { dirs, unverified: null };
 }
 
+type WindowsAccount = { kind: "named"; name: string } | { kind: "unknown" };
+
+function windowsAccountLeaf(raw: string): string {
+  const line = raw.split(/\r?\n/).map((item) => item.trim()).find((item) => item !== "") ?? "";
+  return line.split(/[\\/]/).pop()?.toLowerCase() ?? "";
+}
+
 /**
- * This process is the installed service when it runs as `verax-svc`.
- * The scheduled task already logs on as that account, so the decision does not
- * need the machine-root query. A failed `whoami` is not that account.
+ * Account name without starting a program. `whoami` runs only when that read throws.
+ * A blank name is not an identity. A failed `whoami` is not an identity either.
  */
-function windowsRunningAsServiceAccount(exec: ToolExec): boolean {
-  let ran: ExecResult;
+function windowsProcessAccount(exec: ToolExec, readUser: () => string): WindowsAccount {
   try {
-    ran = exec(toolArgv("whoami", [], "win32"));
+    const name = windowsAccountLeaf(readUser());
+    if (name !== "") return { kind: "named", name };
+    return { kind: "unknown" };
   } catch {
-    return false;
+    let ran: ExecResult;
+    try {
+      ran = exec(toolArgv("whoami", [], "win32"));
+    } catch {
+      return { kind: "unknown" };
+    }
+    if ((ran.status ?? 1) !== 0) return { kind: "unknown" };
+    const name = windowsAccountLeaf(`${ran.stdout ?? ""}`);
+    if (name === "") return { kind: "unknown" };
+    return { kind: "named", name };
   }
-  if ((ran.status ?? 1) !== 0) return false;
-  const line = `${ran.stdout ?? ""}`.split(/\r?\n/).map((item) => item.trim()).find((item) => item !== "") ?? "";
-  const name = line.split(/[\\/]/).pop()?.toLowerCase() ?? "";
-  return name === VERAX_SVC;
+}
+
+/**
+ * Layouts a developer runs that are not the installed service.
+ * User-level npm is `%APPDATA%\npm\node_modules\@verax-ai\body`.
+ * A project install is that package under a `\Users\<name>\` directory.
+ */
+function documentedDeveloperLayout(entry: string): boolean {
+  const norm = path.win32.normalize(entry).replace(/[\\/]+$/, "").toLowerCase();
+  const marker = "\\node_modules\\@verax-ai\\body";
+  const at = norm.lastIndexOf(marker);
+  if (at < 0) return false;
+  const rest = norm.slice(at + marker.length);
+  if (rest !== "" && !rest.startsWith("\\")) return false;
+  const root = norm.slice(0, at);
+  if (root.endsWith("\\appdata\\roaming\\npm")) return true;
+  const parts = root.split("\\").filter((part) => part !== "");
+  const usersAt = parts.findIndex((part) => part === "users");
+  return usersAt >= 0 && parts.length >= usersAt + 3;
 }
 
 /**
  * Installed Windows service only. A user-level npm install, a project install,
- * a dev path, and a missing directory return null and do not read an ACL, even
- * when the machine-root query fails. The process is the service when it runs
- * as `verax-svc`; that does not use the root query. Only that account stays
- * closed when the roots cannot be read, so a custom service root still refuses.
+ * a dev path, and a missing directory return null and do not read an ACL when
+ * the account is not `verax-svc`, even when the machine-root query fails.
+ * The account name is read inside the process. `whoami` runs only when that
+ * read throws. It does not use the root query. When the roots cannot be read,
+ * `verax-svc` refuses any tree outside the canonical Program Files install.
+ * An unreadable name refuses those trees too, except the user-level npm prefix
+ * and a project install under a user profile, which still start.
  * The check runs for an entry under a known code directory. A parent
  * `node_modules` that is a reparse point, is not empty, or is not
  * administrator-owned refuses start.
@@ -1767,6 +1802,8 @@ export function installedServiceModuleRefusal(
   platform: NodeJS.Platform,
   opts?: {
     exec?: ToolExec;
+    /** Process user name. Default is `os.userInfo().username`. Throw to use `whoami`. */
+    userName?: () => string;
     exists?: (dir: string) => boolean;
     sddl?: (dir: string) => SddlHit;
     reparse?: (dir: string) => boolean;
@@ -1782,13 +1819,14 @@ export function installedServiceModuleRefusal(
   const found = installedServiceCodeDirs(exec, opts?.serviceCodeDirs);
   const underKnown = found.dirs.some((dir) => isUnderOrEqual(normalized, dir, "win32"));
   if (!underKnown) {
-    if (
-      found.unverified !== null
-      && opts?.serviceCodeDirs === undefined
-      && windowsRunningAsServiceAccount(exec)
-    ) {
-      const detail = found.unverified.replace(/\s+/g, " ").trim().replace(/\.$/, "");
-      return `${detail}; the service will not start`;
+    if (found.unverified !== null && opts?.serviceCodeDirs === undefined) {
+      const account = windowsProcessAccount(exec, opts?.userName ?? (() => osUserInfo().username));
+      const service = account.kind === "named" && account.name === VERAX_SVC;
+      const unknownCustom = account.kind === "unknown" && !documentedDeveloperLayout(normalized);
+      if (service || unknownCustom) {
+        const detail = found.unverified.replace(/\s+/g, " ").trim().replace(/\.$/, "");
+        return `${detail}; the service will not start`;
+      }
     }
     return null;
   }
