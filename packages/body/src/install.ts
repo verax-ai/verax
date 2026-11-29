@@ -1701,14 +1701,26 @@ function inheritableParentWrite(text: string): boolean {
   return false;
 }
 
-/** Code directories whose parent `node_modules` the service start check owns. */
-function installedServiceCodeDirs(exec: ToolExec, listed?: readonly string[]): string[] {
-  if (listed) return listed.map((dir) => path.win32.normalize(dir));
-  let roots = WINDOWS_CANONICAL_ROOTS;
+type ServiceCodeDirs = { dirs: string[]; unverified: string | null };
+
+/**
+ * Code directories whose parent `node_modules` the service start check owns.
+ * `unverified` is set when the machine roots cannot be read. The canonical
+ * Program Files tree is still checked; any other published tree is not skipped.
+ */
+function installedServiceCodeDirs(exec: ToolExec, listed?: readonly string[]): ServiceCodeDirs {
+  if (listed) return { dirs: listed.map((dir) => path.win32.normalize(dir)), unverified: null };
+  let roots: WindowsMachineRoots;
   try {
     roots = adoptWindowsInstallRoots({}, readWindowsMachineRoots(exec));
-  } catch {
-    // Keep checking the default installation if the machine roots cannot be read.
+  } catch (err) {
+    const detail = err instanceof Error && err.message.trim() !== ""
+      ? err.message.trim()
+      : "refusing: the machine ProgramData and ProgramFiles could not be read";
+    return {
+      dirs: [path.win32.join(WINDOWS_CANONICAL_ROOTS.programFiles, "Verax")],
+      unverified: detail,
+    };
   }
   const dirs = [path.win32.join(roots.programFiles, "Verax")];
   try {
@@ -1716,9 +1728,9 @@ function installedServiceCodeDirs(exec: ToolExec, listed?: readonly string[]): s
     const parsed = JSON.parse(readFileSync(marker, "utf8")) as { codeDir?: unknown };
     if (typeof parsed.codeDir === "string" && parsed.codeDir.trim() !== "") dirs.push(path.win32.normalize(parsed.codeDir));
   } catch {
-    // No marker, or a machine root that cannot be read.
+    // No marker. The registered Program Files root is still a code directory.
   }
-  return dirs;
+  return { dirs, unverified: null };
 }
 
 /**
@@ -1744,8 +1756,15 @@ export function installedServiceModuleRefusal(
   const root = installTreeRoot(normalized);
   if (root === null) return null;
   const exec = opts?.exec ?? defaultExec;
-  const codeDirs = installedServiceCodeDirs(exec, opts?.serviceCodeDirs);
-  if (!codeDirs.some((dir) => isUnderOrEqual(normalized, dir, "win32"))) return null;
+  const found = installedServiceCodeDirs(exec, opts?.serviceCodeDirs);
+  const underKnown = found.dirs.some((dir) => isUnderOrEqual(normalized, dir, "win32"));
+  if (!underKnown) {
+    if (found.unverified !== null && opts?.serviceCodeDirs === undefined) {
+      const detail = found.unverified.replace(/\s+/g, " ").trim().replace(/\.$/, "");
+      return `${detail}; the service will not start`;
+    }
+    return null;
+  }
   const exists = opts?.exists ?? existsSync;
   const sddl = opts?.sddl ?? ((dir: string) => readSddlBatch(exec, [dir]).get(dir) ?? { status: 1, text: "" });
   const reparse = opts?.reparse ?? windowsReparsePoint;
@@ -4974,6 +4993,10 @@ function restoreInstallMarker(saved: MarkerPrior | null, io: InstallIo): void {
   }
 }
 
+function windowsTaskStillRegistered(): string {
+  return `scheduled task ${TASK_NAME} is still registered. Delete it with schtasks /Delete /TN "${TASK_NAME}" /F before running verax install again\n`;
+}
+
 function rollbackCreatedThisRun(
   created: CreatedThisRun,
   plan: { codeDir: string; stateDir: string },
@@ -4993,7 +5016,12 @@ function rollbackCreatedThisRun(
   if (created.darwinService) ignore(toolArgv("launchctl", ["bootout", `system/${DARWIN_LABEL}`], "darwin"));
   if (created.winTask) {
     ignore(toolArgv("schtasks", ["/End", "/TN", TASK_NAME], "win32"));
-    ignore(toolArgv("schtasks", ["/Delete", "/TN", TASK_NAME, "/F"], "win32"));
+    const argv = toolArgv("schtasks", ["/Delete", "/TN", TASK_NAME, "/F"], "win32");
+    const ran = call(argv);
+    if (windowsTaskState(call) !== "missing") {
+      if ((ran.status ?? 1) !== 0 && !removalAlreadyGone(argv, ran)) reportToolFailure(io, argv, ran);
+      io.stderr.write(windowsTaskStillRegistered());
+    }
   }
   if (created.linuxUser) {
     const verdict = linuxUserVerdict(call, created.linuxUid);
@@ -6547,6 +6575,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     const task = windowsTaskState(exec);
     if (task === "present") {
       io.stderr.write(`refusing: scheduled task ${TASK_NAME} already exists and was not created by verax install\n`);
+      io.stderr.write(windowsTaskStillRegistered());
       return EX_CONFIG;
     }
     if (task === "unreadable") {

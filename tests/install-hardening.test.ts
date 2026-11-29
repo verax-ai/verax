@@ -172,6 +172,47 @@ describe("parent module directories", () => {
     assert.equal(reason, `${parentModuleAclRefusal(parent, plantedSddl)}; the service will not start`);
   });
 
+  it("refuses a custom install root when the machine roots cannot be read", () => {
+    const entry = "D:\\Apps\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js";
+    const cases: { name: string; stdout: string; stderr: string; status: number; pattern: RegExp }[] = [
+      {
+        name: "query error",
+        status: 1,
+        stdout: "",
+        stderr: "registry failed\n",
+        pattern: /ProgramData and ProgramFiles could not be read/,
+      },
+      {
+        name: "empty output",
+        status: 0,
+        stdout: "\n",
+        stderr: "",
+        pattern: /SystemDrive is empty/,
+      },
+      {
+        name: "ProgramData missing",
+        status: 0,
+        stdout: "ProgramFilesDir=D:\\Apps\nSystemDrive=C:\n",
+        stderr: "",
+        pattern: /ProgramData is empty/,
+      },
+    ];
+    for (const item of cases) {
+      let reads = 0;
+      const reason = installedServiceModuleRefusal(entry, "win32", {
+        exec: () => ({ status: item.status, stdout: item.stdout, stderr: item.stderr }),
+        exists: () => true,
+        sddl: () => {
+          reads += 1;
+          return { status: 0, text: plantedSddl };
+        },
+      });
+      assert.equal(reads, 0, item.name);
+      assert.match(reason ?? "", item.pattern, item.name);
+      assert.match(reason ?? "", /the service will not start/, item.name);
+    }
+  });
+
   it("serve and the default command return 78 before the server listens", async () => {
     const reason = "refusing: parent module directory C:\\node_modules is outside the install tree and is not administrator-owned; the service will not start";
     for (const argv of [["serve"], []] as const) {
@@ -300,6 +341,7 @@ describe("a pre-registered Verax Body task", () => {
   it("refuses when the task exists and verax did not write the marker", async () => {
     const text = await installWith("present\n", false);
     assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+    assert.match(text, /schtasks \/Delete \/TN "Verax Body" \/F before running verax install again/);
   });
 
   it("refuses when the task query fails", async () => {
@@ -1322,6 +1364,28 @@ describe("install hardening c7", () => {
     const result = await failWindowsTaskStart("Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask");
     assert.equal(result.code, 1, result.stderr);
     assert.equal(result.registered, false);
+  });
+
+  it("reports a task that remains when delete is denied", async () => {
+    let deletes = 0;
+    const result = await runWindowsInstallDouble("verax-c8-task-delete-", (argv) => {
+      const blob = argv.join("\n");
+      if (blob.includes("Start-ScheduledTask")) {
+        return { status: 1, stdout: "", stderr: "Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask\n" };
+      }
+      if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+        deletes += 1;
+        return { status: 1, stdout: "", stderr: "Access is denied.\n" };
+      }
+      if (blob.includes("Schedule.Service") && deletes > 0) {
+        return { status: 0, stdout: "present\n", stderr: "" };
+      }
+      return undefined;
+    });
+    assert.equal(deletes > 0, true, result.stderr);
+    assert.match(result.stderr, /schtasks exit 1: Access is denied/);
+    assert.match(result.stderr, /scheduled task Verax Body is still registered/);
+    assert.match(result.stderr, /before running verax install again/);
   });
 
   it("reports a task start error containing already exists without diagnosing a registration conflict", async () => {
