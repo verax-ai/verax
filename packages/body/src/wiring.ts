@@ -110,6 +110,11 @@ export function createBodyServices(opts: {
   now?: () => number;
   nonce?: () => string;
   extraTools?: readonly ExtraTool[];
+  /**
+   * Labels from the downstream document, keyed by the prefixed tool name.
+   * A key that is present replaces the unlabelled-downstream default.
+   */
+  downstreamLabels?: Readonly<Record<string, readonly ("reads-untrusted" | "egress")[]>>;
   keysDir?: string;
   headDir?: string;
   alarmWebhookUrl?: string;
@@ -254,6 +259,8 @@ export function createBodyServices(opts: {
     nonce,
     inner,
     resolveInput: (id, principal) => readMemoryMeta(opts.stateDir, id, principal, store, onIntegrity),
+    ...(extraNames.length > 0 ? { downstreamTools: new Set(extraNames) } : {}),
+    ...(opts.downstreamLabels !== undefined ? { downstreamLabels: opts.downstreamLabels } : {}),
     checkTenantMismatch: async (call, principal) => {
       if (call.name === "memory.get") {
         if (memoryHistoryUnavailable(opts.stateDir, store)) return false;

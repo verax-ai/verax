@@ -20,6 +20,12 @@ export type BodyConfig = {
    */
   jwksFile?: string | null;
   /**
+   * `verax install` writes `VERAX_INSTALLED=1` into verax.env. The HTTP
+   * credential check then refuses. Absent, a JWKS file is local mode and that
+   * check only warns.
+   */
+  installed?: boolean;
+  /**
    * JWKS captured once at desktop start. Verification uses this set and does
    * not refetch `jwksUrl`. Null when the body should use the remote set.
    * Not a substitute for `jwksFile` (that mode refuses operator scopes).
@@ -308,6 +314,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
       issuer,
       jwksUrl,
       jwksFile: jwksFile === "" ? null : jwksFile,
+      installed: env.VERAX_INSTALLED?.trim() === "1",
       jwksPin,
       audience,
       stateDir,

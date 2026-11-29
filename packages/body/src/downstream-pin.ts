@@ -231,9 +231,14 @@ function showDifference(
     tools?: unknown;
     findings?: unknown;
     descriptionRules?: unknown;
+    unauthenticated?: unknown;
   };
   if (rec.prefix !== spec.prefix) {
     say(out, escapeLine(`manifest prefix differs from ${spec.prefix}`));
+  }
+  const manifestAck = rec.unauthenticated === "acknowledged" ? "acknowledged" : null;
+  if (manifestAck !== (spec.unauthenticated ?? null)) {
+    say(out, escapeLine("manifest acknowledgement differs from the document"));
   }
   try {
     if (canonical(rec.selected ?? null) !== canonical(spec.tools ?? null)) {
@@ -399,6 +404,7 @@ export async function runDownstreamPin(
     descriptionRules: TOOL_DESCRIPTION_RULES_VERSION,
     findings,
     tools,
+    ...(spec.unauthenticated === "acknowledged" ? { unauthenticated: "acknowledged" as const } : {}),
   };
   let written: { ok: true; digest: string } | { ok: false; reason: string };
   try {

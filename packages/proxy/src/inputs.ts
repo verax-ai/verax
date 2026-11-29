@@ -21,6 +21,14 @@ export class MemoryInputsLog implements InputsLog {
     if (!row) return null;
     return sha256Canonical(row) === hash ? row : null;
   }
+
+  async readIndex(): Promise<Map<string, DecisionInputs>> {
+    const map = new Map<string, DecisionInputs>();
+    for (const [ref, inputs] of this.rows) {
+      map.set(`${sha256Canonical(inputs)}:${ref}`, inputs);
+    }
+    return map;
+  }
 }
 
 export class FileInputsLog implements InputsLog {
@@ -89,6 +97,34 @@ export class FileInputsLog implements InputsLog {
     }
     return found;
   }
+
+  /** One read of every inputs file. The last row for a ref and hash wins, as `getMatching` does. */
+  async readIndex(): Promise<Map<string, DecisionInputs>> {
+    const map = new Map<string, DecisionInputs>();
+    for (const path of this.paths().all) {
+      let text: string;
+      try {
+        text = await ledgerFs.readFile(path, "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
+      }
+      for (const line of text.split("\n")) {
+        if (line === "") continue;
+        const row = JSON.parse(line) as Row;
+        if (typeof row.ref !== "string") continue;
+        map.set(`${sha256Canonical(row.inputs)}:${row.ref}`, row.inputs);
+      }
+    }
+    return map;
+  }
+}
+
+/** The ref+hash map from one read, when the log can build it. Null means the caller walks record by record. */
+export async function readInputsIndex(log: InputsLog): Promise<Map<string, DecisionInputs> | null> {
+  const reader = log as InputsLog & { readIndex?: () => Promise<Map<string, DecisionInputs>> };
+  if (typeof reader.readIndex !== "function") return null;
+  return reader.readIndex();
 }
 
 /** The inputs row `hash` names. Last-row `get` is not this. */

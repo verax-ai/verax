@@ -7,6 +7,8 @@ export type { PolicyParseOptions } from "./policy.ts";
 export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
 export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 export { explain } from "./explain.ts";
+export { unlabelledDownstreamNames } from "./tool-labels.ts";
+export { appendTaintClearLine } from "./session-taint.ts";
 export {
   approvalArgsBound,
   approvalDispatchArgs,
@@ -36,6 +38,23 @@ export { diskProbe } from "./disk.ts";
 export { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 export { signEffectAttestation } from "./ledger.ts";
 export { spokenReason } from "./spoken-reason.ts";
+export {
+  CANARY_CHECK_BOUND_MS,
+  CANARY_FILE,
+  CANARY_FINDING,
+  CANARY_SHAPES,
+  activeCanaryValue,
+  addCanary,
+  CanaryStoreError,
+  haltForCanary,
+  listCanaries,
+  loadActiveCanaries,
+  matchCanary,
+  readCanaryFile,
+  retireCanary,
+  writeCanaryFile,
+} from "./canary.ts";
+export type { CanaryListRow, CanaryMatch, CanaryNeedle, CanaryShape, StoredCanary } from "./canary.ts";
 export { OPERATOR_REMOVED_DIR, operatorRemovalMark } from "./operator-removal-sync.ts";
 export type { ApprovalRow, ApproveResult } from "./approvals.ts";
 export type { CardCsvOpts, ChannelRow, ReconcileReport } from "./reconcile.ts";

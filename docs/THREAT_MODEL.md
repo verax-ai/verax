@@ -12,6 +12,55 @@ arguments in two places, `spend` (currency, cap per call, payee list,
 daily limit) and the recipient host of `message.send` (egress
 allow-list); otherwise it sees tool name and scopes only.
 
+## a planted canary
+
+The operator can plant a value that looks like a credential and that no
+real system uses. Three places are enough for an agent that reads what
+it is given: an environment file, a document, or a memory note written
+with `verax canary plant memory` through the same store `memory.put`
+uses. That command refuses with `canary-plant-body-running` while a
+body holds the ledger lock, and writes nothing. The gate compares each
+tool call with the active values before the tool runs. That includes
+the text `message.send` is about to queue and the arguments a downstream
+call is about to forward. A match is a signed deny, a local finding
+file, and by default the same halt switch `verax halt` writes. The
+finding file's purpose is `verax.canary-finding.v1`. It is not signed
+and no alarm is sent. The record names the canary id and the place in
+the call. It does not name the value.
+
+A canary catches exfiltration of the canary itself, not of every
+secret. A value that is hashed, encrypted, or changed by more than
+base64, base64url, hex, percent-encoding decoded up to three times
+(an invalid `%` sequence left as it is, and `+` read as a space), or
+whitespace and line breaks is not that canary, and the gate does not
+treat it as one. A brain with a
+shell, running as the same user, can read `canaries.json` and then
+avoid sending the exact bytes. The file is owner-only so a different
+user cannot. The canary is a tripwire for a brain that forwards what it
+read.
+
+## session taint
+
+A result can steer the next call. Verax does not read the text of that
+result. It remembers that this token's session (the SHA-256 of the tenant
+key and the `jti`) received a result
+from a tool labelled `reads-untrusted`, and it holds a later egress call
+for an operator. The default labels are `message.read` as
+`reads-untrusted`, and `message.send` and `spend` as egress. An unlabelled
+downstream tool is treated as both. The record names the call that tainted
+the session. The operator clears it with `verax taint clear`; nothing the
+agent sends is a clear.
+
+This follows sessions this body can see. An agent that splits the work
+across sessions, or across tokens it controls, never presents one tainted
+session, and the gate has nothing to hold. Content a tainted session
+writes with `memory.put` does not carry the taint: a later session that
+reads it with `memory.get` starts clean. An egress call that is decided
+before the untrusted call returns is not held. Content is still not
+filtered. A shell that can write the state directory can append the clear
+file, the same way it can throw the halt switch; that shell is the case
+below, not a new one.
+
 ## a brain with a shell
 
 The brain is assumed to speak MCP only. An agent that also has a shell or
@@ -104,6 +153,28 @@ the brain on every call, and the scan does not read them. Text a child sends tha
 terminal (an error when it attaches, the pin listing) is written with
 controls and the characters that draw nothing as escapes; in 0.5.1 an
 error at attach reached the terminal of `verax serve` as it was.
+
+An HTTP downstream the agent's account can also reach is a way around the
+gate: the agent calls that server itself and no decision record is written.
+A body without a JWKS file, and a body with a JWKS file when `verax install`
+has written `VERAX_INSTALLED=1` into `verax.env`, refuses one that has no
+credential in `headers`, one that answers an initialize sent without those
+headers, or one the probe cannot decide, unless the document says
+`"unauthenticated": "acknowledged"`. Only 401 and 403 count as the child
+refusing that initialize. A JSON-RPC `result` counts, `"error": null`
+included, and so does a 2xx that times out after the headers, passes 1 MiB,
+or does not parse (`downstream-http-credential-required`). A JSON-RPC
+`error`, any other status, a connection error, or a timeout before the
+headers is `downstream-http-credential-undecided`. The probe sends the
+protocol version the real connection sends, reads the stream as it arrives,
+and counts only the message whose `id` is its request. The acknowledgement
+is part of the child's pin. `verax doctor --env-file` fails when the probe
+sees a result or cannot decide, and warns when the acknowledgement is
+present. The flag loads the file the way `verax serve --env-file` does;
+doctor does not open `verax.env` on its own. Local mode (`verax init
+--local`) only warns, including one line on stderr at attach. Verax can
+check that the downstream refuses an unauthenticated call; it cannot check
+where else the downstream's own credential is stored.
 
 ## the operator is honest but forgetful
 

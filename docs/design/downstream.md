@@ -38,7 +38,7 @@ transport, and only `src/downstream.ts` may import it.
 
 **Decision (spike, extended 19 Sep).** One child, described in a JSON
 document as `{ prefix, command?, args?, cwd?, env?, url?, headers?,
-timeoutMs?, trust? }`. `trust` is required on stdio and must be
+timeoutMs?, trust?, unauthenticated? }`. `trust` is required on stdio and must be
 `"same-user"`; it is forbidden on HTTP. Existing stdio documents do not
 open until that field is added — a breaking change. Exactly one way in:
 `command` spawns the child over stdio, `url` speaks Streamable HTTP to
@@ -46,7 +46,45 @@ one already running. Both is
 `downstream-transport-ambiguous`, neither is `downstream-transport-missing`,
 and a `url` that is not `http:` or `https:` is `downstream-url-invalid`.
 `headers` is the operator's, for a child that wants its own bearer; the
-body's token is not forwarded on either transport. The live Conarium and
+body's token is not forwarded on either transport. An HTTP downstream must
+require a credential that only the Verax service holds, set in `headers`.
+On attach, and again from `verax doctor --env-file`, the probe sends one
+`initialize` and, when the server opened a session, one `DELETE` for it.
+Neither request carries the configured headers. The `initialize` is the
+one the real connection sends: the same client name and version, the same
+capabilities, the same protocol version, and the same `Accept` and
+`Content-Type`. The probe reads the answer as it arrives,
+and counts only the JSON-RPC message whose `id` is that request. It stops
+at that message; the stream does not have to end, `"error": null` is not an
+error, and an SSE line may end in a bare CR. A message for another `id` is
+not the probe's. A JSON-RPC `result`, and a 2xx that times out after the
+headers, passes 1 MiB before that message, or does not parse, is
+`downstream-http-credential-required:<prefix>`: the child was not seen to
+refuse. Only 401 and 403 mean the child refused the probe. Every other
+outcome is `downstream-http-credential-undecided:<prefix>`: any other
+status, a JSON-RPC `error` inside a 2xx, a connection error, or a timeout
+before the headers. A body with no JWKS file refuses both; a body with a
+JWKS file refuses both when `VERAX_INSTALLED=1`. `verax install` writes
+that line into `verax.env`; a JWKS file alone is not the signal (`verax
+init --local` writes one and does not write the line). The operator can
+attach the child anyway only by writing `"unauthenticated": "acknowledged"`
+on that child. This is a breaking change: an existing HTTP downstream
+document that answers an initialize without its headers no longer attaches
+in such a body without the acknowledgement. The acknowledgement is part of
+the pin: a manifest written by `verax downstream pin` records it, and a pin
+that does not match the document does not attach. `verax doctor --env-file
+<file>` loads that file the way `verax serve --env-file` does. It fails
+when the probe sees a result or cannot decide, and warns for one that is
+acknowledged. Doctor does not open `verax.env` unless the flag names it.
+`verax init --local` does not write `VERAX_INSTALLED` and only warns,
+because local mode is not a boundary; at attach that warning is one line
+on stderr naming the child and the reason. The probe never sends the
+header values and never writes them into a finding. The probe shows that
+the downstream refuses an unauthenticated `initialize` identical to the
+one Verax sends. It cannot check where else the downstream's own
+credential is stored.
+
+The live Conarium and
 Tugra servers are reachable only this way — and the local stdio Conarium
 holds a single-writer audit lock that a spawned copy would collide with,
 so HTTP is the transport that made the first real attach possible. The child is spawned by the body. The body's
@@ -211,6 +249,22 @@ An untrusted child should be reached over HTTP, ideally on a
 separate machine or under a separate operating-system user. This
 moves the decision from a paragraph onto a line the operator wrote;
 it does not provide a protection. The bound is known and open.
+
+An HTTP child the agent's account can also reach is the same kind of gap
+on the network: the agent calls that server itself and no decision record
+is written. A body with no JWKS file, and a body with a JWKS file when
+`VERAX_INSTALLED=1` (written by `verax install`), refuses one that has no
+credential in `headers`, one whose probe sees a JSON-RPC `result`
+(`"error": null` included) or a 2xx that times out after the headers,
+passes 1 MiB, or does not parse (`downstream-http-credential-required`),
+or one the probe cannot decide (`downstream-http-credential-undecided`:
+any status other than 401 or 403, a JSON-RPC `error`, a connection error,
+or a timeout before the headers). Only 401 and 403 are the refusal that
+allows attach. The document must say `"unauthenticated": "acknowledged"`
+to attach anyway. `verax doctor --env-file` is how `verax.env` is read.
+The probe shows that the downstream refuses an unauthenticated
+`initialize` identical to the one Verax sends. It cannot check where else
+the downstream's own credential is stored.
 
 **Why.** The threat model is a hostile brain, not a hostile
 operator. Egress exists to stop the brain picking a destination.

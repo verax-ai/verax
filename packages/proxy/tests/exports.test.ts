@@ -97,6 +97,28 @@ const ALLOWED = new Set([
   "isProcessHalted",
   "markProcessHalted",
   "persistHaltedSwitch",
+  // The body creates, lists and plants canaries. The proxy compares them
+  // before a tool runs and writes the halt switch. The value stays in the
+  // state file; these names do not return it to a decision.
+  "CANARY_CHECK_BOUND_MS",
+  "CANARY_FILE",
+  "CANARY_FINDING",
+  "CANARY_SHAPES",
+  "CanaryStoreError",
+  "activeCanaryValue",
+  "addCanary",
+  "haltForCanary",
+  "listCanaries",
+  "loadActiveCanaries",
+  "matchCanary",
+  "readCanaryFile",
+  "retireCanary",
+  "writeCanaryFile",
+  // Doctor names a downstream tool nobody labelled. The CLI clear appends
+  // the line the body later signs. Both stay on this package so body does
+  // not grow a second copy of the label table or the clear file.
+  "unlabelledDownstreamNames",
+  "appendTaintClearLine",
 ]);
 
 describe("B1 exports map", () => {
