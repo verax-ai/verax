@@ -23,7 +23,7 @@ import { createModelGate, hashWeightsFile, runModelPin, type ModelGate } from ".
 import { listen } from "../packages/body/src/server.ts";
 import { renderVerify, runVerify } from "../packages/body/src/verify-cli.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
-import { approvePending, loadApprovalsFromDir } from "../packages/proxy/src/approvals.ts";
+import { approvePending, approvalsLogFor, loadApprovalsFromDir } from "../packages/proxy/src/approvals.ts";
 import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, MemoryLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
@@ -1513,5 +1513,326 @@ describe("model pin c8", () => {
     } finally {
       again.close();
     }
+  });
+});
+
+describe("model pin c9", () => {
+  const spendPolicy = {
+    version: 1,
+    default: "deny",
+    rules: [
+      {
+        id: "spend-true",
+        tool: "spend",
+        requires: ["verax:pay"],
+        mode: "approve",
+        text: "Spends need operator approval.",
+        spend: { maxAmountMinor: 200_000, currency: "TRY", payees: ["true-ads"], dailyMaxMinor: 300_000 },
+      },
+    ],
+  };
+  const payer = { brain: "brain-1", scopes: new Set(["verax:pay"]) };
+
+  function replaceModel(file: string, model: { id: string; weights?: string; pin?: string }): void {
+    const doc = JSON.parse(readFileSync(file, "utf8")) as {
+      agents: { id: string; model?: { id: string; weights?: string; pin?: string } }[];
+    };
+    const row = doc.agents.find((item) => item.id === "brain-1");
+    assert.ok(row);
+    row.model = model;
+    writeFileSync(file, JSON.stringify(doc));
+  }
+
+  function readPinRecord(stateDir: string, brain: string): {
+    refusal?: {
+      pin: string;
+      view: { id: string; digest: string | null; source: string; refusal: string; expectedDigest?: string };
+    };
+  } {
+    const key = createHash("sha256").update(brain).digest("hex");
+    return JSON.parse(readFileSync(join(stateDir, "model-pin-state", `${key}.json`), "utf8")) as {
+      refusal?: {
+        pin: string;
+        view: { id: string; digest: string | null; source: string; refusal: string; expectedDigest?: string };
+      };
+    };
+  }
+
+  function assertTrace(
+    stateDir: string,
+    pinName: string,
+    view: { id: string; digest: string | null; source: string; refusal: string; expectedDigest?: string },
+    pinned: string,
+    measured: string | null,
+  ): void {
+    const record = readPinRecord(stateDir, "brain-1");
+    assert.equal(record.refusal?.pin, pinName);
+    assert.equal(record.refusal?.view.id, view.id);
+    assert.equal(record.refusal?.view.digest, view.digest);
+    assert.equal(record.refusal?.view.source, view.source);
+    assert.equal(record.refusal?.view.refusal, view.refusal);
+    assert.equal(record.refusal?.view.expectedDigest, view.expectedDigest);
+    const findings = readFileSync(join(stateDir, "model-findings.jsonl"), "utf8");
+    assert.ok(findings.includes(`"code":"${view.refusal}"`));
+    const names = readdirSync(join(stateDir, "model-incidents"));
+    assert.equal(names.length, 1);
+    const incident = JSON.parse(readFileSync(join(stateDir, "model-incidents", names[0]!), "utf8")) as {
+      payload: {
+        purpose: string;
+        brain: string;
+        finding: string;
+        pinned: string;
+        measured: string | null;
+        triggerCode: string;
+      };
+      sig: string;
+    };
+    assert.equal(incident.payload.purpose, "verax.model-incident.v1");
+    assert.equal(incident.payload.brain, "brain-1");
+    assert.equal(incident.payload.finding, view.refusal);
+    assert.equal(incident.payload.pinned, pinned);
+    assert.equal(incident.payload.measured, measured);
+    assert.equal(
+      incident.payload.triggerCode,
+      view.refusal.startsWith("model-pin-invalid:") ? "model-pin-invalid" : "model-weights-changed",
+    );
+    assert.equal(
+      verifySig(
+        null,
+        Buffer.from(canonical(incident.payload), "utf8"),
+        createPublicKey(RECORD_SIGNER.publicKeyPem),
+        Buffer.from(incident.sig, "base64"),
+      ),
+      true,
+    );
+  }
+
+  async function pinCurrent(file: string): Promise<string> {
+    const accepted = await pin(file, "brain-1", "yes");
+    assert.equal(accepted.code, 0, accepted.text);
+    return printedPin(accepted.text);
+  }
+
+  async function trusted(): Promise<{
+    dir: string;
+    file: string;
+    stateDir: string;
+    gate: ModelGate;
+    pinA: string;
+    hashes: { n: number };
+  }> {
+    const dir = temp();
+    writeFileSync(join(dir, "w.bin"), "hello");
+    const file = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const pinA = await pinCurrent(file);
+    applyPin(file, "brain-1", pinA);
+    const stateDir = temp();
+    const hashes = { n: 0 };
+    const gate = createModelGate({
+      inventoryFile: file,
+      stateDir,
+      publicKeyPem: RECORD_SIGNER.publicKeyPem,
+      privateKeyPem: RECORD_SIGNER.privateKeyPem,
+      hashFile: async (path) => {
+        hashes.n += 1;
+        return hashWeightsFile(path);
+      },
+    });
+    await gate.assertStart();
+    assert.equal((await gate.identity("brain-1"))?.refusal, null);
+    hashes.n = 0;
+    return { dir, file, stateDir, gate, pinA, hashes };
+  }
+
+  async function assertHolds(
+    gate: ModelGate,
+    file: string,
+    pinA: string,
+    reason: string,
+    stateDir: string,
+    refusedPin: string,
+  ): Promise<void> {
+    replaceModel(file, { id: "local-1", weights: "w.bin", pin: pinA });
+    const held = await gate.identity("brain-1");
+    assert.equal(held?.refusal, reason);
+    assert.equal(readPinRecord(stateDir, "brain-1").refusal?.pin, refusedPin);
+  }
+
+  it("a pin the roster moves to records a weights change, and the refusal holds when the roster moves back", async () => {
+    const setup = await trusted();
+    writeFileSync(join(setup.dir, "v.bin"), "other");
+    replaceModel(setup.file, { id: "local-1", weights: "v.bin", pin: setup.pinA });
+    const pinB = await pinCurrent(setup.file);
+    writeFileSync(join(setup.dir, "v.bin"), "other!");
+    applyPin(setup.file, "brain-1", pinB);
+    await assert.rejects(() => setup.gate.assertStart(), /model-weights-changed:brain-1/);
+    assert.equal(setup.hashes.n, 1);
+    const expectedDigest = createHash("sha256").update("other").digest("hex");
+    const measured = createHash("sha256").update("other!").digest("hex");
+    const view = await setup.gate.identity("brain-1");
+    assert.equal(view?.refusal, "model-weights-changed:brain-1");
+    assert.equal(view?.id, "local-1");
+    assert.equal(view?.source, "measured");
+    assert.equal(view?.digest, measured);
+    assert.equal(view?.expectedDigest, expectedDigest);
+    assertTrace(
+      setup.stateDir,
+      pinB,
+      {
+        id: "local-1",
+        digest: measured,
+        source: "measured",
+        refusal: "model-weights-changed:brain-1",
+        expectedDigest,
+      },
+      expectedDigest,
+      measured,
+    );
+    await assertHolds(setup.gate, setup.file, setup.pinA, "model-weights-changed:brain-1", setup.stateDir, pinB);
+  });
+
+  it("a pin with no manifest is a recorded refusal, and the refusal holds when the roster moves back", async () => {
+    const setup = await trusted();
+    const missing = `sha256:${"ab".repeat(32)}`;
+    replaceModel(setup.file, { id: "local-1", weights: "w.bin", pin: missing });
+    await assert.rejects(() => setup.gate.assertStart(), /model-pin-invalid:brain-1/);
+    assert.equal(setup.hashes.n, 0);
+    const view = await setup.gate.identity("brain-1");
+    assert.equal(view?.id, "local-1");
+    assert.equal(view?.source, "declared");
+    assert.equal(view?.digest, null);
+    assert.equal(view?.expectedDigest, undefined);
+    assert.equal(view?.refusal, "model-pin-invalid:brain-1");
+    assertTrace(
+      setup.stateDir,
+      missing,
+      { id: "local-1", digest: null, source: "declared", refusal: "model-pin-invalid:brain-1" },
+      "pin",
+      null,
+    );
+    await assertHolds(setup.gate, setup.file, setup.pinA, "model-pin-invalid:brain-1", setup.stateDir, missing);
+  });
+
+  it("a path mismatch on a pin the roster moves to records the manifest digest, and the refusal holds when the roster moves back", async () => {
+    const setup = await trusted();
+    writeFileSync(join(setup.dir, "v.bin"), "other");
+    replaceModel(setup.file, { id: "local-1", weights: "v.bin", pin: setup.pinA });
+    const pinB = await pinCurrent(setup.file);
+    replaceModel(setup.file, { id: "local-1", weights: "w.bin", pin: pinB });
+    await assert.rejects(() => setup.gate.assertStart(), /model-pin-invalid:brain-1/);
+    assert.equal(setup.hashes.n, 0);
+    const expectedDigest = createHash("sha256").update("other").digest("hex");
+    const view = await setup.gate.identity("brain-1");
+    assert.equal(view?.id, "local-1");
+    assert.equal(view?.source, "declared");
+    assert.equal(view?.digest, null);
+    assert.equal(view?.expectedDigest, expectedDigest);
+    assert.equal(view?.refusal, "model-pin-invalid:brain-1");
+    assertTrace(
+      setup.stateDir,
+      pinB,
+      {
+        id: "local-1",
+        digest: null,
+        source: "declared",
+        refusal: "model-pin-invalid:brain-1",
+        expectedDigest,
+      },
+      expectedDigest,
+      null,
+    );
+    await assertHolds(setup.gate, setup.file, setup.pinA, "model-pin-invalid:brain-1", setup.stateDir, pinB);
+  });
+
+  it("a started gate keeps a measured defer pending when the roster is broken and no manifest or pin state remains", async () => {
+    const dir = temp();
+    writeFileSync(join(dir, "w.bin"), "hello");
+    const roster = writeRoster(dir, [agent("brain-1", { id: "local-1", weights: "w.bin" })]);
+    const named = await pinCurrent(roster);
+    applyPin(roster, "brain-1", named);
+    const stateDir = temp();
+    const signers = loadOrCreateSigners(stateDir);
+    const ledger = new FileLedger(stateDir);
+    ledgers.push(ledger);
+    const gate = createModelGate({ inventoryFile: roster, stateDir });
+    await gate.assertStart();
+    const proxy = createProxy({
+      policy: loadPolicy(spendPolicy),
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => "pay-1",
+      modelIdentity: (brain: string) => gate.identity(brain),
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    const held = await proxy.call(
+      { name: "spend", arguments: { amountMinor: 100, currency: "TRY", payee: "true-ads", reference: "r1" } },
+      payer,
+    );
+    assert.match(held.content[0]?.text ?? "", /deferred:approval-required:pay-1/);
+    const prior = await proxy.inputsLog.get("pay-1");
+    assert.equal(prior?.model?.source, "measured");
+    assert.match(prior?.model?.digest ?? "", /^[0-9a-f]{64}$/);
+    ledger.close();
+
+    rmSync(join(stateDir, "model-pin-state"), { recursive: true, force: true });
+    rmSync(join(dir, "models"), { recursive: true, force: true });
+    breakOneJsonCharacter(roster);
+    const body = createModelGate({ inventoryFile: roster, stateDir });
+    await body.assertStart();
+
+    const again = new FileLedger(stateDir);
+    ledgers.push(again);
+    try {
+      const defer = (await again.decisions()).find((row) => row.claims.ref === "pay-1");
+      assert.ok(defer);
+      const outcome = await approvePending({
+        ledger: again,
+        recordSigner: signers.recordSigner,
+        now: () => Date.now(),
+        nonce: () => "allow-1",
+        ref: "pay-1",
+        approverId: "op-1",
+        via: "http",
+        policyHash: defer.claims.policyHash,
+        approvals: approvalsLogFor(again),
+        modelIdentity: (brain, evidence) => body.identity(brain, evidence),
+      });
+      if (outcome.ok) assert.fail("approved-by-operator");
+      assert.equal(outcome.reason, "model-roster-invalid:json");
+      assert.equal(loadApprovalsFromDir(stateDir).find((row) => row.ref === "pay-1")?.status, "pending");
+      const decisions = await again.decisions();
+      assert.equal(
+        decisions.some((row) => row.claims.reasonCode === "approved-by-operator"),
+        false,
+      );
+      assert.deepEqual(decisions.map((row) => [row.claims.ref, row.claims.decision]), [["pay-1", "defer"]]);
+    } finally {
+      again.close();
+    }
+  });
+
+  it("a roster that drops the weights field keeps the manifest digest on the refusal", async () => {
+    const setup = await trusted();
+    const expectedDigest = createHash("sha256").update("hello").digest("hex");
+    const doc = JSON.parse(readFileSync(setup.file, "utf8")) as {
+      agents: { model: { weights?: string } }[];
+    };
+    const model = doc.agents[0]?.model;
+    assert.ok(model);
+    delete model.weights;
+    writeFileSync(setup.file, JSON.stringify(doc));
+    const view = await setup.gate.identity("brain-1");
+    assert.equal(view?.refusal, "model-pin-invalid:brain-1");
+    assert.equal(view?.id, "local-1");
+    assert.equal(view?.digest, null);
+    assert.equal(view?.source, "declared");
+    assert.equal(view?.expectedDigest, expectedDigest);
+    const record = readPinRecord(setup.stateDir, "brain-1");
+    assert.equal(record.refusal?.pin, setup.pinA);
+    assert.equal(record.refusal?.view.expectedDigest, expectedDigest);
+    assert.equal(record.refusal?.view.digest, null);
+    assert.equal(record.refusal?.view.id, "local-1");
   });
 });

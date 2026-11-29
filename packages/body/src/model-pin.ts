@@ -32,14 +32,16 @@ import { raiseModelIncident } from "./model-incident.ts";
  * pin refusal. Otherwise the break is absence, with its reason,
  * and the inventory door still serves null plus that reason. While running,
  * the same break refuses only the brains that declared a model in the last
- * good read or have a persisted refusal. A fresh approval process can also
- * identify a brain by its last verified pin, and by a measured digest on the
- * signed defer row that matches the decision, when that roster read is not
- * valid. A missing roster has no new
+ * good read or have a persisted refusal. A measured digest on the signed
+ * defer row counts as well, including when this process has already started
+ * and that start saw no manifest and no pin record. A fresh approval
+ * process can also identify a brain by its last verified pin when that
+ * roster read is not valid. A missing roster has no new
  * declaration and does not clear a persisted refusal.
  *
  * A manifest for the same brain and model still names its weights digest on
- * a refusal when the declared path does not match. That record is
+ * a refusal when the declared path does not match, and when the roster drops
+ * the weights field while the manifest still carries one. That record is
  * `expectedDigest`, with `digest` null, because Verax did not hash the file.
  *
  * A hosted model has no weights file. The pin records the identifier only.
@@ -537,7 +539,8 @@ export function createModelGate(opts: {
     if (state.refusal?.pin !== pin) {
       const latest = readPinState(brain);
       if (pinReplaced(brain, pin, seenVersion) || pinVersionOf(latest) !== pinVersionOf(state)) return STALE_PIN;
-      if (latest.trustedPin !== undefined && latest.trustedPin !== pin) return STALE_PIN;
+      // trustedPin may still name the previous pin. That is not staleness:
+      // pinVersion and the roster pin already reject a check that started earlier.
       const current = rosterPin(brain);
       if (current !== undefined && current !== pin) return STALE_PIN;
       writePinState(brain, {
@@ -578,8 +581,8 @@ export function createModelGate(opts: {
     const state = readPinState(brain);
     if (doc.status === "missing") return state.refusal?.view ?? null;
     if (doc.status === "invalid") {
-      const pinnedHere = state.refusal || declaredModels.has(brain) ||
-        (noGoodReadYet && (state.trustedPin !== undefined || manifestBrains().has(brain) || measuredEvidence(evidence)));
+      const pinnedHere = state.refusal || declaredModels.has(brain) || measuredEvidence(evidence) ||
+        (noGoodReadYet && (state.trustedPin !== undefined || manifestBrains().has(brain)));
       if (!pinnedHere) return null;
       return { id: brain, digest: null, source: "declared", refusal: rosterRefusal(doc.reason) };
     }
@@ -597,7 +600,13 @@ export function createModelGate(opts: {
     }
     if (model.weights === undefined) {
       if (loaded.manifest.measured !== false || loaded.manifest.weights !== null) {
-        return refusePin(brain, model.pin, invalidView, seenVersion);
+        const known = loaded.manifest.weights?.sha256;
+        return refusePin(
+          brain,
+          model.pin,
+          known ? { ...invalidView, expectedDigest: known } : invalidView,
+          seenVersion,
+        );
       }
       return verifiedPin(brain, model.pin, loaded.manifest, declaredView(model), seenVersion);
     }
