@@ -193,8 +193,17 @@ operator has looked at it, and the brain reads a description as
 instructions. Since 0.6.0 the operator can pin a child's definitions; with
 pins, a definition that is not the pinned one stops the body at its next
 start. A pinned description can still carry an instruction: the operator
-saw it when pinning. Tool results and error text are not pinned and reach
-the brain on every call. Text a child sends that reaches the operator's
+saw it when pinning. The pin listing and the attach scan that text against
+a fixed rule list (version 1, `docs/design/tool-pinning.md`). A hit is shown
+before `yes`, with the rule and the matched text escaped, and stored on the
+manifest with the list version. A later pin shows a finding that was not in
+that manifest. The policy key `toolDescriptionFindings` set to `refuse`
+stops the attach until the child's `ackFindings` names every finding id.
+Absent, or `record`, the body still attaches. It writes the finding count
+and the ids to stderr, one line per child, and the start row records that
+count when it is not zero. The list cannot prove a
+description is safe. Tool results and error text are not pinned and reach
+the brain on every call, and the scan does not read them. Text a child sends that reaches the operator's
 terminal (an error when it attaches, the pin listing) is written with
 controls and the characters that draw nothing as escapes; in 0.5.1 an
 error at attach reached the terminal of `verax serve` as it was.

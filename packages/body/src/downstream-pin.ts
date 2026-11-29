@@ -6,6 +6,12 @@ import { canonical } from "@cedulon/core";
 import { DISPLAY_ESCAPE_CLASS, sha256Canonical } from "@verax-ai/proxy";
 import { defaultElevated } from "./install.ts";
 import { listDownstreamOnce, parseDownstreamDocument, type DownstreamSpec } from "./downstream.ts";
+import {
+  TOOL_DESCRIPTION_RULES_VERSION,
+  scanToolDescriptions,
+  type ScanTool,
+  type ToolDescriptionFinding,
+} from "./tool-description-scan.ts";
 
 /**
  * `verax downstream pin` lists one child's tools a single time, shows each
@@ -106,11 +112,94 @@ function stdioElevationRefusal(prefix: string): string | null {
   return null;
 }
 
+function pinnedToolNames(spec: DownstreamSpec, docDir: string): string[] {
+  if (spec.pins === undefined) return [];
+  const digest = PINS_RE.exec(spec.pins)?.[1];
+  if (digest === undefined) return [];
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(join(docDir, "definitions", `${digest}.json`));
+  } catch {
+    return [];
+  }
+  if (createHash("sha256").update(bytes).digest("hex") !== digest) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    return [];
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+  const tools = (parsed as { tools?: unknown }).tools;
+  if (tools === null || typeof tools !== "object" || Array.isArray(tools)) return [];
+  return Object.keys(tools);
+}
+
+/**
+ * This child's listed entries, plus the names of the other children in the
+ * document (their `tools` list, and the names in a manifest that still hashes).
+ * The other children are not connected. A finding is kept only for this prefix.
+ */
+function findingsForPin(
+  spec: DownstreamSpec,
+  specs: readonly DownstreamSpec[],
+  tools: Record<string, unknown>,
+  docDir: string,
+): ToolDescriptionFinding[] {
+  const views: ScanTool[] = [];
+  for (const name of Object.keys(tools)) {
+    const entry = tools[name];
+    const rec =
+      entry !== null && typeof entry === "object" && !Array.isArray(entry) ? (entry as Record<string, unknown>) : {};
+    views.push({ prefix: spec.prefix, name, description: rec.description, inputSchema: rec.inputSchema });
+  }
+  for (const other of specs) {
+    if (other.prefix === spec.prefix) continue;
+    const names = new Set<string>([...(other.tools ?? []), ...pinnedToolNames(other, docDir)]);
+    for (const name of names) views.push({ prefix: other.prefix, name });
+  }
+  return scanToolDescriptions(views).filter((finding) => finding.prefix === spec.prefix);
+}
+
+function sayFinding(out: (s: string) => void, finding: ToolDescriptionFinding): void {
+  say(out, escapeLine(`finding ${finding.id} rule ${finding.rule} ${finding.path}: ${finding.match}`));
+}
+
+function storedFindings(value: unknown): ToolDescriptionFinding[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+  const out: ToolDescriptionFinding[] = [];
+  for (const item of value) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return null;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.id !== "string" ||
+      typeof rec.prefix !== "string" ||
+      typeof rec.tool !== "string" ||
+      typeof rec.rule !== "string" ||
+      typeof rec.path !== "string" ||
+      typeof rec.match !== "string"
+    ) {
+      return null;
+    }
+    out.push({
+      id: rec.id,
+      prefix: rec.prefix,
+      tool: rec.tool,
+      rule: rec.rule,
+      path: rec.path,
+      match: rec.match,
+    });
+  }
+  return out;
+}
+
 function showDifference(
   out: (s: string) => void,
   spec: DownstreamSpec,
   tools: Record<string, unknown>,
   docDir: string,
+  findings: readonly ToolDescriptionFinding[],
 ): void {
   if (spec.pins === undefined) return;
   const digest = PINS_RE.exec(spec.pins)?.[1];
@@ -141,7 +230,14 @@ function showDifference(
     say(out, escapeLine(`named manifest sha256:${digest} is not an object`));
     return;
   }
-  const rec = parsed as { prefix?: unknown; selected?: unknown; tools?: unknown; unauthenticated?: unknown };
+  const rec = parsed as {
+    prefix?: unknown;
+    selected?: unknown;
+    tools?: unknown;
+    findings?: unknown;
+    descriptionRules?: unknown;
+    unauthenticated?: unknown;
+  };
   if (rec.prefix !== spec.prefix) {
     say(out, escapeLine(`manifest prefix differs from ${spec.prefix}`));
   }
@@ -183,7 +279,32 @@ function showDifference(
       say(out, renderToolEntry(before));
     }
   }
-  if (!differed) say(out, escapeLine(`listed definitions match sha256:${digest}`));
+  let findingsDiffered = false;
+  const previousFindings = storedFindings(rec.findings);
+  if (previousFindings === null) {
+    findingsDiffered = true;
+    say(out, escapeLine("manifest findings could not be compared"));
+  } else {
+    const oldIds = new Set(previousFindings.map((finding) => finding.id));
+    const newIds = new Set(findings.map((finding) => finding.id));
+    for (const finding of findings) {
+      if (oldIds.has(finding.id)) continue;
+      findingsDiffered = true;
+      say(out, escapeLine(`finding added ${finding.id} rule ${finding.rule} ${finding.path}: ${finding.match}`));
+    }
+    const removed = previousFindings
+      .filter((finding) => !newIds.has(finding.id))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    for (const finding of removed) {
+      findingsDiffered = true;
+      say(out, escapeLine(`finding removed ${finding.id} rule ${finding.rule} ${finding.path}: ${finding.match}`));
+    }
+  }
+  if (typeof rec.descriptionRules === "string" && rec.descriptionRules !== TOOL_DESCRIPTION_RULES_VERSION) {
+    findingsDiffered = true;
+    say(out, escapeLine(`description rules ${rec.descriptionRules} differ from ${TOOL_DESCRIPTION_RULES_VERSION}`));
+  }
+  if (!differed && !findingsDiffered) say(out, escapeLine(`listed definitions match sha256:${digest}`));
 }
 
 function writeManifest(docDir: string, manifest: unknown): { ok: true; digest: string } | { ok: false; reason: string } {
@@ -259,8 +380,20 @@ export async function runDownstreamPin(
     say(io.out, escapeLine(listed.stderr));
   }
   const tools = listed.tools;
-  for (const name of Object.keys(tools).sort()) say(io.out, renderToolEntry(tools[name]));
-  showDifference(io.out, spec, tools, dirname(input.file));
+  const docDir = dirname(input.file);
+  const findings = findingsForPin(spec, specs, tools, docDir);
+  say(io.out, escapeLine(`description rules ${TOOL_DESCRIPTION_RULES_VERSION}`));
+  const byTool = new Map<string, ToolDescriptionFinding[]>();
+  for (const finding of findings) {
+    const list = byTool.get(finding.tool);
+    if (list === undefined) byTool.set(finding.tool, [finding]);
+    else list.push(finding);
+  }
+  for (const name of Object.keys(tools).sort()) {
+    say(io.out, renderToolEntry(tools[name]));
+    for (const finding of byTool.get(name) ?? []) sayFinding(io.out, finding);
+  }
+  showDifference(io.out, spec, tools, docDir, findings);
   let answer: string;
   try {
     answer = await io.ask();
@@ -273,6 +406,8 @@ export async function runDownstreamPin(
     v: 1,
     prefix: spec.prefix,
     selected: spec.tools ?? null,
+    descriptionRules: TOOL_DESCRIPTION_RULES_VERSION,
+    findings,
     tools,
     ...(spec.unauthenticated === "acknowledged" ? { unauthenticated: "acknowledged" as const } : {}),
   };

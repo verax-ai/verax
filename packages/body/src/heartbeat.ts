@@ -5,8 +5,14 @@ import type { FileLedger, RecordSigner } from "@verax-ai/proxy";
 import { canonical } from "@cedulon/core";
 import { readHeartbeat } from "./health-extras.ts";
 
-/** One child named on a start: the digest of its pinned manifest, or null when it has no pins. */
-export type StartDownstream = { prefix: string; manifest: string | null };
+/**
+ * One child named on a start. `manifest` is the digest of its pinned
+ * manifest, or null when it has no pins. `findings` is how many description
+ * findings the attach scan kept for that child. It is absent when the count
+ * is zero, so a row from before the count, and a start with nothing to
+ * report, keep the earlier shape.
+ */
+export type StartDownstream = { prefix: string; manifest: string | null; findings?: number };
 
 /** v1 rows carry no `v` and no signature. */
 export type StartRow = {
@@ -162,6 +168,12 @@ function isDownstreamList(value: unknown): value is StartDownstream[] {
     if (item === null || typeof item !== "object" || Array.isArray(item)) return false;
     const rec = item as Record<string, unknown>;
     if (typeof rec.prefix !== "string") return false;
+    if (
+      rec.findings !== undefined &&
+      (typeof rec.findings !== "number" || !Number.isInteger(rec.findings) || rec.findings < 0)
+    ) {
+      return false;
+    }
     return rec.manifest === null || (typeof rec.manifest === "string" && MANIFEST_RE.test(rec.manifest));
   });
 }
@@ -382,9 +394,9 @@ export function startLines(summary: StartSummary): string[] {
   ];
   for (const listed of summary.downstream) {
     for (const entry of listed) {
-      lines.push(
-        `downstream    ${entry.prefix} ${entry.manifest === null ? "unpinned" : `sha256:${entry.manifest}`}`,
-      );
+      const pin = entry.manifest === null ? "unpinned" : `sha256:${entry.manifest}`;
+      const count = entry.findings !== undefined && entry.findings > 0 ? ` ${entry.findings}` : "";
+      lines.push(`downstream    ${entry.prefix} ${pin}${count}`);
     }
   }
   for (const problem of summary.problems) lines.push(`problem       ${problem}`);

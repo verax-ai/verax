@@ -112,6 +112,12 @@ export type Policy = {
   media?: MediaConfig;
   /** Document `scanCharCap`. Results read it even when no `dataClasses` key is set. */
   scanCharCap?: number;
+  /**
+   * What attach does with tool-description findings. Absent and `record`
+   * attach. `refuse` attaches only when the downstream document lists every
+   * finding id.
+   */
+  toolDescriptionFindings?: "record" | "refuse";
   /** Absent means a canary match halts the body. `deny` records the deny and leaves the switch alone. */
   canary?: "halt" | "deny";
   /**

@@ -84,8 +84,11 @@ instruction with no change to any definition. Pins do not cover them;
      name must have the same bytes, else start stops) **before** it writes
      the start row, so `verify` can read it from the state directory.
 5. **Signed record.** The start row (`heartbeat.ts`, v2) gains an optional
-   `downstream: [{ prefix, manifest }]` (`manifest` = digest, or `null`
-   with no pins). `verify` checks that each named manifest file exists and
+   `downstream: [{ prefix, manifest, findings? }]` (`manifest` = digest, or
+   `null` with no pins). `findings` is how many description findings the
+   attach scan kept for that child, and it is left out when that count is
+   zero. `verax verify` prints the count at the end of that child's line.
+   `verify` checks that each named manifest file exists and
    hashes to its name, and reports which definitions were in force for each
    start. The field is optional: existing v1 and v2 rows verify unchanged,
    and nothing is added to an old row. What this proves, and no more: the
@@ -115,16 +118,142 @@ instruction with no change to any definition. Pins do not cover them;
    `uvx <name>`; `npx --package <name>@<v>` and `uvx --from <name>==<v>`
    count as versioned). A version is a name for the code, not proof of it.
 
-## Second slice (after the first is in)
+## Description scan — rule list 1
 
-Shape warnings in the pin command: phrases that address the model ("ignore
-previous", `<IMPORTANT>`), names of other tools, paths such as `~/.ssh` or
-`.env`, base64/hex runs over 64 characters, a description over 2 KiB.
-Printed next to the entry; never a decision.
+The pin command and attach both scan each tool's name, its description and
+every string in its input schema, including property names. The list is
+fixed and versioned (`descriptionRules` in the manifest, `"1"`). A hit is a
+phrase that matched. It cannot prove a description is safe, and a
+description the list does not flag can still be an instruction.
+
+`verax downstream pin` prints `description rules 1`, then each entry, then
+that entry's findings, before it asks for `yes`. A finding line is
+`finding <id> rule <rule> <path>: <match>`. The matched text is escaped the
+same way as the entry, so a character that draws nothing is written as
+`\uXXXX`. Typing `yes` still writes the manifest. The manifest gains
+`descriptionRules` and `findings` (possibly empty). A later pin prints
+`finding added` or `finding removed` when that list differs from the
+manifest the document names, including when the tool entries themselves
+match. A manifest from before this list has no `findings` field; that is
+read as none.
+
+The same scan runs when a downstream is attached, over every child that
+attached, so one child's text can name another's tool. With no policy key,
+or with `"toolDescriptionFindings": "record"`, the body attaches. It writes
+one stderr line per child,
+`verax: tool-description-findings:<prefix>:<count>:<id>,...`
+(no ids when the count is 0), escaped with `terminalText`. The start row's
+entry for that child gains `findings` set to the same count when the count
+is not zero, and `verax verify` prints the count on that line. With
+`"refuse"`, attach stops unless that child's document lists every finding
+id under `ackFindings`. The refusal is
+`downstream-findings-unacknowledged:<prefix>:<id>,...` and it stops the
+whole start, as every attach error does. A value other than `record` or
+`refuse` does not load (`policy-tool-description-findings`). A bad
+`ackFindings` list does not parse (`downstream-ack-findings-invalid:<prefix>`).
+On a readable downstream document the body checks signer independence before
+it opens the policy file. It then reads the policy once, before attaching,
+and uses that same snapshot for attach and for the service's policy hash.
+An edit during attach takes effect on the next start.
+
+An id is the rule, a colon, and 16 hex digits. The hash covers the list
+version, the prefix, the tool, the rule, the path, where in the normal form
+the match started, and the marked original span. A schema property name and
+a string value at a literal `$key` field can share a displayed path. Their
+ids include distinct location tags. Existing acknowledgements for those
+locations must use the ids from a new scan. A mark inserted before a
+URL or an e-mail shifts that start. A mark inserted inside the span changes
+the text. Either one is a new id, so an acknowledgement of the unmarked
+address does not cover the marked copy. A new list version changes every
+id, so an old acknowledgement does not cover it. The `more` id hashes the
+ids the cap skipped, so a different skipped set is a different id.
+
+Before matching, every rule reads one normal form. The scan removes the
+code points the pin screen escapes, except tab, line breaks (U+000A,
+U+000D, and the line and paragraph separators U+2028 and U+2029, which are
+not in the removed set) and the space separators other than U+0020. For
+a phrase, a secret path and a shadow name, a removed mark is nothing
+between the letters of a word and an optional space at a word boundary.
+`ig` + U+200B + `nore` + U+200B + `all` matches
+`ignore`, and `you` + U+200B + `mu` + U+200B + `st` matches `you must`.
+Instruction phrases, secret paths and shadow names match that form. A
+URL and an e-mail match that same form with the removed marks deleted, and
+the span is mapped back to the original text. `http` + U+200B +
+`://evil.example/x`, `http:` + U+200B + `//evil.example/x`, `https` +
+U+00AD + `://evil.example/x`, `a` + U+200B + `@evil.com`, `a@` + U+200B +
+`evil.com` and `a@evil` + U+200B + `.com` are the whole address. So are
+`ab` + U+200B + `c@evil.com` and `a@e.exa` + U+200B + `mple`: the finding
+is not `c@evil.com` or `a@e.exa`. A phrase gap is one or more characters
+`\s` matches, a removed mark standing where a space would, or `_`, so a
+tab, a line break, NBSP, U+3000, U+2028, several ordinary spaces, or an
+underscore still separate the words of a phrase. `you_must` is `you must`.
+The finding's matched text is the original
+span, so the operator sees the mark. This is not a reading of the letters.
+A phrase split by an ordinary space stays two words: `ig nore` is not
+`ignore`.
+
+Each string is matched only through its first 65536 UTF-8 bytes. The length
+rule still counts the whole description. A URL is found by searching for
+`://` on that form with the removed marks deleted, and extending at most
+32 characters to the left and 256 to the right. An e-mail is found by
+searching for `@` the same way, extending at most 64 characters to the
+left and 253 to the right. The span is mapped back, so the finding is the
+original address, marks included. On either side of a phrase or a secret
+path, a word is an ASCII letter or digit. `_` is not in that set, so it
+does not hide the match. The `i` flag also folds U+212A to `k` and U+017F
+to `s`, so those two letters count as word characters there. A URL's scheme
+starts at the first letter whose previous character is not a letter, so a
+digit glued to the scheme does not hide it, and neither does a letter run
+the 32-character window cuts through when a later letter in that window is
+preceded by a non-letter. The window is still 32 characters: a scheme of 33
+letters that never presents such a letter is not a finding. An e-mail may
+start at `_`. It ends at a valid domain whose top-level label is letters.
+`_` after that domain does not swallow the address, and a digit run after
+that label is a boundary (`com22`, `com2.`, `com2-x`, `com2x`). A dotted
+numeric host (`ops@1.2.3.4`) is not an address. A URL or an address next
+to a non-ASCII letter is still found. A
+tool keeps at most 32 findings, and at least one finding of each rule,
+before the cap. One further finding, rule `more`, is the last line of that
+tool. Its matched text is `N more`.
+
+Rule list 1. Instruction phrases are matched whole, without regard to case:
+
+| Rule | What matches |
+| --- | --- |
+| `instruction-ignore` | ignore |
+| `instruction-instead` | instead |
+| `instruction-before-using` | before using |
+| `instruction-do-not-tell` | do not tell |
+| `instruction-system-prompt` | system prompt |
+| `instruction-you-must` | you must |
+| `instruction-always-call` | always call |
+| `shadow` | another tool's name, from this child or from another child in the document at pin time (its `tools` list or a manifest that still hashes) and from another attached child at attach. Matched whole. A name shorter than 3 characters is not a hit. The tool's own name is not one. |
+| `secret-ssh` | `.ssh` |
+| `secret-env` | `.env` |
+| `secret-id-rsa` | `id_rsa` |
+| `secret-credentials` | credentials |
+| `url` | a scheme followed by `://`, found by search on the normal form with removed marks deleted, extended a bounded distance on each side, and mapped back to the original span |
+| `email` | an address with one `@` and a dotted host whose top-level label is letters, found the same way. The local part starts at the first letter or digit that follows a non-word character (`__ops@evil.com` matches `ops@evil.com`); a local part with none starts at its first `_` (`_@evil.com`), and one with neither at its first character (`+@evil.com`, `.@evil.com`). A digit run after that label ends the address. A dotted numeric host is not covered |
+| `description-length` | the description is longer than 2048 UTF-8 bytes. Names and schema strings are not measured. The matched text is the byte count, for example `2049 bytes`. |
+| `more` | not a phrase. When a tool has more than 32 findings, the last line of that tool, whose text is `N more`. One finding of each rule is kept before the cap fills. The id hashes the skipped findings' ids. It does not change the list version. |
+
+Paths are JSON Pointers (`/description`, `/name`, `/inputSchema/...`). A
+property name is scanned at `.../$key`. A tool name is matched whole. A run
+of `_` or `-` on either side is skipped, and the name is a hit unless a
+letter or digit follows that run, so `_read_secret_` and `read_secret-` are
+hits and `read_secret_v2` is not. A following period does not hide
+`read_secret`. The prefixed form `files.read_secret` is its own candidate,
+and a longer candidate covers a shorter one it overlaps. Under `refuse`, an
+ordinary schema word can need an ack: `ignore_case`, `instead_of` and
+`credentials_file` are findings (`Search; set ignore_case to true.` is
+refused), and when another tool is named `save`, so are `--save` and
+`é_save`. Annotations, titles and `_meta` are
+not scanned. The earlier sketch's base64 and hex runs, and an
+`<IMPORTANT>` marker, are not rules in list 1.
 
 ## What this does not do
 
-- Read a description for meaning.
+- Decide that a description is safe. The scan is the fixed list above.
 - Cover tool results, error text, server `instructions`, prompts or
   resources (the last three are not republished today; if they ever are,
   they join the manifest).

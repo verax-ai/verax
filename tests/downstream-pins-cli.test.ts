@@ -11,6 +11,7 @@ import { sha256Canonical } from "@verax-ai/proxy";
 
 import { runDoctor } from "../packages/body/src/doctor.ts";
 import { renderToolEntry, runDownstreamPin } from "../packages/body/src/downstream-pin.ts";
+import { TOOL_DESCRIPTION_RULES_VERSION, scanToolDescriptions } from "../packages/body/src/tool-description-scan.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
@@ -81,6 +82,19 @@ const tool = (name: string, description = `reads ${name}`) => ({
   inputSchema: { type: "object", properties: { id: { type: "string" } } },
 });
 
+function pinManifest(prefix: string, entry: ReturnType<typeof tool>) {
+  return {
+    v: 1 as const,
+    prefix,
+    selected: null,
+    descriptionRules: TOOL_DESCRIPTION_RULES_VERSION,
+    findings: scanToolDescriptions([
+      { prefix, name: entry.name, description: entry.description, inputSchema: entry.inputSchema },
+    ]),
+    tools: { [entry.name]: entry },
+  };
+}
+
 function io(answer: string) {
   const lines: string[] = [];
   return { lines, io: { out: (s: string) => void lines.push(s), ask: async () => answer } };
@@ -121,7 +135,7 @@ describe("verax downstream pin", { timeout: 60_000 }, () => {
     assert.equal(readFileSync(file, "utf8"), doc);
     const written = readdirSync(join(dir, "definitions"));
     assert.equal(written.length, 1);
-    const manifest = { v: 1, prefix: "rea", selected: null, tools: { a: shownTools[0] } };
+    const manifest = pinManifest("rea", shownTools[0]!);
     const digest = sha256Canonical(manifest);
     assert.equal(written[0], `${digest}.json`);
     assert.equal(readFileSync(join(dir, "definitions", written[0]!), "utf8"), canonical(manifest));
@@ -132,7 +146,7 @@ describe("verax downstream pin", { timeout: 60_000 }, () => {
     const dir = temp();
     const file = join(dir, "downstream.json");
     writeFileSync(file, JSON.stringify({ prefix: "rea", url: await child([[tool("a")]]) }), "utf8");
-    const digest = sha256Canonical({ v: 1, prefix: "rea", selected: null, tools: { a: tool("a") } });
+    const digest = sha256Canonical(pinManifest("rea", tool("a")));
     mkdirSync(join(dir, "definitions"));
     writeFileSync(join(dir, "definitions", `${digest}.json`), "not the manifest", "utf8");
     const { io: x } = io("yes");
