@@ -382,10 +382,12 @@ types `yes`. The roster is not edited. The operator copies the printed
 `"pin": "sha256:..."` line onto that brain. A hosted model has no
 weights file, so the pin records the identifier only.
 
-Verax hashes a pinned weights file when it starts, and again when the
-file's size or modification time changes. It does not hash the file on
-every decision while both are unchanged. If the bytes no longer match
-the pin, or the pin manifest does not match the declaration, Verax
+Verax hashes a pinned weights file when it starts, and again on a later
+check when the file's identity, size, modification time or change time
+differs from its last measurement. It does not hash the file on every
+decision while those are unchanged. If the file is missing or cannot be
+read, changes while it is hashed, or its bytes no longer match the pin,
+or the pin manifest does not match the declaration, Verax
 writes a signed `verax.model-incident.v1` envelope with the record key
 and refuses that brain's decisions until the operator pins again. The
 finding is `model-weights-changed:<brain>` or `model-pin-invalid:<brain>`.
@@ -396,7 +398,8 @@ brains. This is not a `verax.incident.v1` record: that purpose stays a
 global memory-integrity halt. When an alarm webhook is configured, the
 same envelope is posted through the alarm outbox. A mismatch already
 present at start stops the start, as `downstream-definition-changed`
-does, after the envelope is signed and posted.
+does, after the envelope is signed and one delivery is tried. An
+envelope that was not delivered stays in the outbox.
 
 A roster file that is missing is no model declaration. A roster file
 that exists and cannot be read, is not JSON, or does not parse,
@@ -447,13 +450,15 @@ For a hosted model Verax records the operator's declaration and cannot see which
 ## Tool description scan
 
 When `verax downstream pin` lists a child, and again when a downstream attaches,
-the body scans each tool's name, its description and every string in its input schema.
-The list is fixed. It flags phrases that address the model, another tool's name from this child
-or another attached child, `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address,
-and a description longer than 2048 UTF-8 bytes. Without `toolDescriptionFindings` on the policy, or with
+the body scans each selected tool's name, its description, and every key and string value in its
+input schema. The list is fixed. It flags phrases that address the model, another tool's name from
+this child or another child, `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address,
+and a description longer than 2048 UTF-8 bytes. At pin time the other children's names come from
+their configured tool lists or from manifests whose digest checks; at attach they are the tools
+actually attached. Without `toolDescriptionFindings` on the policy, or with
 `"toolDescriptionFindings": "record"`, the body attaches and writes one stderr line per child
 with the finding count and ids. `"toolDescriptionFindings": "refuse"` on the policy
-stops the attach unless the child's `ackFindings` lists every finding id. The pin manifest records
+stops the body's start unless each child's `ackFindings` lists every finding id. The pin manifest records
 `descriptionRules` and `findings`. A manifest from before this list has no
 `findings` field; that is read as none. The scan cannot prove a description is safe. Other words for
 the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not
