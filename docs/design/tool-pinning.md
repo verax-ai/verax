@@ -211,9 +211,9 @@ start at `_`. It ends at a valid domain whose top-level label is letters.
 `_` after that domain does not swallow the address, and a digit run after
 that label is a boundary (`com22`, `com2.`, `com2-x`, `com2x`). A dotted
 numeric host (`ops@1.2.3.4`) is not an address. A URL or an address next
-to a non-ASCII letter is still found. A
-tool keeps at most 32 findings, and at least one finding of each rule,
-before the cap. One further finding, rule `more`, is the last line of that
+to a non-ASCII letter is still found. When
+a tool has more than 32 findings, it keeps 32, and at least one finding of
+each rule. One further finding, rule `more`, is then the last line of that
 tool. Its matched text is `N more`.
 
 Rule list 1. Instruction phrases are matched whole, without regard to case:
