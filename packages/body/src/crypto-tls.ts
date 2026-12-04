@@ -1,0 +1,337 @@
+/**
+ * Direct TLS observations for HTTPS targets the collector already selected.
+ * Host and port stay on that internal target and are not copied onto the
+ * report. The key-exchange group is read only from getEphemeralKeyInfo()
+ * on an authorized socket. A hybrid name is the group this probe negotiated.
+ */
+import { X509Certificate, type KeyObject } from "node:crypto";
+import { isIP } from "node:net";
+import tls from "node:tls";
+
+import { classForAlgorithm, type AlgorithmClass } from "./crypto-algorithms.ts";
+import type { CryptoDetails, CryptoInventoryReport, CryptoInventoryRow, CryptoTlsTarget } from "./crypto-inventory.ts";
+
+export const TLS_PROBE_LIMIT = 16;
+export const TLS_PROBE_CONCURRENCY = 4;
+export const TLS_PROBE_DEADLINE_MS = 3_000;
+
+const TOKEN = /^[A-Za-z0-9._:+/-]+$/;
+
+/**
+ * Names Node reports from getEphemeralKeyInfo().name. Only X25519MLKEM768 is
+ * a recognized hybrid. Other ML-KEM group names stay unclassified.
+ */
+const GROUP = new Map<string, { algorithm: string; class: "hybrid" | "classical" }>([
+  ["X25519MLKEM768", { algorithm: "X25519MLKEM768", class: "hybrid" }],
+  ["x25519mlkem768", { algorithm: "X25519MLKEM768", class: "hybrid" }],
+  ["X25519", { algorithm: "X25519", class: "classical" }],
+  ["x25519", { algorithm: "X25519", class: "classical" }],
+  ["X448", { algorithm: "X448", class: "classical" }],
+  ["x448", { algorithm: "X448", class: "classical" }],
+  ["prime256v1", { algorithm: "prime256v1", class: "classical" }],
+  ["secp256r1", { algorithm: "secp256r1", class: "classical" }],
+  ["P-256", { algorithm: "P-256", class: "classical" }],
+  ["secp384r1", { algorithm: "secp384r1", class: "classical" }],
+  ["P-384", { algorithm: "P-384", class: "classical" }],
+  ["secp521r1", { algorithm: "secp521r1", class: "classical" }],
+  ["P-521", { algorithm: "P-521", class: "classical" }],
+  ["ffdhe2048", { algorithm: "ffdhe2048", class: "classical" }],
+  ["ffdhe3072", { algorithm: "ffdhe3072", class: "classical" }],
+  ["ffdhe4096", { algorithm: "ffdhe4096", class: "classical" }],
+  ["ffdhe6144", { algorithm: "ffdhe6144", class: "classical" }],
+  ["ffdhe8192", { algorithm: "ffdhe8192", class: "classical" }],
+]);
+
+const UNTRUSTED = new Set([
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_REVOKED",
+  "CERT_SIGNATURE_FAILURE",
+  "CERT_REJECTED",
+]);
+
+export type TlsProbeSocket = {
+  authorized: boolean;
+  destroy(): void;
+  once(event: "secureConnect", listener: () => void): unknown;
+  once(event: "error", listener: (err: Error) => void): unknown;
+  getEphemeralKeyInfo?: () => unknown;
+  getCipher?: () => { name?: string; standardName?: string; version?: string };
+  getProtocol?: () => string | null;
+  getPeerCertificate?: (detailed?: boolean) => object | null;
+};
+
+export type TlsProbeOptions = {
+  /** Test trust anchor. The command has no CA flag and does not set one. */
+  ca?: tls.ConnectionOptions["ca"];
+  deadlineMs?: number;
+  connect?: (options: tls.ConnectionOptions) => TlsProbeSocket;
+};
+
+export type TlsGroupClass = {
+  algorithm: string | null;
+  class: "hybrid" | "classical" | null;
+  reason: "group-unavailable" | "group-unrecognized" | null;
+};
+
+/** Classify getEphemeralKeyInfo(). The cipher and the TLS version are not inputs. */
+export function classifyEphemeralGroup(info: unknown): TlsGroupClass {
+  if (info === null || info === undefined || typeof info !== "object") {
+    return { algorithm: null, class: null, reason: "group-unavailable" };
+  }
+  const name = (info as { name?: unknown }).name;
+  if (typeof name !== "string" || name === "") {
+    return { algorithm: null, class: null, reason: "group-unavailable" };
+  }
+  const known = GROUP.get(name);
+  if (!known) return { algorithm: null, class: null, reason: "group-unrecognized" };
+  return { algorithm: known.algorithm, class: known.class, reason: null };
+}
+
+function token(value: unknown): string | undefined {
+  if (typeof value !== "string" || !TOKEN.test(value)) return undefined;
+  return value;
+}
+
+function handshakeDetails(socket: TlsProbeSocket): CryptoDetails | undefined {
+  const details: CryptoDetails = {};
+  try {
+    const cipher = socket.getCipher?.();
+    if (cipher && typeof cipher === "object") {
+      const version = token(cipher.version);
+      if (version) details.protocolVersion = version;
+      const name = token(cipher.standardName) ?? token(cipher.name);
+      if (name) details.cipher = name;
+    }
+  } catch {
+    // An unreadable cipher is omitted. It is not a guess at the group.
+  }
+  try {
+    const protocol = token(socket.getProtocol?.());
+    if (protocol) details.protocolVersion = protocol;
+  } catch {
+    // Keep the version that came with the cipher, when that one was readable.
+  }
+  return Object.keys(details).length === 0 ? undefined : details;
+}
+
+function asBuffer(value: unknown): Buffer | null {
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  return null;
+}
+
+function peerMetadata(socket: TlsProbeSocket): {
+  algorithm: string | null;
+  class: AlgorithmClass | null;
+  reason: string | null;
+  status: "measured" | "error";
+  details?: CryptoDetails;
+} {
+  let raw: Buffer | null = null;
+  try {
+    const cert = socket.getPeerCertificate?.(false);
+    if (cert && typeof cert === "object" && "raw" in cert) raw = asBuffer((cert as { raw?: unknown }).raw);
+  } catch {
+    raw = null;
+  }
+  if (!raw) return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
+  try {
+    const key: KeyObject = new X509Certificate(raw).publicKey;
+    const type = key.asymmetricKeyType;
+    const details: CryptoDetails = {};
+    const curve = token(key.asymmetricKeyDetails?.namedCurve);
+    if (curve) details.namedCurve = curve;
+    const modulus = key.asymmetricKeyDetails?.modulusLength;
+    if (typeof modulus === "number" && Number.isInteger(modulus) && modulus > 0 && modulus % 8 === 0) details.keyBytes = modulus / 8;
+    const present = Object.keys(details).length > 0 ? details : undefined;
+    if (type === "ed25519") return { algorithm: "Ed25519", class: classForAlgorithm("Ed25519"), reason: null, status: "measured", details: present };
+    if (type === "ec" || type === "rsa") return { algorithm: type, class: classForAlgorithm(type), reason: null, status: "measured", details: present };
+    return { algorithm: null, class: null, reason: "peer-key-unrecognized", status: "measured" };
+  } catch {
+    return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
+  }
+}
+
+function connectRow(
+  target: CryptoTlsTarget,
+  status: CryptoInventoryRow["status"],
+  reason: string | null,
+  algorithm: string | null,
+  groupClass: CryptoInventoryRow["class"],
+  details?: CryptoDetails,
+): CryptoInventoryRow {
+  const built: CryptoInventoryRow = {
+    id: target.id,
+    component: "tls",
+    role: target.role,
+    operation: "connect",
+    algorithm,
+    identifier: null,
+    class: groupClass,
+    status,
+    source: "tls-handshake",
+    scope: "direct-tls",
+    reason,
+  };
+  if (details) built.details = details;
+  return built;
+}
+
+function peerRow(target: CryptoTlsTarget, peer: ReturnType<typeof peerMetadata>): CryptoInventoryRow {
+  const built: CryptoInventoryRow = {
+    id: `${target.id}.peer-key`,
+    component: "tls",
+    role: target.role,
+    operation: "peer-key",
+    algorithm: peer.algorithm,
+    identifier: null,
+    class: peer.class,
+    status: peer.status,
+    source: "tls-handshake",
+    scope: "direct-tls",
+    reason: peer.reason,
+  };
+  if (peer.details) built.details = peer.details;
+  return built;
+}
+
+function failureReason(err: unknown): string {
+  const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+  if (code === "ERR_TLS_CERT_ALTNAME_INVALID" || code === "CERT_ALTNAME_INVALID") return "tls-hostname";
+  if (typeof code === "string" && UNTRUSTED.has(code)) return "tls-untrusted";
+  return "tls-error";
+}
+
+function connectionOptions(target: CryptoTlsTarget, ca: TlsProbeOptions["ca"]): tls.ConnectionOptions {
+  const options: tls.ConnectionOptions = {
+    host: target.host,
+    port: target.port,
+    rejectUnauthorized: true,
+  };
+  if (isIP(target.host) === 0) options.servername = target.host;
+  if (ca !== undefined) options.ca = ca;
+  return options;
+}
+
+function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
+  return tls.connect(options);
+}
+
+function probeOne(target: CryptoTlsTarget, options: TlsProbeOptions): Promise<{ row: CryptoInventoryRow; peer?: CryptoInventoryRow }> {
+  const connect = options.connect ?? defaultConnect;
+  return new Promise((resolve) => {
+    let socket: TlsProbeSocket;
+    try {
+      socket = connect(connectionOptions(target, options.ca));
+    } catch {
+      resolve({ row: connectRow(target, "error", "tls-error", null, null) });
+      return;
+    }
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (row: CryptoInventoryRow, peer?: CryptoInventoryRow) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      try {
+        socket.destroy();
+      } catch {
+        // Already closed. The row does not change.
+      }
+      resolve(peer ? { row, peer } : { row });
+    };
+    timer = setTimeout(() => finish(connectRow(target, "error", "tls-timeout", null, null)), options.deadlineMs ?? TLS_PROBE_DEADLINE_MS);
+    socket.once("secureConnect", () => {
+      if (!socket.authorized) {
+        finish(connectRow(target, "error", "tls-untrusted", null, null));
+        return;
+      }
+      try {
+        let group: TlsGroupClass;
+        try {
+          group = classifyEphemeralGroup(socket.getEphemeralKeyInfo?.());
+        } catch {
+          group = { algorithm: null, class: null, reason: "group-unavailable" };
+        }
+        finish(connectRow(target, "measured", group.reason, group.algorithm, group.class, handshakeDetails(socket)), peerRow(target, peerMetadata(socket)));
+      } catch {
+        finish(connectRow(target, "error", "tls-error", null, null));
+      }
+    });
+    socket.once("error", (err) => {
+      finish(connectRow(target, "error", failureReason(err), null, null));
+    });
+  });
+}
+
+async function probePool(
+  targets: readonly CryptoTlsTarget[],
+  options: TlsProbeOptions,
+): Promise<Array<{ row: CryptoInventoryRow; peer?: CryptoInventoryRow }>> {
+  const results = new Array<{ row: CryptoInventoryRow; peer?: CryptoInventoryRow }>(targets.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(TLS_PROBE_CONCURRENCY, targets.length) }, async () => {
+    while (cursor < targets.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await probeOne(targets[index]!, options);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function byId(a: { id: string }, b: { id: string }): number {
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+function limited(existing: CryptoInventoryRow): CryptoInventoryRow {
+  const next: CryptoInventoryRow = {
+    ...existing,
+    algorithm: null,
+    identifier: null,
+    class: null,
+    status: "not-measured",
+    reason: "probe-limit",
+  };
+  delete next.details;
+  return next;
+}
+
+/**
+ * Probe the collector's HTTPS targets. At most 16, four at a time, each under
+ * one deadline that includes DNS. Targets past the limit are not-measured.
+ * A failed handshake stays a row and does not fail the command.
+ */
+export async function applyTlsProbes(
+  report: CryptoInventoryReport,
+  targets: readonly CryptoTlsTarget[],
+  options: TlsProbeOptions = {},
+): Promise<CryptoInventoryReport> {
+  const ordered = [...targets].sort(byId);
+  const selected = ordered.slice(0, TLS_PROBE_LIMIT);
+  const skipped = ordered.slice(TLS_PROBE_LIMIT);
+  const probed = selected.length === 0 ? [] : await probePool(selected, options);
+  const rows = new Map(report.rows.map((item) => [item.id, item]));
+  for (const target of skipped) {
+    const existing = rows.get(target.id);
+    if (existing) rows.set(target.id, limited(existing));
+  }
+  const extra: CryptoInventoryRow[] = [];
+  for (const result of probed) {
+    rows.set(result.row.id, result.row);
+    if (result.peer) extra.push(result.peer);
+  }
+  return {
+    schemaVersion: report.schemaVersion,
+    observedAt: report.observedAt,
+    observer: report.observer,
+    rows: [...rows.values(), ...extra].sort(byId),
+  };
+}

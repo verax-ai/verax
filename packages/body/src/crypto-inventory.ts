@@ -3,7 +3,8 @@
  * code profiles read from the functions that use them, metadata from paths
  * the caller named, and at most one stored header each for a decision, a
  * checkpoint, and an anchor receipt. No private keys, no network, no child
- * processes, and no readiness verdict.
+ * processes, and no readiness verdict. An HTTPS target's host and port are
+ * returned beside the report for an optional probe; they are not report fields.
  */
 import {
   createHash,
@@ -108,6 +109,7 @@ export type CryptoDetails = {
   protocolVersion?: string;
   keyBytes?: number;
   version?: string;
+  cipher?: string;
 };
 export type CryptoInventoryRow = {
   id: string;
@@ -190,6 +192,7 @@ function cleanDetails(details: CryptoDetails | undefined): CryptoDetails | undef
   if (details.namedCurve !== undefined && TOKEN.test(details.namedCurve)) out.namedCurve = details.namedCurve;
   if (details.protocolVersion !== undefined && TOKEN.test(details.protocolVersion)) out.protocolVersion = details.protocolVersion;
   if (details.version !== undefined && TOKEN.test(details.version)) out.version = details.version;
+  if (details.cipher !== undefined && TOKEN.test(details.cipher)) out.cipher = details.cipher;
   return Object.keys(out).length === 0 ? undefined : out;
 }
 
@@ -729,39 +732,67 @@ function codeRows(): CryptoInventoryRow[] {
 }
 
 type UrlClass = "absent" | "https" | "http" | "invalid";
+type UrlView = { kind: UrlClass; host?: string; port?: number };
 
-function tlsRow(id: string, role: string, kind: UrlClass, stdio = false): CryptoInventoryRow {
+/** HTTPS endpoint selected for a direct probe. Not a field of the report. */
+export type CryptoTlsTarget = {
+  id: string;
+  role: string;
+  host: string;
+  port: number;
+};
+
+function httpsEndpoint(url: URL): { host: string; port: number } | null {
+  let host = url.hostname;
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  if (host === "") return null;
+  const port = url.port === "" ? 443 : Number(url.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+function viewOf(url: URL | null): UrlView {
+  if (!url) return { kind: "invalid" };
+  if (url.protocol === "http:") return { kind: "http" };
+  if (url.protocol !== "https:") return { kind: "invalid" };
+  const endpoint = httpsEndpoint(url);
+  if (!endpoint) return { kind: "invalid" };
+  return { kind: "https", host: endpoint.host, port: endpoint.port };
+}
+
+function tlsObservation(id: string, role: string, view: UrlView, stdio = false): { row: CryptoInventoryRow; target?: CryptoTlsTarget } {
   const base = { id, component: "tls", role, operation: "connect", source: "config" as const, scope: "direct-tls" as const };
-  if (stdio) return row({ ...base, status: "not-applicable", reason: "stdio" });
-  if (kind === "absent") return row({ ...base, status: "not-configured" });
-  if (kind === "invalid") return row({ ...base, status: "error", reason: "url-rejected" });
-  if (kind === "http") return row({ ...base, status: "not-applicable", reason: "plaintext-http" });
-  return row({ ...base, status: "not-measured", reason: "tls-not-probed" });
+  if (stdio) return { row: row({ ...base, status: "not-applicable", reason: "stdio" }) };
+  if (view.kind === "absent") return { row: row({ ...base, status: "not-configured" }) };
+  if (view.kind === "invalid") return { row: row({ ...base, status: "error", reason: "url-rejected" }) };
+  if (view.kind === "http") return { row: row({ ...base, status: "not-applicable", reason: "plaintext-http" }) };
+  const built = row({ ...base, status: "not-measured", reason: "tls-not-probed" });
+  if (view.host === undefined || view.port === undefined) return { row: built };
+  return { row: built, target: { id, role, host: view.host, port: view.port } };
 }
 
-function anchorClass(raw: string | undefined): UrlClass {
+function anchorView(raw: string | undefined): UrlView {
   const trimmed = raw?.trim() ?? "";
-  if (trimmed === "") return "absent";
-  const url = serviceUrl(trimmed);
-  if (!url) return "invalid";
-  return url.protocol === "http:" ? "http" : "https";
+  if (trimmed === "") return { kind: "absent" };
+  return viewOf(serviceUrl(trimmed));
 }
 
-function alarmClass(raw: string | undefined): UrlClass {
+function alarmView(raw: string | undefined): UrlView {
   const trimmed = raw?.trim() ?? "";
-  if (trimmed === "") return "absent";
-  if (!isAllowedAlarmWebhookUrl(trimmed)) return "invalid";
-  return new URL(trimmed).protocol === "http:" ? "http" : "https";
-}
-
-function remoteClass(raw: string): UrlClass {
+  if (trimmed === "") return { kind: "absent" };
+  if (!isAllowedAlarmWebhookUrl(trimmed)) return { kind: "invalid" };
   try {
-    const url = new URL(raw);
-    if (url.protocol === "https:") return "https";
-    if (url.protocol === "http:") return "http";
-    return "invalid";
+    return viewOf(new URL(trimmed));
   } catch {
-    return "invalid";
+    return { kind: "invalid" };
+  }
+}
+
+function remoteView(raw: string): UrlView {
+  try {
+    return viewOf(new URL(raw));
+  } catch {
+    return { kind: "invalid" };
   }
 }
 
@@ -791,7 +822,7 @@ function projectJwk(ordinal: number, key: Record<string, unknown>): CryptoInvent
   });
 }
 
-function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryRow[]; remote: UrlClass } {
+function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryRow[]; remote: UrlView } {
   const file = env.VERAX_JWKS_FILE?.trim() ?? "";
   const url = env.VERAX_JWKS_URL?.trim() ?? "";
   const pinRaw = env.VERAX_JWKS_PIN?.trim() ?? "";
@@ -806,31 +837,31 @@ function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryR
       scope: "configuration",
       reason,
     });
-  if (pinRaw !== "" && !parseJwksPin(pinRaw)) return { rows: [source("error", "jwks-pin-invalid")], remote: "absent" };
-  if (file !== "" && url !== "") return { rows: [source("error", "jwks-file-and-url")], remote: "absent" };
+  if (pinRaw !== "" && !parseJwksPin(pinRaw)) return { rows: [source("error", "jwks-pin-invalid")], remote: { kind: "absent" } };
+  if (file !== "" && url !== "") return { rows: [source("error", "jwks-file-and-url")], remote: { kind: "absent" } };
   if (file !== "") {
     const read = readBounded(resolve(cwd, file), CRYPTO_JSON_LIMIT);
     if (!read.ok) {
       const reason = read.reason === "limit" ? "jwks-file-limit" : read.reason === "not-file" ? "jwks-file-not-file" : "jwks-file-invalid";
-      return { rows: [source("error", reason)], remote: "absent" };
+      return { rows: [source("error", reason)], remote: { kind: "absent" } };
     }
     const parsed = parseJwksPin(read.text);
-    if (!parsed) return { rows: [source("error", "jwks-file-invalid")], remote: "absent" };
+    if (!parsed) return { rows: [source("error", "jwks-file-invalid")], remote: { kind: "absent" } };
     return {
       rows: [source("configured", null), ...parsed.keys.map((key, index) => projectJwk(index + 1, key))],
-      remote: "absent",
+      remote: { kind: "absent" },
     };
   }
   if (pinRaw !== "") {
     const parsed = parseJwksPin(pinRaw);
-    if (!parsed) return { rows: [source("error", "jwks-pin-invalid")], remote: "absent" };
+    if (!parsed) return { rows: [source("error", "jwks-pin-invalid")], remote: { kind: "absent" } };
     return {
       rows: [source("configured", null), ...parsed.keys.map((key, index) => projectJwk(index + 1, key))],
-      remote: "absent",
+      remote: { kind: "absent" },
     };
   }
-  if (url !== "") return { rows: [source("not-measured", "remote-jwks-unmeasured")], remote: remoteClass(url) };
-  return { rows: [source("not-configured", null)], remote: "absent" };
+  if (url !== "") return { rows: [source("not-measured", "remote-jwks-unmeasured")], remote: remoteView(url) };
+  return { rows: [source("not-configured", null)], remote: { kind: "absent" } };
 }
 
 function downstreamError(): CryptoInventoryRow {
@@ -852,11 +883,11 @@ function downstreamRows(
   stateDir: string | null,
   record: PublicRead | "absent",
   effect: PublicRead | "absent",
-): CryptoInventoryRow[] {
+): { rows: CryptoInventoryRow[]; targets: CryptoTlsTarget[] } {
   const raw = env.VERAX_DOWNSTREAM?.trim() ?? "";
-  if (raw === "") return [];
+  if (raw === "") return { rows: [], targets: [] };
   const read = readBounded(resolve(cwd, raw), CRYPTO_JSON_LIMIT);
-  if (!read.ok) return [downstreamError()];
+  if (!read.ok) return { rows: [downstreamError()], targets: [] };
   const recordOk = record !== "absent" && record.kind === "spki";
   const effectOk = effect !== "absent" && effect.kind === "spki";
   let witnessBad = false;
@@ -875,9 +906,10 @@ function downstreamRows(
   try {
     specs = parseDownstreamDocument(read.text, pems);
   } catch {
-    return [downstreamError()];
+    return { rows: [downstreamError()], targets: [] };
   }
   const rows: CryptoInventoryRow[] = [];
+  const targets: CryptoTlsTarget[] = [];
   specs.forEach((spec, index) => {
     const alias = `downstream-${index + 1}`;
     if (spec.effectKeyPem) {
@@ -910,10 +942,14 @@ function downstreamRows(
         }),
       );
     }
-    if (spec.command !== undefined) rows.push(tlsRow(`outbound-tls.downstream.${alias}`, "downstream", "absent", true));
-    else rows.push(tlsRow(`outbound-tls.downstream.${alias}`, "downstream", spec.url ? remoteClass(spec.url) : "invalid"));
+    const observed =
+      spec.command !== undefined
+        ? tlsObservation(`outbound-tls.downstream.${alias}`, "downstream", { kind: "absent" }, true)
+        : tlsObservation(`outbound-tls.downstream.${alias}`, "downstream", spec.url ? remoteView(spec.url) : { kind: "invalid" });
+    rows.push(observed.row);
+    if (observed.target) targets.push(observed.target);
   });
-  return rows;
+  return { rows, targets };
 }
 
 function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
@@ -1010,8 +1046,24 @@ function runtimeProbe(which: "sign" | "verify", probes: CryptoProbes | undefined
   return which === "sign" ? probeSign() : probeVerify();
 }
 
+function takeTls(observed: { row: CryptoInventoryRow; target?: CryptoTlsTarget }, targets: CryptoTlsTarget[]): CryptoInventoryRow {
+  if (observed.target) targets.push(observed.target);
+  return observed.row;
+}
+
 /** Collect one inventory. `stateDir` null leaves state rows not-configured. */
 export function collectCryptoInventory(options: CollectCryptoOptions): CryptoInventoryReport {
+  return collectCryptoInventoryObservation(options).report;
+}
+
+/**
+ * The report, plus the HTTPS endpoints it classified. The endpoints are not
+ * on the report object, so rendering cannot print a host or a port.
+ */
+export function collectCryptoInventoryObservation(options: CollectCryptoOptions): {
+  report: CryptoInventoryReport;
+  tlsTargets: readonly CryptoTlsTarget[];
+} {
   const env = options.env;
   const stateDir = options.stateDir;
   const openssl = process.versions.openssl;
@@ -1019,6 +1071,8 @@ export function collectCryptoInventory(options: CollectCryptoOptions): CryptoInv
   const effect = stateDir ? readPublic(join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "effect.public.pem")) : "absent";
   const witness = stateDir ? readPublic(join(stateDir, "keys", "witness.public.pem")) : "absent";
   const jwks = jwksRows(env, options.cwd);
+  const downstream = downstreamRows(env, options.cwd, stateDir, record, effect);
+  const targets: CryptoTlsTarget[] = [...downstream.targets];
   const combined = [
     versionRow("runtime-node", "node", process.versions.node),
     versionRow("runtime-openssl", "openssl", openssl),
@@ -1030,7 +1084,7 @@ export function collectCryptoInventory(options: CollectCryptoOptions): CryptoInv
     ...codeRows(),
     ...collectStoredHeaderRows(stateDir),
     ...jwks.rows,
-    ...downstreamRows(env, options.cwd, stateDir, record, effect),
+    ...downstream.rows,
     ...passkeyRows(stateDir),
     row({
       id: "inbound-tls",
@@ -1042,21 +1096,25 @@ export function collectCryptoInventory(options: CollectCryptoOptions): CryptoInv
       scope: "configuration",
       reason: "external-termination-unobserved",
     }),
-    tlsRow("outbound-tls.anchor.anchor-1", "anchor", anchorClass(env.VERAX_ANCHOR_SERVICE)),
-    tlsRow("outbound-tls.alarm.alarm-1", "alarm", alarmClass(env.VERAX_ALARM_WEBHOOK_URL)),
-    tlsRow("outbound-tls.jwks.jwks-1", "jwks", jwks.remote),
+    takeTls(tlsObservation("outbound-tls.anchor.anchor-1", "anchor", anchorView(env.VERAX_ANCHOR_SERVICE)), targets),
+    takeTls(tlsObservation("outbound-tls.alarm.alarm-1", "alarm", alarmView(env.VERAX_ALARM_WEBHOOK_URL)), targets),
+    takeTls(tlsObservation("outbound-tls.jwks.jwks-1", "jwks", jwks.remote), targets),
   ];
   combined.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  targets.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return {
-    schemaVersion: 1,
-    observedAt: (options.now ?? new Date()).toISOString(),
-    observer: {
-      process: "verax crypto",
-      node: process.versions.node,
-      openssl: openssl && TOKEN.test(openssl) ? openssl : "unknown",
-      bodyVersion: bodyVersion(),
+    report: {
+      schemaVersion: 1,
+      observedAt: (options.now ?? new Date()).toISOString(),
+      observer: {
+        process: "verax crypto",
+        node: process.versions.node,
+        openssl: openssl && TOKEN.test(openssl) ? openssl : "unknown",
+        bodyVersion: bodyVersion(),
+      },
+      rows: combined,
     },
-    rows: combined,
+    tlsTargets: targets,
   };
 }
 
@@ -1097,6 +1155,7 @@ function detailsToken(details: CryptoDetails | undefined): string | null {
     ["namedCurve", details.namedCurve],
     ["protocolVersion", details.protocolVersion],
     ["version", details.version],
+    ["cipher", details.cipher],
   ];
   for (const [key, value] of entries) {
     if (value === undefined) continue;

@@ -66,7 +66,7 @@ set up, from another device with a passkey.
 
 Other commands: `install`, `uninstall`, `approve`, `operator`, `downstream`,
 `reconcile`, `witness`, `halt`, `unlock`, `desktop`, `crypto`. `verax crypto`
-prints an offline inventory of algorithms this process can read from its
+prints an inventory of algorithms this process can read from its
 runtime, its code, and local files named with `--state` or `--env-file`.
 From that state directory it also reads one decision header, one checkpoint
 header, and one anchor receipt header. Those are samples of the stored bytes.
@@ -77,8 +77,13 @@ CycloneDX 1.6 JSON on stdout; redirect that stream to keep a file:
 verax crypto --format cbom > inventory.cdx.json
 ```
 
-It does not read a private key, open a network connection, probe TLS, or judge
-whether an installation is ready. `verax install` and an elevated
+`--probe-tls` opens one direct TLS connection to each configured HTTPS target
+and records the group, TLS version, cipher, and peer public-key type from that
+handshake. It sends no application data. A hybrid group is the key exchange on
+that connection. It does not describe the socket Verax uses for a request, and
+it does not say that a service or the inbound listener is post-quantum. Without
+the flag, the command opens no connection. It does not read a private key or
+judge whether an installation is ready. `verax install` and an elevated
 `verax approve` need an administrator-owned copy of this program (Windows,
 Administrator PowerShell: `npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body`;
 Linux and macOS: `sudo npm install -g --prefix /opt/verax-cli @verax-ai/body`). That

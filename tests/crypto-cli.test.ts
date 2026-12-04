@@ -112,16 +112,21 @@ function assertQuiet(stderr: string, stdout: string): void {
 }
 
 describe("verax crypto", () => {
-  it("answers help before collection and advertises only the CBOM format", async () => {
+  it("answers help before collection and advertises the implemented flags", async () => {
     const help = await throughCli(["crypto", "--help"]);
     assert.equal(help.status, 0);
     assert.match(help.stdout, /^verax - /);
-    assert.match(help.stdout, /crypto \[--state <dir>\] \[--env-file <file>\] \[--json \| --format cbom\]/);
+    assert.match(help.stdout, /crypto \[--state <dir>\] \[--env-file <file>\] \[--json \| --format cbom\] \[--probe-tls\]/);
     assert.match(help.stdout, /Redirect\s+stdout to keep a CBOM file/);
+    assert.match(help.stdout, /--probe-tls opens a direct TLS connection/);
     assert.equal(help.stdout.includes("schemaVersion=1"), false);
-    assert.equal(help.stdout.includes("probe-tls"), false);
     assert.equal(help.tcp, 0);
     assert.equal(help.child, 0);
+    const flagged = await throughCli(["crypto", "--probe-tls", "--help"], { VERAX_ANCHOR_SERVICE: `https://${HOST}/anchor` });
+    assert.equal(flagged.status, 0);
+    assert.equal(flagged.stdout.includes("schemaVersion=1"), false);
+    assert.equal(flagged.tcp, 0);
+    assert.equal(flagged.child, 0);
   });
 
   it("rejects a directory that cannot be listed", async () => {
@@ -158,7 +163,7 @@ describe("verax crypto", () => {
       ["--json", "--format", "cbom"],
       ["--format", "cbom", "--json"],
       ["--format", "cbom", "--format", "cbom"],
-      ["--probe-tls"],
+      ["--probe-tls", "--probe-tls"],
       ["--json", "--json"],
       ["--state"],
       ["extra"],
@@ -306,12 +311,54 @@ describe("verax crypto", () => {
   });
 
   it("keeps the shared elevated code refusal in front of crypto", async () => {
-    const ran = await throughCli(["crypto", "--json"], { VERAX_ANCHOR_TOKEN: TOKEN }, true);
+    const ran = await throughCli(["crypto", "--probe-tls", "--json"], { VERAX_ANCHOR_TOKEN: TOKEN, VERAX_ALARM_WEBHOOK_URL: `https://user:${TOKEN}@127.0.0.1:1/hook` }, true);
     assert.equal(ran.status, 78);
     assert.equal(ran.stdout, "");
+    assert.equal(ran.tcp, 0);
+    assert.equal(ran.child, 0);
     assert.equal(ran.stdout.includes("schemaVersion"), false);
     assert.equal(ran.stderr.includes(TOKEN), false);
+    assert.equal(ran.stderr.includes("127.0.0.1"), false);
     assert.match(ran.stderr, /can be changed by|could not be found/);
+  });
+
+  it("leaves HTTPS unprobed until --probe-tls, then exits 0 on a failed handshake", async () => {
+    const secretUrl = `https://user:${TOKEN}@127.0.0.1:1/${PRIVATE}?q=${TOKEN}`;
+    const env = { VERAX_ALARM_WEBHOOK_URL: secretUrl, VERAX_ANCHOR_TOKEN: TOKEN };
+    const quiet = await throughCli(["crypto", "--json"], env);
+    assert.equal(quiet.status, 0, quiet.stderr);
+    assert.equal(quiet.stderr, "");
+    assert.equal(quiet.tcp, 0);
+    assert.equal(quiet.child, 0);
+    const idle = JSON.parse(quiet.stdout) as CryptoInventoryReport;
+    assert.equal(idle.rows.find((row) => row.id === "outbound-tls.alarm.alarm-1")?.reason, "tls-not-probed");
+    assert.equal(quiet.stdout.includes("127.0.0.1"), false);
+    assert.equal(quiet.stdout.includes(TOKEN), false);
+    assert.equal(quiet.stdout.includes(PRIVATE), false);
+
+    const json = await crypto(["--probe-tls", "--json"], env);
+    const text = await crypto(["--probe-tls"], env);
+    const cbom = await crypto(["--probe-tls", "--format", "cbom"], env);
+    for (const ran of [json, text, cbom]) {
+      assert.equal(ran.status, 0, ran.stderr);
+      assert.equal(ran.stderr, "");
+      assert.equal(ran.stdout.includes("127.0.0.1"), false);
+      assert.equal(ran.stdout.includes(TOKEN), false);
+      assert.equal(ran.stdout.includes(PRIVATE), false);
+      assert.equal(ran.stdout.includes("-----BEGIN"), false);
+    }
+    const probed = JSON.parse(json.stdout) as CryptoInventoryReport;
+    const alarm = probed.rows.find((row) => row.id === "outbound-tls.alarm.alarm-1");
+    assert.equal(alarm?.status, "error");
+    assert.ok(alarm?.reason === "tls-error" || alarm?.reason === "tls-timeout");
+    assert.equal(alarm?.class, null);
+    assert.equal(probed.rows.some((row) => row.id.endsWith(".peer-key")), false);
+    assert.equal(probed.rows.find((row) => row.id === "inbound-tls")?.reason, "external-termination-unobserved");
+    const bom = JSON.parse(cbom.stdout) as { metadata: { properties: { name: string; value: string }[] } };
+    const stored = bom.metadata.properties.filter((property) => property.name.startsWith("verax:crypto:row:")).map((property) => JSON.parse(property.value).id as string);
+    const textIds = text.stdout.trimEnd().split("\n").slice(1).map((line) => line.split(" ")[0]?.replace(/^id=/, ""));
+    assert.deepEqual(stored, probed.rows.map((row) => row.id));
+    assert.deepEqual(textIds, probed.rows.map((row) => row.id));
   });
 
   it("runs the built command without changing the directory it was given", () => {
@@ -323,6 +370,7 @@ describe("verax crypto", () => {
       const help = spawnSync(process.execPath, [distCli, "crypto", "--help"], { cwd: dir, env, encoding: "utf8" });
       assert.equal(help.status, 0, help.stderr);
       assert.match(help.stdout, /^verax - /);
+      assert.match(help.stdout, /\[--probe-tls\]/);
       assert.equal(help.stdout.includes("schemaVersion=1"), false);
       const ran = spawnSync(process.execPath, [distCli, "crypto", "--json"], { cwd: dir, env, encoding: "utf8" });
       assert.equal(ran.status, 0, ran.stderr);

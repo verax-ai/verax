@@ -1,8 +1,10 @@
 import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import type { ConnectionOptions } from "node:tls";
 
 import { loadEnvFile } from "./init-local.ts";
-import { collectCryptoInventory, presentCryptoReport, type CryptoOutputFormat } from "./crypto-inventory.ts";
+import { collectCryptoInventoryObservation, presentCryptoReport, type CryptoOutputFormat } from "./crypto-inventory.ts";
+import { applyTlsProbes } from "./crypto-tls.ts";
 
 const USAGE = "crypto-usage\n";
 const ENV_FILE = "crypto-env-file\n";
@@ -14,10 +16,15 @@ export type CryptoIo = {
   stderr: { write(s: string): unknown };
   /** Test seam. The command uses `presentCryptoReport`. */
   present?: (report: Parameters<typeof presentCryptoReport>[0], format: CryptoOutputFormat) => ReturnType<typeof presentCryptoReport>;
+  /**
+   * Test trust anchor for `--probe-tls`. Not a command flag. Left unset, the
+   * connection uses the process trust store and still verifies the certificate.
+   */
+  tlsCa?: ConnectionOptions["ca"];
 };
 
 type Parsed =
-  | { ok: true; state: string | null; envFile: string | null; format: CryptoOutputFormat }
+  | { ok: true; state: string | null; envFile: string | null; format: CryptoOutputFormat; probeTls: boolean }
   | { ok: false };
 
 /**
@@ -39,6 +46,7 @@ function parseCryptoArgs(argv: readonly string[]): Parsed {
   let envFile: string | null = null;
   let json = false;
   let cbom = false;
+  let probeTls = false;
   const seen = new Set<string>();
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -58,6 +66,12 @@ function parseCryptoArgs(argv: readonly string[]): Parsed {
       cbom = true;
       continue;
     }
+    if (arg === "--probe-tls") {
+      if (seen.has(arg)) return { ok: false };
+      seen.add(arg);
+      probeTls = true;
+      continue;
+    }
     if (arg === "--state" || arg === "--env-file") {
       if (seen.has(arg)) return { ok: false };
       seen.add(arg);
@@ -72,7 +86,7 @@ function parseCryptoArgs(argv: readonly string[]): Parsed {
   }
   if (json && cbom) return { ok: false };
   const format: CryptoOutputFormat = json ? "json" : cbom ? "cbom" : "text";
-  return { ok: true, state, envFile, format };
+  return { ok: true, state, envFile, format, probeTls };
 }
 
 function selectedState(flag: string | null, env: NodeJS.ProcessEnv): string | null {
@@ -83,7 +97,8 @@ function selectedState(flag: string | null, env: NodeJS.ProcessEnv): string | nu
 /**
  * `verax crypto`. Copies `env`, applies an env file to that copy, then lets
  * `--state` override `VERAX_STATE_DIR`. Does not read private keys or tokens,
- * and does not discover an installed service.
+ * and does not discover an installed service. `--probe-tls` is the only path
+ * that opens a connection, and that connection sends no application data.
  */
 export async function runCrypto(args: readonly string[], env: NodeJS.ProcessEnv, io: CryptoIo): Promise<number> {
   const parsed = parseCryptoArgs(args);
@@ -112,7 +127,10 @@ export async function runCrypto(args: readonly string[], env: NodeJS.ProcessEnv,
   }
   let presented: ReturnType<typeof presentCryptoReport>;
   try {
-    const report = collectCryptoInventory({ env: copied, stateDir, cwd });
+    const collected = collectCryptoInventoryObservation({ env: copied, stateDir, cwd });
+    const report = parsed.probeTls
+      ? await applyTlsProbes(collected.report, collected.tlsTargets, io.tlsCa === undefined ? {} : { ca: io.tlsCa })
+      : collected.report;
     presented = (io.present ?? presentCryptoReport)(report, parsed.format);
   } catch {
     io.stderr.write(REFUSED);
