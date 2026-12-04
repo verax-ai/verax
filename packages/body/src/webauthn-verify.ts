@@ -135,6 +135,30 @@ function mapBytes(map: CborMap, key: number, length?: number): Uint8Array | null
  * and the exponent 65537. Any other kty, alg, curve or RSA shape is refused.
  * A refusal returns null; this does not throw.
  */
+/**
+ * COSE label 3 of a stored credential key, or null when the stored-key path
+ * of `coseKeyToPublicKey` does not accept it. A new enrolment is not read here.
+ */
+export function storedCoseKeyAlgorithm(base64urlCose: string): number | null {
+  try {
+    const bytes = fromBase64Url(base64urlCose);
+    if (!bytes || coseKeyToPublicKey(base64urlCose, { storedKey: true }) === null) return null;
+    let decoded: CborVal;
+    try {
+      decoded = decodeCbor(new Uint8Array(bytes));
+    } catch (err) {
+      if (!(err instanceof Error) || err.message !== "cbor-non-deterministic") return null;
+      const stored = decodeStoredCoseKey(new Uint8Array(bytes));
+      if (!stored) return null;
+      decoded = stored;
+    }
+    if (!isCborMap(decoded)) return null;
+    return mapNum(decoded, 3);
+  } catch {
+    return null;
+  }
+}
+
 export function coseKeyToPublicKey(base64urlCose: string, opts: { storedKey?: boolean } = {}): KeyObject | null {
   try {
     const bytes = fromBase64Url(base64urlCose);

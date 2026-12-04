@@ -42,6 +42,8 @@ describe("a help flag on a subcommand prints help and does nothing else", () => 
     ["downstream", "--help"],
     ["memory", "--help"],
     ["canary", "--help"],
+    ["crypto", "--help"],
+    ["crypto", "-h"],
   ]) {
     it(`verax ${args.join(" ")}`, async () => {
       const ran = await run(args);

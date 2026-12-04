@@ -961,6 +961,18 @@ is `model unverified`.
 
 Guards: `model-pin`.
 
+## Unreleased
+
+`verax crypto` is not part of the 0.11.0 matrix above. It prints one inventory
+of this process: Node and OpenSSL versions, profiles of algorithms the code
+names, and metadata from a state directory or env file the operator passes.
+The default is text on stdout; `--json` prints the same report. The command
+does not read a private key, open a network connection, sample a stored
+ledger header, produce a CBOM, or probe TLS. A code profile is support in
+the source, not evidence that an installation used that algorithm. A public
+key file is not evidence that the matching private key is present or that a
+service is using it.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

@@ -154,7 +154,7 @@ export function alarmRetryMs(raw?: string | number): number {
   return Math.max(MIN_ALARM_RETRY_MS, Math.floor(n));
 }
 
-function jwksPinParses(raw: string): { keys: Record<string, unknown>[] } | null {
+export function parseJwksPin(raw: string): { keys: Record<string, unknown>[] } | null {
   try {
     const parsed = JSON.parse(raw) as { keys?: unknown };
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.keys) || parsed.keys.length === 0) return null;
@@ -241,7 +241,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
   const audience = env.VERAX_AUDIENCE?.trim() ?? "";
   let jwksPin: { keys: Record<string, unknown>[] } | null = null;
   if (jwksPinRaw !== "") {
-    jwksPin = jwksPinParses(jwksPinRaw);
+    jwksPin = parseJwksPin(jwksPinRaw);
     if (!jwksPin) {
       return { ok: false, code: EX_CONFIG, reason: "VERAX_JWKS_PIN is unparsable" };
     }

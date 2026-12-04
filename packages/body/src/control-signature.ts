@@ -37,11 +37,14 @@ import {
 import { readRpConfig } from "./rp-config.ts";
 import { verifyAssertion } from "./webauthn-verify.ts";
 
+/** Hash name `controlChallenge` passes to `createHash`. */
+export const CONTROL_CHALLENGE_HASH = "sha256";
+
 export type ControlAction = "halt" | "resume";
 
 export function controlChallenge(input: { action: ControlAction; prev: string | null }): string {
   const json = canonical({ v: 1, purpose: `verax.${input.action}`, prev: input.prev });
-  return createHash("sha256").update(json).digest("base64url");
+  return createHash(CONTROL_CHALLENGE_HASH).update(json).digest("base64url");
 }
 
 /** The challenge for the next line, from the history as it is now. */

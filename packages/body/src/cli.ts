@@ -26,6 +26,7 @@ import { clearStaleLockAtStart, runUnlock } from "./unlock.ts";
 import { runWitness } from "./witness.ts";
 import { runWatch } from "./watch.ts";
 import { runCanary } from "./canary-cli.ts";
+import { runCrypto } from "./crypto-cli.ts";
 import { runMemoryRehead } from "./memory-rehead-cli.ts";
 import { runMemoryReattest } from "./memory-reattest-cli.ts";
 import { runPolicy } from "./policy-cli.ts";
@@ -117,6 +118,12 @@ Usage: verax <command> [options]
                        retire one canary. It no longer matches.
   canary plant memory [--state <dir>] [--iss <iss>] [--sub <sub>] <id>
                        write that canary into memory as an ordinary note, through the memory store.
+  crypto [--state <dir>] [--env-file <file>] [--json]
+                       offline inventory of algorithms this process can describe:
+                       its runtime, code profiles, and local metadata you name.
+                       Text on stdout; --json prints the same report.
+                       It does not read private keys, open a network connection,
+                       sample a ledger, or judge installation readiness.
 
   --help, -h           print this
   --version, -v        print the version
@@ -154,6 +161,7 @@ export type CliHooks = {
 const ANSWERED_BY_HELP = new Set([
   "approve",
   "canary",
+  "crypto",
   "demo",
   "desktop",
   "doctor",
@@ -474,6 +482,9 @@ async function dispatchCli(
       if (bodyLog !== "") stdout.write(bodyLog);
     }
     return doctorExit(checks);
+  }
+  if (argv[0] === "crypto") {
+    return runCrypto(argv.slice(1), env, { stdout, stderr });
   }
   if (argv[0] === "reconcile") {
     return runReconcile(argv, (s) => stderr.write(s));

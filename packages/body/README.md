@@ -65,7 +65,12 @@ until an operator approves it, on this machine or, with the operator door
 set up, from another device with a passkey.
 
 Other commands: `install`, `uninstall`, `approve`, `operator`, `downstream`,
-`reconcile`, `witness`, `halt`, `unlock`, `desktop`. `verax install` and an elevated
+`reconcile`, `witness`, `halt`, `unlock`, `desktop`, `crypto`. `verax crypto`
+prints an offline inventory of algorithms this process can read from its
+runtime, its code, and local files named with `--state` or `--env-file`.
+Text is the default and `--json` is the same report. It does not read a
+private key, open a network connection, sample a stored ledger, or judge
+whether an installation is ready. `verax install` and an elevated
 `verax approve` need an administrator-owned copy of this program (Windows,
 Administrator PowerShell: `npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body`;
 Linux and macOS: `sudo npm install -g --prefix /opt/verax-cli @verax-ai/body`). That

@@ -428,11 +428,16 @@ function isPublicKeyPem(pem: unknown): pem is string {
  * package does not patch that dependency.
  * A PEM that does not parse is left to the verifier, which already fails it.
  */
+/** Key type `verifyLedger` accepts when it checks a signature key. */
+export function ledgerVerifyAcceptsKeyType(type: string | undefined | null): boolean {
+  return type === "ed25519";
+}
+
 function ed25519Refusal(pem: string | null | undefined): string | null {
   if (typeof pem !== "string" || pem.trim() === "") return null;
   try {
     const key = createPublicKey(pem);
-    if (key.asymmetricKeyType === "ed25519") return null;
+    if (ledgerVerifyAcceptsKeyType(key.asymmetricKeyType)) return null;
     return "public key is not ed25519";
   } catch {
     return null;
