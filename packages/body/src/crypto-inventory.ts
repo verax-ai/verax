@@ -6,21 +6,20 @@
  * processes, and no readiness verdict. An HTTPS target's host and port are
  * returned beside the report for an optional probe; they are not report fields.
  */
+import * as nodeCrypto from "node:crypto";
 import {
   createHash,
   createPublicKey,
   generateKeyPairSync,
-  sign,
-  verify,
   type KeyObject,
 } from "node:crypto";
-import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { buildCheckpointClaims, signCheckpoint, totalsFromDecisionRecords } from "@cedulon/checkpoint";
 import { decisionRecordHash, signDecisionRecord, type DecisionRecordClaims } from "@cedulon/core";
 import { coseFromHex, decodeCbor, decodeCoseSign1, isCborMap, mapGet } from "@cedulon/cose";
-import { verifyEffectExtract, type EffectRow } from "@cedulon/effect-extract";
+import * as effectExtract from "@cedulon/effect-extract";
+import type { EffectRow } from "@cedulon/effect-extract";
 import {
   ALG_EDDSA,
   CANONICAL_HASH,
@@ -42,6 +41,7 @@ import { classForAlgorithm, type AlgorithmClass } from "./crypto-algorithms.ts";
 import { renderCryptoCbom } from "./crypto-cbom.ts";
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "./crypto-ml-dsa-vector.ts";
 import { collectStoredHeaderRows } from "./crypto-samples.ts";
+import { confineToState, readCappedFile, readStateFile } from "./crypto-state-file.ts";
 import { DEMO_JOSE_ALG } from "./demo.ts";
 import { parseDownstreamDocument, type DownstreamSpec } from "./downstream.ts";
 import { START_ROW_SIGN_ALG } from "./heartbeat.ts";
@@ -52,7 +52,7 @@ import { RECORD_KEY_TYPE, resolveKeysDir } from "./keys.ts";
 import { MEMORY_HEAD_SIGN_ALG } from "./memory-store.ts";
 import { MODEL_INCIDENT_SIGN_ALG } from "./model-incident.ts";
 import { WEIGHTS_FILE_HASH } from "./model-pin.ts";
-import { credentialsPath, readRemoved } from "./operator-credentials.ts";
+import { credentialsPath, readRemoved, removedPath } from "./operator-credentials.ts";
 import { OPERATOR_DOOR_MAC_HASH, OPERATOR_DOOR_MAC_KEY_BYTES } from "./operator-door.ts";
 import { SECRET_VALUE_RE } from "./secret-pattern.ts";
 import { COSE_ALGORITHMS, storedCoseKeyAlgorithm } from "./webauthn-verify.ts";
@@ -73,7 +73,7 @@ const COSE_NAME: Record<number, string> = {
 };
 const JOSE_ALGS = new Set<string>(["ES256", "EdDSA", "RS256"]);
 const JOSE_KTY = new Set<string>(["EC", "OKP", "RSA"]);
-const JOSE_CRV = new Set<string>(["P-256", "Ed25519"]);
+const JOSE_CRV = new Set<string>(["P-256", "Ed25519", "Ed448"]);
 const KEY_TYPES = ["ed25519", "ec", "rsa", "dsa"] as const;
 
 export type CryptoClass = AlgorithmClass;
@@ -105,6 +105,7 @@ export type CryptoScope =
 export type CryptoIdentifier = { namespace: "COSE" | "JOSE"; value: number | string };
 export type CryptoDetails = {
   namedCurve?: string;
+  kty?: "EC" | "OKP" | "RSA";
   count?: number;
   protocolVersion?: string;
   keyBytes?: number;
@@ -143,8 +144,6 @@ export type CollectCryptoOptions = {
   now?: Date;
 };
 
-type ReadFail = "missing" | "not-file" | "limit" | "unreadable";
-type ReadResult = { ok: true; text: string } | { ok: false; reason: ReadFail };
 type PublicRead =
   | { kind: "missing" }
   | { kind: "bad"; reason: string }
@@ -190,38 +189,11 @@ function cleanDetails(details: CryptoDetails | undefined): CryptoDetails | undef
   if (details.count !== undefined && Number.isInteger(details.count) && details.count >= 0) out.count = details.count;
   if (details.keyBytes !== undefined && Number.isInteger(details.keyBytes) && details.keyBytes >= 0) out.keyBytes = details.keyBytes;
   if (details.namedCurve !== undefined && TOKEN.test(details.namedCurve)) out.namedCurve = details.namedCurve;
+  if (details.kty === "EC" || details.kty === "OKP" || details.kty === "RSA") out.kty = details.kty;
   if (details.protocolVersion !== undefined && TOKEN.test(details.protocolVersion)) out.protocolVersion = details.protocolVersion;
   if (details.version !== undefined && TOKEN.test(details.version)) out.version = details.version;
   if (details.cipher !== undefined && TOKEN.test(details.cipher)) out.cipher = details.cipher;
   return Object.keys(out).length === 0 ? undefined : out;
-}
-
-function readBounded(file: string, limit: number): ReadResult {
-  let size: number;
-  try {
-    const st = statSync(file);
-    if (!st.isFile()) return { ok: false, reason: "not-file" };
-    size = st.size;
-  } catch (err) {
-    return { ok: false, reason: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
-  }
-  if (size > limit) return { ok: false, reason: "limit" };
-  let fd: number;
-  try {
-    fd = openSync(file, "r");
-  } catch {
-    return { ok: false, reason: "unreadable" };
-  }
-  try {
-    const buf = Buffer.alloc(limit + 1);
-    const n = readSync(fd, buf, 0, limit + 1, 0);
-    if (n > limit) return { ok: false, reason: "limit" };
-    return { ok: true, text: buf.subarray(0, n).toString("utf8") };
-  } catch {
-    return { ok: false, reason: "unreadable" };
-  } finally {
-    closeSync(fd);
-  }
 }
 
 function spkiBlock(text: string): string | null {
@@ -242,12 +214,14 @@ function describePublicKey(pem: string): { type: string; curve?: string } | null
   }
 }
 
-function readPublic(file: string): PublicRead {
-  const read = readBounded(file, CRYPTO_PEM_LIMIT);
+function readPublic(stateDir: string, file: string): PublicRead {
+  const read = readStateFile(stateDir, file, CRYPTO_PEM_LIMIT);
   if (!read.ok) {
     if (read.reason === "missing") return { kind: "missing" };
     if (read.reason === "limit") return { kind: "bad", reason: "public-key-limit" };
     if (read.reason === "not-file") return { kind: "bad", reason: "public-key-not-file" };
+    if (read.reason === "link") return { kind: "bad", reason: "evidence-not-regular" };
+    if (read.reason === "outside") return { kind: "bad", reason: "evidence-refused" };
     return { kind: "bad", reason: "public-key-unreadable" };
   }
   const pem = spkiBlock(read.text);
@@ -298,6 +272,11 @@ function namedCose(alg: number | null): { algorithm: string | null; class: Crypt
   return { algorithm: described.algorithm, class: described.class, reason: described.reason };
 }
 
+/** The effect-extract check the synthetic row calls. Tests replace `verify`. */
+export const cryptoEffectCheck = {
+  verify: effectExtract.verifyEffectExtract,
+};
+
 function isUnsupportedProbe(err: unknown): boolean {
   const code = (err as { code?: string }).code;
   const message = err instanceof Error ? err.message : "";
@@ -306,38 +285,31 @@ function isUnsupportedProbe(err: unknown): boolean {
 }
 
 function probeSign(): ProbeOutcome {
-  let publicKey: KeyObject | undefined;
-  let privateKey: KeyObject | undefined;
   try {
-    const generate = generateKeyPairSync as unknown as (type: "ml-dsa-87") => { publicKey: KeyObject; privateKey: KeyObject };
+    const generate = nodeCrypto.generateKeyPairSync as unknown as (type: "ml-dsa-87") => { publicKey: KeyObject; privateKey: KeyObject };
     const pair = generate("ml-dsa-87");
-    publicKey = pair.publicKey;
-    privateKey = pair.privateKey;
     const message = Buffer.from(ML_DSA_MESSAGE_UTF8);
-    const signature = sign(null, message, privateKey);
-    return verify(null, message, publicKey, signature) ? "ok" : "error";
+    const signature = nodeCrypto.sign(null, message, pair.privateKey);
+    return signature.length > 0 ? "ok" : "error";
   } catch (err) {
     return isUnsupportedProbe(err) ? "unsupported" : "error";
-  } finally {
-    publicKey = undefined;
-    privateKey = undefined;
   }
 }
 
 function probeVerify(): ProbeOutcome {
   try {
-    const publicKey = createPublicKey({
+    const publicKey = nodeCrypto.createPublicKey({
       key: Buffer.from(ML_DSA_SPKI_DER_BASE64, "base64"),
       format: "der",
       type: "spki",
     });
     const message = Buffer.from(ML_DSA_MESSAGE_UTF8);
     const signature = Buffer.from(ML_DSA_SIGNATURE_BASE64, "base64");
-    const positive = verify(null, message, publicKey, signature);
+    const positive = nodeCrypto.verify(null, message, publicKey, signature);
     const flipped = Buffer.from(message);
     flipped[0] = flipped[0]! ^ 0xff;
-    const negative = verify(null, flipped, publicKey, signature);
-    return positive && !negative ? "ok" : "error";
+    const negative = nodeCrypto.verify(null, flipped, publicKey, signature);
+    return positive === true && negative === false ? "ok" : "error";
   } catch (err) {
     if (isUnsupportedProbe(err)) return "unsupported";
     // OpenSSL 3.0 reports an ML-DSA SPKI as an unreadable key, with no error code.
@@ -451,7 +423,8 @@ function keyRow(id: string, role: string, found: PublicRead | "absent"): CryptoI
       reason: found.reason,
     });
   }
-  const algorithm = found.type === "ed25519" ? "Ed25519" : found.type;
+  const named: Record<string, string> = { ed25519: "Ed25519", ed448: "Ed448", "ml-dsa-87": "ML-DSA-87" };
+  const algorithm = named[found.type.toLowerCase()] ?? found.type;
   return row({
     id,
     component: "state-key",
@@ -536,7 +509,7 @@ function syntheticRows(): CryptoInventoryRow[] {
     const receipt = signed.receipt;
     const extractOk =
       receipt !== undefined &&
-      verifyEffectExtract(receipt, keys.publicKeyPem) &&
+      cryptoEffectCheck.verify(receipt, keys.publicKeyPem) &&
       typeof receipt.signature === "string" &&
       receipt.publicKeyPem === keys.publicKeyPem;
     return [
@@ -805,27 +778,37 @@ function projectJwk(ordinal: number, key: Record<string, unknown>): CryptoInvent
   else if (alg !== undefined && (typeof alg !== "string" || !JOSE_ALGS.has(alg))) reason = "jwks-alg-unexpected";
   else if (kty !== undefined && (typeof kty !== "string" || !JOSE_KTY.has(kty))) reason = "jwks-kty-unexpected";
   else if (crv !== undefined && (typeof crv !== "string" || !JOSE_CRV.has(crv))) reason = "jwks-crv-unexpected";
-  const algorithm = typeof alg === "string" && JOSE_ALGS.has(alg) ? alg : null;
+  let algorithm = typeof alg === "string" && JOSE_ALGS.has(alg) ? alg : null;
+  if (reason === null && crv === "Ed448" && kty === "OKP" && (alg === undefined || alg === "EdDSA")) algorithm = "Ed448";
+  const details: CryptoDetails = {};
+  if (typeof crv === "string" && JOSE_CRV.has(crv)) details.namedCurve = crv;
+  if (kty === "EC" || kty === "OKP" || kty === "RSA") details.kty = kty;
+  const identifier = typeof alg === "string" && JOSE_ALGS.has(alg)
+    ? joseIdentifier(alg)
+    : algorithm === "Ed448"
+      ? joseIdentifier("Ed448")
+      : null;
   return row({
     id: `jwks-key.${ordinal}`,
     component: "jwks",
     role: "declared-key",
     operation: "metadata",
     algorithm,
-    identifier: algorithm ? joseIdentifier(algorithm) : null,
+    identifier,
     class: classForAlgorithm(algorithm),
     status: "configured",
     source: "config",
     scope: "configuration",
     reason,
-    details: typeof crv === "string" && JOSE_CRV.has(crv) ? { namedCurve: crv } : undefined,
+    details: Object.keys(details).length === 0 ? undefined : details,
   });
 }
 
 function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryRow[]; remote: UrlView } {
   const file = env.VERAX_JWKS_FILE?.trim() ?? "";
   const url = env.VERAX_JWKS_URL?.trim() ?? "";
-  const pinRaw = env.VERAX_JWKS_PIN?.trim() ?? "";
+  const pinValue = env.VERAX_JWKS_PIN ?? "";
+  const pinRaw = pinValue.trim();
   const source = (status: CryptoStatus, reason: string | null): CryptoInventoryRow =>
     row({
       id: "jwks-source",
@@ -837,12 +820,17 @@ function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryR
       scope: "configuration",
       reason,
     });
+  if (Buffer.byteLength(pinValue) > CRYPTO_JSON_LIMIT) return { rows: [source("error", "jwks-pin-limit")], remote: { kind: "absent" } };
   if (pinRaw !== "" && !parseJwksPin(pinRaw)) return { rows: [source("error", "jwks-pin-invalid")], remote: { kind: "absent" } };
   if (file !== "" && url !== "") return { rows: [source("error", "jwks-file-and-url")], remote: { kind: "absent" } };
   if (file !== "") {
-    const read = readBounded(resolve(cwd, file), CRYPTO_JSON_LIMIT);
+    const read = readCappedFile(resolve(cwd, file), CRYPTO_JSON_LIMIT);
     if (!read.ok) {
-      const reason = read.reason === "limit" ? "jwks-file-limit" : read.reason === "not-file" ? "jwks-file-not-file" : "jwks-file-invalid";
+      const reason = read.reason === "limit"
+        ? "jwks-file-limit"
+        : read.reason === "not-file" || read.reason === "link"
+          ? "jwks-file-not-file"
+          : "jwks-file-invalid";
       return { rows: [source("error", reason)], remote: { kind: "absent" } };
     }
     const parsed = parseJwksPin(read.text);
@@ -862,6 +850,26 @@ function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryR
   }
   if (url !== "") return { rows: [source("not-measured", "remote-jwks-unmeasured")], remote: remoteView(url) };
   return { rows: [source("not-configured", null)], remote: { kind: "absent" } };
+}
+
+function stripOversizedEffectKeys(text: string): { text: string; oversized: Set<string> } {
+  const oversized = new Set<string>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { text, oversized };
+  }
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.effectKeyPem !== "string" || Buffer.byteLength(rec.effectKeyPem) <= CRYPTO_PEM_LIMIT) continue;
+    if (typeof rec.prefix === "string") oversized.add(rec.prefix);
+    delete rec.effectKeyPem;
+  }
+  if (oversized.size === 0) return { text, oversized };
+  return { text: JSON.stringify(Array.isArray(parsed) ? list : list[0]), oversized };
 }
 
 function downstreamError(): CryptoInventoryRow {
@@ -886,25 +894,26 @@ function downstreamRows(
 ): { rows: CryptoInventoryRow[]; targets: CryptoTlsTarget[] } {
   const raw = env.VERAX_DOWNSTREAM?.trim() ?? "";
   if (raw === "") return { rows: [], targets: [] };
-  const read = readBounded(resolve(cwd, raw), CRYPTO_JSON_LIMIT);
+  const read = readCappedFile(resolve(cwd, raw), CRYPTO_JSON_LIMIT);
   if (!read.ok) return { rows: [downstreamError()], targets: [] };
+  const stripped = stripOversizedEffectKeys(read.text);
   const recordOk = record !== "absent" && record.kind === "spki";
   const effectOk = effect !== "absent" && effect.kind === "spki";
+  const effectMissing = effect !== "absent" && effect.kind === "missing";
   let witnessBad = false;
-  let witnessPem: string | null = null;
-  if (stateDir && recordOk && effectOk) {
+  const pems: string[] = [];
+  if (stateDir) {
+    if (recordOk) pems.push(record.pem);
+    if (effectOk) pems.push(effect.pem);
     const keysDir = resolve(cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR));
-    const witness = readPublic(join(keysDir, "witness.public.pem"));
-    if (witness.kind === "spki") witnessPem = witness.pem;
+    const witness = readPublic(stateDir, join(keysDir, "witness.public.pem"));
+    if (witness.kind === "spki") pems.push(witness.pem);
     else if (witness.kind === "bad") witnessBad = true;
   }
   const complete = Boolean(stateDir && recordOk && effectOk && !witnessBad);
-  const pems = complete
-    ? [recordOk ? record.pem : null, effectOk ? effect.pem : null, witnessPem].filter((pem): pem is string => pem !== null)
-    : [];
   let specs: DownstreamSpec[];
   try {
-    specs = parseDownstreamDocument(read.text, pems);
+    specs = parseDownstreamDocument(stripped.text, pems);
   } catch {
     return { rows: [downstreamError()], targets: [] };
   }
@@ -912,21 +921,36 @@ function downstreamRows(
   const targets: CryptoTlsTarget[] = [];
   specs.forEach((spec, index) => {
     const alias = `downstream-${index + 1}`;
-    if (spec.effectKeyPem) {
-      const described = describePublicKey(spec.effectKeyPem);
-      const independent = described?.type === "ed25519";
+    if (stripped.oversized.has(spec.prefix)) {
       rows.push(
         row({
           id: `downstream-pin.${alias}`,
           component: "downstream",
           role: "effect-pin",
           operation: "metadata",
-          algorithm: independent ? "Ed25519" : null,
-          class: classForAlgorithm(independent ? "Ed25519" : null),
-          status: independent ? "configured" : "error",
+          status: "error",
           source: "config",
           scope: "configuration",
-          reason: !independent ? "public-key-malformed" : complete ? null : "key-independence-unchecked",
+          reason: "public-key-limit",
+        }),
+      );
+    } else if (spec.effectKeyPem) {
+      const described = describePublicKey(spec.effectKeyPem);
+      const independent = described?.type === "ed25519";
+      const reason = !independent ? "public-key-malformed" : effectMissing ? "public-key-missing" : complete ? null : "key-independence-unchecked";
+      const status = !independent ? "error" : effectMissing ? "not-configured" : "configured";
+      rows.push(
+        row({
+          id: `downstream-pin.${alias}`,
+          component: "downstream",
+          role: "effect-pin",
+          operation: "metadata",
+          algorithm: independent && !effectMissing ? "Ed25519" : null,
+          class: classForAlgorithm(independent && !effectMissing ? "Ed25519" : null),
+          status,
+          source: "config",
+          scope: "configuration",
+          reason,
         }),
       );
     } else {
@@ -950,6 +974,12 @@ function downstreamRows(
     if (observed.target) targets.push(observed.target);
   });
   return { rows, targets };
+}
+
+function confineRemoved(stateDir: string): "ok" | "missing" | "bad" {
+  const confined = confineToState(stateDir, removedPath(stateDir), "directory");
+  if (confined === "ok" || confined === "missing") return confined;
+  return "bad";
 }
 
 function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
@@ -982,16 +1012,20 @@ function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
       details: count === undefined ? undefined : { count },
     });
   if (!stateDir) return [...offers, summary("not-configured", null)];
-  const read = readBounded(credentialsPath(stateDir), CRYPTO_JSON_LIMIT);
+  const removedState = confineRemoved(stateDir);
+  if (removedState === "bad") return [...offers, summary("error", "removal-unreadable")];
+  const read = readStateFile(stateDir, credentialsPath(stateDir), CRYPTO_JSON_LIMIT);
   if (!read.ok) {
     const reason =
       read.reason === "missing"
         ? "credentials-absent"
         : read.reason === "limit"
           ? "credentials-limit"
-          : read.reason === "not-file"
+          : read.reason === "not-file" || read.reason === "link"
             ? "credentials-not-file"
-            : "credentials-unreadable";
+            : read.reason === "outside"
+              ? "evidence-refused"
+              : "credentials-unreadable";
     return [...offers, summary(read.reason === "missing" ? "not-configured" : "error", reason)];
   }
   let parsed: unknown;
@@ -1003,7 +1037,7 @@ function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
   const credentials = (parsed as { credentials?: unknown } | null)?.credentials;
   if (!parsed || typeof parsed !== "object" || !Array.isArray(credentials)) return [...offers, summary("error", "credentials-malformed")];
   if (credentials.length === 0) return [...offers, summary("measured", null, 0)];
-  const removed = readRemoved(stateDir);
+  const removed = removedState === "missing" ? { has: () => false } : readRemoved(stateDir);
   if (!removed) return [...offers, summary("error", "removal-unreadable")];
   const counts = new Map<number, number>();
   for (const entry of credentials) {
@@ -1067,9 +1101,9 @@ export function collectCryptoInventoryObservation(options: CollectCryptoOptions)
   const env = options.env;
   const stateDir = options.stateDir;
   const openssl = process.versions.openssl;
-  const record = stateDir ? readPublic(join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "record.public.pem")) : "absent";
-  const effect = stateDir ? readPublic(join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "effect.public.pem")) : "absent";
-  const witness = stateDir ? readPublic(join(stateDir, "keys", "witness.public.pem")) : "absent";
+  const record = stateDir ? readPublic(stateDir, join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "record.public.pem")) : "absent";
+  const effect = stateDir ? readPublic(stateDir, join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "effect.public.pem")) : "absent";
+  const witness = stateDir ? readPublic(stateDir, join(stateDir, "keys", "witness.public.pem")) : "absent";
   const jwks = jwksRows(env, options.cwd);
   const downstream = downstreamRows(env, options.cwd, stateDir, record, effect);
   const targets: CryptoTlsTarget[] = [...downstream.targets];
@@ -1153,6 +1187,7 @@ function detailsToken(details: CryptoDetails | undefined): string | null {
     ["count", details.count],
     ["keyBytes", details.keyBytes],
     ["namedCurve", details.namedCurve],
+    ["kty", details.kty],
     ["protocolVersion", details.protocolVersion],
     ["version", details.version],
     ["cipher", details.cipher],

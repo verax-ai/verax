@@ -4,11 +4,11 @@
  * primary source gives one value.
  *
  * `nistQuantumSecurityLevel` 0 is the CycloneDX 1.6 value for meeting none of
- * the NIST categories. Ed25519, EdDSA, ES256, ES384, and RS256 get 0 because
- * Shor's algorithm breaks the elliptic-curve discrete logarithm and integer
- * factorization those signatures use. SHA-256 and HMAC-SHA256 get no quantum
- * category: the NIST criteria use SHA-256 as a reference target and do not
- * assign either algorithm a category.
+ * the NIST categories. Ed25519, Ed448, EdDSA, ES256, ES384, RS256, a named
+ * curve, and a named RSA modulus get 0 because Shor's algorithm breaks the
+ * elliptic-curve discrete logarithm and integer factorization those keys use.
+ * SHA-256 and HMAC-SHA256 get no quantum category: the NIST criteria use
+ * SHA-256 as a reference target and do not assign either algorithm a category.
  *
  * `cryptoFunctions` is what this program uses the name for, in CycloneDX enum
  * order, not the operation of one row.
@@ -25,6 +25,7 @@ export type AlgorithmFact = {
   nistQuantumSecurityLevel?: number;
   classicalSecurityLevel?: number;
   oid?: string;
+  curve?: string;
 };
 
 export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
@@ -51,6 +52,18 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 128,
     oid: "1.3.101.112",
+  },
+  // RFC 8410 section 3: id-Ed448 = 1.3.101.113.
+  // FIPS 186-5 section 7.1: Ed448 is intended to provide approximately 224 bits.
+  // SP 800-57 Part 1 Rev. 5 Table 2: an ECC order in the 384-511 bit band has strength 192.
+  // Those two sources do not give one classical level, so classicalSecurityLevel is absent.
+  // This program does not generate, sign, or verify Ed448.
+  Ed448: {
+    class: "classical",
+    primitive: "signature",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    oid: "1.3.101.113",
   },
   // COSE -8 and JOSE EdDSA name the scheme, not one curve. FIPS 186-5 section 7.1 gives
   // Ed25519 about 128 bits and Ed448 about 224. RFC 8410 assigns those curves
@@ -143,6 +156,113 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     class: "classical",
     primitive: "unknown",
     cryptoFunctions: [],
+  },
+  // A peer certificate names the curve. RFC 5480 section 2.1.1.1: secp256r1 = 1.2.840.10045.3.1.7.
+  // SP 800-57 Part 1 Rev. 5 Table 2: ECC f = 256-383 is strength 128.
+  // ECDSA-P256 is used only when the certificate key usage includes a signature use.
+  // P-256 is the same curve when the certificate does not state that use.
+  "ECDSA-P256": {
+    class: "classical",
+    primitive: "signature",
+    parameterSetIdentifier: "P-256",
+    curve: "P-256",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 128,
+    oid: "1.2.840.10045.3.1.7",
+  },
+  "P-256": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "P-256",
+    curve: "P-256",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 128,
+    oid: "1.2.840.10045.3.1.7",
+  },
+  // RFC 5480 section 2.1.1.1: secp384r1 = 1.3.132.0.34. SP 800-57 Table 2: ECC f = 384-511 is strength 192.
+  "ECDSA-P384": {
+    class: "classical",
+    primitive: "signature",
+    parameterSetIdentifier: "P-384",
+    curve: "P-384",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 192,
+    oid: "1.3.132.0.34",
+  },
+  "P-384": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "P-384",
+    curve: "P-384",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 192,
+    oid: "1.3.132.0.34",
+  },
+  // RFC 5480 section 2.1.1.1: secp521r1 = 1.3.132.0.35. SP 800-57 Table 2: ECC f >= 512 is strength 256.
+  "ECDSA-P521": {
+    class: "classical",
+    primitive: "signature",
+    parameterSetIdentifier: "P-521",
+    curve: "P-521",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 256,
+    oid: "1.3.132.0.35",
+  },
+  "P-521": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "P-521",
+    curve: "P-521",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 256,
+    oid: "1.3.132.0.35",
+  },
+  // RFC 8017 Appendix A.1: rsaEncryption = 1.2.840.113549.1.1.1.
+  // SP 800-57 Part 1 Rev. 5 Table 2: a 2048-bit modulus has strength 112.
+  "RSA-2048": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "2048",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 112,
+    oid: "1.2.840.113549.1.1.1",
+  },
+  // SP 800-57 Table 2: a 3072-bit modulus has strength 128.
+  "RSA-3072": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "3072",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 128,
+    oid: "1.2.840.113549.1.1.1",
+  },
+  // SP 800-57 Table 2: a 7680-bit modulus has strength 192.
+  "RSA-7680": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "7680",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 192,
+    oid: "1.2.840.113549.1.1.1",
+  },
+  // SP 800-57 Table 2: a 15360-bit modulus has strength 256.
+  "RSA-15360": {
+    class: "classical",
+    primitive: "unknown",
+    parameterSetIdentifier: "15360",
+    cryptoFunctions: [],
+    nistQuantumSecurityLevel: 0,
+    classicalSecurityLevel: 256,
+    oid: "1.2.840.113549.1.1.1",
   },
 };
 

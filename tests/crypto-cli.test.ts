@@ -1,11 +1,12 @@
 import { strict as assert } from "node:assert";
 import { createHook } from "node:async_hooks";
-import { spawnSync } from "node:child_process";
+import childProcess, { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
@@ -58,10 +59,16 @@ async function throughCli(args: string[], env: NodeJS.ProcessEnv = {}, elevated 
   let child = 0;
   const hook = createHook({
     init(_asyncId, type) {
-      if (type === "TCPWRAP" || type === "TLSWRAP") tcp += 1;
+      if (type === "TCPWRAP" || type === "TLSWRAP" || type === "TCPSERVERWRAP") tcp += 1;
       if (type === "PROCESSWRAP") child += 1;
     },
   });
+  const originalSpawn = childProcess.spawnSync;
+  const spawn = mock.method(childProcess, "spawnSync", ((...spawnArgs: unknown[]) => {
+    child += 1;
+    return (originalSpawn as (...values: unknown[]) => unknown)(...spawnArgs);
+  }) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();
   hook.enable();
   try {
     const status = await runCli(args, {
@@ -73,6 +80,8 @@ async function throughCli(args: string[], env: NodeJS.ProcessEnv = {}, elevated 
     });
     return { status, stdout, stderr, tcp, child };
   } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
     hook.disable();
   }
 }
@@ -129,10 +138,9 @@ describe("verax crypto", () => {
     assert.equal(flagged.child, 0);
   });
 
-  it("rejects a directory that cannot be listed", async () => {
+  it("rejects a directory that cannot be listed", { skip: process.platform === "win32" ? false : "icacls is the Windows ACL tool; this check is not run on other platforms" }, async () => {
     const dir = tempDir();
     const user = process.env.USERNAME ?? "";
-    assert.equal(process.platform, "win32");
     assert.notEqual(user, "");
     try {
       assert.equal(spawnSync("icacls", [dir, "/inheritance:r"], { encoding: "utf8" }).status, 0);
@@ -166,6 +174,8 @@ describe("verax crypto", () => {
       ["--probe-tls", "--probe-tls"],
       ["--json", "--json"],
       ["--state"],
+      ["--state", ""],
+      ["--state", "   "],
       ["extra"],
       ["--nope"],
     ]) {
@@ -359,6 +369,34 @@ describe("verax crypto", () => {
     const textIds = text.stdout.trimEnd().split("\n").slice(1).map((line) => line.split(" ")[0]?.replace(/^id=/, ""));
     assert.deepEqual(stored, probed.rows.map((row) => row.id));
     assert.deepEqual(textIds, probed.rows.map((row) => row.id));
+  });
+
+  it("treats an empty --state as a missing value and keeps the environment selection", async () => {
+    const dir = tempDir();
+    try {
+      const dropped = await crypto(["--state", ""], { VERAX_STATE_DIR: dir, VERAX_ANCHOR_TOKEN: TOKEN });
+      assert.equal(dropped.status, 64);
+      assert.equal(dropped.stderr, "crypto-usage\n");
+      assert.equal(dropped.stdout, "");
+      assert.equal(dropped.stdout.includes(TOKEN), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a Windows environment name without regard to case", { skip: process.platform === "win32" ? false : "Windows environment names are case-insensitive; this copy is checked there" }, async () => {
+    const dir = tempDir();
+    const missing = join(dir, "missing-state");
+    try {
+      const ran = await crypto([], { verax_state_dir: missing, VERAX_ANCHOR_TOKEN: TOKEN });
+      assert.equal(ran.status, 77);
+      assert.equal(ran.stderr, "crypto-state-dir\n");
+      assert.equal(ran.stdout, "");
+      assert.equal(ran.stderr.includes(TOKEN), false);
+      assert.equal(ran.stderr.includes(missing), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("runs the built command without changing the directory it was given", () => {

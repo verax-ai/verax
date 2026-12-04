@@ -160,13 +160,18 @@ export function decodeSign1(bytes: Uint8Array): Sign1 {
 /**
  * COSE algorithms a receipt may use, in the order `verifyCoseSignature` checks them.
  * EdDSA/Ed25519 (-8, -19), ES256 (-7) on prime256v1, ES384 (-35) on secp384r1.
+ * The verifier keeps this array. Callers receive a frozen copy.
  */
-export const RECEIPT_ACCEPTANCE = [
+const RECEIPT_RULES = [
   { alg: -8, keyType: "ed25519" },
   { alg: -19, keyType: "ed25519" },
   { alg: -7, keyType: "ec", curve: "prime256v1", digest: "sha256" },
   { alg: -35, keyType: "ec", curve: "secp384r1", digest: "sha384" },
 ] as const;
+
+export const RECEIPT_ACCEPTANCE: typeof RECEIPT_RULES = Object.freeze(
+  RECEIPT_RULES.map((rule) => Object.freeze({ ...rule })),
+) as unknown as typeof RECEIPT_RULES;
 
 /** Hash the local receipt inclusion proof uses (RFC 9162 SHA-256). */
 export const RECEIPT_PROOF_HASH = "sha256";
@@ -174,7 +179,7 @@ export const RECEIPT_PROOF_HASH = "sha256";
 /** COSE algorithms a receipt may use: EdDSA/Ed25519 (-8, -19), ES256 (-7), ES384 (-35). */
 export function verifyCoseSignature(alg: unknown, publicKeyPem: string, data: Buffer, signature: Uint8Array): boolean {
   const key = createPublicKey(publicKeyPem);
-  for (const rule of RECEIPT_ACCEPTANCE) {
+  for (const rule of RECEIPT_RULES) {
     if (alg !== rule.alg) continue;
     if (rule.keyType === "ed25519") {
       return key.asymmetricKeyType === "ed25519" && verifySignature(null, data, key, signature);

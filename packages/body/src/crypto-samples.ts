@@ -4,25 +4,30 @@
  * line in a bounded tail. A decoded algorithm id is not a signature check, a
  * ledger verdict, or a statement about the running service.
  */
-import { closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { join } from "node:path";
 
 import { coseFromHex, decodeCbor, decodeCoseSign1, isCborMap, mapGet } from "@cedulon/cose";
-import { anchorsPath, checkpointsPath, decodeSign1, listPieceFiles, manifestPath } from "@verax-ai/proxy";
+import { anchorsPath, checkpointsPath, decodeSign1, listPieceFiles } from "@verax-ai/proxy";
 
 import { describeCoseAlgorithm, type CryptoInventoryRow, type CryptoStatus } from "./crypto-inventory.ts";
+import { confineToState, readStateTail } from "./crypto-state-file.ts";
 
 export const CRYPTO_SAMPLE_TAIL_BYTES = 256 * 1024;
 export const CRYPTO_DECISION_PIECE_LIMIT = 8;
 export const CRYPTO_MANIFEST_LIMIT_BYTES = 4 * 1024 * 1024;
 
+const MANIFEST_NAME = "ledger-manifest.json";
+const BASE64_CANONICAL = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
 type Tail =
   | { kind: "missing" }
   | { kind: "refused" }
+  | { kind: "outside" }
   | { kind: "unreadable" }
   | { kind: "limit" }
   | { kind: "fragment" }
   | { kind: "empty" }
-  | { kind: "line"; line: string };
+  | { kind: "line"; line: string; skippedFragment: boolean };
 
 type ParsedLine = { kind: "malformed" } | { kind: "unreadable" } | { kind: "alg"; alg: number };
 
@@ -55,33 +60,17 @@ function absent(id: string, role: string): CryptoInventoryRow {
 }
 
 /** Last complete nonblank line in the tail, or why that line is not available. */
-function readTail(file: string): Tail {
-  let listed: ReturnType<typeof lstatSync>;
-  try {
-    listed = lstatSync(file);
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "missing" } : { kind: "unreadable" };
-  }
-  if (listed.isSymbolicLink() || !listed.isFile()) return { kind: "refused" };
-  if (listed.size === 0) return { kind: "empty" };
-  const offset = listed.size > CRYPTO_SAMPLE_TAIL_BYTES ? listed.size - CRYPTO_SAMPLE_TAIL_BYTES : 0;
-  const length = listed.size - offset;
-  let fd: number;
-  try {
-    fd = openSync(file, "r");
-  } catch {
+function readTail(stateDir: string, file: string): Tail {
+  const read = readStateTail(stateDir, file, CRYPTO_SAMPLE_TAIL_BYTES);
+  if (!read.ok) {
+    if (read.reason === "missing") return { kind: "missing" };
+    if (read.reason === "limit") return { kind: "limit" };
+    if (read.reason === "outside") return { kind: "outside" };
+    if (read.reason === "link" || read.reason === "not-file") return { kind: "refused" };
     return { kind: "unreadable" };
   }
-  try {
-    if (!fstatSync(fd).isFile()) return { kind: "refused" };
-    const buf = Buffer.alloc(length);
-    const n = readSync(fd, buf, 0, length, offset);
-    return classifyTail(buf.subarray(0, n).toString("utf8"), offset > 0);
-  } catch {
-    return { kind: "unreadable" };
-  } finally {
-    closeSync(fd);
-  }
+  if (read.text.length === 0) return { kind: "empty" };
+  return classifyTail(read.text, read.startedMidFile);
 }
 
 function classifyTail(text: string, startedMidFile: boolean): Tail {
@@ -91,19 +80,21 @@ function classifyTail(text: string, startedMidFile: boolean): Tail {
     if (cut < 0) return { kind: "limit" };
     body = body.slice(cut + 1);
   }
-  const terminated = text.endsWith("\n");
+  const terminated = body.endsWith("\n");
+  let skippedFragment = false;
   if (!terminated) {
     const last = body.lastIndexOf("\n");
     if (last < 0) {
       if (startedMidFile) return { kind: "limit" };
       return body.trim() === "" ? { kind: "empty" } : { kind: "fragment" };
     }
+    skippedFragment = body.slice(last + 1).trim() !== "";
     body = body.slice(0, last + 1);
   }
   const lines = body.split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]!.trim();
-    if (line !== "") return { kind: "line", line };
+    if (line !== "") return { kind: "line", line, skippedFragment };
   }
   if (startedMidFile) return { kind: "limit" };
   return terminated ? { kind: "empty" } : { kind: "fragment" };
@@ -121,10 +112,16 @@ function algFromCoseHex(coseHex: string): number | null {
   }
 }
 
-function algFromReceipt(receiptB64: string): number | null {
+/** RFC 4648 section 4: the canonical alphabet, the right padding, and nothing after it. */
+function canonicalBase64(value: string): Buffer | null {
+  if (value.length === 0 || value.length % 4 !== 0 || !BASE64_CANONICAL.test(value)) return null;
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.length === 0 || bytes.toString("base64") !== value) return null;
+  return bytes;
+}
+
+function algFromReceipt(bytes: Buffer): number | null {
   try {
-    const bytes = Buffer.from(receiptB64, "base64");
-    if (bytes.length === 0) return null;
     const alg = decodeSign1(bytes).protectedHeader.get(1);
     return typeof alg === "number" && Number.isInteger(alg) ? alg : null;
   } catch {
@@ -157,30 +154,32 @@ function parseReceiptLine(line: string): ParsedLine {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "malformed" };
   const receiptB64 = (parsed as { receiptB64?: unknown }).receiptB64;
-  if (typeof receiptB64 !== "string" || receiptB64.length === 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(receiptB64)) {
-    return { kind: "malformed" };
-  }
-  const alg = algFromReceipt(receiptB64);
+  if (typeof receiptB64 !== "string") return { kind: "malformed" };
+  const bytes = canonicalBase64(receiptB64);
+  if (!bytes) return { kind: "malformed" };
+  const alg = algFromReceipt(bytes);
   return alg === null ? { kind: "unreadable" } : { kind: "alg", alg };
 }
 
-function rowFromLine(id: string, role: string, parsed: ParsedLine): CryptoInventoryRow {
+function rowFromLine(id: string, role: string, parsed: ParsedLine, skippedFragment: boolean): CryptoInventoryRow {
   if (parsed.kind === "malformed") return stored(id, role, "error", "sample-malformed");
   if (parsed.kind === "unreadable") return stored(id, role, "error", "cose-header-unreadable");
   const described = describeCoseAlgorithm(parsed.alg);
-  return stored(id, role, "measured", described.reason ?? "unverified-header", {
+  const reason = described.reason ?? (skippedFragment ? "append-fragment" : "unverified-header");
+  return stored(id, role, "measured", reason, {
     algorithm: described.algorithm,
     identifier: described.identifier,
     class: described.class,
   });
 }
 
-function walk(id: string, role: string, files: readonly string[], cap: number, parse: (line: string) => ParsedLine): CryptoInventoryRow {
+function walk(stateDir: string, id: string, role: string, files: readonly string[], cap: number, parse: (line: string) => ParsedLine): CryptoInventoryRow {
   let fragment = false;
   for (const file of files.slice(0, cap)) {
-    const read = readTail(file);
-    if (read.kind === "line") return rowFromLine(id, role, parse(read.line));
+    const read = readTail(stateDir, file);
+    if (read.kind === "line") return rowFromLine(id, role, parse(read.line), read.skippedFragment);
     if (read.kind === "refused") return stored(id, role, "error", "evidence-not-regular");
+    if (read.kind === "outside") return stored(id, role, "error", "evidence-refused");
     if (read.kind === "unreadable") return stored(id, role, "error", "sample-unreadable");
     if (read.kind === "limit") return stored(id, role, "not-measured", "sample-limit");
     if (read.kind === "fragment") fragment = true;
@@ -190,35 +189,25 @@ function walk(id: string, role: string, files: readonly string[], cap: number, p
   return stored(id, role, "not-measured", "sample-absent");
 }
 
-function manifestGate(stateDir: string): "absent" | "ok" | "refused" | "limit" | "unreadable" {
-  let listed: ReturnType<typeof lstatSync>;
-  try {
-    listed = lstatSync(manifestPath(stateDir));
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable";
-  }
-  if (listed.isSymbolicLink() || !listed.isFile()) return "refused";
-  if (listed.size > CRYPTO_MANIFEST_LIMIT_BYTES) return "limit";
-  return "ok";
-}
-
 function decisionGate(stateDir: string): Gate {
-  const gate = manifestGate(stateDir);
-  if (gate === "refused") return { status: "error", reason: "evidence-not-regular" };
-  if (gate === "limit") return { status: "not-measured", reason: "sample-limit" };
-  if (gate === "unreadable") return { status: "error", reason: "sample-unreadable" };
+  const confined = confineToState(stateDir, join(stateDir, MANIFEST_NAME), "file");
+  if (confined === "link" || confined === "not-file") return { status: "error", reason: "evidence-not-regular" };
+  if (confined === "outside") return { status: "error", reason: "evidence-refused" };
+  if (confined === "unreadable") return { status: "error", reason: "sample-unreadable" };
   try {
-    const pieces = listPieceFiles(stateDir);
+    const pieces = listPieceFiles(stateDir, CRYPTO_MANIFEST_LIMIT_BYTES);
     return { files: [...pieces].reverse().map((piece) => piece.decisions) };
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
+    if (message === "ledger-manifest-limit") return { status: "not-measured", reason: "sample-limit" };
+    if (message === "ledger-manifest-refused") return { status: "error", reason: "evidence-not-regular" };
     const confined = message.startsWith("manifest piece path leaves");
     return { status: "error", reason: confined ? "evidence-refused" : "sample-malformed" };
   }
 }
 
-function oneFile(id: string, role: string, file: string, parse: (line: string) => ParsedLine): CryptoInventoryRow {
-  return walk(id, role, [file], 1, parse);
+function oneFile(stateDir: string, id: string, role: string, file: string, parse: (line: string) => ParsedLine): CryptoInventoryRow {
+  return walk(stateDir, id, role, [file], 1, parse);
 }
 
 /** The three stored-header rows. `null` state leaves them not-configured. */
@@ -232,11 +221,11 @@ export function collectStoredHeaderRows(stateDir: string | null): CryptoInventor
   }
   const decisions = decisionGate(stateDir);
   const decision = "files" in decisions
-    ? walk("decision-cose-alg.stored", "decision-record", decisions.files, CRYPTO_DECISION_PIECE_LIMIT, parseCoseLine)
+    ? walk(stateDir, "decision-cose-alg.stored", "decision-record", decisions.files, CRYPTO_DECISION_PIECE_LIMIT, parseCoseLine)
     : stored("decision-cose-alg.stored", "decision-record", decisions.status, decisions.reason);
   return [
-    oneFile("anchor-receipt-alg", "anchor-receipt", anchorsPath(stateDir), parseReceiptLine),
+    oneFile(stateDir, "anchor-receipt-alg", "anchor-receipt", anchorsPath(stateDir), parseReceiptLine),
     decision,
-    oneFile("checkpoint-cose-alg.stored", "checkpoint", checkpointsPath(stateDir), parseCoseLine),
+    oneFile(stateDir, "checkpoint-cose-alg.stored", "checkpoint", checkpointsPath(stateDir), parseCoseLine),
   ];
 }

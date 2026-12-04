@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { join, posix, relative, resolve, win32 } from "node:path";
 
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -124,11 +124,39 @@ export function nextPieceId(existingIds: string[], atMs: number): string {
  * legacy piece would chain new rows onto a closed file and hide every piece
  * the manifest named.
  */
-export function readLedgerManifest(dir: string): LedgerManifest | null {
+function readManifestCapped(file: string, maxBytes: number): string {
+  const listed = lstatSync(file);
+  if (listed.isSymbolicLink() || !listed.isFile()) throw new Error("ledger-manifest-refused");
+  if (process.platform === "win32") {
+    const followed = statSync(file);
+    if (listed.ino !== 0 && followed.ino !== 0 && (listed.dev !== followed.dev || listed.ino !== followed.ino)) {
+      throw new Error("ledger-manifest-refused");
+    }
+  }
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const buf = Buffer.alloc(maxBytes + 1);
+    let offset = 0;
+    while (offset <= maxBytes) {
+      const n = readSync(fd, buf, offset, maxBytes + 1 - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset > maxBytes) throw new Error("ledger-manifest-limit");
+    return buf.subarray(0, offset).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readLedgerManifest(dir: string, maxManifestBytes?: number): LedgerManifest | null {
   let text: string;
   try {
-    text = readFileSync(manifestPath(dir), "utf8");
+    text = maxManifestBytes === undefined
+      ? readFileSync(manifestPath(dir), "utf8")
+      : readManifestCapped(manifestPath(dir), maxManifestBytes);
   } catch (err) {
+    if (err instanceof Error && (err.message === "ledger-manifest-limit" || err.message === "ledger-manifest-refused")) throw err;
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new Error("ledger-manifest-unreadable: " + (err as Error).message);
   }
@@ -228,8 +256,8 @@ export function requireLedgerPiecePath(dir: string, rel: string): string {
   return resolve(dir, rel);
 }
 
-export function listPieceFiles(dir: string): PieceFiles[] {
-  const manifest = readLedgerManifest(dir);
+export function listPieceFiles(dir: string, maxManifestBytes?: number): PieceFiles[] {
+  const manifest = readLedgerManifest(dir, maxManifestBytes);
   const pieces = manifest?.pieces ?? [legacyPieceRow()];
   return pieces.map((p) => ({
     id: p.id,

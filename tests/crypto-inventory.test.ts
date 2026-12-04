@@ -1,16 +1,20 @@
 import { strict as assert } from "node:assert";
 import { createHook } from "node:async_hooks";
+import childProcess from "node:child_process";
+import nodeCrypto from "node:crypto";
 import { createHash, createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { buildCheckpointClaims, signCheckpoint, totalsFromDecisionRecords } from "@cedulon/checkpoint";
 import { decisionRecordHash, signDecisionRecord, type DecisionRecordClaims } from "@cedulon/core";
 import { coseFromHex, decodeCbor, decodeCoseSign1, fixtureEd25519Pems, isCborMap, mapGet } from "@cedulon/cose";
-import { verifyEffectExtract, type EffectRow } from "@cedulon/effect-extract";
+import * as effectExtract from "@cedulon/effect-extract";
+import type { EffectRow } from "@cedulon/effect-extract";
 import { operatorRemovalMark, signEffectAttestation } from "@verax-ai/proxy";
 
 import { leafHash, MerkleLog, MERKLE_HASH } from "../packages/anchor-service/src/merkle.ts";
@@ -18,6 +22,7 @@ import { issueReceipt } from "../packages/anchor-service/src/receipt.ts";
 import { renderCryptoCbom } from "../packages/body/src/crypto-cbom.ts";
 import {
   collectCryptoInventory,
+  cryptoEffectCheck,
   presentCryptoReport,
   renderCryptoJson,
   renderCryptoText,
@@ -30,7 +35,7 @@ import { CRYPTO_DECISION_PIECE_LIMIT, CRYPTO_MANIFEST_LIMIT_BYTES, CRYPTO_SAMPLE
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { storedCoseKeyAlgorithm } from "../packages/body/src/webauthn-verify.ts";
-import { legacyPieceRow, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
+import { legacyPieceRow, listPieceFiles, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
 import { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "../packages/proxy/src/signed-statement.ts";
 import { RECEIPT_ACCEPTANCE, RECEIPT_PROOF_HASH, decodeSign1, rootFromInclusion } from "../packages/proxy/src/transparency-receipt.ts";
 
@@ -207,14 +212,22 @@ function activityDuring(fn: () => void): { tcp: number; child: number; fetch: nu
   }) as typeof fetch;
   const hook = createHook({
     init(_asyncId, type) {
-      if (type === "TCPWRAP" || type === "TLSWRAP") tcp += 1;
+      if (type === "TCPWRAP" || type === "TLSWRAP" || type === "TCPSERVERWRAP") tcp += 1;
       if (type === "PROCESSWRAP") child += 1;
     },
   });
+  const originalSpawn = childProcess.spawnSync;
+  const spawn = mock.method(childProcess, "spawnSync", ((...args: unknown[]) => {
+    child += 1;
+    return (originalSpawn as (...values: unknown[]) => unknown)(...args);
+  }) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();
   hook.enable();
   try {
     fn();
   } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
     hook.disable();
     globalThis.fetch = original;
   }
@@ -545,7 +558,7 @@ describe("crypto inventory", () => {
       assert.equal(row.source, "in-memory-sign");
       assert.equal(row.algorithm, "Ed25519");
     }
-    assert.equal(verifyEffectExtract(signed.receipt!, keys.publicKeyPem), true);
+    assert.equal(effectExtract.verifyEffectExtract(signed.receipt!, keys.publicKeyPem), true);
     assert.ok(signed.receipt!.body && typeof signed.receipt!.signature === "string" && signed.receipt!.publicKeyPem);
     const extract = byId(report, "effect-extract-alg");
     assert.equal(extract.algorithm, "Ed25519");
@@ -597,6 +610,10 @@ describe("crypto inventory", () => {
     assert.equal(byId(report, "operator-door-mac.signin").details?.keyBytes, 32);
     assert.equal(byId(report, "operator-door-mac.enroll").algorithm, "HMAC-SHA256");
     assert.equal(byId(report, "operator-door-mac.enroll").details?.keyBytes, 32);
+    const door = readFileSync(join(fileURLToPath(new URL(".", import.meta.url)), "..", "packages", "body", "src", "operator-door.ts"), "utf8");
+    const calls = [...door.matchAll(/createHmac\(\s*([^,)]+)/g)].map((match) => match[1]!.trim());
+    assert.ok(calls.length >= 2);
+    for (const call of calls) assert.equal(call, "OPERATOR_DOOR_MAC_HASH");
     assert.notEqual(byId(report, "operator-door-mac.signin").role, byId(report, "operator-door-mac.enroll").role);
     for (const id of ["memory-head-sig", "incident-sig", "model-incident-sig", "start-row-sig"]) {
       const row = byId(report, id);
@@ -766,6 +783,9 @@ describe("crypto inventory", () => {
       const cred = join(dir, "operator-credentials.json");
       writeFileSync(cred, JSON.stringify({ credentials: [] }));
       assert.equal(byId(collect({}, dir), "passkey-enrolled").details?.count, 0);
+      writeFileSync(join(dir, "operator-removed"), "not-a-directory");
+      assert.equal(byId(collect({}, dir), "passkey-enrolled").reason, "removal-unreadable");
+      rmSync(join(dir, "operator-removed"));
       writeFileSync(cred, JSON.stringify({
         credentials: [
           { id: CREDENTIAL, publicKey, counter: 1, sub: "operator-1" },
@@ -887,7 +907,7 @@ describe("crypto inventory", () => {
       assert.equal(decision.source, "ledger-header");
       assert.equal(decision.identifier?.value, -7);
       assert.equal(decision.algorithm, "ES256");
-      assert.equal(decision.reason, "unverified-header");
+      assert.equal(decision.reason, "append-fragment");
       assert.equal(byId(report, "decision-cose-alg").identifier?.value, -19);
       assert.equal(byId(report, "decision-cose-alg").algorithm, "Ed25519");
       const checkpoint = byId(report, "checkpoint-cose-alg.stored");
@@ -914,7 +934,7 @@ describe("crypto inventory", () => {
       writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n{"coseHex":"${coseHexWithAlg(-7)}","host":"${HOST}"`);
       const row = byId(collect({}, dir), "decision-cose-alg.stored");
       assert.equal(row.identifier?.value, -19);
-      assert.equal(row.reason, "unverified-header");
+      assert.equal(row.reason, "append-fragment");
       assertNoSentinels(JSON.stringify(collect({}, dir)));
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1051,5 +1071,282 @@ describe("crypto inventory", () => {
       rmSync(copied, { recursive: true, force: true });
       rmSync(other, { recursive: true, force: true });
     }
+  });
+
+  it("does not read a state key through a directory link", () => {
+    const dir = tempDir();
+    const outside = tempDir();
+    const sentinel = "pq-link-sentinel";
+    try {
+      writeFileSync(join(outside, "record.public.pem"), `-----BEGIN PRIVATE KEY-----\n${sentinel}\n-----END PRIVATE KEY-----\n`);
+      writeFileSync(join(outside, "effect.public.pem"), `-----BEGIN PRIVATE KEY-----\n${sentinel}\n-----END PRIVATE KEY-----\n`);
+      if (process.platform === "win32") symlinkSync(outside, join(dir, "keys"), "junction");
+      else symlinkSync(outside, join(dir, "keys"), "dir");
+      const report = collect({}, dir);
+      assert.equal(byId(report, "record-key").status, "error");
+      assert.equal(byId(report, "record-key").reason, "evidence-not-regular");
+      assert.equal(byId(report, "effect-key").reason, "evidence-not-regular");
+      assert.equal(JSON.stringify(report).includes(sentinel), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("does not sample a decision through an intermediate directory link", () => {
+    const dir = tempDir();
+    const outside = tempDir();
+    try {
+      mkdirSync(join(dir, "pieces"));
+      const current = join(outside, "current");
+      mkdirSync(current);
+      writeFileSync(join(current, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}","host":"${HOST}"}\n`);
+      if (process.platform === "win32") symlinkSync(current, join(dir, "pieces", "current"), "junction");
+      else symlinkSync(current, join(dir, "pieces", "current"), "dir");
+      writeLedgerManifest(dir, { version: 1, pieces: [newPieceRow("current")], countedAtMs: [] });
+      const row = byId(collect({}, dir), "decision-cose-alg.stored");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "evidence-not-regular");
+      assert.equal(row.algorithm, null);
+      assertNoSentinels(JSON.stringify(collect({}, dir)));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("applies the manifest limit to the bytes that are read", () => {
+    const dir = tempDir();
+    const outside = tempDir();
+    try {
+      writeFileSync(join(dir, "ledger-manifest.json"), Buffer.alloc(80, 0x61));
+      assert.throws(() => listPieceFiles(dir, 40), (err: unknown) => err instanceof Error && err.message === "ledger-manifest-limit");
+      writeFileSync(join(outside, "note"), HOST);
+      rmSync(join(dir, "ledger-manifest.json"));
+      if (process.platform === "win32") symlinkSync(outside, join(dir, "ledger-manifest.json"), "junction");
+      else symlinkSync(outside, join(dir, "ledger-manifest.json"), "dir");
+      assert.throws(() => listPieceFiles(dir, 1024), (err: unknown) => err instanceof Error && err.message === "ledger-manifest-refused");
+      const row = byId(collect({}, dir), "decision-cose-alg.stored");
+      assert.equal(row.reason, "evidence-not-regular");
+      assertNoSentinels(JSON.stringify(collect({}, dir)));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a stored receipt that is not canonical base64", () => {
+    const dir = tempDir();
+    try {
+      const canonical = receiptB64WithAlg(-35);
+      writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: `${canonical}A` })}\n`);
+      assert.equal(byId(collect({}, dir), "anchor-receipt-alg").reason, "sample-malformed");
+      const unpadded = canonical.replace(/=+$/, "");
+      if (unpadded !== canonical) {
+        writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: unpadded })}\n`);
+        assert.equal(byId(collect({}, dir), "anchor-receipt-alg").reason, "sample-malformed");
+      }
+      writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: canonical })}\n`);
+      const ok = byId(collect({}, dir), "anchor-receipt-alg");
+      assert.equal(ok.status, "measured");
+      assert.equal(ok.identifier?.value, -35);
+      assert.equal(ok.reason, "unverified-header");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits the classical level a stored header does not fix", () => {
+    const dir = tempDir();
+    try {
+      writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: receiptB64WithAlg(-35) })}\n`);
+      writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-7)}"}\n`);
+      writeFileSync(join(dir, "checkpoints.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n`);
+      const report = collect({}, dir);
+      const text = renderCryptoCbom(report);
+      assert.ok(text);
+      const bom = JSON.parse(text) as {
+        components: {
+          name: string;
+          "bom-ref": string;
+          cryptoProperties: { oid?: string; algorithmProperties?: { classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number; curve?: string } };
+        }[];
+      };
+      const stored = bom.components.find((component) => component["bom-ref"] === "verax:crypto:anchor-receipt-alg");
+      assert.equal(stored?.name, "ES384");
+      assert.equal(stored?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
+      assert.equal(stored?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, undefined);
+      assert.equal(stored?.cryptoProperties.algorithmProperties?.curve, undefined);
+      assert.equal(stored?.cryptoProperties.oid, "1.2.840.10045.4.3.3");
+      const es256 = bom.components.find((component) => component["bom-ref"] === "verax:crypto:decision-cose-alg.stored");
+      assert.equal(es256?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, undefined);
+      assert.equal(es256?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
+      const kept = bom.components.find((component) => component["bom-ref"] === "verax:crypto:checkpoint-cose-alg.stored");
+      assert.equal(kept?.name, "Ed25519");
+      assert.equal(kept?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, 128);
+      const profile = bom.components.find((component) => component["bom-ref"] === "verax:crypto:receipt-accept.-35");
+      assert.equal(profile?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, 192);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("maps Ed448 and a JWKS crv of Ed448 onto the table", () => {
+    const dir = tempDir();
+    try {
+      mkdirSync(join(dir, "keys"));
+      const generate = generateKeyPairSync as unknown as (type: "ed448") => { publicKey: { export(options: { type: "spki"; format: "pem" }): string } };
+      writeFileSync(join(dir, "keys", "record.public.pem"), generate("ed448").publicKey.export({ type: "spki", format: "pem" }));
+      const report = collect({}, dir);
+      assert.equal(byId(report, "record-key").algorithm, "Ed448");
+      assert.equal(byId(report, "record-key").class, "classical");
+      const text = renderCryptoCbom(report);
+      assert.ok(text);
+      const bom = JSON.parse(text) as { components: { name: string; cryptoProperties: { oid?: string; algorithmProperties?: { classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number } } }[] };
+      const asset = bom.components.find((component) => component.name === "Ed448");
+      assert.equal(asset?.cryptoProperties.oid, "1.3.101.113");
+      assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
+      assert.equal(asset?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, undefined);
+      const jwks = collect({ VERAX_JWKS_PIN: JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed448", alg: "EdDSA" }] }) }, null);
+      const key = byId(jwks, "jwks-key.1");
+      assert.equal(key.algorithm, "Ed448");
+      assert.equal(key.reason, null);
+      assert.equal(key.details?.kty, "OKP");
+      assert.equal(key.details?.namedCurve, "Ed448");
+      assert.equal(key.identifier?.value, "EdDSA");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names an ML-DSA-87 public key from the lowercase type Node reports", { skip: Number(process.versions.node.split(".")[0]) >= 24 ? false : "Node 24 reports ml-dsa-87" }, () => {
+    const dir = tempDir();
+    try {
+      mkdirSync(join(dir, "keys"));
+      const generate = generateKeyPairSync as unknown as (type: "ml-dsa-87") => { publicKey: { export(options: { type: "spki"; format: "pem" }): string } };
+      writeFileSync(join(dir, "keys", "record.public.pem"), generate("ml-dsa-87").publicKey.export({ type: "spki", format: "pem" }));
+      const row = byId(collect({}, dir), "record-key");
+      assert.equal(row.algorithm, "ML-DSA-87");
+      assert.equal(row.class, "post-quantum");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a measured ML-DSA signature when verify is unsupported", { skip: Number(process.versions.node.split(".")[0]) >= 24 ? false : "Node 24 is the runtime that signs ml-dsa-87" }, () => {
+    const mocked = mock.method(nodeCrypto, "verify", (() => {
+      const err = new Error("unsupported");
+      (err as { code?: string }).code = "ERR_CRYPTO_UNSUPPORTED_OPERATION";
+      throw err;
+    }) as typeof nodeCrypto.verify);
+    syncBuiltinESMExports();
+    try {
+      const report = collect({}, null);
+      assert.equal(byId(report, "pq-sign-probe").status, "measured");
+      assert.equal(byId(report, "pq-sign-probe").algorithm, "ML-DSA-87");
+      assert.equal(byId(report, "pq-verify-probe").status, "not-measured");
+      assert.equal(byId(report, "pq-verify-probe").reason, "pq-unsupported-runtime");
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("fails ML-DSA verify when a changed message is accepted", { skip: Number(process.versions.node.split(".")[0]) >= 24 ? false : "Node 24 verifies the ML-DSA vector" }, () => {
+    const flipped = Buffer.from(ML_DSA_MESSAGE_UTF8);
+    flipped[0] = flipped[0]! ^ 0xff;
+    let sawFlipped = false;
+    const original = nodeCrypto.verify;
+    const mocked = mock.method(nodeCrypto, "verify", ((...args: unknown[]) => {
+      const data = args[1];
+      if (Buffer.isBuffer(data) && data.equals(flipped)) {
+        sawFlipped = true;
+        return true;
+      }
+      return (original as (...values: unknown[]) => boolean)(...args);
+    }) as typeof nodeCrypto.verify);
+    syncBuiltinESMExports();
+    try {
+      const report = collect({}, null);
+      assert.equal(sawFlipped, true);
+      assert.equal(byId(report, "pq-verify-probe").status, "error");
+      assert.equal(byId(report, "pq-verify-probe").reason, "pq-probe-failed");
+      assert.equal(byId(report, "pq-sign-probe").status, "measured");
+    } finally {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("reports an invalid effect extract without dropping the decision row", () => {
+    let calls = 0;
+    const original = cryptoEffectCheck.verify;
+    cryptoEffectCheck.verify = () => {
+      calls += 1;
+      return false;
+    };
+    try {
+      const report = collect({}, null);
+      assert.ok(calls > 0);
+      assert.equal(byId(report, "effect-extract-alg").status, "error");
+      assert.equal(byId(report, "effect-extract-alg").reason, "effect-extract-invalid");
+      assert.equal(byId(report, "decision-cose-alg").status, "measured");
+    } finally {
+      cryptoEffectCheck.verify = original;
+    }
+  });
+
+  it("does not call a downstream pin configured when effect.public.pem is missing", () => {
+    const dir = tempDir();
+    try {
+      mkdirSync(join(dir, "keys"));
+      const record = ed25519Pem();
+      const other = ed25519Pem();
+      writeFileSync(join(dir, "keys", "record.public.pem"), record.publicKeyPem);
+      const collide = join(dir, "collide.json");
+      writeFileSync(collide, JSON.stringify({ prefix: "alpha", url: `https://${HOST}/a`, effectKeyPem: record.publicKeyPem }));
+      const collided = collect({ VERAX_DOWNSTREAM: collide }, dir);
+      assert.equal(byId(collided, "downstream-config").status, "error");
+      assert.equal(collided.rows.some((row) => row.id.startsWith("downstream-pin.")), false);
+      const independent = join(dir, "ok.json");
+      writeFileSync(independent, JSON.stringify({ prefix: "alpha", url: `https://${HOST}/a`, effectKeyPem: other.publicKeyPem }));
+      const pin = byId(collect({ VERAX_DOWNSTREAM: independent }, dir), "downstream-pin.downstream-1");
+      assert.equal(pin.status, "not-configured");
+      assert.equal(pin.reason, "public-key-missing");
+      assertNoSentinels(JSON.stringify(collided) + JSON.stringify(collect({ VERAX_DOWNSTREAM: independent }, dir)));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("bounds a padded effect pin and a padded JWKS pin by the bytes stored", () => {
+    const dir = tempDir();
+    try {
+      const pin = ed25519Pem();
+      const file = join(dir, "down.json");
+      writeFileSync(file, JSON.stringify({ prefix: "alpha", url: `https://${HOST}/a`, effectKeyPem: `${pin.publicKeyPem}${" ".repeat(CRYPTO_PEM_LIMIT)}` }));
+      const effect = byId(collect({ VERAX_DOWNSTREAM: file }, null), "downstream-pin.downstream-1");
+      assert.equal(effect.status, "error");
+      assert.equal(effect.reason, "public-key-limit");
+      const body = JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", alg: "EdDSA" }] });
+      const jwks = collect({ VERAX_JWKS_PIN: `${" ".repeat(CRYPTO_JSON_LIMIT)}${body}` }, null);
+      assert.equal(byId(jwks, "jwks-source").reason, "jwks-pin-limit");
+      assert.equal(jwks.rows.some((row) => row.id.startsWith("jwks-key.")), false);
+      assertNoSentinels(JSON.stringify(jwks));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("freezes the receipt rules handed to the inventory", () => {
+    assert.equal(Object.isFrozen(RECEIPT_ACCEPTANCE), true);
+    assert.equal(Object.isFrozen(RECEIPT_ACCEPTANCE[0]), true);
+    assert.throws(() => {
+      (RECEIPT_ACCEPTANCE as unknown as { alg: number }[]).splice(0, 1);
+    });
+    assert.deepEqual(
+      RECEIPT_ACCEPTANCE.map((rule) => rule.alg),
+      [-8, -19, -7, -35],
+    );
   });
 });

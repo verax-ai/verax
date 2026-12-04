@@ -5,7 +5,7 @@ export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } f
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";
 export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
-export { indexCoverage, listPieceFiles, manifestPath } from "./ledger-manifest.ts";
+export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 export { explain } from "./explain.ts";
 export { unlabelledDownstreamNames } from "./tool-labels.ts";
 export { appendTaintClearLine } from "./session-taint.ts";

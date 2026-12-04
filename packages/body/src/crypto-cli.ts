@@ -76,7 +76,7 @@ function parseCryptoArgs(argv: readonly string[]): Parsed {
       if (seen.has(arg)) return { ok: false };
       seen.add(arg);
       const value = argv[i + 1];
-      if (value === undefined || value.startsWith("-")) return { ok: false };
+      if (value === undefined || value.startsWith("-") || (arg === "--state" && value.trim() === "")) return { ok: false };
       i += 1;
       if (arg === "--state") state = value;
       else envFile = value;
@@ -95,6 +95,47 @@ function selectedState(flag: string | null, env: NodeJS.ProcessEnv): string | nu
 }
 
 /**
+ * Windows environment names are case-insensitive. A spread copy is not, so
+ * `verax_state_dir` would disappear. The copy used here folds those names
+ * on Windows and leaves every other platform case-sensitive.
+ */
+function copyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const target: NodeJS.ProcessEnv = { ...env };
+  if (process.platform !== "win32") return target;
+  return new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (typeof prop !== "string") return Reflect.get(obj, prop, receiver);
+      if (Object.prototype.hasOwnProperty.call(obj, prop)) return obj[prop];
+      const folded = prop.toUpperCase();
+      const found = Object.keys(obj).find((key) => key.toUpperCase() === folded);
+      return found === undefined ? undefined : obj[found];
+    },
+    set(obj, prop, value) {
+      if (typeof prop !== "string") return Reflect.set(obj, prop, value);
+      const folded = prop.toUpperCase();
+      for (const key of Object.keys(obj)) {
+        if (key !== prop && key.toUpperCase() === folded) delete obj[key];
+      }
+      obj[prop] = typeof value === "string" ? value : undefined;
+      return true;
+    },
+    deleteProperty(obj, prop) {
+      if (typeof prop !== "string") return Reflect.deleteProperty(obj, prop);
+      const folded = prop.toUpperCase();
+      for (const key of Object.keys(obj)) {
+        if (key.toUpperCase() === folded) delete obj[key];
+      }
+      return true;
+    },
+    has(obj, prop) {
+      if (typeof prop !== "string") return Reflect.has(obj, prop);
+      const folded = prop.toUpperCase();
+      return Object.keys(obj).some((key) => key.toUpperCase() === folded);
+    },
+  });
+}
+
+/**
  * `verax crypto`. Copies `env`, applies an env file to that copy, then lets
  * `--state` override `VERAX_STATE_DIR`. Does not read private keys or tokens,
  * and does not discover an installed service. `--probe-tls` is the only path
@@ -106,7 +147,7 @@ export async function runCrypto(args: readonly string[], env: NodeJS.ProcessEnv,
     io.stderr.write(USAGE);
     return 64;
   }
-  const copied: NodeJS.ProcessEnv = { ...env };
+  const copied = copyEnv(env);
   const cwd = process.cwd();
   if (parsed.envFile !== null) {
     const loaded = loadEnvFile(resolve(cwd, parsed.envFile), copied);

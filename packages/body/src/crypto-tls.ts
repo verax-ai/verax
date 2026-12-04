@@ -126,13 +126,113 @@ function asBuffer(value: unknown): Buffer | null {
   return null;
 }
 
-function peerMetadata(socket: TlsProbeSocket): {
+const SIGNATURE_USES = new Set(["digitalSignature", "nonRepudiation", "contentCommitment", "keyCertSign", "cRLSign"]);
+const KEY_USAGE_OID = Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x0f]);
+
+function derLength(buf: Buffer, index: number): { length: number; next: number } | null {
+  const first = buf[index];
+  if (first === undefined) return null;
+  if ((first & 0x80) === 0) return { length: first, next: index + 1 };
+  const count = first & 0x7f;
+  if (count === 0 || count > 2 || index + 1 + count > buf.length) return null;
+  let length = 0;
+  for (let i = 0; i < count; i += 1) length = (length << 8) | buf[index + 1 + i]!;
+  return { length, next: index + 1 + count };
+}
+
+/**
+ * RFC 5280 keyUsage bits. Node's `keyUsage` list on this runtime carries the
+ * extended-key-usage OID, so the signature bits are read from the extension.
+ * Absent means the certificate does not state a key usage.
+ */
+function signatureKeyUsage(raw: Buffer): boolean | undefined {
+  const at = raw.indexOf(KEY_USAGE_OID);
+  if (at < 0) return undefined;
+  let index = at + KEY_USAGE_OID.length;
+  if (raw[index] === 0x01) {
+    const booleanLength = derLength(raw, index + 1);
+    if (!booleanLength) return undefined;
+    index = booleanLength.next + booleanLength.length;
+  }
+  if (raw[index] !== 0x04) return undefined;
+  const octet = derLength(raw, index + 1);
+  if (!octet) return undefined;
+  const body = raw.subarray(octet.next, octet.next + octet.length);
+  if (body[0] !== 0x03) return undefined;
+  const bitLength = derLength(body, 1);
+  if (!bitLength || bitLength.length < 1) return undefined;
+  const unused = body[bitLength.next] ?? 0;
+  const data = body[bitLength.next + 1] ?? 0;
+  const mask = unused === 0 ? 0xff : (0xff << unused) & 0xff;
+  const bits = data & mask;
+  return (bits & 0x80) !== 0 || (bits & 0x40) !== 0 || (bits & 0x04) !== 0 || (bits & 0x02) !== 0;
+}
+
+const NAMED_CURVE: Record<string, { curve: string; signature: string; bare: string }> = {
+  prime256v1: { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
+  secp256r1: { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
+  "P-256": { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
+  secp384r1: { curve: "P-384", signature: "ECDSA-P384", bare: "P-384" },
+  "P-384": { curve: "P-384", signature: "ECDSA-P384", bare: "P-384" },
+  secp521r1: { curve: "P-521", signature: "ECDSA-P521", bare: "P-521" },
+  "P-521": { curve: "P-521", signature: "ECDSA-P521", bare: "P-521" },
+};
+
+const RSA_BITS: Record<number, string> = {
+  2048: "RSA-2048",
+  3072: "RSA-3072",
+  7680: "RSA-7680",
+  15360: "RSA-15360",
+};
+
+type PeerKey = {
   algorithm: string | null;
   class: AlgorithmClass | null;
   reason: string | null;
   status: "measured" | "error";
   details?: CryptoDetails;
-} {
+};
+
+function measuredKey(algorithm: string, details?: CryptoDetails): PeerKey {
+  const present = details && Object.keys(details).length > 0 ? details : undefined;
+  return { algorithm, class: classForAlgorithm(algorithm), reason: null, status: "measured", details: present };
+}
+
+/** Key type, and the curve or modulus the certificate itself states. */
+export function peerKeyFromCertificate(raw: Buffer): PeerKey {
+  try {
+    const certificate = new X509Certificate(raw);
+    const key: KeyObject = certificate.publicKey;
+    const type = key.asymmetricKeyType;
+    const usage = certificate.keyUsage;
+    const signs = (usage?.some((name) => SIGNATURE_USES.has(name)) ?? false) || signatureKeyUsage(raw) === true;
+    if (type === "ed25519") return measuredKey("Ed25519");
+    if (type === "ed448") return measuredKey("Ed448");
+    if (type === "ec") {
+      const rawCurve = key.asymmetricKeyDetails?.namedCurve;
+      const known = typeof rawCurve === "string" ? NAMED_CURVE[rawCurve] : undefined;
+      if (!known) {
+        const details: CryptoDetails = {};
+        const curve = token(rawCurve);
+        if (curve) details.namedCurve = curve;
+        return measuredKey("ec", details);
+      }
+      return measuredKey(signs ? known.signature : known.bare, { namedCurve: known.curve });
+    }
+    if (type === "rsa") {
+      const modulus = key.asymmetricKeyDetails?.modulusLength;
+      const details: CryptoDetails = {};
+      if (typeof modulus === "number" && Number.isInteger(modulus) && modulus > 0 && modulus % 8 === 0) details.keyBytes = modulus / 8;
+      const named = typeof modulus === "number" ? RSA_BITS[modulus] : undefined;
+      return measuredKey(named ?? "rsa", details);
+    }
+    return { algorithm: null, class: null, reason: "peer-key-unrecognized", status: "measured" };
+  } catch {
+    return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
+  }
+}
+
+function peerMetadata(socket: TlsProbeSocket): PeerKey {
   let raw: Buffer | null = null;
   try {
     const cert = socket.getPeerCertificate?.(false);
@@ -141,21 +241,7 @@ function peerMetadata(socket: TlsProbeSocket): {
     raw = null;
   }
   if (!raw) return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
-  try {
-    const key: KeyObject = new X509Certificate(raw).publicKey;
-    const type = key.asymmetricKeyType;
-    const details: CryptoDetails = {};
-    const curve = token(key.asymmetricKeyDetails?.namedCurve);
-    if (curve) details.namedCurve = curve;
-    const modulus = key.asymmetricKeyDetails?.modulusLength;
-    if (typeof modulus === "number" && Number.isInteger(modulus) && modulus > 0 && modulus % 8 === 0) details.keyBytes = modulus / 8;
-    const present = Object.keys(details).length > 0 ? details : undefined;
-    if (type === "ed25519") return { algorithm: "Ed25519", class: classForAlgorithm("Ed25519"), reason: null, status: "measured", details: present };
-    if (type === "ec" || type === "rsa") return { algorithm: type, class: classForAlgorithm(type), reason: null, status: "measured", details: present };
-    return { algorithm: null, class: null, reason: "peer-key-unrecognized", status: "measured" };
-  } catch {
-    return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
-  }
+  return peerKeyFromCertificate(raw);
 }
 
 function connectRow(

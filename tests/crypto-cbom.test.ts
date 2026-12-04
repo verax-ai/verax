@@ -32,6 +32,7 @@ type AlgorithmProperties = {
   cryptoFunctions?: string[];
   classicalSecurityLevel?: number;
   nistQuantumSecurityLevel?: number;
+  curve?: string;
 };
 
 type Bom = {
@@ -49,7 +50,32 @@ type Bom = {
   }[];
 };
 
-const PROPERTY_KEYS = ["primitive", "parameterSetIdentifier", "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel"];
+const PROPERTY_KEYS = ["primitive", "parameterSetIdentifier", "curve", "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel"];
+
+/** Primary-source values. These are not read back from ALGORITHM_TABLE. */
+const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string }> = {
+  "ML-DSA-87": { oid: "2.16.840.1.101.3.4.3.19", quantum: 5 },
+  Ed25519: { oid: "1.3.101.112", classical: 128, quantum: 0 },
+  Ed448: { oid: "1.3.101.113", quantum: 0 },
+  EdDSA: { quantum: 0 },
+  ES256: { oid: "1.2.840.10045.4.3.2", classical: 128, quantum: 0 },
+  ES384: { oid: "1.2.840.10045.4.3.3", classical: 192, quantum: 0 },
+  RS256: { oid: "1.2.840.113549.1.1.11", quantum: 0 },
+  "SHA-256": { oid: "2.16.840.1.101.3.4.2.1" },
+  "HMAC-SHA256": { oid: "1.2.840.113549.2.9", classical: 256 },
+  ec: {},
+  rsa: {},
+  "ECDSA-P256": { oid: "1.2.840.10045.3.1.7", classical: 128, quantum: 0, curve: "P-256" },
+  "P-256": { oid: "1.2.840.10045.3.1.7", classical: 128, quantum: 0, curve: "P-256" },
+  "ECDSA-P384": { oid: "1.3.132.0.34", classical: 192, quantum: 0, curve: "P-384" },
+  "P-384": { oid: "1.3.132.0.34", classical: 192, quantum: 0, curve: "P-384" },
+  "ECDSA-P521": { oid: "1.3.132.0.35", classical: 256, quantum: 0, curve: "P-521" },
+  "P-521": { oid: "1.3.132.0.35", classical: 256, quantum: 0, curve: "P-521" },
+  "RSA-2048": { oid: "1.2.840.113549.1.1.1", classical: 112, quantum: 0 },
+  "RSA-3072": { oid: "1.2.840.113549.1.1.1", classical: 128, quantum: 0 },
+  "RSA-7680": { oid: "1.2.840.113549.1.1.1", classical: 192, quantum: 0 },
+  "RSA-15360": { oid: "1.2.840.113549.1.1.1", classical: 256, quantum: 0 },
+};
 
 function readSchema(name: string): object {
   return JSON.parse(readFileSync(join(schemaDir, name), "utf8")) as object;
@@ -95,15 +121,22 @@ function assertComponentFacts(report: CryptoInventoryReport, bom: Bom): void {
   assertQuantumAgrees(report);
   for (const component of bom.components) {
     const fact: AlgorithmFact | undefined = ALGORITHM_TABLE[component.name];
+    const pinned = PINNED[component.name];
     assert.ok(fact, component.name);
+    assert.ok(pinned, component.name);
     const props = component.cryptoProperties.algorithmProperties;
     assert.ok(props, component.name);
     assert.equal(props.primitive, fact.primitive, component.name);
     assert.deepEqual(props.cryptoFunctions, [...fact.cryptoFunctions], component.name);
     assert.equal(props.parameterSetIdentifier, fact.parameterSetIdentifier, component.name);
-    assert.equal(props.classicalSecurityLevel, fact.classicalSecurityLevel, component.name);
-    assert.equal(props.nistQuantumSecurityLevel, fact.nistQuantumSecurityLevel, component.name);
-    assert.equal(component.cryptoProperties.oid, fact.oid, component.name);
+    assert.equal(props.curve, pinned.curve, component.name);
+    assert.equal(fact.curve, pinned.curve, component.name);
+    assert.equal(props.classicalSecurityLevel, pinned.classical, component.name);
+    assert.equal(fact.classicalSecurityLevel, pinned.classical, component.name);
+    assert.equal(props.nistQuantumSecurityLevel, pinned.quantum, component.name);
+    assert.equal(fact.nistQuantumSecurityLevel, pinned.quantum, component.name);
+    assert.equal(component.cryptoProperties.oid, pinned.oid, component.name);
+    assert.equal(fact.oid, pinned.oid, component.name);
     if (props.primitive === "signature") assert.equal(typeof props.nistQuantumSecurityLevel, "number", component.name);
     for (const key of Object.keys(props)) assert.ok(PROPERTY_KEYS.includes(key), `${component.name} ${key}`);
     const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;

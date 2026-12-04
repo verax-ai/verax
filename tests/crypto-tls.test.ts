@@ -28,6 +28,7 @@ import {
   TLS_PROBE_LIMIT,
   applyTlsProbes,
   classifyEphemeralGroup,
+  peerKeyFromCertificate,
   type TlsProbeSocket,
 } from "../packages/body/src/crypto-tls.ts";
 
@@ -136,8 +137,15 @@ function extension(id: string, critical: boolean, value: Buffer): Buffer {
 
 type Issued = { cert: string; key: string; der: Buffer };
 
-function issue(subject: string, issuer: Buffer, signer: KeyObject, extensions: Buffer[], serial: number): Issued {
-  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+function issue(
+  subject: string,
+  issuer: Buffer,
+  signer: KeyObject,
+  extensions: Buffer[],
+  serial: number,
+  subjectKey?: { publicKey: KeyObject; privateKey: KeyObject },
+): Issued {
+  const { publicKey, privateKey } = subjectKey ?? generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const spki = publicKey.export({ type: "spki", format: "der" });
   const now = Date.now();
   const tbs = seq(
@@ -395,9 +403,9 @@ describe("verax crypto TLS probe", () => {
     assert.equal(row.details?.protocolVersion, "TLSv1.3");
     assert.equal(row.source, "tls-handshake");
     const peer = byId(report, `${id}.peer-key`);
-    assert.equal(peer.algorithm, "ec");
+    assert.equal(peer.algorithm, "ECDSA-P256");
     assert.equal(peer.class, "classical");
-    assert.equal(peer.details?.namedCurve, "prime256v1");
+    assert.equal(peer.details?.namedCurve, "P-256");
     const rendered = `${renderCryptoText(report)}${renderCryptoJson(report)}`;
     assert.equal(rendered.includes(CN), false);
     assert.equal(rendered.includes(HOST), false);
@@ -645,8 +653,8 @@ describe("verax crypto TLS probe", () => {
       assert.notEqual(row.algorithm, row.details?.cipher);
       t.diagnostic(`x25519-loopback:algorithm=${row.algorithm ?? "-"} class=${row.class ?? "-"} reason=${row.reason ?? "-"}`);
       const peer = byId(report, "outbound-tls.anchor.anchor-1.peer-key");
-      assert.equal(peer.algorithm, "ec");
-      assert.equal(peer.details?.namedCurve, "prime256v1");
+      assert.equal(peer.algorithm, "ECDSA-P256");
+      assert.equal(peer.details?.namedCurve, "P-256");
       assert.equal(stdout.includes(CN), false);
       assert.equal(stdout.includes("localhost"), false);
       assert.equal(stdout.includes("-----BEGIN"), false);
@@ -668,7 +676,7 @@ describe("verax crypto TLS probe", () => {
       const validate = ajv.compile(JSON.parse(readFileSync(join(schemaDir, "bom-1.6.schema.json"), "utf8")) as object);
       const bom = JSON.parse(cbom) as {
         specVersion: string;
-        components: { name: string; "bom-ref": string; cryptoProperties: { assetType?: string; algorithmProperties?: { primitive?: string } } }[];
+        components: { name: string; "bom-ref": string; cryptoProperties: { assetType?: string; oid?: string; algorithmProperties?: { primitive?: string; classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number; curve?: string } } }[];
         metadata: { properties: { name: string; value: string }[] };
       };
       assert.equal(bom.specVersion, "1.6");
@@ -681,8 +689,13 @@ describe("verax crypto TLS probe", () => {
         assert.equal(asset?.cryptoProperties.algorithmProperties, undefined);
       }
       const peerAsset = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1.peer-key");
-      assert.equal(peerAsset?.name, "ec");
-      assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.primitive, "unknown");
+      assert.equal(peerAsset?.name, "ECDSA-P256");
+      assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.primitive, "signature");
+      assert.equal(peerAsset?.cryptoProperties.oid, "1.2.840.10045.3.1.7");
+      assert.notEqual(peerAsset?.cryptoProperties.oid, "1.2.840.10045.4.3.2");
+      assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, 128);
+      assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
+      assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.curve, "P-256");
     } finally {
       await server.close();
     }
@@ -779,5 +792,43 @@ describe("verax crypto TLS probe", () => {
       for (const socket of waiting) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("names the peer key from the curve or modulus the certificate states", () => {
+    const signer = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey;
+    const issuer = directoryName("verax-probe-ca");
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const rsaLeaf = issue("rsa-leaf", issuer, signer, [extension(KEY_USAGE, true, bitString(Buffer.from([0x80])))], 9, rsa);
+    const described = peerKeyFromCertificate(rsaLeaf.der);
+    assert.equal(described.algorithm, "RSA-2048");
+    assert.equal(described.class, "classical");
+    assert.equal(described.details?.keyBytes, 256);
+    assert.equal(described.details?.namedCurve, undefined);
+    const curveOnly = peerKeyFromCertificate(issue("ec-leaf", issuer, signer, [], 11).der);
+    assert.equal(curveOnly.algorithm, "P-256");
+    assert.equal(curveOnly.details?.namedCurve, "P-256");
+    const row: CryptoInventoryRow = {
+      id: "outbound-tls.anchor.anchor-1.peer-key",
+      component: "tls",
+      role: "anchor",
+      operation: "peer-key",
+      algorithm: described.algorithm,
+      identifier: null,
+      class: described.class,
+      status: "measured",
+      source: "tls-handshake",
+      scope: "direct-tls",
+      reason: null,
+      details: described.details,
+    };
+    const text = renderCryptoCbom(blankReport([row]));
+    assert.ok(text);
+    const bom = JSON.parse(text) as { components: { name: string; cryptoProperties: { oid?: string; algorithmProperties?: { classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number; curve?: string } } }[] };
+    const asset = bom.components.find((component) => component.name === "RSA-2048");
+    assert.equal(asset?.cryptoProperties.oid, "1.2.840.113549.1.1.1");
+    assert.equal(asset?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, 112);
+    assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
+    assert.equal(asset?.cryptoProperties.algorithmProperties?.curve, undefined);
+    assert.equal(text.includes("rsa-leaf"), false);
   });
 });

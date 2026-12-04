@@ -2,7 +2,9 @@
  * CycloneDX 1.6 view of one inventory. Every row is a metadata property.
  * A row with a named algorithm is also a cryptographic-asset component.
  * Algorithm properties and the OID come from the one algorithm table.
- * A version row and a row without an algorithm stay metadata only.
+ * A stored header whose COSE id does not fix the curve omits the classical
+ * level that the named algorithm would otherwise carry. A version row and a
+ * row without an algorithm stay metadata only.
  */
 import { algorithmFact, type AlgorithmFact } from "./crypto-algorithms.ts";
 import { cryptoOutputAcceptable, cryptoReportSafe, type CryptoInventoryReport, type CryptoInventoryRow } from "./crypto-inventory.ts";
@@ -18,14 +20,35 @@ function assetRow(row: CryptoInventoryRow): boolean {
 function propertiesFrom(fact: AlgorithmFact): Record<string, unknown> {
   const properties: Record<string, unknown> = { primitive: fact.primitive };
   if (fact.parameterSetIdentifier !== undefined) properties.parameterSetIdentifier = fact.parameterSetIdentifier;
+  if (fact.curve !== undefined) properties.curve = fact.curve;
   properties.cryptoFunctions = [...fact.cryptoFunctions];
   if (fact.classicalSecurityLevel !== undefined) properties.classicalSecurityLevel = fact.classicalSecurityLevel;
   if (fact.nistQuantumSecurityLevel !== undefined) properties.nistQuantumSecurityLevel = fact.nistQuantumSecurityLevel;
   return properties;
 }
 
+/**
+ * COSE -7, -35, and -8 name a scheme. RFC 9864 section 4.2.2 does not fix one
+ * curve for -7 or -35, and -8 does not fix Ed25519 or Ed448. A stored header
+ * has not been checked against the curve the live verifier would require.
+ */
+function headerOmitsClassical(row: CryptoInventoryRow): boolean {
+  if (row.scope !== "stored-header") return false;
+  const id = row.identifier;
+  if (!id || id.namespace !== "COSE" || typeof id.value !== "number") return false;
+  return id.value === -7 || id.value === -35 || id.value === -8;
+}
+
+function factFor(row: CryptoInventoryRow): AlgorithmFact | undefined {
+  if (row.algorithm === null) return undefined;
+  const fact = algorithmFact(row.algorithm);
+  if (!fact || !headerOmitsClassical(row) || fact.classicalSecurityLevel === undefined) return fact;
+  const { classicalSecurityLevel: _omitted, ...rest } = fact;
+  return rest;
+}
+
 function componentFor(row: CryptoInventoryRow): Record<string, unknown> {
-  const fact = row.algorithm === null ? undefined : algorithmFact(row.algorithm);
+  const fact = factFor(row);
   const cryptoProperties: Record<string, unknown> = { assetType: "algorithm" };
   if (fact) {
     cryptoProperties.algorithmProperties = propertiesFrom(fact);
