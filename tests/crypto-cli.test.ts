@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
 import { runCrypto } from "../packages/body/src/crypto-cli.ts";
-import type { CryptoInventoryReport, CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
+import type { CryptoInventoryReport, CryptoInventoryRow, CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const distCli = join(root, "packages", "body", "dist", "cli.js");
@@ -364,11 +364,27 @@ describe("verax crypto", () => {
     assert.equal(alarm?.class, null);
     assert.equal(probed.rows.some((row) => row.id.endsWith(".peer-key")), false);
     assert.equal(probed.rows.find((row) => row.id === "inbound-tls")?.reason, "external-termination-unobserved");
+    const textRows = text.stdout
+      .trimEnd()
+      .split("\n")
+      .slice(1)
+      .map((line) => {
+        const field = (name: string) => line.split(" ").find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
+        return { id: field("id"), status: field("status"), algorithm: field("algorithm"), class: field("class"), reason: field("reason") };
+      });
+    assert.deepEqual(
+      textRows,
+      probed.rows.map((row) => ({
+        id: row.id,
+        status: row.status,
+        algorithm: row.algorithm ?? "-",
+        class: row.class ?? "-",
+        reason: row.reason ?? "-",
+      })),
+    );
     const bom = JSON.parse(cbom.stdout) as { metadata: { properties: { name: string; value: string }[] } };
-    const stored = bom.metadata.properties.filter((property) => property.name.startsWith("verax:crypto:row:")).map((property) => JSON.parse(property.value).id as string);
-    const textIds = text.stdout.trimEnd().split("\n").slice(1).map((line) => line.split(" ")[0]?.replace(/^id=/, ""));
-    assert.deepEqual(stored, probed.rows.map((row) => row.id));
-    assert.deepEqual(textIds, probed.rows.map((row) => row.id));
+    const stored = bom.metadata.properties.filter((property) => property.name.startsWith("verax:crypto:row:")).map((property) => JSON.parse(property.value) as CryptoInventoryRow);
+    assert.deepEqual(stored, probed.rows);
   });
 
   it("treats an empty --state as a missing value and keeps the environment selection", async () => {

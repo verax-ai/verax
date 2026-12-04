@@ -53,7 +53,7 @@ type Bom = {
 const PROPERTY_KEYS = ["primitive", "parameterSetIdentifier", "curve", "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel"];
 
 /** Primary-source values. These are not read back from ALGORITHM_TABLE. */
-const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string }> = {
+const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string; primitive?: string; cryptoFunctions?: readonly string[] }> = {
   "ML-DSA-87": { oid: "2.16.840.1.101.3.4.3.19", quantum: 5 },
   Ed25519: { oid: "1.3.101.112", classical: 128, quantum: 0 },
   Ed448: { oid: "1.3.101.113", quantum: 0 },
@@ -65,16 +65,19 @@ const PINNED: Record<string, { oid?: string; classical?: number; quantum?: numbe
   "HMAC-SHA256": { oid: "1.2.840.113549.2.9", classical: 256 },
   ec: {},
   rsa: {},
-  "ECDSA-P256": { oid: "1.2.840.10045.3.1.7", classical: 128, quantum: 0, curve: "P-256" },
-  "P-256": { oid: "1.2.840.10045.3.1.7", classical: 128, quantum: 0, curve: "P-256" },
-  "ECDSA-P384": { oid: "1.3.132.0.34", classical: 192, quantum: 0, curve: "P-384" },
-  "P-384": { oid: "1.3.132.0.34", classical: 192, quantum: 0, curve: "P-384" },
-  "ECDSA-P521": { oid: "1.3.132.0.35", classical: 256, quantum: 0, curve: "P-521" },
-  "P-521": { oid: "1.3.132.0.35", classical: 256, quantum: 0, curve: "P-521" },
+  "ECDSA-P256": { oid: "1.2.840.10045.2.1", classical: 128, quantum: 0, curve: "P-256", primitive: "signature", cryptoFunctions: ["verify"] },
+  "P-256": { oid: "1.2.840.10045.2.1", classical: 128, quantum: 0, curve: "P-256" },
+  "ECDSA-P384": { oid: "1.2.840.10045.2.1", classical: 192, quantum: 0, curve: "P-384", primitive: "signature", cryptoFunctions: ["verify"] },
+  "P-384": { oid: "1.2.840.10045.2.1", classical: 192, quantum: 0, curve: "P-384" },
+  "ECDSA-P521": { oid: "1.2.840.10045.2.1", classical: 256, quantum: 0, curve: "P-521", primitive: "signature", cryptoFunctions: ["verify"] },
+  "P-521": { oid: "1.2.840.10045.2.1", classical: 256, quantum: 0, curve: "P-521" },
   "RSA-2048": { oid: "1.2.840.113549.1.1.1", classical: 112, quantum: 0 },
   "RSA-3072": { oid: "1.2.840.113549.1.1.1", classical: 128, quantum: 0 },
   "RSA-7680": { oid: "1.2.840.113549.1.1.1", classical: 192, quantum: 0 },
   "RSA-15360": { oid: "1.2.840.113549.1.1.1", classical: 256, quantum: 0 },
+  "RSASSA-PSS": { oid: "1.2.840.113549.1.1.10", quantum: 0, primitive: "signature", cryptoFunctions: ["verify"] },
+  X25519: { oid: "1.3.101.110", curve: "curve25519", primitive: "key-agree", cryptoFunctions: ["keygen"] },
+  X25519MLKEM768: { quantum: 3, primitive: "key-agree", cryptoFunctions: ["keygen", "decapsulate"] },
 };
 
 function readSchema(name: string): object {
@@ -102,8 +105,8 @@ function bomOf(text: string): Bom {
 }
 
 function levelAgrees(className: string | null, level: number | undefined, label: string): void {
-  if (className === "post-quantum") assert.ok(level !== undefined && level >= 1, label);
-  if (level !== undefined && level >= 1) assert.equal(className, "post-quantum", label);
+  if (className === "post-quantum" || className === "hybrid") assert.ok(level !== undefined && level >= 1, label);
+  if (level !== undefined && level >= 1) assert.ok(className === "post-quantum" || className === "hybrid", label);
 }
 
 function assertQuantumAgrees(report: CryptoInventoryReport): void {
@@ -137,6 +140,14 @@ function assertComponentFacts(report: CryptoInventoryReport, bom: Bom): void {
     assert.equal(fact.nistQuantumSecurityLevel, pinned.quantum, component.name);
     assert.equal(component.cryptoProperties.oid, pinned.oid, component.name);
     assert.equal(fact.oid, pinned.oid, component.name);
+    if (pinned.primitive !== undefined) {
+      assert.equal(fact.primitive, pinned.primitive, component.name);
+      assert.equal(props.primitive, pinned.primitive, component.name);
+    }
+    if (pinned.cryptoFunctions !== undefined) {
+      assert.deepEqual([...fact.cryptoFunctions], [...pinned.cryptoFunctions], component.name);
+      assert.deepEqual(props.cryptoFunctions, [...pinned.cryptoFunctions], component.name);
+    }
     if (props.primitive === "signature") assert.equal(typeof props.nistQuantumSecurityLevel, "number", component.name);
     for (const key of Object.keys(props)) assert.ok(PROPERTY_KEYS.includes(key), `${component.name} ${key}`);
     const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;

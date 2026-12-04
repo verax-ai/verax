@@ -4,9 +4,9 @@
  * primary source gives one value.
  *
  * `nistQuantumSecurityLevel` 0 is the CycloneDX 1.6 value for meeting none of
- * the NIST categories. Ed25519, Ed448, EdDSA, ES256, ES384, RS256, a named
- * curve, and a named RSA modulus get 0 because Shor's algorithm breaks the
- * elliptic-curve discrete logarithm and integer factorization those keys use.
+ * the NIST categories. Ed25519, Ed448, EdDSA, ES256, ES384, RS256, RSASSA-PSS,
+ * a named curve, and a named RSA modulus get 0 because Shor's algorithm breaks
+ * the elliptic-curve discrete logarithm and integer factorization those keys use.
  * SHA-256 and HMAC-SHA256 get no quantum category: the NIST criteria use
  * SHA-256 as a reference target and do not assign either algorithm a category.
  *
@@ -14,8 +14,8 @@
  * order, not the operation of one row.
  */
 export type AlgorithmClass = "classical" | "hybrid" | "post-quantum" | "symmetric-256" | "hash" | "not-applicable";
-export type CbomPrimitive = "signature" | "hash" | "mac" | "unknown";
-export type CbomFunction = "keygen" | "digest" | "tag" | "sign" | "verify";
+export type CbomPrimitive = "signature" | "hash" | "mac" | "key-agree" | "unknown";
+export type CbomFunction = "keygen" | "digest" | "tag" | "sign" | "verify" | "decapsulate";
 
 export type AlgorithmFact = {
   class: AlgorithmClass;
@@ -157,19 +157,23 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     primitive: "unknown",
     cryptoFunctions: [],
   },
-  // A peer certificate names the curve. RFC 5480 section 2.1.1.1: secp256r1 = 1.2.840.10045.3.1.7.
+  // CycloneDX 1.6 cryptoProperties.oid is the OID of the cryptographic asset.
+  // RFC 5480 section 2.1.1: that asset is id-ecPublicKey = 1.2.840.10045.2.1.
+  // The named curve is a parameter of that algorithm (section 2.1.1.1) and stays
+  // in `curve`. secp256r1 = 1.2.840.10045.3.1.7 is not this field.
   // SP 800-57 Part 1 Rev. 5 Table 2: ECC f = 256-383 is strength 128.
-  // ECDSA-P256 is used only when the certificate key usage includes a signature use.
+  // ECDSA-P256 is used when the certificate key usage includes a signature use.
+  // The TLS client verifies the server handshake signature with that key.
   // P-256 is the same curve when the certificate does not state that use.
   "ECDSA-P256": {
     class: "classical",
     primitive: "signature",
     parameterSetIdentifier: "P-256",
     curve: "P-256",
-    cryptoFunctions: [],
+    cryptoFunctions: ["verify"],
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 128,
-    oid: "1.2.840.10045.3.1.7",
+    oid: "1.2.840.10045.2.1",
   },
   "P-256": {
     class: "classical",
@@ -179,18 +183,20 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     cryptoFunctions: [],
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 128,
-    oid: "1.2.840.10045.3.1.7",
+    oid: "1.2.840.10045.2.1",
   },
-  // RFC 5480 section 2.1.1.1: secp384r1 = 1.3.132.0.34. SP 800-57 Table 2: ECC f = 384-511 is strength 192.
+  // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp384r1; the curve
+  // stays in `curve`. SP 800-57 Table 2: ECC f = 384-511 is strength 192.
+  // The TLS client verifies the handshake signature when the certificate states that use.
   "ECDSA-P384": {
     class: "classical",
     primitive: "signature",
     parameterSetIdentifier: "P-384",
     curve: "P-384",
-    cryptoFunctions: [],
+    cryptoFunctions: ["verify"],
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 192,
-    oid: "1.3.132.0.34",
+    oid: "1.2.840.10045.2.1",
   },
   "P-384": {
     class: "classical",
@@ -200,18 +206,20 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     cryptoFunctions: [],
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 192,
-    oid: "1.3.132.0.34",
+    oid: "1.2.840.10045.2.1",
   },
-  // RFC 5480 section 2.1.1.1: secp521r1 = 1.3.132.0.35. SP 800-57 Table 2: ECC f >= 512 is strength 256.
+  // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp521r1; the curve
+  // stays in `curve`. SP 800-57 Table 2: ECC f >= 512 is strength 256.
+  // The TLS client verifies the handshake signature when the certificate states that use.
   "ECDSA-P521": {
     class: "classical",
     primitive: "signature",
     parameterSetIdentifier: "P-521",
     curve: "P-521",
-    cryptoFunctions: [],
+    cryptoFunctions: ["verify"],
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 256,
-    oid: "1.3.132.0.35",
+    oid: "1.2.840.10045.2.1",
   },
   "P-521": {
     class: "classical",
@@ -221,7 +229,7 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     cryptoFunctions: [],
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 256,
-    oid: "1.3.132.0.35",
+    oid: "1.2.840.10045.2.1",
   },
   // RFC 8017 Appendix A.1: rsaEncryption = 1.2.840.113549.1.1.1.
   // SP 800-57 Part 1 Rev. 5 Table 2: a 2048-bit modulus has strength 112.
@@ -263,6 +271,42 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     nistQuantumSecurityLevel: 0,
     classicalSecurityLevel: 256,
     oid: "1.2.840.113549.1.1.1",
+  },
+  // RFC 8017 Appendix A.2.3 and Appendix C: id-RSASSA-PSS = 1.2.840.113549.1.1.10.
+  // The modulus and the hash are not fixed by this name, so classicalSecurityLevel
+  // is absent. The modulus length, when the certificate states it, stays on the row.
+  // The TLS client verifies the server handshake signature with this key.
+  "RSASSA-PSS": {
+    class: "classical",
+    primitive: "signature",
+    cryptoFunctions: ["verify"],
+    nistQuantumSecurityLevel: 0,
+    oid: "1.2.840.113549.1.1.10",
+  },
+  // RFC 7748 section 5: X25519 is the Diffie-Hellman function on the Montgomery
+  // curve section 4.1 calls "curve25519". Section 7: a brute-force attack is
+  // slightly under the 128-bit level, so there is no single classical bit count.
+  // RFC 7748 and RFC 8410 assign no NIST category. RFC 8410 section 3:
+  // id-X25519 = 1.3.101.110. The TLS client generates the ephemeral share.
+  X25519: {
+    class: "classical",
+    primitive: "key-agree",
+    cryptoFunctions: ["keygen"],
+    oid: "1.3.101.110",
+    curve: "curve25519",
+  },
+  // draft-ietf-tls-ecdhe-mlkem-04: X25519MLKEM768 is a TLS 1.3 hybrid key agreement.
+  // The client sends an ML-KEM-768 encapsulation key and an X25519 share, then
+  // decapsulates. The draft assigns no ASN.1 OID, no single curve, no bit
+  // strength, and no NIST category to the hybrid. nistQuantumSecurityLevel 3 is
+  // ML-KEM-768's category from FIPS 203 section 8, not a category for the pair.
+  // That strength is not one bit count, so classicalSecurityLevel is absent.
+  // RFC 7748 section 7 likewise gives curve25519 no integer bit level.
+  X25519MLKEM768: {
+    class: "hybrid",
+    primitive: "key-agree",
+    cryptoFunctions: ["keygen", "decapsulate"],
+    nistQuantumSecurityLevel: 3,
   },
 };
 

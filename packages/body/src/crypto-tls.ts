@@ -219,10 +219,11 @@ export function peerKeyFromCertificate(raw: Buffer): PeerKey {
       }
       return measuredKey(signs ? known.signature : known.bare, { namedCurve: known.curve });
     }
-    if (type === "rsa") {
+    if (type === "rsa" || type === "rsa-pss") {
       const modulus = key.asymmetricKeyDetails?.modulusLength;
       const details: CryptoDetails = {};
       if (typeof modulus === "number" && Number.isInteger(modulus) && modulus > 0 && modulus % 8 === 0) details.keyBytes = modulus / 8;
+      if (type === "rsa-pss") return measuredKey("RSASSA-PSS", details);
       const named = typeof modulus === "number" ? RSA_BITS[modulus] : undefined;
       return measuredKey(named ?? "rsa", details);
     }
@@ -305,52 +306,113 @@ function connectionOptions(target: CryptoTlsTarget, ca: TlsProbeOptions["ca"]): 
   return options;
 }
 
+let rejectUnauthorizedWarningCaptured = false;
+
+/**
+ * Node prints this when NODE_TLS_REJECT_UNAUTHORIZED=0, including under
+ * --trace-warnings, and the stack names this file. The socket still sets
+ * rejectUnauthorized. The variable is left as it was.
+ */
+function captureRejectUnauthorizedWarning(): void {
+  if (rejectUnauthorizedWarningCaptured) return;
+  rejectUnauthorizedWarningCaptured = true;
+  const original = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
+    const message = typeof warning === "string" ? warning : warning.message;
+    if (message.includes("NODE_TLS_REJECT_UNAUTHORIZED")) return;
+    return (original as (...values: unknown[]) => void).call(process, warning, ...args);
+  }) as typeof process.emitWarning;
+}
+
 function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
+  captureRejectUnauthorizedWarning();
   return tls.connect(options);
+}
+
+/** One connection per host, port, and SNI. An address with no DNS name has no SNI. */
+function endpointKey(target: CryptoTlsTarget): string {
+  const sni = isIP(target.host) === 0 ? target.host : "";
+  return JSON.stringify([target.host, target.port, sni]);
+}
+
+function attachObservation(
+  target: CryptoTlsTarget,
+  row: CryptoInventoryRow,
+  peer: CryptoInventoryRow | undefined,
+): { row: CryptoInventoryRow; peer?: CryptoInventoryRow } {
+  const next: CryptoInventoryRow = { ...row, id: target.id, role: target.role };
+  if (row.details) next.details = { ...row.details };
+  if (!peer) return { row: next };
+  const copied: CryptoInventoryRow = { ...peer, id: `${target.id}.peer-key`, role: target.role };
+  if (peer.details) copied.details = { ...peer.details };
+  return { row: next, peer: copied };
 }
 
 function probeOne(target: CryptoTlsTarget, options: TlsProbeOptions): Promise<{ row: CryptoInventoryRow; peer?: CryptoInventoryRow }> {
   const connect = options.connect ?? defaultConnect;
+  const deadline = options.deadlineMs ?? TLS_PROBE_DEADLINE_MS;
   return new Promise((resolve) => {
-    let socket: TlsProbeSocket;
-    try {
-      socket = connect(connectionOptions(target, options.ca));
-    } catch {
-      resolve({ row: connectRow(target, "error", "tls-error", null, null) });
-      return;
-    }
+    let socket: TlsProbeSocket | undefined;
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const started = Date.now();
+    const expired = () => Date.now() - started >= deadline;
+    const timeoutRow = () => connectRow(target, "error", "tls-timeout", null, null);
     const finish = (row: CryptoInventoryRow, peer?: CryptoInventoryRow) => {
       if (settled) return;
       settled = true;
-      if (timer) clearTimeout(timer);
-      try {
-        socket.destroy();
-      } catch {
-        // Already closed. The row does not change.
+      clearTimeout(timer);
+      if (socket) {
+        try {
+          socket.destroy();
+        } catch {
+          // Already closed. The row does not change.
+        }
       }
       resolve(peer ? { row, peer } : { row });
     };
-    timer = setTimeout(() => finish(connectRow(target, "error", "tls-timeout", null, null)), options.deadlineMs ?? TLS_PROBE_DEADLINE_MS);
-    socket.once("secureConnect", () => {
-      if (!socket.authorized) {
+    const timer = setTimeout(() => finish(timeoutRow()), deadline);
+    let opened: TlsProbeSocket;
+    try {
+      opened = connect(connectionOptions(target, options.ca));
+    } catch {
+      finish(connectRow(target, "error", "tls-error", null, null));
+      return;
+    }
+    socket = opened;
+    if (settled) {
+      try {
+        opened.destroy();
+      } catch {
+        // The deadline already destroyed it, or it was already closed.
+      }
+      return;
+    }
+    if (expired()) {
+      finish(timeoutRow());
+      return;
+    }
+    opened.once("secureConnect", () => {
+      if (expired()) {
+        finish(timeoutRow());
+        return;
+      }
+      if (!opened.authorized) {
         finish(connectRow(target, "error", "tls-untrusted", null, null));
         return;
       }
       try {
         let group: TlsGroupClass;
         try {
-          group = classifyEphemeralGroup(socket.getEphemeralKeyInfo?.());
+          group = classifyEphemeralGroup(opened.getEphemeralKeyInfo?.());
         } catch {
           group = { algorithm: null, class: null, reason: "group-unavailable" };
         }
-        finish(connectRow(target, "measured", group.reason, group.algorithm, group.class, handshakeDetails(socket)), peerRow(target, peerMetadata(socket)));
+        finish(connectRow(target, "measured", group.reason, group.algorithm, group.class, handshakeDetails(opened)), peerRow(target, peerMetadata(opened)));
       } catch {
         finish(connectRow(target, "error", "tls-error", null, null));
       }
     });
-    socket.once("error", (err) => {
+    opened.once("error", (err) => {
       finish(connectRow(target, "error", failureReason(err), null, null));
     });
   });
@@ -392,7 +454,9 @@ function limited(existing: CryptoInventoryRow): CryptoInventoryRow {
 
 /**
  * Probe the collector's HTTPS targets. At most 16, four at a time, each under
- * one deadline that includes DNS. Targets past the limit are not-measured.
+ * one deadline that starts before connect and therefore includes DNS. The same
+ * host, port, and SNI is contacted once, and that observation is copied onto
+ * every selected row that names it. Targets past the limit are not-measured.
  * A failed handshake stays a row and does not fail the command.
  */
 export async function applyTlsProbes(
@@ -403,16 +467,31 @@ export async function applyTlsProbes(
   const ordered = [...targets].sort(byId);
   const selected = ordered.slice(0, TLS_PROBE_LIMIT);
   const skipped = ordered.slice(TLS_PROBE_LIMIT);
-  const probed = selected.length === 0 ? [] : await probePool(selected, options);
+  const groups = new Map<string, CryptoTlsTarget[]>();
+  for (const target of selected) {
+    const key = endpointKey(target);
+    const group = groups.get(key);
+    if (group) group.push(target);
+    else groups.set(key, [target]);
+  }
+  const representatives = [...groups.values()].map((group) => group[0]!);
+  const probed = representatives.length === 0 ? [] : await probePool(representatives, options);
   const rows = new Map(report.rows.map((item) => [item.id, item]));
   for (const target of skipped) {
     const existing = rows.get(target.id);
     if (existing) rows.set(target.id, limited(existing));
   }
   const extra: CryptoInventoryRow[] = [];
-  for (const result of probed) {
-    rows.set(result.row.id, result.row);
-    if (result.peer) extra.push(result.peer);
+  let index = 0;
+  for (const group of groups.values()) {
+    const result = probed[index];
+    index += 1;
+    if (!result) continue;
+    for (const target of group) {
+      const attached = attachObservation(target, result.row, result.peer);
+      rows.set(attached.row.id, attached.row);
+      if (attached.peer) extra.push(attached.peer);
+    }
   }
   return {
     schemaVersion: report.schemaVersion,
