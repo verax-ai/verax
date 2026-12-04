@@ -118,12 +118,16 @@ Usage: verax <command> [options]
                        retire one canary. It no longer matches.
   canary plant memory [--state <dir>] [--iss <iss>] [--sub <sub>] <id>
                        write that canary into memory as an ordinary note, through the memory store.
-  crypto [--state <dir>] [--env-file <file>] [--json]
+  crypto [--state <dir>] [--env-file <file>] [--json | --format cbom]
                        offline inventory of algorithms this process can describe:
-                       its runtime, code profiles, and local metadata you name.
-                       Text on stdout; --json prints the same report.
+                       its runtime, code profiles, local metadata you name, and
+                       one stored header each for a decision, a checkpoint, and
+                       an anchor receipt. Text on stdout; --json prints the same
+                       report; --format cbom prints CycloneDX 1.6 JSON. Redirect
+                       stdout to keep a CBOM file. A stored header is one sample
+                       of bytes on disk, not a signature check or the whole ledger.
                        It does not read private keys, open a network connection,
-                       sample a ledger, or judge installation readiness.
+                       or judge installation readiness.
 
   --help, -h           print this
   --version, -v        print the version

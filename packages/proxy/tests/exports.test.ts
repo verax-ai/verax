@@ -68,6 +68,8 @@ const ALLOWED = new Set([
   // The body walks the ledger pieces (doctor, inputs window, witness) and
   // the manifest that names them is this package's file to read.
   "listPieceFiles",
+  // verax crypto bounds ledger-manifest.json before listPieceFiles reads it.
+  "manifestPath",
   // Doctor compares the ref index to the pieces; the count lives next to
   // the manifest reader and must stay this package's.
   "indexCoverage",
@@ -77,6 +79,8 @@ const ALLOWED = new Set([
   "anchorEntryHash",
   "appendAnchor",
   "readAnchors",
+  // verax crypto samples one receipt from the anchor file this name points at.
+  "anchorsPath",
   // verax crypto reports the key type verifyLedger accepts; the gate stays beside the verifier.
   "ledgerVerifyAcceptsKeyType",
   // verax crypto reports the Signed Statement algorithm checkpointStatement writes.
@@ -98,6 +102,8 @@ const ALLOWED = new Set([
   // A service's refusal is concise problem details in CBOR; the body reads
   // the reason with the same bounded reader the receipts go through.
   "decodeCborItem",
+  // verax crypto reads a stored receipt header. The payload may be detached.
+  "decodeSign1",
   "lockState",
   "lockBeatOf",
   // The body files a removed passkey's mark and the proxy reads the marks

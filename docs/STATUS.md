@@ -965,13 +965,17 @@ Guards: `model-pin`.
 
 `verax crypto` is not part of the 0.11.0 matrix above. It prints one inventory
 of this process: Node and OpenSSL versions, profiles of algorithms the code
-names, and metadata from a state directory or env file the operator passes.
-The default is text on stdout; `--json` prints the same report. The command
-does not read a private key, open a network connection, sample a stored
-ledger header, produce a CBOM, or probe TLS. A code profile is support in
-the source, not evidence that an installation used that algorithm. A public
-key file is not evidence that the matching private key is present or that a
-service is using it.
+names, metadata from a state directory or env file the operator passes, and
+at most one stored decision header, one stored checkpoint header, and one
+stored anchor receipt header from that state directory. A stored header is
+the algorithm id in one file tail. The command does not check the signature,
+the rest of the ledger, or which process wrote the line. The default is text
+on stdout. `--json` prints the same report. `--format cbom` prints CycloneDX
+1.6 JSON on stdout; a shell redirect stores that stream as a file. The command
+does not read a private key, open a network connection, or probe TLS. A code
+profile is support in the source, not evidence that an installation used that
+algorithm. A public key file is not evidence that the matching private key is
+present or that a service is using it.
 
 ## Historical record
 

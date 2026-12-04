@@ -5,7 +5,7 @@ export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } f
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";
 export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
-export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
+export { indexCoverage, listPieceFiles, manifestPath } from "./ledger-manifest.ts";
 export { explain } from "./explain.ts";
 export { unlabelledDownstreamNames } from "./tool-labels.ts";
 export { appendTaintClearLine } from "./session-taint.ts";
@@ -94,13 +94,14 @@ export type {
   VerifyInputs,
   VerifyAnchors,
 } from "./verify-ledger.ts";
-export { anchorEntryHash, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
+export { anchorEntryHash, anchorsPath, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
 export type { AnchorRoute, AnchorRow, DigestAnchorRow, StatementAnchorRow } from "./anchors.ts";
 export { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "./signed-statement.ts";
 export {
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,
   decodeCborItem,
+  decodeSign1,
   readCcfReceipt,
   verifyCcfReceipt,
   verifyReceipt,

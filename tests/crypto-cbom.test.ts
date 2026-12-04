@@ -1,0 +1,415 @@
+import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { ALGORITHM_TABLE, type AlgorithmFact } from "../packages/body/src/crypto-algorithms.ts";
+import { renderCryptoCbom } from "../packages/body/src/crypto-cbom.ts";
+import { collectCryptoInventory, type CryptoInventoryReport, type CryptoInventoryRow } from "../packages/body/src/crypto-inventory.ts";
+import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
+
+const require = createRequire(import.meta.url);
+type Validator = ((data: unknown) => boolean) & { errors?: unknown };
+type AjvInstance = { addSchema(schema: object): void; compile(schema: object): Validator };
+const Ajv = require("ajv") as new (options: object) => AjvInstance;
+const addFormats = require("ajv-formats") as (ajv: AjvInstance) => void;
+
+const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
+const schemaDir = join(root, "tests", "fixtures", "cyclonedx-1.6");
+const distCli = join(root, "packages", "body", "dist", "cli.js");
+const HOST = "sentinel-host-pqv0.invalid";
+const TOKEN = "sk-sentinel-anchor-pqv0";
+const PRIVATE = "sentinel-private-pqv0";
+
+type AlgorithmProperties = {
+  primitive?: string;
+  parameterSetIdentifier?: string;
+  cryptoFunctions?: string[];
+  classicalSecurityLevel?: number;
+  nistQuantumSecurityLevel?: number;
+};
+
+type Bom = {
+  $schema: string;
+  bomFormat: string;
+  specVersion: string;
+  version: number;
+  metadata: { timestamp: string; properties: { name: string; value: string }[] };
+  components: {
+    type: string;
+    name: string;
+    "bom-ref": string;
+    cryptoProperties: { assetType: string; oid?: string; algorithmProperties?: AlgorithmProperties };
+    properties: { name: string; value: string }[];
+  }[];
+};
+
+const PROPERTY_KEYS = ["primitive", "parameterSetIdentifier", "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel"];
+
+function readSchema(name: string): object {
+  return JSON.parse(readFileSync(join(schemaDir, name), "utf8")) as object;
+}
+
+function cycloneValidator(): Validator {
+  const ajv = new Ajv({ strict: false, allErrors: true, validateSchema: false, logger: false });
+  addFormats(ajv);
+  ajv.addSchema(readSchema("spdx.schema.json"));
+  ajv.addSchema(readSchema("jsf-0.82.schema.json"));
+  return ajv.compile(readSchema("bom-1.6.schema.json"));
+}
+
+const validate = cycloneValidator();
+
+function eligible(row: CryptoInventoryRow): boolean {
+  if (row.operation === "version") return false;
+  if (row.algorithm === null) return false;
+  return row.status === "measured" || row.status === "configured" || row.status === "supported";
+}
+
+function bomOf(text: string): Bom {
+  return JSON.parse(text) as Bom;
+}
+
+function levelAgrees(className: string | null, level: number | undefined, label: string): void {
+  if (className === "post-quantum") assert.ok(level !== undefined && level >= 1, label);
+  if (level !== undefined && level >= 1) assert.equal(className, "post-quantum", label);
+}
+
+function assertQuantumAgrees(report: CryptoInventoryReport): void {
+  for (const [name, fact] of Object.entries(ALGORITHM_TABLE)) {
+    levelAgrees(fact.class, fact.nistQuantumSecurityLevel, name);
+    if (fact.primitive === "signature") assert.equal(typeof fact.nistQuantumSecurityLevel, "number", name);
+  }
+  for (const row of report.rows) {
+    const fact = row.algorithm === null ? undefined : ALGORITHM_TABLE[row.algorithm];
+    levelAgrees(row.class, fact?.nistQuantumSecurityLevel, row.id);
+  }
+}
+
+function assertComponentFacts(report: CryptoInventoryReport, bom: Bom): void {
+  assertQuantumAgrees(report);
+  for (const component of bom.components) {
+    const fact: AlgorithmFact | undefined = ALGORITHM_TABLE[component.name];
+    assert.ok(fact, component.name);
+    const props = component.cryptoProperties.algorithmProperties;
+    assert.ok(props, component.name);
+    assert.equal(props.primitive, fact.primitive, component.name);
+    assert.deepEqual(props.cryptoFunctions, [...fact.cryptoFunctions], component.name);
+    assert.equal(props.parameterSetIdentifier, fact.parameterSetIdentifier, component.name);
+    assert.equal(props.classicalSecurityLevel, fact.classicalSecurityLevel, component.name);
+    assert.equal(props.nistQuantumSecurityLevel, fact.nistQuantumSecurityLevel, component.name);
+    assert.equal(component.cryptoProperties.oid, fact.oid, component.name);
+    if (props.primitive === "signature") assert.equal(typeof props.nistQuantumSecurityLevel, "number", component.name);
+    for (const key of Object.keys(props)) assert.ok(PROPERTY_KEYS.includes(key), `${component.name} ${key}`);
+    const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;
+    const row = report.rows.find((item) => item.id === id);
+    assert.ok(row, component.name);
+    levelAgrees(row.class, props.nistQuantumSecurityLevel, row.id);
+  }
+}
+
+function assertClassesFromTable(report: CryptoInventoryReport): void {
+  for (const row of report.rows) {
+    if (row.algorithm === null) continue;
+    const fact = ALGORITHM_TABLE[row.algorithm];
+    assert.ok(fact, `${row.id} ${row.algorithm}`);
+    assert.equal(row.class, fact.class, row.id);
+  }
+}
+
+function cleanEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
+function assertParity(report: CryptoInventoryReport, bom: Bom): void {
+  const rowProps = bom.metadata.properties.filter((property) => property.name.startsWith("verax:crypto:row:"));
+  assert.deepEqual(
+    rowProps.map((property) => property.name),
+    report.rows.map((row) => `verax:crypto:row:${row.id}`),
+  );
+  assert.equal(new Set(rowProps.map((property) => property.name)).size, rowProps.length);
+  for (let i = 0; i < report.rows.length; i += 1) {
+    assert.deepEqual(JSON.parse(rowProps[i]!.value), report.rows[i]);
+  }
+  const expected = report.rows.filter(eligible);
+  assert.deepEqual(
+    bom.components.map((component) => component["bom-ref"]),
+    expected.map((row) => `verax:crypto:${row.id}`),
+  );
+  assert.equal(new Set(bom.components.map((component) => component["bom-ref"])).size, bom.components.length);
+  for (const component of bom.components) {
+    const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;
+    const scope = component.properties.find((property) => property.name === "verax:crypto:scope")?.value;
+    const row = report.rows.find((item) => item.id === id);
+    assert.ok(row);
+    assert.equal(component.type, "cryptographic-asset");
+    assert.equal(component.cryptoProperties.assetType, "algorithm");
+    assert.equal(component.name, row.algorithm);
+    assert.equal(component["bom-ref"], `verax:crypto:${row.id}`);
+    assert.equal(scope, row.scope);
+    assert.equal(eligible(row), true);
+  }
+  for (const row of report.rows) {
+    const ref = `verax:crypto:${row.id}`;
+    assert.equal(bom.components.some((component) => component["bom-ref"] === ref), eligible(row), row.id);
+  }
+}
+
+describe("cyclonedx cbom", () => {
+  it("keeps the vendored schemas and their digests", () => {
+    const readme = readFileSync(join(schemaDir, "README.md"), "utf8");
+    for (const [name, digest] of [
+      ["bom-1.6.schema.json", "3e92dddbc30cf7f6a02b80f0942b1a4cfd4fb1c26f1dfc4310afa9d613cafb93"],
+      ["spdx.schema.json", "baa9d3bd1ed57b6751b0887edead6b5063ff53ff7429cf85d476c6c94af0166e"],
+      ["jsf-0.82.schema.json", "8bae002c25e723db7ee1f26afde680ae1a2b1a8f6b4b4b0fd65dc3becb090aae"],
+    ] as const) {
+      const bytes = readFileSync(join(schemaDir, name));
+      assert.equal(createHash("sha256").update(bytes).digest("hex"), digest);
+      assert.equal(readme.includes(digest), true);
+      assert.equal(bytes.includes(0), false);
+    }
+    assert.equal(readme.includes("55343ba19dee1785acf1ce9191540d5fd7b590db"), true);
+    assert.equal(readme.includes("Apache-2.0"), true);
+  });
+
+  it("matches every row, keeps version rows as metadata, and validates offline", () => {
+    const fixed: CryptoInventoryReport = {
+      schemaVersion: 1,
+      observedAt: "2026-12-04T00:00:00.000Z",
+      observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      rows: [
+        {
+          id: "runtime-node",
+          component: "node",
+          role: "runtime",
+          operation: "version",
+          algorithm: "SHA-256",
+          identifier: null,
+          class: "not-applicable",
+          status: "measured",
+          source: "runtime-probe",
+          scope: "cli-runtime",
+          reason: null,
+        },
+        {
+          id: "merkle-hash",
+          component: "receipt-proof",
+          role: "inclusion",
+          operation: "hash",
+          algorithm: "SHA-256",
+          identifier: null,
+          class: "hash",
+          status: "supported",
+          source: "code-constant",
+          scope: "code-profile",
+          reason: null,
+        },
+        {
+          id: "decision-cose-alg.stored",
+          component: "stored-header",
+          role: "decision-record",
+          operation: "sample",
+          algorithm: "Ed25519",
+          identifier: { namespace: "COSE", value: -19 },
+          class: "classical",
+          status: "measured",
+          source: "ledger-header",
+          scope: "stored-header",
+          reason: "unverified-header",
+        },
+        {
+          id: "anchor-receipt-alg",
+          component: "stored-header",
+          role: "anchor-receipt",
+          operation: "sample",
+          algorithm: "ES256",
+          identifier: { namespace: "COSE", value: -7 },
+          class: "classical",
+          status: "not-measured",
+          source: "ledger-header",
+          scope: "stored-header",
+          reason: "sample-absent",
+        },
+        {
+          id: "effect-key",
+          component: "state-key",
+          role: "effect",
+          operation: "public-metadata",
+          algorithm: null,
+          identifier: null,
+          class: null,
+          status: "error",
+          source: "key-file",
+          scope: "state-metadata",
+          reason: "public-key-not-spki",
+        },
+      ],
+    };
+    const text = renderCryptoCbom(fixed);
+    assert.ok(text?.endsWith("\n"));
+    const bom = bomOf(text!);
+    assert.equal(bom.$schema, "https://cyclonedx.org/schema/bom-1.6.schema.json");
+    assert.equal(bom.bomFormat, "CycloneDX");
+    assert.equal(bom.specVersion, "1.6");
+    assert.equal(bom.version, 1);
+    assert.equal(bom.metadata.properties.find((property) => property.name === "verax:crypto:schemaVersion")?.value, "1");
+    assert.deepEqual(JSON.parse(bom.metadata.properties.find((property) => property.name === "verax:crypto:observer")!.value), fixed.observer);
+    assert.equal(bom.metadata.properties.length, fixed.rows.length + 2);
+    assertParity(fixed, bom);
+    assertComponentFacts(fixed, bom);
+    assert.deepEqual(
+      bom.components.map((component) => component["bom-ref"]),
+      ["verax:crypto:merkle-hash", "verax:crypto:decision-cose-alg.stored"],
+    );
+    const originalFetch = globalThis.fetch;
+    let fetches = 0;
+    globalThis.fetch = (() => {
+      fetches += 1;
+      throw new Error("network");
+    }) as typeof fetch;
+    try {
+      assert.equal(validate(bom), true, JSON.stringify(validate.errors));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(fetches, 0);
+    const otherVersion = structuredClone(bom);
+    otherVersion.specVersion = "9.9";
+    assert.equal(validate(otherVersion), true, JSON.stringify(validate.errors));
+    assert.equal(bom.specVersion, "1.6");
+    const broken = structuredClone(bom);
+    delete (broken.components[0] as { name?: string }).name;
+    assert.equal(validate(broken), false);
+    const wrongType = structuredClone(bom);
+    wrongType.components[0]!.type = "not-a-component";
+    assert.equal(validate(wrongType), false);
+  });
+
+  it("validates a built CLI document and leaves secrets out of it", () => {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
+    }
+    env.VERAX_ANCHOR_TOKEN = TOKEN;
+    env.VERAX_ANCHOR_SERVICE = `https://${HOST}/anchor`;
+    const dir = mkdtempSync(join(tmpdir(), "verax-cbom-"));
+    try {
+      writeFileSync(join(dir, "secret.pem"), `-----BEGIN PRIVATE KEY-----\n${PRIVATE}\n-----END PRIVATE KEY-----\n`);
+      const ran = spawnSync(process.execPath, [distCli, "crypto", "--format", "cbom"], {
+        cwd: dir,
+        env,
+        encoding: "utf8",
+      });
+      assert.equal(ran.status, 0, ran.stderr ?? "");
+      assert.equal(ran.stderr, "");
+      assert.ok(ran.stdout?.endsWith("\n"));
+      const bom = bomOf(ran.stdout!);
+      assert.equal(bom.specVersion, "1.6");
+      assert.equal(validate(bom), true, JSON.stringify(validate.errors));
+      const rendered = `${ran.stdout}${ran.stderr}`;
+      for (const sentinel of [HOST, TOKEN, PRIVATE, "-----BEGIN"]) {
+        assert.equal(rendered.includes(sentinel), false, sentinel);
+      }
+      assert.equal(SECRET_VALUE_RE.test(rendered), false);
+      const report = collectCryptoInventory({ env, stateDir: null, cwd: dir });
+      const fromCollector = renderCryptoCbom(report);
+      assert.ok(fromCollector);
+      assertParity(report, bomOf(fromCollector));
+      assertClassesFromTable(report);
+      assertComponentFacts(report, bomOf(fromCollector));
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:runtime-node"), false);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:runtime-openssl"), false);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:merkle-hash"), true);
+      for (const component of bom.components) {
+        const props = component.cryptoProperties.algorithmProperties;
+        assert.equal(typeof props?.primitive, "string", component.name);
+        if (props?.primitive === "signature") assert.equal(typeof props.nistQuantumSecurityLevel, "number", component.name);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives every named row the table class, including an ec key and an rsa key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-cbom-keys-"));
+    try {
+      mkdirSync(join(dir, "keys"));
+      const ec = generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ type: "spki", format: "pem" });
+      const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" });
+      writeFileSync(join(dir, "keys", "record.public.pem"), ec);
+      writeFileSync(join(dir, "keys", "effect.public.pem"), rsa);
+      const report = collectCryptoInventory({ env: cleanEnv(), stateDir: dir, cwd: dir });
+      assert.equal(report.rows.find((row) => row.id === "record-key")?.algorithm, "ec");
+      assert.equal(report.rows.find((row) => row.id === "effect-key")?.algorithm, "rsa");
+      assertClassesFromTable(report);
+      const text = renderCryptoCbom(report);
+      assert.ok(text);
+      const bom = bomOf(text);
+      assertComponentFacts(report, bom);
+      assert.equal(validate(bom), true, JSON.stringify(validate.errors));
+      const names = new Set(bom.components.map((component) => component.name));
+      for (const name of ["ec", "rsa", "Ed25519", "EdDSA", "ES256", "ES384", "RS256", "SHA-256", "HMAC-SHA256"]) {
+        assert.equal(names.has(name), true, name);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders every table entry, and a signature component without a category fails the check", () => {
+    const rows: CryptoInventoryRow[] = Object.entries(ALGORITHM_TABLE).map(([name, fact], index) => ({
+      id: `table-${index}`,
+      component: "algorithm-table",
+      role: "fact",
+      operation: "sign",
+      algorithm: name,
+      identifier: null,
+      class: fact.class,
+      status: "supported",
+      source: "code-constant",
+      scope: "code-profile",
+      reason: null,
+    }));
+    const report: CryptoInventoryReport = {
+      schemaVersion: 1,
+      observedAt: "2026-12-04T00:00:00.000Z",
+      observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      rows,
+    };
+    const text = renderCryptoCbom(report);
+    assert.ok(text);
+    const bom = bomOf(text);
+    assert.equal(bom.components.length, Object.keys(ALGORITHM_TABLE).length);
+    assertComponentFacts(report, bom);
+    assert.equal(validate(bom), true, JSON.stringify(validate.errors));
+    const stripped = structuredClone(bom);
+    const signature = stripped.components.find((component) => component.cryptoProperties.algorithmProperties?.primitive === "signature");
+    assert.ok(signature);
+    delete signature.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel;
+    let missing = false;
+    try {
+      assertComponentFacts(report, stripped);
+    } catch {
+      missing = true;
+    }
+    assert.equal(missing, true);
+    const noPrimitive = structuredClone(bom);
+    delete noPrimitive.components[0]?.cryptoProperties.algorithmProperties?.primitive;
+    missing = false;
+    try {
+      assertComponentFacts(report, noPrimitive);
+    } catch {
+      missing = true;
+    }
+    assert.equal(missing, true);
+  });
+});

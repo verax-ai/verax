@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
 import { runCrypto } from "../packages/body/src/crypto-cli.ts";
-import type { CryptoInventoryReport } from "../packages/body/src/crypto-inventory.ts";
+import type { CryptoInventoryReport, CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const distCli = join(root, "packages", "body", "dist", "cli.js");
@@ -40,7 +40,7 @@ async function withCwd(dir: string, fn: () => Promise<void>): Promise<void> {
   }
 }
 
-async function crypto(args: string[], env: NodeJS.ProcessEnv = {}, present?: (report: CryptoInventoryReport, json: boolean) => { ok: true; text: string } | { ok: false }): Promise<{ status: number; stdout: string; stderr: string }> {
+async function crypto(args: string[], env: NodeJS.ProcessEnv = {}, present?: (report: CryptoInventoryReport, format: CryptoOutputFormat) => { ok: true; text: string } | { ok: false }): Promise<{ status: number; stdout: string; stderr: string }> {
   let stdout = "";
   let stderr = "";
   const status = await runCrypto(args, cleanEnv(env), {
@@ -112,15 +112,14 @@ function assertQuiet(stderr: string, stdout: string): void {
 }
 
 describe("verax crypto", () => {
-  it("answers help before collection and does not advertise a later format", async () => {
+  it("answers help before collection and advertises only the CBOM format", async () => {
     const help = await throughCli(["crypto", "--help"]);
     assert.equal(help.status, 0);
     assert.match(help.stdout, /^verax - /);
-    assert.match(help.stdout, /crypto \[--state <dir>\] \[--env-file <file>\] \[--json\]/);
+    assert.match(help.stdout, /crypto \[--state <dir>\] \[--env-file <file>\] \[--json \| --format cbom\]/);
+    assert.match(help.stdout, /Redirect\s+stdout to keep a CBOM file/);
     assert.equal(help.stdout.includes("schemaVersion=1"), false);
-    assert.equal(help.stdout.includes("cbom"), false);
     assert.equal(help.stdout.includes("probe-tls"), false);
-    assert.equal(help.stdout.includes("--format"), false);
     assert.equal(help.tcp, 0);
     assert.equal(help.child, 0);
   });
@@ -153,8 +152,12 @@ describe("verax crypto", () => {
 
   it("rejects arguments it does not implement and leaves stdout empty", async () => {
     for (const args of [
-      ["--format", "cbom"],
+      ["--format", "text"],
+      ["--format", "json"],
+      ["--format"],
       ["--json", "--format", "cbom"],
+      ["--format", "cbom", "--json"],
+      ["--format", "cbom", "--format", "cbom"],
       ["--probe-tls"],
       ["--json", "--json"],
       ["--state"],
@@ -228,6 +231,48 @@ describe("verax crypto", () => {
         assert.equal(ran.stdout.includes("sentinel-command-pqv0"), false);
         assert.equal(ran.stdout.includes("-----BEGIN"), false);
       });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("prints CycloneDX on stdout and keeps it aligned with the JSON report", async () => {
+    const dir = tempDir();
+    try {
+      mkdirSync(join(dir, "keys"));
+      writeFileSync(join(dir, "keys", "record.public.pem"), `-----BEGIN PRIVATE KEY-----\n${PRIVATE}\n-----END PRIVATE KEY-----\n`);
+      writeFileSync(join(dir, "note.json"), JSON.stringify({ host: HOST, token: TOKEN }));
+      const before = treeHash(dir);
+      const json = await throughCli(["crypto", "--state", dir, "--json"], { VERAX_ANCHOR_TOKEN: TOKEN, VERAX_DOWNSTREAM: join(dir, "note.json") });
+      const cbom = await throughCli(["crypto", "--state", dir, "--format", "cbom"], { VERAX_ANCHOR_TOKEN: TOKEN, VERAX_DOWNSTREAM: join(dir, "note.json") });
+      assert.equal(json.status, 0, json.stderr);
+      assert.equal(cbom.status, 0, cbom.stderr);
+      assert.equal(cbom.stderr, "");
+      assert.ok(cbom.stdout.endsWith("\n"));
+      assert.equal(cbom.tcp, 0);
+      assert.equal(cbom.child, 0);
+      assert.equal(treeHash(dir), before);
+      const report = JSON.parse(json.stdout) as CryptoInventoryReport;
+      const bom = JSON.parse(cbom.stdout) as {
+        bomFormat: string;
+        specVersion: string;
+        version: number;
+        metadata: { properties: { name: string; value: string }[] };
+      };
+      assert.equal(bom.bomFormat, "CycloneDX");
+      assert.equal(bom.specVersion, "1.6");
+      assert.equal(bom.version, 1);
+      const stored = bom.metadata.properties.filter((property) => property.name.startsWith("verax:crypto:row:"));
+      assert.deepEqual(
+        stored.map((property) => JSON.parse(property.value).id),
+        report.rows.map((row) => row.id),
+      );
+      for (const sample of [json.stdout, cbom.stdout, json.stderr, cbom.stderr]) {
+        assert.equal(sample.includes(HOST), false);
+        assert.equal(sample.includes(TOKEN), false);
+        assert.equal(sample.includes(PRIVATE), false);
+        assert.equal(sample.includes("-----BEGIN"), false);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

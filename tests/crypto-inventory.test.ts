@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { createHook } from "node:async_hooks";
 import { createHash, createPublicKey, generateKeyPairSync, verify } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -13,7 +13,9 @@ import { coseFromHex, decodeCbor, decodeCoseSign1, fixtureEd25519Pems, isCborMap
 import { verifyEffectExtract, type EffectRow } from "@cedulon/effect-extract";
 import { operatorRemovalMark, signEffectAttestation } from "@verax-ai/proxy";
 
-import { leafHash, MERKLE_HASH } from "../packages/anchor-service/src/merkle.ts";
+import { leafHash, MerkleLog, MERKLE_HASH } from "../packages/anchor-service/src/merkle.ts";
+import { issueReceipt } from "../packages/anchor-service/src/receipt.ts";
+import { renderCryptoCbom } from "../packages/body/src/crypto-cbom.ts";
 import {
   collectCryptoInventory,
   presentCryptoReport,
@@ -24,9 +26,11 @@ import {
   type CryptoInventoryReport,
   type CryptoInventoryRow,
 } from "../packages/body/src/crypto-inventory.ts";
+import { CRYPTO_DECISION_PIECE_LIMIT, CRYPTO_MANIFEST_LIMIT_BYTES, CRYPTO_SAMPLE_TAIL_BYTES } from "../packages/body/src/crypto-samples.ts";
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { storedCoseKeyAlgorithm } from "../packages/body/src/webauthn-verify.ts";
+import { legacyPieceRow, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
 import { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "../packages/proxy/src/signed-statement.ts";
 import { RECEIPT_ACCEPTANCE, RECEIPT_PROOF_HASH, decodeSign1, rootFromInclusion } from "../packages/proxy/src/transparency-receipt.ts";
 
@@ -245,6 +249,39 @@ function legacyEs256(x: Buffer, y: Buffer): string {
   return Buffer.concat([Buffer.from([0xa0 + order.length]), ...order.map((label) => item[label]!)]).toString("base64url");
 }
 
+function cborHead(major: number, n: number): Buffer {
+  if (n < 24) return Buffer.of((major << 5) | n);
+  if (n < 0x100) return Buffer.of((major << 5) | 24, n);
+  if (n < 0x10000) return Buffer.of((major << 5) | 25, n >> 8, n & 0xff);
+  const bytes = Buffer.alloc(5);
+  bytes[0] = (major << 5) | 26;
+  bytes.writeUInt32BE(n, 1);
+  return bytes;
+}
+
+function cborInt(value: number): Buffer {
+  return value < 0 ? cborHead(1, -1 - value) : cborHead(0, value);
+}
+
+function cborBstr(payload: Buffer): Buffer {
+  return Buffer.concat([cborHead(2, payload.length), payload]);
+}
+
+/** A COSE_Sign1 whose protected header names `alg` and whose signature is not checked. */
+function coseSign1(alg: number, detached: boolean): Buffer {
+  const header = Buffer.concat([Buffer.of(0xa1, 0x01), cborInt(alg)]);
+  const payload = detached ? Buffer.of(0xf6) : cborBstr(Buffer.from("p"));
+  return Buffer.concat([Buffer.of(0x84), cborBstr(header), Buffer.of(0xa0), payload, cborBstr(Buffer.from("s"))]);
+}
+
+function coseHexWithAlg(alg: number): string {
+  return coseSign1(alg, false).toString("hex");
+}
+
+function receiptB64WithAlg(alg: number): string {
+  return Buffer.concat([Buffer.of(0xd2), coseSign1(alg, true)]).toString("base64");
+}
+
 function parseTextRow(line: string): { id: string; algorithm: string | null; identifier: string } {
   const fields = new Map<string, string>();
   for (const part of line.split(" ")) {
@@ -282,9 +319,10 @@ describe("crypto inventory", () => {
     assert.equal(byId(report, "witness-key").status, "not-configured");
     assert.equal(byId(report, "passkey-enrolled").status, "not-configured");
     assert.equal(byId(report, "jwks-source").status, "not-configured");
-    assert.equal(byId(report, "anchor-receipt-alg").reason, "sample-not-implemented");
-    assert.equal(byId(report, "decision-cose-alg.stored").status, "not-measured");
-    assert.equal(byId(report, "checkpoint-cose-alg.stored").status, "not-measured");
+    assert.equal(byId(report, "anchor-receipt-alg").status, "not-configured");
+    assert.equal(byId(report, "anchor-receipt-alg").reason, null);
+    assert.equal(byId(report, "decision-cose-alg.stored").status, "not-configured");
+    assert.equal(byId(report, "checkpoint-cose-alg.stored").status, "not-configured");
     assert.equal(byId(report, "inbound-tls").reason, "external-termination-unobserved");
     assert.equal(byId(report, "outbound-tls.anchor.anchor-1").status, "not-configured");
     assert.equal(byId(report, "outbound-tls.alarm.alarm-1").status, "not-configured");
@@ -292,8 +330,9 @@ describe("crypto inventory", () => {
     assert.equal(report.rows.some((row) => row.id.startsWith("downstream-")), false);
     const text = renderCryptoText(report);
     const json = renderCryptoJson(report);
-    assert.ok(text && json);
-    assert.ok(text.endsWith("\n") && json.endsWith("\n"));
+    const cbom = renderCryptoCbom(report);
+    assert.ok(text && json && cbom);
+    assert.ok(text.endsWith("\n") && json.endsWith("\n") && cbom.endsWith("\n"));
     const parsed = JSON.parse(json) as CryptoInventoryReport;
     const lines = text.trimEnd().split("\n").slice(1).map(parseTextRow);
     assert.equal(lines.length, parsed.rows.length);
@@ -305,8 +344,18 @@ describe("crypto inventory", () => {
       assert.equal(line.algorithm, row.algorithm);
       assert.equal(line.identifier, identifier);
     }
+    const bom = JSON.parse(cbom) as { metadata: { properties: { name: string; value: string }[] } };
+    const storedRows = bom.metadata.properties.filter((property) => property.name.startsWith("verax:crypto:row:"));
+    assert.equal(storedRows.length, parsed.rows.length);
+    for (let i = 0; i < parsed.rows.length; i += 1) {
+      const stored = JSON.parse(storedRows[i]!.value) as CryptoInventoryRow;
+      assert.equal(stored.id, parsed.rows[i]!.id);
+      assert.equal(stored.algorithm, parsed.rows[i]!.algorithm);
+      assert.deepEqual(stored.identifier, parsed.rows[i]!.identifier);
+    }
     assertNoSentinels(text);
     assertNoSentinels(json);
+    assertNoSentinels(cbom);
   });
 
   it("renders one fixed report through text and JSON, including a null algorithm", () => {
@@ -359,7 +408,8 @@ describe("crypto inventory", () => {
     };
     const text = renderCryptoText(fixed);
     const json = renderCryptoJson(fixed);
-    assert.ok(text && json);
+    const cbom = renderCryptoCbom(fixed);
+    assert.ok(text && json && cbom);
     const rows = JSON.parse(json).rows as CryptoInventoryRow[];
     const lines = text.trimEnd().split("\n").slice(1).map(parseTextRow);
     assert.deepEqual(lines.map((line) => [line.id, line.algorithm, line.identifier]), [
@@ -369,14 +419,29 @@ describe("crypto inventory", () => {
     ]);
     assert.equal(rows[1]!.algorithm, null);
     assert.equal(rows[2]!.details?.version, "24.22.1");
+    const bom = JSON.parse(cbom) as { metadata: { properties: { name: string; value: string }[] } };
+    const storedRows = bom.metadata.properties
+      .filter((property) => property.name.startsWith("verax:crypto:row:"))
+      .map((property) => JSON.parse(property.value) as CryptoInventoryRow);
+    assert.deepEqual(
+      storedRows.map((row) => [row.id, row.algorithm, row.identifier === null ? "-" : `${row.identifier.namespace}:${row.identifier.value}`]),
+      [
+        ["decision-cose-alg", "Ed25519", "COSE:-19"],
+        ["effect-extract-alg", null, "-"],
+        ["runtime-node", null, "-"],
+      ],
+    );
     const leaked = structuredClone(fixed);
     leaked.rows[0]!.algorithm = "sk-leak";
     assert.equal(renderCryptoText(leaked), null);
     assert.equal(renderCryptoJson(leaked), null);
-    assert.deepEqual(presentCryptoReport(leaked, false), { ok: false });
+    assert.equal(renderCryptoCbom(leaked), null);
+    assert.deepEqual(presentCryptoReport(leaked, "text"), { ok: false });
+    assert.deepEqual(presentCryptoReport(leaked, "cbom"), { ok: false });
     const duplicate = structuredClone(fixed);
     duplicate.rows.push({ ...duplicate.rows[0]! });
     assert.equal(renderCryptoText(duplicate), null);
+    assert.equal(renderCryptoCbom(duplicate), null);
   });
 
   it("measures ML-DSA on a runtime that has it, and keeps an injected failure on one row", () => {
@@ -771,6 +836,220 @@ describe("crypto inventory", () => {
       assert.equal(treeHash(dir), before);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves stored headers not-measured when the state directory has none", () => {
+    const dir = tempDir();
+    try {
+      const report = collect({}, dir);
+      for (const id of ["anchor-receipt-alg", "decision-cose-alg.stored", "checkpoint-cose-alg.stored"]) {
+        const row = byId(report, id);
+        assert.equal(row.status, "not-measured", id);
+        assert.equal(row.reason, "sample-absent", id);
+        assert.equal(row.scope, "stored-header", id);
+        assert.equal(row.algorithm, null, id);
+      }
+      assert.equal(byId(report, "decision-cose-alg").identifier?.value, -19);
+      assert.equal(byId(report, "decision-cose-alg").scope, "synthetic");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("samples the newest stored headers and keeps a different id from the synthetic profile", () => {
+    const dir = tempDir();
+    try {
+      const legacy = `{"coseHex":"${coseHexWithAlg(-19)}","publicKeyPem":"-----BEGIN PUBLIC KEY-----\\nMCow\\n-----END PUBLIC KEY-----","host":"${HOST}"}\n`;
+      const newest = `{"coseHex":"${coseHexWithAlg(-7)}"}\n{"coseHex":"${coseHexWithAlg(-8)}","host":"${HOST}"`;
+      writeFileSync(join(dir, "decisions.jsonl"), legacy);
+      mkdirSync(join(dir, "pieces", "2026-12-a"), { recursive: true });
+      writeFileSync(join(dir, "pieces", "2026-12-a", "decisions.jsonl"), newest);
+      writeLedgerManifest(dir, { version: 1, pieces: [legacyPieceRow(), newPieceRow("2026-12-a")], countedAtMs: [] });
+      const prefix = Buffer.alloc(CRYPTO_SAMPLE_TAIL_BYTES, 0x78);
+      writeFileSync(
+        join(dir, "checkpoints.jsonl"),
+        Buffer.concat([prefix, Buffer.from(`\n{"coseHex":"${coseHexWithAlg(-8)}","service":"https://${HOST}/checkpoint"}\n`)]),
+      );
+      writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: receiptB64WithAlg(-35), service: `https://${HOST}/anchor` })}\n`);
+      const before = treeHash(dir);
+      let report: CryptoInventoryReport | undefined;
+      const seen = activityDuring(() => {
+        report = collect({}, dir);
+      });
+      assert.ok(report);
+      assert.equal(treeHash(dir), before);
+      assert.equal(seen.tcp, 0);
+      assert.equal(seen.child, 0);
+      const decision = byId(report, "decision-cose-alg.stored");
+      assert.equal(decision.status, "measured");
+      assert.equal(decision.scope, "stored-header");
+      assert.equal(decision.source, "ledger-header");
+      assert.equal(decision.identifier?.value, -7);
+      assert.equal(decision.algorithm, "ES256");
+      assert.equal(decision.reason, "unverified-header");
+      assert.equal(byId(report, "decision-cose-alg").identifier?.value, -19);
+      assert.equal(byId(report, "decision-cose-alg").algorithm, "Ed25519");
+      const checkpoint = byId(report, "checkpoint-cose-alg.stored");
+      assert.equal(checkpoint.identifier?.value, -8);
+      assert.equal(checkpoint.algorithm, "EdDSA");
+      assert.equal(checkpoint.reason, "unverified-header");
+      assert.equal(byId(report, "checkpoint-cose-alg").identifier?.value, -19);
+      const receipt = byId(report, "anchor-receipt-alg");
+      assert.equal(receipt.identifier?.value, -35);
+      assert.equal(receipt.algorithm, "ES384");
+      assert.equal(receipt.class, "classical");
+      assert.equal(receipt.reason, "unverified-header");
+      assert.notEqual(receipt.identifier?.value, byId(report, "receipt-accept.-8").identifier?.value);
+      assertNoSentinels(JSON.stringify(report));
+      assert.equal(renderCryptoText(report)?.includes("-----BEGIN"), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a legacy decision file when the directory has no manifest", () => {
+    const dir = tempDir();
+    try {
+      writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n{"coseHex":"${coseHexWithAlg(-7)}","host":"${HOST}"`);
+      const row = byId(collect({}, dir), "decision-cose-alg.stored");
+      assert.equal(row.identifier?.value, -19);
+      assert.equal(row.reason, "unverified-header");
+      assertNoSentinels(JSON.stringify(collect({}, dir)));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("records an unknown numeric id without naming an algorithm", () => {
+    const dir = tempDir();
+    try {
+      writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-999)}"}\n`);
+      const row = byId(collect({}, dir), "decision-cose-alg.stored");
+      assert.equal(row.status, "measured");
+      assert.equal(row.identifier?.namespace, "COSE");
+      assert.equal(row.identifier?.value, -999);
+      assert.equal(row.algorithm, null);
+      assert.equal(row.class, null);
+      assert.equal(row.reason, "cose-alg-unrecognized");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names a partial append and treats a malformed selected line as an error", () => {
+    const fragmentDir = tempDir();
+    const malformedDir = tempDir();
+    try {
+      writeFileSync(join(fragmentDir, "checkpoints.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}","host":"${HOST}"`);
+      const fragment = byId(collect({}, fragmentDir), "checkpoint-cose-alg.stored");
+      assert.equal(fragment.status, "not-measured");
+      assert.equal(fragment.reason, "append-fragment");
+      assert.equal(fragment.algorithm, null);
+      writeFileSync(join(malformedDir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n{"host":"${HOST}","coseHex":1}\n`);
+      const malformed = byId(collect({}, malformedDir), "decision-cose-alg.stored");
+      assert.equal(malformed.status, "error");
+      assert.equal(malformed.reason, "sample-malformed");
+      assert.equal(malformed.algorithm, null);
+      assertNoSentinels(JSON.stringify(collect({}, fragmentDir)) + JSON.stringify(collect({}, malformedDir)));
+    } finally {
+      rmSync(fragmentDir, { recursive: true, force: true });
+      rmSync(malformedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops at the read budget and does not fall back past it", () => {
+    const tailDir = tempDir();
+    const pieceDir = tempDir();
+    const manifestDir = tempDir();
+    try {
+      writeFileSync(join(tailDir, "decisions.jsonl"), Buffer.alloc(CRYPTO_SAMPLE_TAIL_BYTES + 32, 0x78));
+      assert.equal(byId(collect({}, tailDir), "decision-cose-alg.stored").reason, "sample-limit");
+      const pieces = [legacyPieceRow()];
+      for (let i = 0; i < CRYPTO_DECISION_PIECE_LIMIT; i += 1) pieces.push(newPieceRow(`2026-12-${String.fromCharCode(97 + i)}`));
+      writeLedgerManifest(pieceDir, { version: 1, pieces, countedAtMs: [] });
+      writeFileSync(join(pieceDir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-7)}","host":"${HOST}"}\n`);
+      const capped = byId(collect({}, pieceDir), "decision-cose-alg.stored");
+      assert.equal(capped.reason, "sample-limit");
+      assert.equal(capped.algorithm, null);
+      const over = Buffer.alloc(CRYPTO_MANIFEST_LIMIT_BYTES + 1, 0x61);
+      over.write(HOST);
+      writeFileSync(join(manifestDir, "ledger-manifest.json"), over);
+      writeFileSync(join(manifestDir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-7)}"}\n`);
+      const limited = byId(collect({}, manifestDir), "decision-cose-alg.stored");
+      assert.equal(limited.reason, "sample-limit");
+      assert.equal(limited.algorithm, null);
+      assertNoSentinels(JSON.stringify(collect({}, pieceDir)) + JSON.stringify(collect({}, manifestDir)));
+    } finally {
+      rmSync(tailDir, { recursive: true, force: true });
+      rmSync(pieceDir, { recursive: true, force: true });
+      rmSync(manifestDir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a manifest that leaves the state directory and a non-regular evidence file", () => {
+    const confined = tempDir();
+    const irregular = tempDir();
+    const linked = tempDir();
+    try {
+      writeLedgerManifest(confined, {
+        version: 1,
+        pieces: [{ ...legacyPieceRow(), decisions: `../${PATH}/decisions.jsonl` }],
+        countedAtMs: [],
+      });
+      const refused = byId(collect({}, confined), "decision-cose-alg.stored");
+      assert.equal(refused.status, "error");
+      assert.equal(refused.reason, "evidence-refused");
+      mkdirSync(join(irregular, "decisions.jsonl"));
+      writeFileSync(join(irregular, "decisions.jsonl", "note"), HOST);
+      mkdirSync(join(irregular, "checkpoints.jsonl"));
+      const directory = collect({}, irregular);
+      assert.equal(byId(directory, "decision-cose-alg.stored").reason, "evidence-not-regular");
+      assert.equal(byId(directory, "checkpoint-cose-alg.stored").reason, "evidence-not-regular");
+      const targetDir = join(linked, "target-dir");
+      mkdirSync(targetDir);
+      writeFileSync(join(targetDir, "row.jsonl"), `{"receiptB64":"${receiptB64WithAlg(-7)}","host":"${HOST}"}\n`);
+      if (process.platform === "win32") symlinkSync(targetDir, join(linked, "checkpoint-anchors.jsonl"), "junction");
+      else symlinkSync(join(targetDir, "row.jsonl"), join(linked, "checkpoint-anchors.jsonl"));
+      const link = byId(collect({}, linked), "anchor-receipt-alg");
+      assert.equal(link.status, "error");
+      assert.equal(link.reason, "evidence-not-regular");
+      assert.equal(link.algorithm, null);
+      assertNoSentinels(JSON.stringify(collect({}, confined)) + JSON.stringify(directory) + JSON.stringify(collect({}, linked)));
+    } finally {
+      rmSync(confined, { recursive: true, force: true });
+      rmSync(irregular, { recursive: true, force: true });
+      rmSync(linked, { recursive: true, force: true });
+    }
+  });
+
+  it("checks the repository receipt issuer at COSE -8 and can store another accepted id", () => {
+    const fixturePath = join(fileURLToPath(new URL(".", import.meta.url)), "fixtures", "anchor-capsule", "checkpoint-anchors.jsonl");
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as { receiptB64: string };
+    assert.equal(decodeSign1(Buffer.from(fixture.receiptB64, "base64")).protectedHeader.get(1), -8);
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const log = new MerkleLog();
+    const index = log.append({ entry: Buffer.alloc(32, 9), ownerId: "crypto-inventory", atMs: 0 });
+    const issued = issueReceipt(log, index, privateKey.export({ type: "pkcs8", format: "pem" }).toString());
+    assert.equal(decodeSign1(issued.receipt).protectedHeader.get(1), -8);
+    const copied = tempDir();
+    const other = tempDir();
+    try {
+      writeFileSync(join(copied, "checkpoint-anchors.jsonl"), readFileSync(fixturePath));
+      const fromFixture = byId(collect({}, copied), "anchor-receipt-alg");
+      assert.equal(fromFixture.identifier?.value, -8);
+      assert.equal(fromFixture.algorithm, "EdDSA");
+      assert.equal(fromFixture.reason, "unverified-header");
+      assert.equal(JSON.stringify(collect({}, copied)).includes("127.0.0.1"), false);
+      assert.equal(JSON.stringify(collect({}, copied)).includes(fixture.receiptB64.slice(0, 24)), false);
+      writeFileSync(join(other, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: receiptB64WithAlg(-19) })}\n`);
+      const stored = byId(collect({}, other), "anchor-receipt-alg");
+      assert.equal(stored.identifier?.value, -19);
+      assert.equal(stored.algorithm, "Ed25519");
+      assert.notEqual(stored.identifier?.value, -8);
+    } finally {
+      rmSync(copied, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
     }
   });
 });

@@ -1,8 +1,9 @@
 /**
  * Offline cryptographic inventory. One report per call: runtime versions,
- * code profiles read from the functions that use them, and metadata from
- * paths the caller named. No private keys, no network, no child processes,
- * no ledger sample, and no readiness verdict.
+ * code profiles read from the functions that use them, metadata from paths
+ * the caller named, and at most one stored header each for a decision, a
+ * checkpoint, and an anchor receipt. No private keys, no network, no child
+ * processes, and no readiness verdict.
  */
 import {
   createHash,
@@ -36,7 +37,10 @@ import { AGENT_TOKEN_ALGS } from "./auth.ts";
 import { bodyVersion } from "./body-version.ts";
 import { isAllowedAlarmWebhookUrl, parseJwksPin } from "./config.ts";
 import { CONTROL_CHALLENGE_HASH } from "./control-signature.ts";
+import { classForAlgorithm, type AlgorithmClass } from "./crypto-algorithms.ts";
+import { renderCryptoCbom } from "./crypto-cbom.ts";
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "./crypto-ml-dsa-vector.ts";
+import { collectStoredHeaderRows } from "./crypto-samples.ts";
 import { DEMO_JOSE_ALG } from "./demo.ts";
 import { parseDownstreamDocument, type DownstreamSpec } from "./downstream.ts";
 import { START_ROW_SIGN_ALG } from "./heartbeat.ts";
@@ -71,7 +75,7 @@ const JOSE_KTY = new Set<string>(["EC", "OKP", "RSA"]);
 const JOSE_CRV = new Set<string>(["P-256", "Ed25519"]);
 const KEY_TYPES = ["ed25519", "ec", "rsa", "dsa"] as const;
 
-export type CryptoClass = "classical" | "hybrid" | "post-quantum" | "symmetric-256" | "hash" | "not-applicable";
+export type CryptoClass = AlgorithmClass;
 export type CryptoStatus =
   | "measured"
   | "configured"
@@ -126,6 +130,7 @@ export type CryptoInventoryReport = {
   observer: CryptoObserver;
   rows: CryptoInventoryRow[];
 };
+export type CryptoOutputFormat = "text" | "json" | "cbom";
 export type ProbeOutcome = "ok" | "unsupported" | "error";
 export type CryptoProbes = { sign?: ProbeOutcome; verify?: ProbeOutcome };
 export type CollectCryptoOptions = {
@@ -253,6 +258,22 @@ function coseIdentifier(alg: number): CryptoIdentifier {
   return { namespace: "COSE", value: alg };
 }
 
+/** Name a COSE algorithm id. An unknown integer stays an identifier with no class. */
+export function describeCoseAlgorithm(alg: number | null): {
+  algorithm: string | null;
+  identifier: CryptoIdentifier | null;
+  class: CryptoClass | null;
+  reason: string | null;
+} {
+  if (alg === null || !Number.isInteger(alg)) {
+    return { algorithm: null, identifier: null, class: null, reason: "cose-header-unreadable" };
+  }
+  const identifier: CryptoIdentifier = { namespace: "COSE", value: alg };
+  const algorithm = COSE_NAME[alg] ?? null;
+  if (!algorithm) return { algorithm: null, identifier, class: null, reason: "cose-alg-unrecognized" };
+  return { algorithm, identifier, class: classForAlgorithm(algorithm), reason: null };
+}
+
 function joseIdentifier(alg: string): CryptoIdentifier {
   return { namespace: "JOSE", value: alg };
 }
@@ -270,10 +291,8 @@ function coseAlg(coseHex: string): number | null {
 }
 
 function namedCose(alg: number | null): { algorithm: string | null; class: CryptoClass | null; reason: string | null } {
-  if (alg === null) return { algorithm: null, class: null, reason: "cose-header-unreadable" };
-  const algorithm = COSE_NAME[alg] ?? null;
-  if (!algorithm) return { algorithm: null, class: null, reason: "cose-alg-unrecognized" };
-  return { algorithm, class: algorithm === "SHA-256" ? "hash" : "classical", reason: null };
+  const described = describeCoseAlgorithm(alg);
+  return { algorithm: described.algorithm, class: described.class, reason: described.reason };
 }
 
 function isUnsupportedProbe(err: unknown): boolean {
@@ -328,13 +347,14 @@ function probeVerify(): ProbeOutcome {
 
 function pqRow(id: string, operation: "sign" | "verify", outcome: ProbeOutcome): CryptoInventoryRow {
   const measured = outcome === "ok";
+  const algorithm = measured ? "ML-DSA-87" : null;
   return row({
     id,
     component: "ml-dsa",
     role: operation === "sign" ? "ephemeral-sign" : "fixed-vector-verify",
     operation,
-    algorithm: measured ? "ML-DSA-87" : null,
-    class: measured ? "post-quantum" : null,
+    algorithm,
+    class: classForAlgorithm(algorithm),
     status: measured ? "measured" : outcome === "unsupported" ? "not-measured" : "error",
     source: "runtime-probe",
     scope: "cli-runtime",
@@ -359,18 +379,18 @@ function versionRow(id: string, component: string, version: string | undefined):
 }
 
 function hashRow(id: string, component: string, role: string, hash: string): CryptoInventoryRow {
-  const sha = hash === "sha256";
+  const algorithm = hash === "sha256" ? "SHA-256" : null;
   return row({
     id,
     component,
     role,
     operation: "hash",
-    algorithm: sha ? "SHA-256" : null,
-    class: sha ? "hash" : null,
+    algorithm,
+    class: classForAlgorithm(algorithm),
     status: "supported",
     source: "code-constant",
     scope: "code-profile",
-    reason: sha ? null : "hash-unrecognized",
+    reason: algorithm === null ? "hash-unrecognized" : null,
   });
 }
 
@@ -428,33 +448,19 @@ function keyRow(id: string, role: string, found: PublicRead | "absent"): CryptoI
       reason: found.reason,
     });
   }
-  const expected = found.type === "ed25519";
-  const classical = expected || found.type === "ec" || found.type === "rsa";
+  const algorithm = found.type === "ed25519" ? "Ed25519" : found.type;
   return row({
     id,
     component: "state-key",
     role,
     operation: "public-metadata",
-    algorithm: expected ? "Ed25519" : found.type,
-    class: classical ? "classical" : null,
+    algorithm,
+    class: classForAlgorithm(algorithm),
     status: "measured",
     source: "key-file",
     scope: "state-metadata",
-    reason: expected ? null : "key-algorithm-mismatch",
+    reason: algorithm === "Ed25519" ? null : "key-algorithm-mismatch",
     details: found.curve ? { namedCurve: found.curve } : undefined,
-  });
-}
-
-function sampleRow(id: string, role: string): CryptoInventoryRow {
-  return row({
-    id,
-    component: "stored-header",
-    role,
-    operation: "sample",
-    status: "not-measured",
-    source: "ledger-header",
-    scope: "stored-header",
-    reason: "sample-not-implemented",
   });
 }
 
@@ -540,7 +546,7 @@ function syntheticRows(): CryptoInventoryRow[] {
         role: "effect-extract",
         operation: "sign",
         algorithm: extractOk ? "Ed25519" : null,
-        class: extractOk ? "classical" : null,
+        class: extractOk ? classForAlgorithm("Ed25519") : null,
         status: extractOk ? "measured" : "error",
         source: "in-memory-sign",
         scope: "synthetic",
@@ -570,7 +576,7 @@ function codeRows(): CryptoInventoryRow[] {
       role,
       operation: "sign",
       algorithm: "Ed25519",
-      class: "classical",
+      class: classForAlgorithm("Ed25519"),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
@@ -585,7 +591,7 @@ function codeRows(): CryptoInventoryRow[] {
       operation: "sign",
       algorithm: "ES256",
       identifier: joseIdentifier("ES256"),
-      class: "classical",
+      class: classForAlgorithm("ES256"),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
@@ -615,7 +621,7 @@ function codeRows(): CryptoInventoryRow[] {
       operation: "hash",
       algorithm: statementHashRecognized ? "SHA-256" : null,
       identifier: coseIdentifier(HASH_SHA256),
-      class: statementHashRecognized ? "hash" : null,
+      class: classForAlgorithm(statementHashRecognized ? "SHA-256" : null),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
@@ -643,7 +649,7 @@ function codeRows(): CryptoInventoryRow[] {
       role: "signature-key",
       operation: "verify",
       algorithm: ledger.algorithm,
-      class: "classical",
+      class: classForAlgorithm(ledger.algorithm),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
@@ -656,16 +662,13 @@ function codeRows(): CryptoInventoryRow[] {
       role: "receipt-key",
       operation: "verify",
       algorithm: third.algorithm,
-      class: "classical",
+      class: classForAlgorithm(third.algorithm),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
       recognized: third.recognized,
       unrecognized: "sign-profile-unrecognized",
     }),
-    sampleRow("anchor-receipt-alg", "anchor-receipt"),
-    sampleRow("decision-cose-alg.stored", "decision-record"),
-    sampleRow("checkpoint-cose-alg.stored", "checkpoint"),
     ...AGENT_TOKEN_ALGS.map((alg) =>
       profileRow({
         id: `agent-token-accept.${alg}`,
@@ -674,7 +677,7 @@ function codeRows(): CryptoInventoryRow[] {
         operation: "verify",
         algorithm: alg,
         identifier: joseIdentifier(alg),
-        class: "classical",
+        class: classForAlgorithm(alg),
         status: "supported",
         source: "code-constant",
         scope: "code-profile",
@@ -694,7 +697,7 @@ function codeRows(): CryptoInventoryRow[] {
       role: "signin",
       operation: "mac",
       algorithm: "HMAC-SHA256",
-      class: "symmetric-256",
+      class: classForAlgorithm("HMAC-SHA256"),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
@@ -708,7 +711,7 @@ function codeRows(): CryptoInventoryRow[] {
       role: "enroll",
       operation: "mac",
       algorithm: "HMAC-SHA256",
-      class: "symmetric-256",
+      class: classForAlgorithm("HMAC-SHA256"),
       status: "supported",
       source: "code-constant",
       scope: "code-profile",
@@ -779,7 +782,7 @@ function projectJwk(ordinal: number, key: Record<string, unknown>): CryptoInvent
     operation: "metadata",
     algorithm,
     identifier: algorithm ? joseIdentifier(algorithm) : null,
-    class: algorithm ? "classical" : null,
+    class: classForAlgorithm(algorithm),
     status: "configured",
     source: "config",
     scope: "configuration",
@@ -887,7 +890,7 @@ function downstreamRows(
           role: "effect-pin",
           operation: "metadata",
           algorithm: independent ? "Ed25519" : null,
-          class: independent ? "classical" : null,
+          class: classForAlgorithm(independent ? "Ed25519" : null),
           status: independent ? "configured" : "error",
           source: "config",
           scope: "configuration",
@@ -1025,6 +1028,7 @@ export function collectCryptoInventory(options: CollectCryptoOptions): CryptoInv
     keyRow("effect-key", "effect", effect),
     keyRow("witness-key", "witness", witness),
     ...codeRows(),
+    ...collectStoredHeaderRows(stateDir),
     ...jwks.rows,
     ...downstreamRows(env, options.cwd, stateDir, record, effect),
     ...passkeyRows(stateDir),
@@ -1122,13 +1126,21 @@ function uniqueIds(rows: readonly CryptoInventoryRow[]): boolean {
   return true;
 }
 
+/** True when every field the renderers print is a fixed token and ids are unique. */
+export function cryptoReportSafe(report: CryptoInventoryReport): boolean {
+  if (!uniqueIds(report.rows) || !report.rows.every(rowSafe)) return false;
+  if (report.observer.process !== "verax crypto" || report.schemaVersion !== 1) return false;
+  return safeToken(report.observedAt) && safeToken(report.observer.node) && safeToken(report.observer.openssl) && safeToken(report.observer.bodyVersion);
+}
+
+/** The secret backstop and a control character both refuse a finished rendering. */
+export function cryptoOutputAcceptable(text: string): boolean {
+  return !SECRET_VALUE_RE.test(text) && !hasControl(text.replace(/\n/g, ""));
+}
+
 /** One text line per row. Null when the report cannot be shown safely. */
 export function renderCryptoText(report: CryptoInventoryReport): string | null {
-  if (!uniqueIds(report.rows) || !report.rows.every(rowSafe)) return null;
-  if (!safeToken(report.observedAt) || !safeToken(report.observer.node) || !safeToken(report.observer.openssl) || !safeToken(report.observer.bodyVersion)) {
-    return null;
-  }
-  if (report.observer.process !== "verax crypto" || report.schemaVersion !== 1) return null;
+  if (!cryptoReportSafe(report)) return null;
   const header = `schemaVersion=1 observedAt=${report.observedAt} process="verax crypto" node=${report.observer.node} openssl=${report.observer.openssl} bodyVersion=${report.observer.bodyVersion}`;
   const lines = report.rows.map((item) => {
     const identifier = identifierToken(item.identifier);
@@ -1145,22 +1157,21 @@ export function renderCryptoText(report: CryptoInventoryReport): string | null {
     ].join(" ");
   });
   const text = `${[header, ...lines].join("\n")}\n`;
-  if (SECRET_VALUE_RE.test(text) || hasControl(text.replace(/\n/g, ""))) return null;
+  if (!cryptoOutputAcceptable(text)) return null;
   return text;
 }
 
 /** The report as JSON. Null when it cannot be shown safely. */
 export function renderCryptoJson(report: CryptoInventoryReport): string | null {
-  if (!uniqueIds(report.rows) || !report.rows.every(rowSafe)) return null;
-  if (report.observer.process !== "verax crypto" || report.schemaVersion !== 1) return null;
+  if (!cryptoReportSafe(report)) return null;
   const text = `${JSON.stringify(report)}\n`;
-  if (SECRET_VALUE_RE.test(text) || hasControl(text.replace(/\n/g, ""))) return null;
+  if (!cryptoOutputAcceptable(text)) return null;
   return text;
 }
 
 /** Render, then refuse output the secret backstop or a control character would make unsafe. */
-export function presentCryptoReport(report: CryptoInventoryReport, json: boolean): { ok: true; text: string } | { ok: false } {
-  const text = json ? renderCryptoJson(report) : renderCryptoText(report);
-  if (!text || SECRET_VALUE_RE.test(text)) return { ok: false };
+export function presentCryptoReport(report: CryptoInventoryReport, format: CryptoOutputFormat): { ok: true; text: string } | { ok: false } {
+  const text = format === "json" ? renderCryptoJson(report) : format === "cbom" ? renderCryptoCbom(report) : renderCryptoText(report);
+  if (!text || !cryptoOutputAcceptable(text)) return { ok: false };
   return { ok: true, text };
 }

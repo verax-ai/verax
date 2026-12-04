@@ -2,7 +2,7 @@ import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { loadEnvFile } from "./init-local.ts";
-import { collectCryptoInventory, presentCryptoReport } from "./crypto-inventory.ts";
+import { collectCryptoInventory, presentCryptoReport, type CryptoOutputFormat } from "./crypto-inventory.ts";
 
 const USAGE = "crypto-usage\n";
 const ENV_FILE = "crypto-env-file\n";
@@ -13,11 +13,11 @@ export type CryptoIo = {
   stdout: { write(s: string): unknown };
   stderr: { write(s: string): unknown };
   /** Test seam. The command uses `presentCryptoReport`. */
-  present?: typeof presentCryptoReport;
+  present?: (report: Parameters<typeof presentCryptoReport>[0], format: CryptoOutputFormat) => ReturnType<typeof presentCryptoReport>;
 };
 
 type Parsed =
-  | { ok: true; state: string | null; envFile: string | null; json: boolean }
+  | { ok: true; state: string | null; envFile: string | null; format: CryptoOutputFormat }
   | { ok: false };
 
 /**
@@ -38,7 +38,7 @@ function parseCryptoArgs(argv: readonly string[]): Parsed {
   let state: string | null = null;
   let envFile: string | null = null;
   let json = false;
-  let format = false;
+  let cbom = false;
   const seen = new Set<string>();
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -48,21 +48,31 @@ function parseCryptoArgs(argv: readonly string[]): Parsed {
       json = true;
       continue;
     }
-    if (arg === "--state" || arg === "--env-file" || arg === "--format") {
+    if (arg === "--format") {
+      if (seen.has(arg)) return { ok: false };
+      seen.add(arg);
+      const value = argv[i + 1];
+      if (value === undefined || value.startsWith("-")) return { ok: false };
+      i += 1;
+      if (value !== "cbom") return { ok: false };
+      cbom = true;
+      continue;
+    }
+    if (arg === "--state" || arg === "--env-file") {
       if (seen.has(arg)) return { ok: false };
       seen.add(arg);
       const value = argv[i + 1];
       if (value === undefined || value.startsWith("-")) return { ok: false };
       i += 1;
       if (arg === "--state") state = value;
-      else if (arg === "--env-file") envFile = value;
-      else format = true;
+      else envFile = value;
       continue;
     }
     return { ok: false };
   }
-  if (format || (json && format)) return { ok: false };
-  return { ok: true, state, envFile, json };
+  if (json && cbom) return { ok: false };
+  const format: CryptoOutputFormat = json ? "json" : cbom ? "cbom" : "text";
+  return { ok: true, state, envFile, format };
 }
 
 function selectedState(flag: string | null, env: NodeJS.ProcessEnv): string | null {
@@ -103,7 +113,7 @@ export async function runCrypto(args: readonly string[], env: NodeJS.ProcessEnv,
   let presented: ReturnType<typeof presentCryptoReport>;
   try {
     const report = collectCryptoInventory({ env: copied, stateDir, cwd });
-    presented = (io.present ?? presentCryptoReport)(report, parsed.json);
+    presented = (io.present ?? presentCryptoReport)(report, parsed.format);
   } catch {
     io.stderr.write(REFUSED);
     return 1;
