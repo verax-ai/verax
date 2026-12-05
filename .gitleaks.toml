@@ -18,5 +18,12 @@ regexTarget = "match"
 regexes = ['''^(authenticatorData|tenantKey)"''']
 
 [[allowlists]]
+description = "verax crypto tests: sentinel values the tests plant to prove the inventory never echoes them (a fake token, a fake env line, a row id, and a PEM header wrapped around the word sentinel); only these values, only in these files"
+condition = "AND"
+paths = ['''^tests/crypto-(cli|cbom|inventory)\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^sk-sentinel-anchor-pqv0$''', '''^VERAX_JWKS_PIN=ok$''', '''^passkey-offer\.-257$''', '''\$\{sentinel\}''']
+
+[[allowlists]]
 description = "Test signing keys that say so in their file name"
 paths = ['''\.TEST-KEY-NOT-A-SECRET\.pem$''']
