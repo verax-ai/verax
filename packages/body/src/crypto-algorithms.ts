@@ -164,9 +164,12 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   // The named curve is a parameter of that algorithm (section 2.1.1.1) and stays
   // in `curve`. secp256r1 = 1.2.840.10045.3.1.7 is not this field.
   // SP 800-57 Part 1 Rev. 5 Table 2: ECC f = 256-383 is strength 128.
-  // ECDSA-P256 is used when the certificate key usage includes a signature use.
-  // The TLS client verifies the server handshake signature with that key.
-  // P-256 is the same curve when the certificate does not state that use.
+  // ECDSA-P256 is used when the certificate key usage includes a signature
+  // use, or when a TLS 1.3 handshake verifies CertificateVerify with this
+  // P-256 key. RFC 8446 section 4.2.3 names that scheme ecdsa_secp256r1_sha256.
+  // The TLS client verifies it.
+  // P-256 is the same curve when keyUsage is present without a signature bit,
+  // and when keyUsage is absent but the handshake scheme was not read as ECDSA.
   "ECDSA-P256": {
     class: "classical",
     primitive: "signature",
@@ -189,7 +192,8 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   },
   // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp384r1; the curve
   // stays in `curve`. SP 800-57 Table 2: ECC f = 384-511 is strength 192.
-  // The TLS client verifies the handshake signature when the certificate states that use.
+  // The TLS client verifies the handshake signature when the certificate states that use,
+  // or when the TLS 1.3 scheme for this curve is ECDSA.
   "ECDSA-P384": {
     class: "classical",
     primitive: "signature",
@@ -212,7 +216,8 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   },
   // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp521r1; the curve
   // stays in `curve`. SP 800-57 Table 2: ECC f >= 512 is strength 256.
-  // The TLS client verifies the handshake signature when the certificate states that use.
+  // The TLS client verifies the handshake signature when the certificate states that use,
+  // or when the TLS 1.3 scheme for this curve is ECDSA.
   "ECDSA-P521": {
     class: "classical",
     primitive: "signature",

@@ -64,6 +64,8 @@ export type TlsProbeSocket = {
   getCipher?: () => { name?: string; standardName?: string; version?: string };
   getProtocol?: () => string | null;
   getPeerCertificate?: (detailed?: boolean) => object | null;
+  /** SSL_get_shared_sigalgs. Empty on a TLS 1.3 client that was not asked for a certificate. */
+  getSharedSigalgs?: () => unknown;
 };
 
 export type TlsProbeOptions = {
@@ -196,28 +198,34 @@ function keyUsageBit(payload: Buffer, unused: number, bit: number): boolean {
  * `X509Certificate.keyUsage` on Node 24.22.1 is the extended-key-usage OID
  * list (`ncrypto` reads `NID_ext_key_usage`), so a leaf with digitalSignature
  * and serverAuth reports the serverAuth OID from that property.
+ *
+ * `signature` is a signature bit. `other` is a keyUsage extension without
+ * one. `absent` is a certificate that has no keyUsage extension. A walker
+ * that cannot finish does not claim the extension is absent.
  */
-function signatureKeyUsage(raw: Buffer): boolean {
+type KeyUsageState = "signature" | "other" | "absent";
+
+function keyUsageState(raw: Buffer): KeyUsageState {
   const certificate = readTlv(raw, 0);
-  if (!certificate || certificate.tag !== 0x30) return false;
+  if (!certificate || certificate.tag !== 0x30) return "other";
   const tbs = readTlv(raw, certificate.valueStart);
-  if (!tbs || tbs.tag !== 0x30 || tbs.end > certificate.end) return false;
+  if (!tbs || tbs.tag !== 0x30 || tbs.end > certificate.end) return "other";
   let extensions: { valueStart: number; end: number } | undefined;
   for (let offset = tbs.valueStart; offset < tbs.end; ) {
     const field = readTlv(raw, offset);
-    if (!field || field.end <= offset) return false;
+    if (!field || field.end <= offset) return "other";
     if (field.tag === 0xa3) {
       const inner = readTlv(raw, field.valueStart);
-      if (!inner || inner.tag !== 0x30 || inner.end > field.end) return false;
+      if (!inner || inner.tag !== 0x30 || inner.end > field.end) return "other";
       extensions = inner;
       break;
     }
     offset = field.end;
   }
-  if (!extensions) return false;
+  if (!extensions) return "absent";
   for (let offset = extensions.valueStart; offset < extensions.end; ) {
     const extension = readTlv(raw, offset);
-    if (!extension || extension.tag !== 0x30 || extension.end <= offset) return false;
+    if (!extension || extension.tag !== 0x30 || extension.end <= offset) return "other";
     offset = extension.end;
     const id = readTlv(raw, extension.valueStart);
     if (!id || id.tag !== 0x06 || id.end > extension.end) continue;
@@ -226,21 +234,26 @@ function signatureKeyUsage(raw: Buffer): boolean {
     const marker = readTlv(raw, cursor);
     if (marker && marker.tag === 0x01 && marker.end <= extension.end) cursor = marker.end;
     const value = readTlv(raw, cursor);
-    if (!value || value.tag !== 0x04 || value.end > extension.end) return false;
+    if (!value || value.tag !== 0x04 || value.end > extension.end) return "other";
     const bits = readTlv(raw, value.valueStart);
-    if (!bits || bits.tag !== 0x03 || bits.end > value.end || bits.valueStart >= bits.end) return false;
+    if (!bits || bits.tag !== 0x03 || bits.end > value.end || bits.valueStart >= bits.end) return "other";
     const unused = raw[bits.valueStart];
-    if (unused === undefined || unused > 7) return false;
+    if (unused === undefined || unused > 7) return "other";
     const payload = raw.subarray(bits.valueStart + 1, bits.end);
-    return SIGNATURE_KEY_USAGE_BITS.some((bit) => keyUsageBit(payload, unused, bit));
+    return SIGNATURE_KEY_USAGE_BITS.some((bit) => keyUsageBit(payload, unused, bit)) ? "signature" : "other";
   }
-  return false;
+  return "absent";
+}
+
+function signatureKeyUsage(raw: Buffer): boolean {
+  return keyUsageState(raw) === "signature";
 }
 
 /**
  * Key type and curve or modulus come from `X509Certificate.publicKey`.
  * An EC key whose keyUsage extension has a signature bit is the signature
  * entry for that curve. Absent that bit, the EC key stays the curve.
+ * The probe applies the handshake scheme only when keyUsage itself is absent.
  */
 export function peerKeyFromCertificate(raw: Buffer): PeerKey {
   try {
@@ -275,6 +288,74 @@ export function peerKeyFromCertificate(raw: Buffer): PeerKey {
   }
 }
 
+/**
+ * Node's getSharedSigalgs formats ECDSA as "ECDSA+" and the hash short name.
+ * The TLS 1.3 names are the IANA schemes from RFC 8446 section 4.2.3.
+ */
+const HANDSHAKE_CURVE: Readonly<Record<string, { signature: string; schemes: readonly string[] }>> = {
+  "P-256": { signature: "ECDSA-P256", schemes: ["ECDSA+SHA256", "ecdsa_secp256r1_sha256"] },
+  "P-384": { signature: "ECDSA-P384", schemes: ["ECDSA+SHA384", "ecdsa_secp384r1_sha384"] },
+  "P-521": { signature: "ECDSA-P521", schemes: ["ECDSA+SHA512", "ecdsa_secp521r1_sha512"] },
+};
+
+function sharedSigalgs(socket: TlsProbeSocket): string[] | undefined {
+  if (typeof socket.getSharedSigalgs !== "function") return undefined;
+  let value: unknown;
+  try {
+    value = socket.getSharedSigalgs();
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const names = value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0 && entry.length <= 64);
+  return names.length === 0 ? undefined : names;
+}
+
+function negotiatedProtocol(socket: TlsProbeSocket): string | undefined {
+  if (typeof socket.getProtocol !== "function") return undefined;
+  try {
+    const value = socket.getProtocol();
+    return typeof value === "string" && value.length > 0 ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A certificate with no keyUsage extension does not say whether the key
+ * signs. In TLS 1.3 the client still verifies CertificateVerify with that
+ * key (RFC 8446 section 4.4.3). Section 4.2.3 allows one ECDSA scheme for
+ * each of these curves.
+ *
+ * getSharedSigalgs() is SSL_get_shared_sigalgs. On a TLS 1.3 client the
+ * list is empty: the server sends signature_algorithms only in
+ * CertificateRequest, and this probe does not offer a client certificate.
+ * OpenSSL keeps the CertificateVerify scheme for
+ * SSL_get_peer_signature_type_nid. Node's socket does not expose that call.
+ *
+ * An empty or missing list is not a read of the scheme. The negotiated
+ * protocol is the value this socket does expose. TLSv1.3 and one of these
+ * curves fix the scheme, so the row is the signature entry. A non-empty
+ * list is used as given: a matching name selects that entry, and any other
+ * list leaves the curve with signature-scheme-unrecognized. When the list
+ * is missing and the protocol is not TLSv1.3, the curve stays and the
+ * reason is signature-scheme-unreadable. A keyUsage extension that is
+ * present is the certificate's answer and is not replaced.
+ */
+function applyHandshakeScheme(socket: TlsProbeSocket, raw: Buffer, peer: PeerKey): PeerKey {
+  if (peer.status !== "measured" || peer.algorithm === null) return peer;
+  if (keyUsageState(raw) !== "absent") return peer;
+  const known = HANDSHAKE_CURVE[peer.algorithm];
+  if (!known) return peer;
+  const schemes = sharedSigalgs(socket);
+  if (schemes) {
+    if (schemes.some((name) => known.schemes.includes(name))) return measuredKey(known.signature, peer.details);
+    return { ...peer, reason: "signature-scheme-unrecognized" };
+  }
+  if (negotiatedProtocol(socket) === "TLSv1.3") return measuredKey(known.signature, peer.details);
+  return { ...peer, reason: "signature-scheme-unreadable" };
+}
+
 function peerMetadata(socket: TlsProbeSocket): PeerKey {
   let raw: Buffer | null = null;
   try {
@@ -284,7 +365,7 @@ function peerMetadata(socket: TlsProbeSocket): PeerKey {
     raw = null;
   }
   if (!raw) return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
-  return peerKeyFromCertificate(raw);
+  return applyHandshakeScheme(socket, raw, peerKeyFromCertificate(raw));
 }
 
 function connectRow(
