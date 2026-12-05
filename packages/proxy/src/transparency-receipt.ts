@@ -157,23 +157,40 @@ export function decodeSign1(bytes: Uint8Array): Sign1 {
   return { protectedBytes: p, protectedHeader, unprotected: u, payload, signature };
 }
 
+/**
+ * COSE algorithms a receipt may use, in the order `verifyCoseSignature` checks them.
+ * EdDSA/Ed25519 (-8, -19), ES256 (-7) on prime256v1, ES384 (-35) on secp384r1.
+ * The verifier keeps this array. Callers receive a frozen copy.
+ */
+const RECEIPT_RULES = [
+  { alg: -8, keyType: "ed25519" },
+  { alg: -19, keyType: "ed25519" },
+  { alg: -7, keyType: "ec", curve: "prime256v1", digest: "sha256" },
+  { alg: -35, keyType: "ec", curve: "secp384r1", digest: "sha384" },
+] as const;
+
+export const RECEIPT_ACCEPTANCE: typeof RECEIPT_RULES = Object.freeze(
+  RECEIPT_RULES.map((rule) => Object.freeze({ ...rule })),
+) as unknown as typeof RECEIPT_RULES;
+
+/** Hash the local receipt inclusion proof uses (RFC 9162 SHA-256). */
+export const RECEIPT_PROOF_HASH = "sha256";
+
 /** COSE algorithms a receipt may use: EdDSA/Ed25519 (-8, -19), ES256 (-7), ES384 (-35). */
 export function verifyCoseSignature(alg: unknown, publicKeyPem: string, data: Buffer, signature: Uint8Array): boolean {
   const key = createPublicKey(publicKeyPem);
-  if (alg === -8 || alg === -19) {
-    return key.asymmetricKeyType === "ed25519" && verifySignature(null, data, key, signature);
-  }
-  const curve = key.asymmetricKeyType === "ec" ? key.asymmetricKeyDetails?.namedCurve : undefined;
-  if (alg === -7) {
-    return curve === "prime256v1" && verifySignature("sha256", data, { key, dsaEncoding: "ieee-p1363" }, signature);
-  }
-  if (alg === -35) {
-    return curve === "secp384r1" && verifySignature("sha384", data, { key, dsaEncoding: "ieee-p1363" }, signature);
+  for (const rule of RECEIPT_RULES) {
+    if (alg !== rule.alg) continue;
+    if (rule.keyType === "ed25519") {
+      return key.asymmetricKeyType === "ed25519" && verifySignature(null, data, key, signature);
+    }
+    const curve = key.asymmetricKeyType === "ec" ? key.asymmetricKeyDetails?.namedCurve : undefined;
+    return curve === rule.curve && verifySignature(rule.digest, data, { key, dsaEncoding: "ieee-p1363" }, signature);
   }
   return false;
 }
 
-const sha256 = (...parts: Uint8Array[]) => createHash("sha256").update(Buffer.concat(parts)).digest();
+const sha256 = (...parts: Uint8Array[]) => createHash(RECEIPT_PROOF_HASH).update(Buffer.concat(parts)).digest();
 
 /** RFC 9162 2.1.3.2: the root an inclusion proof yields for a leaf entry. */
 export function rootFromInclusion(leafEntry: Uint8Array, leafIndex: number, treeSize: number, path: readonly Uint8Array[]): Buffer {

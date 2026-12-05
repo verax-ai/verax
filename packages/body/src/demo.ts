@@ -31,6 +31,9 @@ const SECRETS_SQL = "SELECT * FROM public.secrets";
 const MASKED_PII = "[MASKED_PII]";
 
 const AUDIENCE = "http://127.0.0.1/verax-demo";
+
+/** JOSE `alg` passed to the demo issuer's keygen and token header. */
+export const DEMO_JOSE_ALG = "ES256";
 const KID = "demo";
 const TOKEN_TTL_SEC = 5 * 60;
 const DENY_HOST = "blocked.test";
@@ -174,7 +177,7 @@ type DemoPrivateKey = Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 async function mintToken(privateKey: DemoPrivateKey, issuer: string, audience: string): Promise<string> {
   const nowSec = Math.floor(Date.now() / 1000);
   return new SignJWT({ scope: "verax:read verax:memory verax:pay" })
-    .setProtectedHeader({ alg: "ES256", kid: KID })
+    .setProtectedHeader({ alg: DEMO_JOSE_ALG, kid: KID })
     .setSubject("demo-brain")
     .setIssuer(issuer)
     .setAudience(audience)
@@ -325,8 +328,8 @@ export async function runDemo(argv: string[], env: NodeJS.ProcessEnv, io: DemoIo
     stateDir = mkdtempSync(join(tmpdir(), statePrefix));
     const policyFile = writeDemoPolicy(stateDir, withConarium);
 
-    const { privateKey, publicKey } = await generateKeyPair("ES256");
-    const jwk = { ...(await exportJWK(publicKey)), alg: "ES256", use: "sig", kid: KID };
+    const { privateKey, publicKey } = await generateKeyPair(DEMO_JOSE_ALG);
+    const jwk = { ...(await exportJWK(publicKey)), alg: DEMO_JOSE_ALG, use: "sig", kid: KID };
     const jwksBind = await serveJwks(jwk);
     jwks = jwksBind.server;
     const issuer = jwksBind.issuer;

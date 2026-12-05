@@ -45,6 +45,11 @@ import { checkPairing, consumePairing, pairingPath, readPairing } from "./operat
 import { COSE_ALGORITHMS, verifyAssertion, verifyRegistration, type PostedRegistration } from "./webauthn-verify.ts";
 import type { createBodyServices } from "./wiring.ts";
 
+/** MAC algorithm at the sign-in and enrolment challenge call sites. */
+export const OPERATOR_DOOR_MAC_HASH = "sha256";
+/** Process key length, in bytes, at those call sites. */
+export const OPERATOR_DOOR_MAC_KEY_BYTES = 32;
+
 export const DOOR_SESSION_TTL_MS = 10 * 60_000;
 export const DOOR_CHALLENGE_TTL_MS = 2 * 60_000;
 const MAX_SESSIONS = 8;
@@ -163,21 +168,21 @@ export async function openOperatorDoor(opts: {
   // keys. Nothing is stored when one is handed out, so a caller who asks for
   // a thousand takes nothing from the operator who asked for one. Sign-in and
   // enrolment have a key each: a challenge made for one is not one for the other.
-  const signinKey = randomBytes(32);
-  const enrollKey = randomBytes(32);
+  const signinKey = randomBytes(OPERATOR_DOOR_MAC_KEY_BYTES);
+  const enrollKey = randomBytes(OPERATOR_DOOR_MAC_KEY_BYTES);
   const spent = new Map<string, number>();
   const mintChallenge = (key: Buffer): string => {
     const head = Buffer.alloc(24);
     head.writeBigUInt64BE(BigInt(now() + DOOR_CHALLENGE_TTL_MS), 0);
     randomBytes(16).copy(head, 8);
-    return Buffer.concat([head, createHmac("sha256", key).update(head).digest()]).toString("base64url");
+    return Buffer.concat([head, createHmac(OPERATOR_DOOR_MAC_HASH, key).update(head).digest()]).toString("base64url");
   };
   /** When a challenge this door made runs out, or null for one it did not make, one that ran out, or one already used. */
   const challengeExpiry = (key: Buffer, challenge: string): number | null => {
     const bytes = Buffer.from(challenge, "base64url");
     if (bytes.length !== 56 || bytes.toString("base64url") !== challenge) return null;
     const head = bytes.subarray(0, 24);
-    const mac = createHmac("sha256", key).update(head).digest();
+    const mac = createHmac(OPERATOR_DOOR_MAC_HASH, key).update(head).digest();
     if (!timingSafeEqual(mac, bytes.subarray(24))) return null;
     const expiresAtMs = Number(head.readBigUInt64BE(0));
     if (now() >= expiresAtMs || spent.has(challenge)) return null;

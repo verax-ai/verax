@@ -160,9 +160,12 @@ export function memoryHeadPath(stateDir: string, headDir: string): string {
   return join(headDir, `memory-head-${memoryStateDirHash(stateDir).slice(0, 16)}.json`);
 }
 
+/** Algorithm argument of the memory-head `sign` call. Null selects the record key type. */
+export const MEMORY_HEAD_SIGN_ALG: null = null;
+
 function signPayload(payload: unknown, privateKeyPem: string): string {
   const key = createPrivateKey(privateKeyPem);
-  return sign(null, Buffer.from(canonical(payload), "utf8"), key).toString("base64");
+  return sign(MEMORY_HEAD_SIGN_ALG, Buffer.from(canonical(payload), "utf8"), key).toString("base64");
 }
 
 function verifyPayload(payload: unknown, sig: string, publicKeyPem: string): boolean {
