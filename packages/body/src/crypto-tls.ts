@@ -126,7 +126,10 @@ function asBuffer(value: unknown): Buffer | null {
   return null;
 }
 
-const SIGNATURE_USES = new Set(["digitalSignature", "nonRepudiation", "contentCommitment", "keyCertSign", "cRLSign"]);
+/** RFC 5280 section 4.2.1.3. id-ce-keyUsage is 2.5.29.15. */
+const KEY_USAGE_OID = Buffer.from([0x55, 0x1d, 0x0f]);
+/** digitalSignature, nonRepudiation (contentCommitment), keyCertSign, cRLSign. */
+const SIGNATURE_KEY_USAGE_BITS = [0, 1, 5, 6];
 
 const NAMED_CURVE: Record<string, { curve: string; signature: string; bare: string }> = {
   prime256v1: { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
@@ -158,21 +161,93 @@ function measuredKey(algorithm: string, details?: CryptoDetails): PeerKey {
   return { algorithm, class: classForAlgorithm(algorithm), reason: null, status: "measured", details: present };
 }
 
+function readTlv(buf: Buffer, offset: number): { tag: number; valueStart: number; end: number } | undefined {
+  if (offset < 0 || offset >= buf.length) return undefined;
+  const tag = buf[offset];
+  if (tag === undefined) return undefined;
+  let cursor = offset + 1;
+  if (cursor >= buf.length) return undefined;
+  const first = buf[cursor];
+  if (first === undefined) return undefined;
+  cursor += 1;
+  let length = first;
+  if ((first & 0x80) !== 0) {
+    const count = first & 0x7f;
+    if (count === 0 || count > 4 || cursor + count > buf.length) return undefined;
+    length = 0;
+    for (let index = 0; index < count; index += 1) length = length * 256 + (buf[cursor + index] ?? 0);
+    cursor += count;
+  }
+  const end = cursor + length;
+  if (end > buf.length) return undefined;
+  return { tag, valueStart: cursor, end };
+}
+
+function keyUsageBit(payload: Buffer, unused: number, bit: number): boolean {
+  const width = payload.length * 8 - unused;
+  if (bit < 0 || bit >= width || unused > 7) return false;
+  const byte = payload[Math.floor(bit / 8)];
+  if (byte === undefined) return false;
+  return (byte & (1 << (7 - (bit % 8)))) !== 0;
+}
+
 /**
- * Key type, curve or modulus, and key usage, from `X509Certificate` and
- * `KeyObject.asymmetricKeyDetails`. The certificate bytes are not scanned
- * for an OID. On Node 24.22.1, `keyUsage` lists extended-key-usage OIDs
- * (`ncrypto` reads `NID_ext_key_usage`). Those OIDs are not signature uses.
- * A name in `digitalSignature`, `nonRepudiation`, `contentCommitment`,
- * `keyCertSign`, or `cRLSign` is. Absent that name, an EC key stays the curve.
+ * RFC 5280 keyUsage bits from the certificate's extension, walked as DER.
+ * `X509Certificate.keyUsage` on Node 24.22.1 is the extended-key-usage OID
+ * list (`ncrypto` reads `NID_ext_key_usage`), so a leaf with digitalSignature
+ * and serverAuth reports the serverAuth OID from that property.
+ */
+function signatureKeyUsage(raw: Buffer): boolean {
+  const certificate = readTlv(raw, 0);
+  if (!certificate || certificate.tag !== 0x30) return false;
+  const tbs = readTlv(raw, certificate.valueStart);
+  if (!tbs || tbs.tag !== 0x30 || tbs.end > certificate.end) return false;
+  let extensions: { valueStart: number; end: number } | undefined;
+  for (let offset = tbs.valueStart; offset < tbs.end; ) {
+    const field = readTlv(raw, offset);
+    if (!field || field.end <= offset) return false;
+    if (field.tag === 0xa3) {
+      const inner = readTlv(raw, field.valueStart);
+      if (!inner || inner.tag !== 0x30 || inner.end > field.end) return false;
+      extensions = inner;
+      break;
+    }
+    offset = field.end;
+  }
+  if (!extensions) return false;
+  for (let offset = extensions.valueStart; offset < extensions.end; ) {
+    const extension = readTlv(raw, offset);
+    if (!extension || extension.tag !== 0x30 || extension.end <= offset) return false;
+    offset = extension.end;
+    const id = readTlv(raw, extension.valueStart);
+    if (!id || id.tag !== 0x06 || id.end > extension.end) continue;
+    if (!raw.subarray(id.valueStart, id.end).equals(KEY_USAGE_OID)) continue;
+    let cursor = id.end;
+    const marker = readTlv(raw, cursor);
+    if (marker && marker.tag === 0x01 && marker.end <= extension.end) cursor = marker.end;
+    const value = readTlv(raw, cursor);
+    if (!value || value.tag !== 0x04 || value.end > extension.end) return false;
+    const bits = readTlv(raw, value.valueStart);
+    if (!bits || bits.tag !== 0x03 || bits.end > value.end || bits.valueStart >= bits.end) return false;
+    const unused = raw[bits.valueStart];
+    if (unused === undefined || unused > 7) return false;
+    const payload = raw.subarray(bits.valueStart + 1, bits.end);
+    return SIGNATURE_KEY_USAGE_BITS.some((bit) => keyUsageBit(payload, unused, bit));
+  }
+  return false;
+}
+
+/**
+ * Key type and curve or modulus come from `X509Certificate.publicKey`.
+ * An EC key whose keyUsage extension has a signature bit is the signature
+ * entry for that curve. Absent that bit, the EC key stays the curve.
  */
 export function peerKeyFromCertificate(raw: Buffer): PeerKey {
   try {
     const certificate = new X509Certificate(raw);
     const key: KeyObject = certificate.publicKey;
     const type = key.asymmetricKeyType;
-    const usage = certificate.keyUsage;
-    const signs = usage?.some((name) => SIGNATURE_USES.has(name)) ?? false;
+    const signs = signatureKeyUsage(raw);
     if (type === "ed25519") return measuredKey("Ed25519");
     if (type === "ed448") return measuredKey("Ed448");
     if (type === "ec") {
@@ -273,27 +348,34 @@ function connectionOptions(target: CryptoTlsTarget, ca: TlsProbeOptions["ca"]): 
   return options;
 }
 
-let rejectUnauthorizedWarningCaptured = false;
-
 /**
- * Node prints this when NODE_TLS_REJECT_UNAUTHORIZED=0, including under
- * --trace-warnings, and the stack names this file. The socket still sets
- * rejectUnauthorized. The variable is left as it was.
+ * Node emits its certificate warning once per process, from tls.connect, when
+ * NODE_TLS_REJECT_UNAUTHORIZED is "0". The stack names this file. The socket
+ * still sets rejectUnauthorized. The variable is cleared for that call and
+ * restored before this function returns, so the one-shot warning remains for
+ * a later connection. The probe also filters the warning, and that filter is
+ * removed when applyTlsProbes returns.
  */
-function captureRejectUnauthorizedWarning(): void {
-  if (rejectUnauthorizedWarningCaptured) return;
-  rejectUnauthorizedWarningCaptured = true;
+function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
+  const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  if (previous === "0") delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+  try {
+    return tls.connect(options);
+  } finally {
+    if (previous === "0") process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+  }
+}
+
+function suppressRejectUnauthorizedWarning(): () => void {
   const original = process.emitWarning;
   process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
     const message = typeof warning === "string" ? warning : warning.message;
     if (message.includes("NODE_TLS_REJECT_UNAUTHORIZED")) return;
     return (original as (...values: unknown[]) => void).call(process, warning, ...args);
   }) as typeof process.emitWarning;
-}
-
-function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
-  captureRejectUnauthorizedWarning();
-  return tls.connect(options);
+  return () => {
+    process.emitWarning = original;
+  };
 }
 
 /** One connection per host, port, and SNI. An address with no DNS name has no SNI. */
@@ -342,7 +424,7 @@ function probeOne(target: CryptoTlsTarget, options: TlsProbeOptions): Promise<{ 
     try {
       opened = connect(connectionOptions(target, options.ca));
     } catch {
-      finish(connectRow(target, "error", "tls-error", null, null));
+      finish(connectRow(target, "error", expired() ? "tls-timeout" : "tls-error", null, null));
       return;
     }
     socket = opened;
@@ -380,6 +462,10 @@ function probeOne(target: CryptoTlsTarget, options: TlsProbeOptions): Promise<{ 
       }
     });
     opened.once("error", (err) => {
+      if (expired()) {
+        finish(timeoutRow());
+        return;
+      }
       finish(connectRow(target, "error", failureReason(err), null, null));
     });
   });
@@ -420,50 +506,58 @@ function limited(existing: CryptoInventoryRow): CryptoInventoryRow {
 }
 
 /**
- * Probe the collector's HTTPS targets. At most 16, four at a time, each under
- * one deadline that starts before connect and therefore includes DNS. The same
- * host, port, and SNI is contacted once, and that observation is copied onto
- * every selected row that names it. Targets past the limit are not-measured.
- * A failed handshake stays a row and does not fail the command.
+ * Probe the collector's HTTPS targets. At most 16 distinct host, port, and
+ * SNI values, four at a time. The deadline starts before connect and therefore
+ * includes DNS. One observation is copied onto every row of a probed endpoint.
+ * Rows of an endpoint past the limit are not-measured. A failed handshake
+ * stays a row and does not fail the command.
  */
 export async function applyTlsProbes(
   report: CryptoInventoryReport,
   targets: readonly CryptoTlsTarget[],
   options: TlsProbeOptions = {},
 ): Promise<CryptoInventoryReport> {
-  const ordered = [...targets].sort(byId);
-  const selected = ordered.slice(0, TLS_PROBE_LIMIT);
-  const skipped = ordered.slice(TLS_PROBE_LIMIT);
-  const groups = new Map<string, CryptoTlsTarget[]>();
-  for (const target of selected) {
-    const key = endpointKey(target);
-    const group = groups.get(key);
-    if (group) group.push(target);
-    else groups.set(key, [target]);
-  }
-  const representatives = [...groups.values()].map((group) => group[0]!);
-  const probed = representatives.length === 0 ? [] : await probePool(representatives, options);
-  const rows = new Map(report.rows.map((item) => [item.id, item]));
-  for (const target of skipped) {
-    const existing = rows.get(target.id);
-    if (existing) rows.set(target.id, limited(existing));
-  }
-  const extra: CryptoInventoryRow[] = [];
-  let index = 0;
-  for (const group of groups.values()) {
-    const result = probed[index];
-    index += 1;
-    if (!result) continue;
-    for (const target of group) {
-      const attached = attachObservation(target, result.row, result.peer);
-      rows.set(attached.row.id, attached.row);
-      if (attached.peer) extra.push(attached.peer);
+  const restoreWarnings = suppressRejectUnauthorizedWarning();
+  try {
+    const ordered = [...targets].sort(byId);
+    const groups = new Map<string, CryptoTlsTarget[]>();
+    for (const target of ordered) {
+      const key = endpointKey(target);
+      const group = groups.get(key);
+      if (group) group.push(target);
+      else groups.set(key, [target]);
     }
+    const grouped = [...groups.values()];
+    const selected = grouped.slice(0, TLS_PROBE_LIMIT);
+    const skipped = grouped.slice(TLS_PROBE_LIMIT);
+    const representatives = selected.map((group) => group[0]!);
+    const probed = representatives.length === 0 ? [] : await probePool(representatives, options);
+    const rows = new Map(report.rows.map((item) => [item.id, item]));
+    for (const group of skipped) {
+      for (const target of group) {
+        const existing = rows.get(target.id);
+        if (existing) rows.set(target.id, limited(existing));
+      }
+    }
+    const extra: CryptoInventoryRow[] = [];
+    let index = 0;
+    for (const group of selected) {
+      const result = probed[index];
+      index += 1;
+      if (!result) continue;
+      for (const target of group) {
+        const attached = attachObservation(target, result.row, result.peer);
+        rows.set(attached.row.id, attached.row);
+        if (attached.peer) extra.push(attached.peer);
+      }
+    }
+    return {
+      schemaVersion: report.schemaVersion,
+      observedAt: report.observedAt,
+      observer: report.observer,
+      rows: [...rows.values(), ...extra].sort(byId),
+    };
+  } finally {
+    restoreWarnings();
   }
-  return {
-    schemaVersion: report.schemaVersion,
-    observedAt: report.observedAt,
-    observer: report.observer,
-    rows: [...rows.values(), ...extra].sort(byId),
-  };
 }

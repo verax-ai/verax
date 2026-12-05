@@ -4,7 +4,9 @@
  * Algorithm properties and the OID come from the one algorithm table.
  * A stored header whose COSE id does not fix the curve omits the classical
  * level that the named algorithm would otherwise carry. A version row and a
- * row without an algorithm stay metadata only.
+ * row without an algorithm stay metadata only. A hybrid row is one asset.
+ * Its component algorithms are further assets, and a CycloneDX 1.6 dependency
+ * points from the hybrid to them.
  */
 import { algorithmFact, type AlgorithmFact } from "./crypto-algorithms.ts";
 import { cryptoOutputAcceptable, cryptoReportSafe, type CryptoInventoryReport, type CryptoInventoryRow } from "./crypto-inventory.ts";
@@ -66,9 +68,46 @@ function componentFor(row: CryptoInventoryRow): Record<string, unknown> {
   };
 }
 
+function constituentFor(name: string, bomRef: string, parent: CryptoInventoryRow): Record<string, unknown> | undefined {
+  const fact = algorithmFact(name);
+  if (!fact) return undefined;
+  const cryptoProperties: Record<string, unknown> = {
+    assetType: "algorithm",
+    algorithmProperties: propertiesFrom(fact),
+  };
+  if (fact.oid !== undefined) cryptoProperties.oid = fact.oid;
+  return {
+    type: "cryptographic-asset",
+    name,
+    "bom-ref": bomRef,
+    cryptoProperties,
+    properties: [
+      { name: "verax:crypto:row-id", value: parent.id },
+      { name: "verax:crypto:scope", value: parent.scope },
+    ],
+  };
+}
+
 /** CycloneDX JSON 1.6, or null when the report cannot be shown safely. */
 export function renderCryptoCbom(report: CryptoInventoryReport): string | null {
   if (!cryptoReportSafe(report)) return null;
+  const components: Record<string, unknown>[] = [];
+  const dependencies: { ref: string; dependsOn: string[] }[] = [];
+  for (const row of report.rows.filter(assetRow)) {
+    components.push(componentFor(row));
+    const names = row.algorithm === null ? undefined : algorithmFact(row.algorithm)?.constituents;
+    if (!names || names.length === 0) continue;
+    const ref = `verax:crypto:${row.id}`;
+    const dependsOn: string[] = [];
+    for (const name of names) {
+      const partRef = `${ref}#${name}`;
+      const part = constituentFor(name, partRef, row);
+      if (!part) continue;
+      components.push(part);
+      dependsOn.push(partRef);
+    }
+    if (dependsOn.length > 0) dependencies.push({ ref, dependsOn });
+  }
   const document = {
     $schema: SCHEMA,
     bomFormat: "CycloneDX",
@@ -82,7 +121,8 @@ export function renderCryptoCbom(report: CryptoInventoryReport): string | null {
         ...report.rows.map((row) => ({ name: `verax:crypto:row:${row.id}`, value: JSON.stringify(row) })),
       ],
     },
-    components: report.rows.filter(assetRow).map(componentFor),
+    components,
+    ...(dependencies.length > 0 ? { dependencies } : {}),
   };
   const text = `${JSON.stringify(document)}\n`;
   if (!cryptoOutputAcceptable(text)) return null;

@@ -1,12 +1,12 @@
 import { strict as assert } from "node:assert";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createSign, generateKeyPairSync, X509Certificate, type KeyObject } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createSecureContext, createServer as createTlsServer, type TLSSocket } from "node:tls";
+import { connect as tlsConnect, createSecureContext, createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { describe, it } from "node:test";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -49,9 +49,6 @@ function nodeSignatureUse(raw: Buffer): boolean {
   return usage.some((name) => SIGNATURE_USE.has(name));
 }
 
-function expectedEcPeer(raw: Buffer): "ECDSA-P256" | "P-256" {
-  return nodeSignatureUse(raw) ? "ECDSA-P256" : "P-256";
-}
 const CN = "sentinel-cn-pqv0";
 const PASS = "sentinel-pass-pqv0";
 const HOST = "sentinel-host-pqv0.invalid";
@@ -182,7 +179,7 @@ function issue(
 
 type Material = { ca: string; otherCa: string; cert: string; key: string; leafDer: Buffer };
 
-function issueMaterial(): Material {
+function issueMaterial(subject = CN, subjectKey?: { publicKey: KeyObject; privateKey: KeyObject }): Material {
   const caName = directoryName("verax-probe-ca");
   const caKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const caSpki = caKey.publicKey.export({ type: "spki", format: "der" });
@@ -202,12 +199,12 @@ function issueMaterial(): Material {
   );
   const caSignature = createSign("SHA256").update(caTbs).sign(caKey.privateKey);
   const caDer = seq(caTbs, algorithmId(), bitString(caSignature));
-  const leaf = issue(CN, caName, caKey.privateKey, [
+  const leaf = issue(subject, caName, caKey.privateKey, [
     extension(BASIC_CONSTRAINTS, true, seq(der(0x01, Buffer.from([0x00])))),
     extension(KEY_USAGE, true, bitString(Buffer.from([0x80]))),
     extension(EXTENDED_KEY_USAGE, false, seq(oid(SERVER_AUTH))),
     extension(SUBJECT_ALT_NAME, false, seq(der(0x82, Buffer.from("localhost", "ascii")))),
-  ], 2);
+  ], 2, subjectKey);
   const otherName = directoryName("verax-probe-other");
   const otherKey = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const otherSpki = otherKey.publicKey.export({ type: "spki", format: "der" });
@@ -452,7 +449,7 @@ describe("verax crypto TLS probe", () => {
     assert.equal(row.details?.protocolVersion, "TLSv1.3");
     assert.equal(row.source, "tls-handshake");
     const peer = byId(report, `${id}.peer-key`);
-    assert.equal(peer.algorithm, expectedEcPeer(material.leafDer));
+    assert.equal(peer.algorithm, "ECDSA-P256");
     assert.equal(peer.class, "classical");
     assert.equal(peer.details?.namedCurve, "P-256");
     const rendered = `${renderCryptoText(report)}${renderCryptoJson(report)}`;
@@ -709,7 +706,7 @@ describe("verax crypto TLS probe", () => {
       assert.notEqual(row.algorithm, row.details?.cipher);
       t.diagnostic(`x25519-loopback:algorithm=${row.algorithm ?? "-"} class=${row.class ?? "-"} reason=${row.reason ?? "-"}`);
       const peer = byId(report, "outbound-tls.anchor.anchor-1.peer-key");
-      const peerName = expectedEcPeer(material.leafDer);
+      const peerName = "ECDSA-P256";
       assert.equal(peer.algorithm, peerName);
       assert.equal(peer.details?.namedCurve, "P-256");
       assert.equal(stdout.includes(CN), false);
@@ -791,19 +788,46 @@ describe("verax crypto TLS probe", () => {
       assert.equal(server.appBytes, 0);
       const row = byId(report, "outbound-tls.anchor.anchor-1");
       assert.equal(row.status, "measured");
-      if (row.algorithm === "X25519MLKEM768") {
+      const negotiated = row.algorithm === "X25519MLKEM768";
+      if (NODE_MAJOR >= 24) {
+        assert.equal(row.algorithm, "X25519MLKEM768");
+        assert.equal(row.class, "hybrid");
+        assert.equal(row.reason, null);
+      }
+      if (negotiated || NODE_MAJOR >= 24) {
         assert.equal(row.class, "hybrid");
         assert.equal(row.reason, null);
         const cbom = renderCryptoCbom(report);
         assert.ok(cbom);
-        const bom = JSON.parse(cbom) as { components: { "bom-ref": string; cryptoProperties: { oid?: string; algorithmProperties?: { primitive?: string; cryptoFunctions?: string[]; classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number; curve?: string } } }[] };
+        const bom = JSON.parse(cbom) as {
+          dependencies?: { ref: string; dependsOn: string[] }[];
+          components: { name?: string; "bom-ref": string; cryptoProperties: { oid?: string; algorithmProperties?: { primitive?: string; parameterSetIdentifier?: string; cryptoFunctions?: string[]; classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number; curve?: string } } }[];
+        };
         const asset = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1");
+        const mlkem = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1#ML-KEM-768");
+        const x25519 = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1#X25519");
         assert.equal(asset?.cryptoProperties.algorithmProperties?.primitive, "key-agree");
         assert.deepEqual(asset?.cryptoProperties.algorithmProperties?.cryptoFunctions, ["keygen", "decapsulate"]);
-        assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 3);
+        assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, undefined);
         assert.equal(asset?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, undefined);
         assert.equal(asset?.cryptoProperties.algorithmProperties?.curve, undefined);
         assert.equal(asset?.cryptoProperties.oid, undefined);
+        assert.equal(mlkem?.name, "ML-KEM-768");
+        assert.equal(mlkem?.cryptoProperties.algorithmProperties?.primitive, "kem");
+        assert.equal(mlkem?.cryptoProperties.algorithmProperties?.parameterSetIdentifier, "ML-KEM-768");
+        assert.deepEqual(mlkem?.cryptoProperties.algorithmProperties?.cryptoFunctions, ["keygen", "decapsulate"]);
+        assert.equal(mlkem?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 3);
+        assert.equal(mlkem?.cryptoProperties.oid, "2.16.840.1.101.3.4.4.2");
+        assert.equal(x25519?.name, "X25519");
+        assert.equal(x25519?.cryptoProperties.oid, "1.3.101.110");
+        assert.equal(x25519?.cryptoProperties.algorithmProperties?.curve, "curve25519");
+        assert.equal(x25519?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, undefined);
+        assert.deepEqual(bom.dependencies, [
+          {
+            ref: "verax:crypto:outbound-tls.anchor.anchor-1",
+            dependsOn: ["verax:crypto:outbound-tls.anchor.anchor-1#ML-KEM-768", "verax:crypto:outbound-tls.anchor.anchor-1#X25519"],
+          },
+        ]);
         detail = "verified";
       } else {
         assert.notEqual(row.class, "hybrid");
@@ -936,9 +960,7 @@ describe("verax crypto TLS probe", () => {
     assert.equal(peerKeyFromCertificate(decoy.der).details?.namedCurve, "P-256");
   });
 
-  it("names an RSA-PSS peer key", () => {
-    const signer = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey;
-    const issuer = directoryName("verax-probe-ca");
+  it("names an RSA-PSS peer key through the probe", async () => {
     // @types/node types saltLength as a string. Node takes the byte count.
     const pss = generateKeyPairSync("rsa-pss", {
       modulusLength: 2048,
@@ -946,39 +968,33 @@ describe("verax crypto TLS probe", () => {
       mgf1HashAlgorithm: "sha256",
       saltLength: 32,
     } as unknown as import("node:crypto").RSAPSSKeyPairKeyObjectOptions);
-    const leaf = issue("pss-leaf", issuer, signer, [extension(KEY_USAGE, true, bitString(Buffer.from([0x80])))], 12, pss);
-    const described = peerKeyFromCertificate(leaf.der);
-    assert.equal(described.algorithm, "RSASSA-PSS");
-    assert.equal(described.class, "classical");
-    assert.equal(described.reason, null);
-    assert.equal(described.status, "measured");
-    assert.equal(described.details?.keyBytes, 256);
-    const row: CryptoInventoryRow = {
-      id: "outbound-tls.anchor.anchor-1.peer-key",
-      component: "tls",
-      role: "anchor",
-      operation: "peer-key",
-      algorithm: described.algorithm,
-      identifier: null,
-      class: described.class,
-      status: "measured",
-      source: "tls-handshake",
-      scope: "direct-tls",
-      reason: null,
-      details: described.details,
-    };
-    const text = renderCryptoCbom(blankReport([row]));
-    assert.ok(text);
-    const bom = JSON.parse(text) as {
-      components: { name: string; cryptoProperties: { oid?: string; algorithmProperties?: { primitive?: string; cryptoFunctions?: string[]; classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number } } }[];
-    };
-    const asset = bom.components.find((component) => component.name === "RSASSA-PSS");
-    assert.equal(asset?.cryptoProperties.oid, "1.2.840.113549.1.1.10");
-    assert.equal(asset?.cryptoProperties.algorithmProperties?.primitive, "signature");
-    assert.deepEqual(asset?.cryptoProperties.algorithmProperties?.cryptoFunctions, ["verify"]);
-    assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
-    assert.equal(asset?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, undefined);
-    assert.equal(text.includes("pss-leaf"), false);
+    const material = issueMaterial("pss-leaf", pss);
+    const server = await listen(material, "X25519");
+    try {
+      const id = "outbound-tls.anchor.anchor-1";
+      const report = await applyTlsProbes(blankReport([tlsPlaceholder(id)]), [{ id, role: "anchor", host: "localhost", port: server.port }], { ca: material.ca });
+      const peer = byId(report, `${id}.peer-key`);
+      assert.equal(peer.algorithm, "RSASSA-PSS");
+      assert.equal(peer.class, "classical");
+      assert.equal(peer.reason, null);
+      assert.equal(peer.status, "measured");
+      assert.equal(peer.details?.keyBytes, 256);
+      const text = renderCryptoCbom(report);
+      assert.ok(text);
+      const bom = JSON.parse(text) as {
+        components: { name?: string; "bom-ref": string; cryptoProperties: { oid?: string; algorithmProperties?: { primitive?: string; cryptoFunctions?: string[]; classicalSecurityLevel?: number; nistQuantumSecurityLevel?: number } } }[];
+      };
+      const asset = bom.components.find((component) => component["bom-ref"] === `verax:crypto:${id}.peer-key`);
+      assert.equal(asset?.name, "RSASSA-PSS");
+      assert.equal(asset?.cryptoProperties.oid, "1.2.840.113549.1.1.10");
+      assert.equal(asset?.cryptoProperties.algorithmProperties?.primitive, "signature");
+      assert.deepEqual(asset?.cryptoProperties.algorithmProperties?.cryptoFunctions, ["verify"]);
+      assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
+      assert.equal(asset?.cryptoProperties.algorithmProperties?.classicalSecurityLevel, undefined);
+      assert.equal(text.includes("pss-leaf"), false);
+    } finally {
+      await server.close();
+    }
   });
 
   it("probes one distinct host, port, and SNI once", async () => {
@@ -999,8 +1015,8 @@ describe("verax crypto TLS probe", () => {
     assert.equal(byId(shared, alarm.id).algorithm, "X25519");
     assert.equal(byId(shared, alarm.id).class, "classical");
     assert.equal(byId(shared, alarm.id).role, "alarm");
-    assert.equal(byId(shared, `${anchor.id}.peer-key`).algorithm, expectedEcPeer(material.leafDer));
-    assert.equal(byId(shared, `${alarm.id}.peer-key`).algorithm, expectedEcPeer(material.leafDer));
+    assert.equal(byId(shared, `${anchor.id}.peer-key`).algorithm, "ECDSA-P256");
+    assert.equal(byId(shared, `${alarm.id}.peer-key`).algorithm, "ECDSA-P256");
     assert.equal(byId(shared, `${alarm.id}.peer-key`).role, "alarm");
 
     connects = 0;
@@ -1069,11 +1085,13 @@ describe("verax crypto TLS probe", () => {
     assert.equal(report.rows.some((row) => row.id.endsWith(".peer-key")), false);
   });
 
-  it("keeps certificate checks on without printing the permissive-environment warning", () => {
+  it("keeps certificate checks on without printing the permissive-environment warning", async () => {
+    const material = issueMaterial();
+    const server = await listen(material, "X25519");
     const script = `
       import { runCrypto } from ${JSON.stringify(pathToFileURL(join(root, "packages", "body", "src", "crypto-cli.ts")).href)};
       let stdout = "";
-      const status = await runCrypto(["--probe-tls", "--json"], { VERAX_ANCHOR_SERVICE: "https://127.0.0.1:1/anchor" }, {
+      const status = await runCrypto(["--probe-tls", "--json"], { VERAX_ANCHOR_SERVICE: ${JSON.stringify(`https://localhost:${server.port}/anchor`)} }, {
         stdout: { write(chunk) { stdout += chunk; } },
         stderr: process.stderr,
       });
@@ -1081,19 +1099,161 @@ describe("verax crypto TLS probe", () => {
       process.exitCode = status;
     `;
     const env = { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_OPTIONS: "--trace-warnings" };
-    const ran = spawnSync(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "--trace-warnings", "--input-type=module", "-e", script], {
-      cwd: root,
-      env,
-      encoding: "utf8",
+    try {
+      const ran = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "--trace-warnings", "--input-type=module", "-e", script], {
+          cwd: root,
+          env,
+        });
+        let stdout = "";
+        let stderr = "";
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(new Error("probe child hung"));
+        }, 15_000);
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk: string) => {
+          stderr += chunk;
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.on("close", (status) => {
+          clearTimeout(timer);
+          resolve({ status, stdout, stderr });
+        });
+      });
+      assert.equal(ran.status, 0, ran.stderr);
+      assert.equal(ran.stderr.includes("NODE_TLS_REJECT_UNAUTHORIZED"), false, ran.stderr);
+      assert.equal(ran.stderr.includes("crypto-tls.ts"), false, ran.stderr);
+      assert.equal(/[A-Za-z]:[\\/]/.test(ran.stderr), false, ran.stderr);
+      const report = JSON.parse(ran.stdout) as CryptoInventoryReport;
+      const row = byId(report, "outbound-tls.anchor.anchor-1");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "tls-untrusted");
+      assert.equal(row.algorithm, null);
+      assert.equal(row.class, null);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("shares one observation across seventeen rows of one endpoint", async () => {
+    const ids = Array.from({ length: 17 }, (_, index) => `outbound-tls.downstream.downstream-${index + 1}`);
+    const targets: CryptoTlsTarget[] = ids.map((id) => ({ id, role: "downstream", host: "127.0.0.1", port: 8443 }));
+    let calls = 0;
+    const report = await applyTlsProbes(blankReport(ids.map(tlsPlaceholder)), targets, {
+      connect: () => {
+        calls += 1;
+        const socket = new FakeSocket({ type: "ECDH", name: "X25519", size: 253 }, issueMaterial().leafDer);
+        setTimeout(() => socket.emit("secureConnect"), 0);
+        return socket;
+      },
     });
-    assert.equal(ran.status, 0, ran.stderr ?? "");
-    assert.equal(ran.stderr?.includes("NODE_TLS_REJECT_UNAUTHORIZED"), false, ran.stderr ?? "");
-    assert.equal(ran.stderr?.includes("crypto-tls.ts"), false, ran.stderr ?? "");
-    assert.equal(/[A-Za-z]:[\\/]/.test(ran.stderr ?? ""), false, ran.stderr ?? "");
-    const report = JSON.parse(ran.stdout ?? "") as CryptoInventoryReport;
-    const row = byId(report, "outbound-tls.anchor.anchor-1");
-    assert.equal(row.status, "error");
-    assert.ok(row.reason === "tls-error" || row.reason === "tls-timeout");
-    assert.equal(row.class, null);
+    assert.equal(calls, 1);
+    for (const id of ids) {
+      assert.equal(byId(report, id).status, "measured");
+      assert.equal(byId(report, id).algorithm, "X25519");
+      assert.equal(byId(report, id).class, "classical");
+      assert.notEqual(byId(report, id).reason, "probe-limit");
+      assert.equal(byId(report, `${id}.peer-key`).algorithm, "ECDSA-P256");
+    }
+  });
+
+  it("classifies a connect that fails after the deadline as tls-timeout", async () => {
+    const id = "outbound-tls.anchor.anchor-1";
+    const report = await applyTlsProbes(blankReport([tlsPlaceholder(id)]), [{ id, role: "anchor", host: "127.0.0.1", port: 9 }], {
+      deadlineMs: 20,
+      connect: () => {
+        const start = Date.now();
+        while (Date.now() - start < 80) {
+          // The deadline elapses before connect reports the failure.
+        }
+        throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+      },
+    });
+    assert.equal(byId(report, id).status, "error");
+    assert.equal(byId(report, id).reason, "tls-timeout");
+    assert.equal(byId(report, id).algorithm, null);
+    assert.equal(byId(report, id).class, null);
+    assert.equal(report.rows.some((row) => row.id.endsWith(".peer-key")), false);
+  });
+
+  it("restores warning handling so a later connection still receives Node's certificate warning", async () => {
+    const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    const original = process.emitWarning;
+    const seen: string[] = [];
+    const wrapped = ((warning: string | Error, ...args: unknown[]) => {
+      const message = typeof warning === "string" ? warning : warning.message;
+      seen.push(message);
+      return (original as (...values: unknown[]) => void).call(process, warning, ...args);
+    }) as typeof process.emitWarning;
+    process.emitWarning = wrapped;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    try {
+      const id = "outbound-tls.anchor.anchor-1";
+      await applyTlsProbes(blankReport([tlsPlaceholder(id)]), [{ id, role: "anchor", host: "127.0.0.1", port: 1 }], { deadlineMs: 500 });
+      assert.equal(process.emitWarning, wrapped);
+      assert.equal(process.env.NODE_TLS_REJECT_UNAUTHORIZED, "0");
+      assert.equal(seen.some((message) => message.includes("NODE_TLS_REJECT_UNAUTHORIZED")), false);
+      await new Promise<void>((resolve, reject) => {
+        const socket = tlsConnect({ host: "127.0.0.1", port: 1, rejectUnauthorized: true });
+        const timer = setTimeout(() => {
+          socket.destroy();
+          reject(new Error("later connect hung"));
+        }, 1_000);
+        socket.once("error", () => {
+          clearTimeout(timer);
+          socket.destroy();
+          resolve();
+        });
+      });
+      assert.equal(seen.some((message) => message.includes("NODE_TLS_REJECT_UNAUTHORIZED")), true);
+    } finally {
+      process.emitWarning = original;
+      if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+    }
+  });
+
+  it("pins the ECDSA-P256 component for a live-shaped peer certificate", async () => {
+    const material = issueMaterial();
+    const server = await listen(material, "X25519");
+    try {
+      const id = "outbound-tls.anchor.anchor-1";
+      const report = await applyTlsProbes(blankReport([tlsPlaceholder(id)]), [{ id, role: "anchor", host: "localhost", port: server.port }], { ca: material.ca });
+      const text = renderCryptoCbom(report);
+      assert.ok(text);
+      const bom = JSON.parse(text) as { components: Record<string, unknown>[] };
+      const component = bom.components.find((item) => item["bom-ref"] === `verax:crypto:${id}.peer-key`);
+      assert.deepEqual(component, {
+        type: "cryptographic-asset",
+        name: "ECDSA-P256",
+        "bom-ref": `verax:crypto:${id}.peer-key`,
+        cryptoProperties: {
+          assetType: "algorithm",
+          algorithmProperties: {
+            primitive: "signature",
+            parameterSetIdentifier: "P-256",
+            curve: "P-256",
+            cryptoFunctions: ["verify"],
+            classicalSecurityLevel: 128,
+            nistQuantumSecurityLevel: 0,
+          },
+          oid: "1.2.840.10045.2.1",
+        },
+        properties: [
+          { name: "verax:crypto:row-id", value: `${id}.peer-key` },
+          { name: "verax:crypto:scope", value: "direct-tls" },
+        ],
+      });
+    } finally {
+      await server.close();
+    }
   });
 });

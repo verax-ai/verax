@@ -14,7 +14,7 @@
  * order, not the operation of one row.
  */
 export type AlgorithmClass = "classical" | "hybrid" | "post-quantum" | "symmetric-256" | "hash" | "not-applicable";
-export type CbomPrimitive = "signature" | "hash" | "mac" | "key-agree" | "unknown";
+export type CbomPrimitive = "signature" | "hash" | "mac" | "key-agree" | "kem" | "unknown";
 export type CbomFunction = "keygen" | "digest" | "tag" | "sign" | "verify" | "decapsulate";
 
 export type AlgorithmFact = {
@@ -26,6 +26,8 @@ export type AlgorithmFact = {
   classicalSecurityLevel?: number;
   oid?: string;
   curve?: string;
+  /** Component algorithms, in the order a primary source concatenates them. */
+  constituents?: readonly string[];
 };
 
 export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
@@ -295,18 +297,30 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     oid: "1.3.101.110",
     curve: "curve25519",
   },
-  // draft-ietf-tls-ecdhe-mlkem-04: X25519MLKEM768 is a TLS 1.3 hybrid key agreement.
-  // The client sends an ML-KEM-768 encapsulation key and an X25519 share, then
-  // decapsulates. The draft assigns no ASN.1 OID, no single curve, no bit
-  // strength, and no NIST category to the hybrid. nistQuantumSecurityLevel 3 is
-  // ML-KEM-768's category from FIPS 203 section 8, not a category for the pair.
-  // That strength is not one bit count, so classicalSecurityLevel is absent.
-  // RFC 7748 section 7 likewise gives curve25519 no integer bit level.
+  // FIPS 203 section 8: parameter set ML-KEM-768 is security category 3, and that
+  // strength is not one bit count, so classicalSecurityLevel is absent.
+  // FIPS 203 does not print an OID. RFC 9935 section 3: id-alg-ml-kem-768 =
+  // 2.16.840.1.101.3.4.4.2. RFC 10024 section 4.1: the TLS client sends this
+  // encapsulation key and decapsulates it.
+  "ML-KEM-768": {
+    class: "post-quantum",
+    primitive: "kem",
+    parameterSetIdentifier: "ML-KEM-768",
+    cryptoFunctions: ["keygen", "decapsulate"],
+    nistQuantumSecurityLevel: 3,
+    oid: "2.16.840.1.101.3.4.4.2",
+  },
+  // RFC 10024 section 7.1 registers the TLS group X25519MLKEM768 as X25519 ECDH
+  // combined with ML-KEM-768. Section 4.1: the client share is the ML-KEM-768
+  // encapsulation key concatenated with the X25519 ephemeral share, and the
+  // client decapsulates. The RFC assigns this group no NIST category, ASN.1 OID,
+  // curve, or bit strength. Category 3 is the ML-KEM-768 value above. The CBOM
+  // points this asset at those two algorithms with a CycloneDX 1.6 dependency.
   X25519MLKEM768: {
     class: "hybrid",
     primitive: "key-agree",
     cryptoFunctions: ["keygen", "decapsulate"],
-    nistQuantumSecurityLevel: 3,
+    constituents: ["ML-KEM-768", "X25519"],
   },
 };
 

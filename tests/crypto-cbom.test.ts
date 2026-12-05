@@ -48,36 +48,38 @@ type Bom = {
     cryptoProperties: { assetType: string; oid?: string; algorithmProperties?: AlgorithmProperties };
     properties: { name: string; value: string }[];
   }[];
+  dependencies?: { ref: string; dependsOn?: string[] }[];
 };
 
 const PROPERTY_KEYS = ["primitive", "parameterSetIdentifier", "curve", "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel"];
 
-/** Primary-source values. These are not read back from ALGORITHM_TABLE. */
-const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string; primitive?: string; parameterSetIdentifier?: string; cryptoFunctions?: readonly string[] }> = {
-  "ML-DSA-87": { oid: "2.16.840.1.101.3.4.3.19", quantum: 5, primitive: "signature", parameterSetIdentifier: "ML-DSA-87" },
-  Ed25519: { oid: "1.3.101.112", classical: 128, quantum: 0 },
-  Ed448: { oid: "1.3.101.113", quantum: 0, primitive: "signature" },
-  EdDSA: { quantum: 0 },
-  ES256: { oid: "1.2.840.10045.4.3.2", classical: 128, quantum: 0 },
-  ES384: { oid: "1.2.840.10045.4.3.3", classical: 192, quantum: 0 },
-  RS256: { oid: "1.2.840.113549.1.1.11", quantum: 0 },
-  "SHA-256": { oid: "2.16.840.1.101.3.4.2.1" },
-  "HMAC-SHA256": { oid: "1.2.840.113549.2.9", classical: 256 },
-  ec: {},
-  rsa: {},
-  "ECDSA-P256": { oid: "1.2.840.10045.2.1", classical: 128, quantum: 0, curve: "P-256", primitive: "signature", cryptoFunctions: ["verify"] },
-  "P-256": { oid: "1.2.840.10045.2.1", classical: 128, quantum: 0, curve: "P-256" },
-  "ECDSA-P384": { oid: "1.2.840.10045.2.1", classical: 192, quantum: 0, curve: "P-384", primitive: "signature", cryptoFunctions: ["verify"] },
-  "P-384": { oid: "1.2.840.10045.2.1", classical: 192, quantum: 0, curve: "P-384" },
-  "ECDSA-P521": { oid: "1.2.840.10045.2.1", classical: 256, quantum: 0, curve: "P-521", primitive: "signature", cryptoFunctions: ["verify"] },
-  "P-521": { oid: "1.2.840.10045.2.1", classical: 256, quantum: 0, curve: "P-521" },
-  "RSA-2048": { oid: "1.2.840.113549.1.1.1", classical: 112, quantum: 0 },
-  "RSA-3072": { oid: "1.2.840.113549.1.1.1", classical: 128, quantum: 0 },
-  "RSA-7680": { oid: "1.2.840.113549.1.1.1", classical: 192, quantum: 0 },
-  "RSA-15360": { oid: "1.2.840.113549.1.1.1", classical: 256, quantum: 0 },
+/** Primary-source values. Every expected field is a literal in this map. */
+const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string; primitive: string; parameterSetIdentifier?: string; cryptoFunctions: readonly string[] }> = {
+  "ML-DSA-87": { oid: "2.16.840.1.101.3.4.3.19", quantum: 5, primitive: "signature", parameterSetIdentifier: "ML-DSA-87", cryptoFunctions: ["keygen", "sign", "verify"] },
+  Ed25519: { oid: "1.3.101.112", classical: 128, quantum: 0, primitive: "signature", cryptoFunctions: ["keygen", "sign", "verify"] },
+  Ed448: { oid: "1.3.101.113", quantum: 0, primitive: "signature", cryptoFunctions: [] },
+  EdDSA: { quantum: 0, primitive: "signature", cryptoFunctions: ["sign", "verify"] },
+  ES256: { oid: "1.2.840.10045.4.3.2", classical: 128, quantum: 0, primitive: "signature", cryptoFunctions: ["keygen", "sign", "verify"] },
+  ES384: { oid: "1.2.840.10045.4.3.3", classical: 192, quantum: 0, primitive: "signature", cryptoFunctions: ["verify"] },
+  RS256: { oid: "1.2.840.113549.1.1.11", quantum: 0, primitive: "signature", cryptoFunctions: ["verify"] },
+  "SHA-256": { oid: "2.16.840.1.101.3.4.2.1", primitive: "hash", parameterSetIdentifier: "256", cryptoFunctions: ["digest"] },
+  "HMAC-SHA256": { oid: "1.2.840.113549.2.9", classical: 256, primitive: "mac", cryptoFunctions: ["tag"] },
+  ec: { primitive: "unknown", cryptoFunctions: [] },
+  rsa: { primitive: "unknown", cryptoFunctions: [] },
+  "ECDSA-P256": { oid: "1.2.840.10045.2.1", classical: 128, quantum: 0, curve: "P-256", primitive: "signature", parameterSetIdentifier: "P-256", cryptoFunctions: ["verify"] },
+  "P-256": { oid: "1.2.840.10045.2.1", classical: 128, quantum: 0, curve: "P-256", primitive: "unknown", parameterSetIdentifier: "P-256", cryptoFunctions: [] },
+  "ECDSA-P384": { oid: "1.2.840.10045.2.1", classical: 192, quantum: 0, curve: "P-384", primitive: "signature", parameterSetIdentifier: "P-384", cryptoFunctions: ["verify"] },
+  "P-384": { oid: "1.2.840.10045.2.1", classical: 192, quantum: 0, curve: "P-384", primitive: "unknown", parameterSetIdentifier: "P-384", cryptoFunctions: [] },
+  "ECDSA-P521": { oid: "1.2.840.10045.2.1", classical: 256, quantum: 0, curve: "P-521", primitive: "signature", parameterSetIdentifier: "P-521", cryptoFunctions: ["verify"] },
+  "P-521": { oid: "1.2.840.10045.2.1", classical: 256, quantum: 0, curve: "P-521", primitive: "unknown", parameterSetIdentifier: "P-521", cryptoFunctions: [] },
+  "RSA-2048": { oid: "1.2.840.113549.1.1.1", classical: 112, quantum: 0, primitive: "unknown", parameterSetIdentifier: "2048", cryptoFunctions: [] },
+  "RSA-3072": { oid: "1.2.840.113549.1.1.1", classical: 128, quantum: 0, primitive: "unknown", parameterSetIdentifier: "3072", cryptoFunctions: [] },
+  "RSA-7680": { oid: "1.2.840.113549.1.1.1", classical: 192, quantum: 0, primitive: "unknown", parameterSetIdentifier: "7680", cryptoFunctions: [] },
+  "RSA-15360": { oid: "1.2.840.113549.1.1.1", classical: 256, quantum: 0, primitive: "unknown", parameterSetIdentifier: "15360", cryptoFunctions: [] },
   "RSASSA-PSS": { oid: "1.2.840.113549.1.1.10", quantum: 0, primitive: "signature", cryptoFunctions: ["verify"] },
   X25519: { oid: "1.3.101.110", curve: "curve25519", primitive: "key-agree", cryptoFunctions: ["keygen"] },
-  X25519MLKEM768: { quantum: 3, primitive: "key-agree", cryptoFunctions: ["keygen", "decapsulate"] },
+  "ML-KEM-768": { oid: "2.16.840.1.101.3.4.4.2", quantum: 3, primitive: "kem", parameterSetIdentifier: "ML-KEM-768", cryptoFunctions: ["keygen", "decapsulate"] },
+  X25519MLKEM768: { primitive: "key-agree", cryptoFunctions: ["keygen", "decapsulate"] },
 };
 
 function readSchema(name: string): object {
@@ -105,8 +107,8 @@ function bomOf(text: string): Bom {
 }
 
 function levelAgrees(className: string | null, level: number | undefined, label: string): void {
-  if (className === "post-quantum" || className === "hybrid") assert.ok(level !== undefined && level >= 1, label);
-  if (level !== undefined && level >= 1) assert.ok(className === "post-quantum" || className === "hybrid", label);
+  if (className === "post-quantum") assert.ok(level !== undefined && level >= 1, label);
+  if (level !== undefined && level >= 1) assert.equal(className, "post-quantum", label);
 }
 
 function assertQuantumAgrees(report: CryptoInventoryReport): void {
@@ -129,14 +131,12 @@ function assertComponentFacts(report: CryptoInventoryReport, bom: Bom): void {
     assert.ok(pinned, component.name);
     const props = component.cryptoProperties.algorithmProperties;
     assert.ok(props, component.name);
-    assert.equal(props.primitive, fact.primitive, component.name);
-    assert.deepEqual(props.cryptoFunctions, [...fact.cryptoFunctions], component.name);
-    if (pinned.parameterSetIdentifier !== undefined) {
-      assert.equal(fact.parameterSetIdentifier, pinned.parameterSetIdentifier, component.name);
-      assert.equal(props.parameterSetIdentifier, pinned.parameterSetIdentifier, component.name);
-    } else {
-      assert.equal(props.parameterSetIdentifier, fact.parameterSetIdentifier, component.name);
-    }
+    assert.equal(props.primitive, pinned.primitive, component.name);
+    assert.equal(fact.primitive, pinned.primitive, component.name);
+    assert.deepEqual(props.cryptoFunctions, [...pinned.cryptoFunctions], component.name);
+    assert.deepEqual([...fact.cryptoFunctions], [...pinned.cryptoFunctions], component.name);
+    assert.equal(props.parameterSetIdentifier, pinned.parameterSetIdentifier, component.name);
+    assert.equal(fact.parameterSetIdentifier, pinned.parameterSetIdentifier, component.name);
     assert.equal(props.curve, pinned.curve, component.name);
     assert.equal(fact.curve, pinned.curve, component.name);
     assert.equal(props.classicalSecurityLevel, pinned.classical, component.name);
@@ -145,20 +145,23 @@ function assertComponentFacts(report: CryptoInventoryReport, bom: Bom): void {
     assert.equal(fact.nistQuantumSecurityLevel, pinned.quantum, component.name);
     assert.equal(component.cryptoProperties.oid, pinned.oid, component.name);
     assert.equal(fact.oid, pinned.oid, component.name);
-    if (pinned.primitive !== undefined) {
-      assert.equal(fact.primitive, pinned.primitive, component.name);
-      assert.equal(props.primitive, pinned.primitive, component.name);
-    }
-    if (pinned.cryptoFunctions !== undefined) {
-      assert.deepEqual([...fact.cryptoFunctions], [...pinned.cryptoFunctions], component.name);
-      assert.deepEqual(props.cryptoFunctions, [...pinned.cryptoFunctions], component.name);
-    }
     if (props.primitive === "signature") assert.equal(typeof props.nistQuantumSecurityLevel, "number", component.name);
     for (const key of Object.keys(props)) assert.ok(PROPERTY_KEYS.includes(key), `${component.name} ${key}`);
-    const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;
-    const row = report.rows.find((item) => item.id === id);
-    assert.ok(row, component.name);
-    levelAgrees(row.class, props.nistQuantumSecurityLevel, row.id);
+    levelAgrees(fact.class, props.nistQuantumSecurityLevel, component.name);
+    const mark = component["bom-ref"].indexOf("#");
+    if (mark === -1) {
+      const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;
+      const row = report.rows.find((item) => item.id === id);
+      assert.ok(row, component.name);
+      assert.equal(row.class, fact.class, row.id);
+    } else {
+      const parentId = component["bom-ref"].slice("verax:crypto:".length, mark);
+      const parent = report.rows.find((item) => item.id === parentId);
+      assert.ok(parent, component.name);
+      assert.equal(parent.algorithm, "X25519MLKEM768");
+      assert.equal(component.name, component["bom-ref"].slice(mark + 1));
+      assert.ok(component.name === "ML-KEM-768" || component.name === "X25519");
+    }
   }
 }
 
@@ -190,12 +193,32 @@ function assertParity(report: CryptoInventoryReport, bom: Bom): void {
     assert.deepEqual(JSON.parse(rowProps[i]!.value), report.rows[i]);
   }
   const expected = report.rows.filter(eligible);
+  const rowComponents = bom.components.filter((component) => !component["bom-ref"].includes("#"));
+  const extras = bom.components.filter((component) => component["bom-ref"].includes("#"));
   assert.deepEqual(
-    bom.components.map((component) => component["bom-ref"]),
+    rowComponents.map((component) => component["bom-ref"]),
     expected.map((row) => `verax:crypto:${row.id}`),
   );
+  const expectedExtras: string[] = [];
+  for (const row of expected) {
+    if (row.algorithm !== "X25519MLKEM768") continue;
+    expectedExtras.push(`verax:crypto:${row.id}#ML-KEM-768`, `verax:crypto:${row.id}#X25519`);
+  }
+  assert.deepEqual(
+    extras.map((component) => component["bom-ref"]),
+    expectedExtras,
+  );
+  assert.deepEqual(
+    bom.dependencies ?? [],
+    expected
+      .filter((row) => row.algorithm === "X25519MLKEM768")
+      .map((row) => ({
+        ref: `verax:crypto:${row.id}`,
+        dependsOn: [`verax:crypto:${row.id}#ML-KEM-768`, `verax:crypto:${row.id}#X25519`],
+      })),
+  );
   assert.equal(new Set(bom.components.map((component) => component["bom-ref"])).size, bom.components.length);
-  for (const component of bom.components) {
+  for (const component of rowComponents) {
     const id = component.properties.find((property) => property.name === "verax:crypto:row-id")?.value;
     const scope = component.properties.find((property) => property.name === "verax:crypto:scope")?.value;
     const row = report.rows.find((item) => item.id === id);
@@ -437,7 +460,8 @@ describe("cyclonedx cbom", () => {
     const text = renderCryptoCbom(report);
     assert.ok(text);
     const bom = bomOf(text);
-    assert.equal(bom.components.length, Object.keys(ALGORITHM_TABLE).length);
+    const hybrids = rows.filter((row) => row.algorithm === "X25519MLKEM768").length;
+    assert.equal(bom.components.length, Object.keys(ALGORITHM_TABLE).length + hybrids * 2);
     assertComponentFacts(report, bom);
     assert.equal(validate(bom), true, JSON.stringify(validate.errors));
     const stripped = structuredClone(bom);
@@ -460,5 +484,96 @@ describe("cyclonedx cbom", () => {
       missing = true;
     }
     assert.equal(missing, true);
+  });
+
+  it("states X25519MLKEM768 as ML-KEM-768 and X25519, with category 3 only on ML-KEM-768", () => {
+    const row: CryptoInventoryRow = {
+      id: "outbound-tls.anchor.anchor-1",
+      component: "tls",
+      role: "anchor",
+      operation: "connect",
+      algorithm: "X25519MLKEM768",
+      identifier: null,
+      class: "hybrid",
+      status: "measured",
+      source: "tls-handshake",
+      scope: "direct-tls",
+      reason: null,
+    };
+    const report: CryptoInventoryReport = {
+      schemaVersion: 1,
+      observedAt: "2026-12-04T00:00:00.000Z",
+      observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      rows: [row],
+    };
+    const text = renderCryptoCbom(report);
+    assert.ok(text);
+    const bom = bomOf(text);
+    assert.equal(validate(bom), true, JSON.stringify(validate.errors));
+    const hybrid = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1");
+    const mlkem = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1#ML-KEM-768");
+    const x25519 = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1#X25519");
+    assert.deepEqual(hybrid, {
+      type: "cryptographic-asset",
+      name: "X25519MLKEM768",
+      "bom-ref": "verax:crypto:outbound-tls.anchor.anchor-1",
+      cryptoProperties: {
+        assetType: "algorithm",
+        algorithmProperties: {
+          primitive: "key-agree",
+          cryptoFunctions: ["keygen", "decapsulate"],
+        },
+      },
+      properties: [
+        { name: "verax:crypto:row-id", value: "outbound-tls.anchor.anchor-1" },
+        { name: "verax:crypto:scope", value: "direct-tls" },
+      ],
+    });
+    assert.deepEqual(mlkem, {
+      type: "cryptographic-asset",
+      name: "ML-KEM-768",
+      "bom-ref": "verax:crypto:outbound-tls.anchor.anchor-1#ML-KEM-768",
+      cryptoProperties: {
+        assetType: "algorithm",
+        algorithmProperties: {
+          primitive: "kem",
+          parameterSetIdentifier: "ML-KEM-768",
+          cryptoFunctions: ["keygen", "decapsulate"],
+          nistQuantumSecurityLevel: 3,
+        },
+        oid: "2.16.840.1.101.3.4.4.2",
+      },
+      properties: [
+        { name: "verax:crypto:row-id", value: "outbound-tls.anchor.anchor-1" },
+        { name: "verax:crypto:scope", value: "direct-tls" },
+      ],
+    });
+    assert.deepEqual(x25519, {
+      type: "cryptographic-asset",
+      name: "X25519",
+      "bom-ref": "verax:crypto:outbound-tls.anchor.anchor-1#X25519",
+      cryptoProperties: {
+        assetType: "algorithm",
+        algorithmProperties: {
+          primitive: "key-agree",
+          cryptoFunctions: ["keygen"],
+          curve: "curve25519",
+        },
+        oid: "1.3.101.110",
+      },
+      properties: [
+        { name: "verax:crypto:row-id", value: "outbound-tls.anchor.anchor-1" },
+        { name: "verax:crypto:scope", value: "direct-tls" },
+      ],
+    });
+    assert.deepEqual(bom.dependencies, [
+      {
+        ref: "verax:crypto:outbound-tls.anchor.anchor-1",
+        dependsOn: [
+          "verax:crypto:outbound-tls.anchor.anchor-1#ML-KEM-768",
+          "verax:crypto:outbound-tls.anchor.anchor-1#X25519",
+        ],
+      },
+    ]);
   });
 });
