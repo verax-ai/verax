@@ -603,15 +603,15 @@ describe("verax crypto", () => {
       const before = treeHash(dir);
       const env = cleanEnv({ VERAX_ANCHOR_TOKEN: TOKEN, VERAX_ANCHOR_SERVICE: `https://${HOST}/anchor` });
       const help = spawnSync(process.execPath, [distCli, "crypto", "--help"], { cwd: dir, env, encoding: "utf8" });
-      if (refusedAsElevated(help.status, help.stderr)) {
-        assert.equal(treeHash(dir), before);
-        return;
-      }
       assert.equal(help.status, 0, help.stderr);
       assert.match(help.stdout, /^verax - /);
       assert.match(help.stdout, /\[--probe-tls\]/);
       assert.equal(help.stdout.includes("schemaVersion=1"), false);
       const ran = spawnSync(process.execPath, [distCli, "crypto", "--json"], { cwd: dir, env, encoding: "utf8" });
+      if (refusedAsElevated(ran.status, ran.stderr)) {
+        assert.equal(treeHash(dir), before);
+        return;
+      }
       assert.equal(ran.status, 0, ran.stderr);
       assert.equal(ran.stderr, "");
       assert.ok(ran.stdout.endsWith("\n"));
