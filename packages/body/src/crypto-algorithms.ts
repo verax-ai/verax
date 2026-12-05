@@ -167,11 +167,10 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   // The named curve is a parameter of that algorithm (section 2.1.1.1) and stays
   // in `curve`. secp256r1 = 1.2.840.10045.3.1.7 is not this field.
   // SP 800-57 Part 1 Rev. 5 Table 2: ECC f = 256-383 is strength 128.
-  // ECDSA-P256 is used when Node reports a signature key-usage name, or when
-  // the shared signature-algorithm list names this curve's ECDSA scheme.
-  // RFC 8446 section 4.2.3 names that scheme ecdsa_secp256r1_sha256.
-  // An empty list leaves the bare P-256 curve, and the row says the scheme
-  // was not read.
+  // RFC 8446 section 4.2.3: in TLS 1.3 an EC P-256 certificate key signs
+  // CertificateVerify only with ecdsa_secp256r1_sha256. The probe uses this
+  // entry when getProtocol() is TLSv1.3. Any other protocol version keeps
+  // the bare P-256 curve.
   "ECDSA-P256": {
     class: "classical",
     primitive: "signature",
@@ -194,9 +193,10 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   },
   // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp384r1; the curve
   // stays in `curve`. SP 800-57 Table 2: ECC f = 384-511 is strength 192.
-  // The signature entry is used when Node reports a signature key-usage name,
-  // or when the shared signature-algorithm list names this curve's ECDSA scheme.
-  // An empty list leaves the bare curve, and the row says the scheme was not read.
+  // RFC 8446 section 4.2.3: in TLS 1.3 an EC P-384 certificate key signs
+  // CertificateVerify only with ecdsa_secp384r1_sha384. The probe uses this
+  // entry when getProtocol() is TLSv1.3. Any other protocol version keeps
+  // the bare P-384 curve.
   "ECDSA-P384": {
     class: "classical",
     primitive: "signature",
@@ -219,9 +219,10 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   },
   // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp521r1; the curve
   // stays in `curve`. SP 800-57 Table 2: ECC f >= 512 is strength 256.
-  // The signature entry is used when Node reports a signature key-usage name,
-  // or when the shared signature-algorithm list names this curve's ECDSA scheme.
-  // An empty list leaves the bare curve, and the row says the scheme was not read.
+  // RFC 8446 section 4.2.3: in TLS 1.3 an EC P-521 certificate key signs
+  // CertificateVerify only with ecdsa_secp521r1_sha512. The probe uses this
+  // entry when getProtocol() is TLSv1.3. Any other protocol version keeps
+  // the bare P-521 curve.
   "ECDSA-P521": {
     class: "classical",
     primitive: "signature",

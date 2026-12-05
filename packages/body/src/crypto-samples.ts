@@ -10,7 +10,7 @@ import { coseFromHex, decodeCbor, decodeCoseSign1, isCborMap, mapGet } from "@ce
 import { anchorsPath, checkpointsPath, decodeSign1, listPieceFiles } from "@verax-ai/proxy";
 
 import { describeCoseAlgorithm, type CryptoInventoryRow, type CryptoStatus } from "./crypto-inventory.ts";
-import { confineToState, readStateTail } from "./crypto-state-file.ts";
+import { confinedFile, readStateTail } from "./crypto-state-file.ts";
 
 export const CRYPTO_SAMPLE_TAIL_BYTES = 256 * 1024;
 export const CRYPTO_DECISION_PIECE_LIMIT = 8;
@@ -22,6 +22,7 @@ const BASE64_CANONICAL = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 type Tail =
   | { kind: "missing" }
   | { kind: "refused" }
+  | { kind: "cloud" }
   | { kind: "outside" }
   | { kind: "unreadable" }
   | { kind: "limit" }
@@ -66,6 +67,7 @@ function readTail(stateDir: string, file: string): Tail {
     if (read.reason === "missing") return { kind: "missing" };
     if (read.reason === "limit") return { kind: "limit" };
     if (read.reason === "outside") return { kind: "outside" };
+    if (read.reason === "synced-cloud-folder") return { kind: "cloud" };
     if (read.reason === "link" || read.reason === "not-file") return { kind: "refused" };
     return { kind: "unreadable" };
   }
@@ -178,6 +180,7 @@ function walk(stateDir: string, id: string, role: string, files: readonly string
     const read = readTail(stateDir, file);
     if (read.kind === "line") return rowFromLine(id, role, parse(read.line), read.skippedFragment);
     if (read.kind === "refused") return stored(id, role, "error", "evidence-not-regular");
+    if (read.kind === "cloud") return stored(id, role, "error", "synced-cloud-folder");
     if (read.kind === "outside") return stored(id, role, "error", "evidence-refused");
     if (read.kind === "unreadable") return stored(id, role, "error", "sample-unreadable");
     if (read.kind === "limit") return stored(id, role, "not-measured", "sample-limit");
@@ -188,12 +191,15 @@ function walk(stateDir: string, id: string, role: string, files: readonly string
 }
 
 function decisionGate(stateDir: string): Gate {
-  const confined = confineToState(stateDir, join(stateDir, MANIFEST_NAME), "file");
-  if (confined === "link" || confined === "not-file") return { status: "error", reason: "evidence-not-regular" };
-  if (confined === "outside") return { status: "error", reason: "evidence-refused" };
-  if (confined === "unreadable") return { status: "error", reason: "sample-unreadable" };
+  const found = confinedFile(stateDir, join(stateDir, MANIFEST_NAME), "file");
+  if (!found.ok && found.reason !== "missing") {
+    if (found.reason === "link" || found.reason === "not-file") return { status: "error", reason: "evidence-not-regular" };
+    if (found.reason === "synced-cloud-folder") return { status: "error", reason: "synced-cloud-folder" };
+    if (found.reason === "outside") return { status: "error", reason: "evidence-refused" };
+    return { status: "error", reason: "sample-unreadable" };
+  }
   try {
-    const pieces = listPieceFiles(stateDir, CRYPTO_MANIFEST_LIMIT_BYTES);
+    const pieces = listPieceFiles(stateDir, CRYPTO_MANIFEST_LIMIT_BYTES, found.ok ? found.identity : undefined);
     return { files: [...pieces].reverse().map((piece) => piece.decisions) };
   } catch (err) {
     const message = err instanceof Error ? err.message : "";

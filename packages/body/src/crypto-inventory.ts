@@ -3,8 +3,8 @@
  * code profiles read from the functions that use them, metadata from paths
  * the caller named, and at most one stored header each for a decision, a
  * checkpoint, and an anchor receipt. No private keys, no network, and no
- * readiness verdict. On Windows, a directory entry that is a reparse point
- * and not a symlink has its tag read with fsutil; a plain file does not.
+ * readiness verdict. On Windows, every reparse point on a confined path is
+ * refused, a cloud placeholder included, and the tag is not read.
  * An HTTPS target's host and port are
  * returned beside the report for an optional probe; they are not report fields.
  */
@@ -223,6 +223,7 @@ function publicFromRead(read: ReturnType<typeof readStateFile>): PublicRead {
     if (read.reason === "limit") return { kind: "bad", reason: "public-key-limit" };
     if (read.reason === "not-file") return { kind: "bad", reason: "public-key-not-file" };
     if (read.reason === "link") return { kind: "bad", reason: "evidence-not-regular" };
+    if (read.reason === "synced-cloud-folder") return { kind: "bad", reason: "synced-cloud-folder" };
     if (read.reason === "outside") return { kind: "bad", reason: "evidence-refused" };
     return { kind: "bad", reason: "public-key-unreadable" };
   }
@@ -796,12 +797,13 @@ function projectJwk(ordinal: number, key: Record<string, unknown>): CryptoInvent
   else if (kty !== undefined && (typeof kty !== "string" || !JOSE_KTY.has(kty))) reason = "jwks-kty-unexpected";
   else if (crv !== undefined && (typeof crv !== "string" || !JOSE_CRV.has(crv))) reason = "jwks-crv-unexpected";
   let algorithm = typeof alg === "string" && JOSE_ALGS.has(alg) ? alg : null;
-  if (reason === null && crv === "Ed448" && kty === "OKP" && (alg === undefined || alg === "EdDSA" || alg === "Ed448")) algorithm = "Ed448";
-  // RFC 9864 section 4.1.1 binds the JOSE algorithm Ed448 to the Ed448 parameter set.
-  if (reason === null && alg === "Ed448" && crv !== undefined && crv !== "Ed448") {
+  // RFC 9864 section 4.1.1 binds JOSE alg Ed448 to the Ed448 parameter set.
+  // RFC 8037 section 3.1: that key is kty OKP with crv Ed448. Any other combination is not an Ed448 asset.
+  if (reason === null && alg === "Ed448" && !(kty === "OKP" && crv === "Ed448")) {
     reason = "jwks-alg-unexpected";
     algorithm = null;
   }
+  if (reason === null && crv === "Ed448" && kty === "OKP" && (alg === undefined || alg === "EdDSA" || alg === "Ed448")) algorithm = "Ed448";
   const details: CryptoDetails = {};
   if (typeof crv === "string" && JOSE_CRV.has(crv)) details.namedCurve = crv;
   if (kty === "EC" || kty === "OKP" || kty === "RSA") details.kty = kty;
@@ -851,7 +853,7 @@ function jwksRows(env: NodeJS.ProcessEnv, cwd: string): { rows: CryptoInventoryR
     if (!read.ok) {
       const reason = read.reason === "limit"
         ? "jwks-file-limit"
-        : read.reason === "not-file" || read.reason === "link"
+        : read.reason === "not-file" || read.reason === "link" || read.reason === "synced-cloud-folder"
           ? "jwks-file-not-file"
           : "jwks-file-invalid";
       return { rows: [source("error", reason)], remote: { kind: "absent" } };
@@ -1045,9 +1047,11 @@ function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
           ? "credentials-limit"
           : read.reason === "not-file" || read.reason === "link"
             ? "credentials-not-file"
-            : read.reason === "outside"
-              ? "evidence-refused"
-              : "credentials-unreadable";
+            : read.reason === "synced-cloud-folder"
+              ? "synced-cloud-folder"
+              : read.reason === "outside"
+                ? "evidence-refused"
+                : "credentials-unreadable";
     return [...offers, summary(read.reason === "missing" ? "not-configured" : "error", reason)];
   }
   let parsed: unknown;

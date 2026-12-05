@@ -64,8 +64,6 @@ export type TlsProbeSocket = {
   getCipher?: () => { name?: string; standardName?: string; version?: string };
   getProtocol?: () => string | null;
   getPeerCertificate?: (detailed?: boolean) => object | null;
-  /** SSL_get_shared_sigalgs. Empty on a TLS 1.3 client that was not asked for a certificate. */
-  getSharedSigalgs?: () => unknown;
 };
 
 export type TlsProbeOptions = {
@@ -199,7 +197,7 @@ function nodeKeyUsage(certificate: X509Certificate): KeyUsageState {
  * Key type and curve or modulus come from `X509Certificate.publicKey`.
  * An EC key is the signature entry for its curve only when Node reports a
  * signature key-usage name. Otherwise the EC key stays the curve. The probe
- * reads the handshake scheme only when no key-usage bit name was reported.
+ * then applies the TLS 1.3 rule, which does not read a signature-algorithm list.
  */
 export function peerKeyFromCertificate(raw: Buffer): PeerKey {
   try {
@@ -235,55 +233,37 @@ export function peerKeyFromCertificate(raw: Buffer): PeerKey {
 }
 
 /**
- * Node's getSharedSigalgs formats ECDSA as "ECDSA+" and the hash short name.
- * The TLS 1.3 names are the IANA schemes from RFC 8446 section 4.2.3.
+ * RFC 8446 section 4.2.3. In TLS 1.3 these curves sign CertificateVerify with
+ * one scheme each: ecdsa_secp256r1_sha256, ecdsa_secp384r1_sha384,
+ * ecdsa_secp521r1_sha512. Any other protocol version keeps the bare curve.
  */
-const HANDSHAKE_CURVE: Readonly<Record<string, { signature: string; schemes: readonly string[] }>> = {
-  "P-256": { signature: "ECDSA-P256", schemes: ["ECDSA+SHA256", "ecdsa_secp256r1_sha256"] },
-  "P-384": { signature: "ECDSA-P384", schemes: ["ECDSA+SHA384", "ecdsa_secp384r1_sha384"] },
-  "P-521": { signature: "ECDSA-P521", schemes: ["ECDSA+SHA512", "ecdsa_secp521r1_sha512"] },
+const TLS13_CURVE: Readonly<Record<string, { bare: string; signature: string }>> = {
+  "P-256": { bare: "P-256", signature: "ECDSA-P256" },
+  "ECDSA-P256": { bare: "P-256", signature: "ECDSA-P256" },
+  "P-384": { bare: "P-384", signature: "ECDSA-P384" },
+  "ECDSA-P384": { bare: "P-384", signature: "ECDSA-P384" },
+  "P-521": { bare: "P-521", signature: "ECDSA-P521" },
+  "ECDSA-P521": { bare: "P-521", signature: "ECDSA-P521" },
 };
 
-function sharedSigalgs(socket: TlsProbeSocket): string[] | undefined {
-  if (typeof socket.getSharedSigalgs !== "function") return undefined;
-  let value: unknown;
-  try {
-    value = socket.getSharedSigalgs();
-  } catch {
-    return undefined;
-  }
-  if (!Array.isArray(value) || value.length === 0) return undefined;
-  const names = value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0 && entry.length <= 64);
-  return names.length === 0 ? undefined : names;
-}
-
 /**
- * getSharedSigalgs() is SSL_get_shared_sigalgs, the shared list, not the
- * CertificateVerify scheme. A non-empty list that names this curve's ECDSA
- * scheme selects the signature entry. Any other non-empty list leaves the
- * curve with signature-scheme-unrecognized. An empty or missing list is not
- * a read of the scheme: the curve stays bare and the reason is
- * signature-scheme-unreadable. The negotiated protocol is not a substitute
- * for that scheme. A reported key-usage bit name is the certificate's answer
- * and is not replaced. The issuer's signature algorithm is not the peer key.
+ * The peer list of signature algorithms is not an input. TLS 1.3 maps the
+ * curve to its one CertificateVerify scheme. Every other protocol version,
+ * including a missing one, keeps the bare curve and says so.
  */
-function applyHandshakeScheme(socket: TlsProbeSocket, raw: Buffer, peer: PeerKey): PeerKey {
+function applyProtocolScheme(socket: TlsProbeSocket, peer: PeerKey): PeerKey {
   if (peer.status !== "measured" || peer.algorithm === null) return peer;
-  let usage: KeyUsageState;
-  try {
-    usage = nodeKeyUsage(new X509Certificate(raw));
-  } catch {
-    return peer;
-  }
-  if (usage !== "absent") return peer;
-  const known = HANDSHAKE_CURVE[peer.algorithm];
+  const known = TLS13_CURVE[peer.algorithm];
   if (!known) return peer;
-  const schemes = sharedSigalgs(socket);
-  if (schemes) {
-    if (schemes.some((name) => known.schemes.includes(name))) return measuredKey(known.signature, peer.details);
-    return { ...peer, reason: "signature-scheme-unrecognized" };
+  let protocol: string | null = null;
+  try {
+    const value = socket.getProtocol?.();
+    protocol = typeof value === "string" ? value : null;
+  } catch {
+    protocol = null;
   }
-  return { ...peer, reason: "signature-scheme-unreadable" };
+  if (protocol === "TLSv1.3") return measuredKey(known.signature, peer.details);
+  return { ...measuredKey(known.bare, peer.details), reason: "protocol-not-tls13" };
 }
 
 function peerMetadata(socket: TlsProbeSocket): PeerKey {
@@ -295,7 +275,7 @@ function peerMetadata(socket: TlsProbeSocket): PeerKey {
     raw = null;
   }
   if (!raw) return { algorithm: null, class: null, reason: "peer-key-unreadable", status: "error" };
-  return applyHandshakeScheme(socket, raw, peerKeyFromCertificate(raw));
+  return applyProtocolScheme(socket, peerKeyFromCertificate(raw));
 }
 
 function connectRow(
@@ -361,13 +341,15 @@ function connectionOptions(target: CryptoTlsTarget, ca: TlsProbeOptions["ca"]): 
 
 /**
  * Node emits its certificate warning once per process, from tls.connect, when
- * NODE_TLS_REJECT_UNAUTHORIZED is "0". The stack names this file. The socket
- * still sets rejectUnauthorized. The variable is cleared for that call and
- * restored before this function returns, so the one-shot warning remains for
- * a later connection. The probe also filters the warning. The filter is
- * installed for the first overlapping call and removed when the last one
- * returns, so one probe cannot restore the process handler while another
- * is still running.
+ * NODE_TLS_REJECT_UNAUTHORIZED is "0". Node 24.22.1's getAllowUnauthorized
+ * passes that sentence and no code. The socket still sets rejectUnauthorized.
+ * The variable is cleared for this call and restored before this function
+ * returns, so the one-shot warning remains for a later connection. The filter
+ * is installed for the first overlapping probe and removed when the last one
+ * returns. It swallows only the warning this function's own tls.connect
+ * triggers: the code NODE_TLS_REJECT_UNAUTHORIZED when a runtime sets one,
+ * otherwise that exact sentence, and only while this function is on the stack.
+ * Every other warning reaches the process as before.
  */
 function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
   const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -382,13 +364,41 @@ function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
 let warningDepth = 0;
 let savedEmitWarning: typeof process.emitWarning | undefined;
 
+/** The sentence Node 24.22.1 emits, and the code a runtime may attach to it. */
+const FORCED_VALIDATION_WARNING =
+  "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable to '0' makes TLS connections and HTTPS requests insecure by disabling certificate verification.";
+const FORCED_VALIDATION_CODE = "NODE_TLS_REJECT_UNAUTHORIZED";
+
+function warningCode(warning: string | Error, args: unknown[]): string | undefined {
+  const type = args[0];
+  const code = args[1];
+  if (typeof code === "string" && code.length > 0) return code;
+  if (type && typeof type === "object" && !Array.isArray(type)) {
+    const named = (type as { code?: unknown }).code;
+    if (typeof named === "string" && named.length > 0) return named;
+  }
+  if (typeof warning !== "string") {
+    const named = (warning as { code?: unknown }).code;
+    if (typeof named === "string" && named.length > 0) return named;
+  }
+  return undefined;
+}
+
+function isForcedValidationWarning(warning: string | Error, args: unknown[]): boolean {
+  const stack = new Error().stack ?? "";
+  if (!stack.includes("defaultConnect")) return false;
+  const named = warningCode(warning, args);
+  if (named !== undefined) return named === FORCED_VALIDATION_CODE;
+  const message = typeof warning === "string" ? warning : warning.message;
+  return message === FORCED_VALIDATION_WARNING;
+}
+
 function suppressRejectUnauthorizedWarning(): () => void {
   if (warningDepth === 0) {
     savedEmitWarning = process.emitWarning;
     const original = process.emitWarning;
     process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
-      const message = typeof warning === "string" ? warning : warning.message;
-      if (message.includes("NODE_TLS_REJECT_UNAUTHORIZED")) return;
+      if (isForcedValidationWarning(warning, args)) return;
       return (original as (...values: unknown[]) => void).call(process, warning, ...args);
     }) as typeof process.emitWarning;
   }

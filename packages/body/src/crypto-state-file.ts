@@ -11,29 +11,29 @@
  * once, and it is not an escape.
  *
  * On Windows, libuv reports only a symlink, a junction, or an AppExec link as
- * a symbolic link. Other reparse points are retried as ordinary files, and
- * equal device and inode values do not name the tag. The directory listing
- * marks every reparse point. A tag is read only for those entries. A cloud
- * placeholder (`IO_REPARSE_TAG_CLOUD` through `IO_REPARSE_TAG_CLOUD_F`) may be
- * read. Any other tag, or a tag that cannot be read, is refused. Device 0 and
- * inode 0 are not an identity.
+ * a symbolic link. Other reparse points, cloud placeholders included, are
+ * retried as ordinary files. The directory listing marks every reparse point,
+ * and the name is compared exactly. Any such entry is refused. A state
+ * directory inside a synced cloud folder is `synced-cloud-folder`. The reparse
+ * tag is not read.
  *
  * A file the operator names (`--env-file`, `VERAX_JWKS_FILE`, `VERAX_DOWNSTREAM`,
  * `VERAX_KEYS_DIR`) is read where it points. A final symlink to a regular file
  * is followed. Only a regular file is opened, and only through a bounded read.
  * The bound is the whole `--env-file`, not one parsed value. Ancestors of that
- * path are not confined.
+ * path are not confined, and the state-directory reparse rule is not applied.
  *
- * Check, then open. After a confined file is opened, the handle's device and
- * inode are compared with the lstat taken during the check. A mismatch, or a
- * zero device or inode, is refused. Replacing an intermediate directory between
- * the walk and that lstat is still a race, and it needs write access to the
+ * Check, then open. Identity is the device and inode from
+ * `statSync(path, { bigint: true })`, compared with
+ * `fstatSync(fd, { bigint: true })` on the opened handle. A mismatch, or a
+ * zero device or inode, is refused. The manifest reader is given that identity
+ * and does not take a second lstat. Replacing an intermediate directory between
+ * the walk and that stat is still a race, and it needs write access to the
  * state directory.
  *
  * The byte cap is the number of bytes read, not an earlier size. `cryptoFileRead`
  * is the seam tests wrap to count those bytes and the paths that were opened.
  */
-import { execFileSync } from "node:child_process";
 import {
   closeSync,
   constants,
@@ -44,30 +44,24 @@ import {
   readSync,
   realpathSync,
   statSync,
+  type BigIntStats,
   type Dirent,
   type Stats,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
-export type ConfineResult = "ok" | "missing" | "link" | "outside" | "not-file" | "unreadable";
+export type ConfineResult = "ok" | "missing" | "link" | "outside" | "not-file" | "unreadable" | "synced-cloud-folder";
 
 export type CappedRead =
   | { ok: true; text: string; startedMidFile: boolean }
-  | { ok: false; reason: "missing" | "not-file" | "limit" | "unreadable" | "link" | "outside" };
+  | { ok: false; reason: "missing" | "not-file" | "limit" | "unreadable" | "link" | "outside" | "synced-cloud-folder" };
 
-/** A Windows reparse tag, or the two results of a query that did not return one. */
-export type ReparseTag = number | "absent" | "unreadable";
+/** Device and inode from a bigint stat. Zero is not an identity. */
+export type FileIdentity = { dev: bigint; ino: bigint };
 
 const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
 const ENV_CHUNK = 64 * 1024;
-/**
- * winnt.h `IO_REPARSE_TAG_CLOUD` (0x9000001A) through `IO_REPARSE_TAG_CLOUD_F`
- * (0x9000F01A). The Cloud Files filter uses this family.
- * https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-point-tags
- */
-const CLOUD_TAG = 0x9000001a;
-const CLOUD_TAG_MASK = 0xffff0fff;
 
 export const cryptoFileRead = {
   closeSync,
@@ -78,16 +72,12 @@ export const cryptoFileRead = {
   readdirSync,
   realpathSync,
   statSync,
-  reparseTag(path: string): ReparseTag {
-    return queryReparseTag(path);
-  },
 };
 
 type StatePin = {
   requested: string;
   root?: string;
   failed?: "missing" | "unreadable";
-  dirs: Map<string, Dirent[]>;
 };
 
 let activePin: StatePin | null = null;
@@ -101,7 +91,7 @@ export function withStateRoot<T>(stateDir: string, fn: (root: string) => T): T {
     return fn(activePin.root ?? stateDir);
   }
   const previous = activePin;
-  const pin: StatePin = { requested: stateDir, dirs: new Map() };
+  const pin: StatePin = { requested: stateDir };
   activePin = pin;
   try {
     try {
@@ -115,99 +105,74 @@ export function withStateRoot<T>(stateDir: string, fn: (root: string) => T): T {
   }
 }
 
-function comparable(stat: Stats): boolean {
-  return stat.dev !== 0 && stat.ino !== 0;
+type IdStat = { dev: number | bigint; ino: number | bigint };
+
+/** A safe number is accepted so a test double can stand in for a bigint stat. */
+export function fileIdentity(stat: IdStat): FileIdentity | undefined {
+  const dev = typeof stat.dev === "bigint" ? stat.dev : Number.isSafeInteger(stat.dev) && stat.dev >= 0 ? BigInt(stat.dev) : undefined;
+  const ino = typeof stat.ino === "bigint" ? stat.ino : Number.isSafeInteger(stat.ino) && stat.ino >= 0 ? BigInt(stat.ino) : undefined;
+  if (dev === undefined || ino === undefined || dev === 0n || ino === 0n) return undefined;
+  return { dev, ino };
 }
 
-function sameFile(left: Stats, right: Stats): boolean {
-  return comparable(left) && comparable(right) && left.dev === right.dev && left.ino === right.ino;
+function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
 }
 
-function isCloudPlaceholderTag(tag: number): boolean {
-  // Bitwise operators use a signed 32-bit value. `>>> 0` restores the tag.
-  return ((tag & CLOUD_TAG_MASK) >>> 0) === CLOUD_TAG;
-}
-
-function tagFromFsutil(output: string): ReparseTag {
-  const match = /Reparse Tag Value\s*:\s*0x([0-9a-fA-F]+)/.exec(output);
-  if (!match?.[1]) return "unreadable";
-  const tag = Number.parseInt(match[1], 16);
-  if (!Number.isInteger(tag) || tag < 0 || tag > 0xffffffff) return "unreadable";
-  return tag;
+function byteLength(stat: { size: number | bigint }): number | undefined {
+  const size = stat.size;
+  if (typeof size === "bigint") {
+    if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) return undefined;
+    return Number(size);
+  }
+  if (!Number.isSafeInteger(size) || size < 0) return undefined;
+  return size;
 }
 
 /**
- * `fsutil reparsepoint query`. Error 4390 is ERROR_NOT_A_REPARSE_POINT.
- * The text after the code is localized; the code is not.
+ * The listing marks every reparse point, and libuv does not. The comparison
+ * is the entry's own name: a different case is a different file. A miss, or a
+ * listing that cannot be read, is not treated as a plain file.
  */
-function queryReparseTag(file: string): ReparseTag {
-  if (process.platform !== "win32") return "absent";
-  const root = process.env.SystemRoot;
-  if (!root || file.startsWith("-")) return "unreadable";
-  const exe = join(root, "System32", "fsutil.exe");
+function cloudReparse(path: string): "reparse" | "plain" | "unreadable" {
+  if (process.platform !== "win32") return "plain";
+  let entries: Dirent[];
   try {
-    const output = execFileSync(exe, ["reparsepoint", "query", file], {
-      encoding: "utf8",
-      windowsHide: true,
-      timeout: 5_000,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    return tagFromFsutil(output);
-  } catch (err) {
-    const stdout = err && typeof err === "object" && "stdout" in err ? String((err as { stdout?: unknown }).stdout ?? "") : "";
-    const stderr = err && typeof err === "object" && "stderr" in err ? String((err as { stderr?: unknown }).stderr ?? "") : "";
-    if (/\b4390\b/.test(`${stdout}\n${stderr}`)) return "absent";
+    entries = cryptoFileRead.readdirSync(dirname(path), { withFileTypes: true });
+  } catch {
     return "unreadable";
   }
+  const name = basename(path);
+  const entry = entries.find((item) => item.name === name);
+  if (!entry) return "unreadable";
+  return entry.isSymbolicLink() ? "reparse" : "plain";
 }
 
-function directoryEntries(parent: string): Dirent[] | undefined {
-  const cached = activePin?.dirs.get(parent);
-  if (cached) return cached;
+function classify(path: string, expect: "file" | "directory", confined: boolean): { result: ConfineResult; identity?: FileIdentity } {
+  let listed: Stats | BigIntStats;
   try {
-    const entries = cryptoFileRead.readdirSync(parent, { withFileTypes: true });
-    activePin?.dirs.set(parent, entries);
-    return entries;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * A listing entry that is not a link is not a reparse point, so no tag is
- * queried. A link entry that lstat did not call a symbolic link, or a name
- * the listing did not show, is allowed only when the tag is absent or is a
- * cloud placeholder this query could read.
- */
-function windowsReparseAllowed(path: string): boolean {
-  if (process.platform !== "win32") return true;
-  const entries = directoryEntries(dirname(path));
-  const name = basename(path).toLowerCase();
-  const entry = entries?.find((item) => item.name.toLowerCase() === name);
-  if (entry && !entry.isSymbolicLink()) return true;
-  const tag = cryptoFileRead.reparseTag(path);
-  if (tag === "absent") return true;
-  return typeof tag === "number" && isCloudPlaceholderTag(tag);
-}
-
-function classify(path: string, expect: "file" | "directory"): { result: ConfineResult; listed?: Stats } {
-  let listed: Stats;
-  try {
-    listed = cryptoFileRead.lstatSync(path);
+    listed = cryptoFileRead.lstatSync(path, { bigint: true });
   } catch (err) {
     return { result: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
-  if (listed.isSymbolicLink()) return { result: "link", listed };
-  if (!windowsReparseAllowed(path)) return { result: "link", listed };
-  if (process.platform === "win32") {
-    try {
-      if (!sameFile(listed, cryptoFileRead.statSync(path))) return { result: "link", listed };
-    } catch {
-      return { result: "unreadable" };
-    }
+  if (listed.isSymbolicLink()) return { result: "link" };
+  if (confined) {
+    const reparse = cloudReparse(path);
+    if (reparse === "unreadable") return { result: "unreadable" };
+    if (reparse === "reparse") return { result: "synced-cloud-folder" };
   }
-  if (expect === "directory") return listed.isDirectory() ? { result: "ok", listed } : { result: "not-file", listed };
-  return listed.isFile() ? { result: "ok", listed } : { result: "not-file", listed };
+  const listedId = fileIdentity(listed);
+  if (!listedId) return { result: "link" };
+  let followed: Stats | BigIntStats;
+  try {
+    followed = cryptoFileRead.statSync(path, { bigint: true });
+  } catch {
+    return { result: "unreadable" };
+  }
+  const followedId = fileIdentity(followed);
+  if (!followedId || !sameIdentity(listedId, followedId)) return { result: "link" };
+  if (expect === "directory") return listed.isDirectory() ? { result: "ok", identity: followedId } : { result: "not-file" };
+  return listed.isFile() ? { result: "ok", identity: followedId } : { result: "not-file" };
 }
 
 function escapes(root: string, file: string): boolean {
@@ -215,9 +180,9 @@ function escapes(root: string, file: string): boolean {
   return rel !== "" && (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel) || rel.split(sep).includes(".."));
 }
 
-type Located = { ok: true; path: string; listed: Stats } | { ok: false; reason: ConfineResult };
+type Located = { ok: true; path: string; identity: FileIdentity } | { ok: false; reason: Exclude<ConfineResult, "ok"> };
 
-function pinnedRoot(stateDir: string): { ok: true; root: string } | { ok: false; reason: ConfineResult } | undefined {
+function pinnedRoot(stateDir: string): { ok: true; root: string } | { ok: false; reason: Exclude<ConfineResult, "ok"> } | undefined {
   if (!activePin || (activePin.requested !== stateDir && activePin.root !== stateDir)) return undefined;
   if (activePin.failed) return { ok: false, reason: activePin.failed };
   if (activePin.root) return { ok: true, root: activePin.root };
@@ -238,31 +203,42 @@ function locate(stateDir: string, file: string, final: "file" | "directory"): Lo
       return { ok: false, reason: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
     }
   }
-  const rootKind = classify(root, "directory");
-  if (rootKind.result !== "ok") return { ok: false, reason: rootKind.result };
+  const rootKind = classify(root, "directory", true);
+  if (rootKind.result !== "ok" || !rootKind.identity) return { ok: false, reason: rootKind.result === "ok" ? "unreadable" : rootKind.result };
   if (escapes(stateDir, file)) return { ok: false, reason: "outside" };
   const rel = relative(resolve(stateDir), resolve(file));
   if (rel === "" || rel === ".") {
-    if (final !== "directory" || !rootKind.listed) return { ok: false, reason: "not-file" };
-    return { ok: true, path: root, listed: rootKind.listed };
+    if (final !== "directory") return { ok: false, reason: "not-file" };
+    return { ok: true, path: root, identity: rootKind.identity };
   }
   const parts = rel.split(sep).filter((part) => part !== "" && part !== ".");
   let current = root;
-  let listed = rootKind.listed;
+  let identity = rootKind.identity;
   for (let i = 0; i < parts.length; i += 1) {
     current = join(current, parts[i]!);
-    const kind = classify(current, i === parts.length - 1 ? final : "directory");
-    if (kind.result !== "ok" || !kind.listed) return { ok: false, reason: kind.result };
-    listed = kind.listed;
+    const kind = classify(current, i === parts.length - 1 ? final : "directory", true);
+    if (kind.result !== "ok" || !kind.identity) return { ok: false, reason: kind.result === "ok" ? "unreadable" : kind.result };
+    identity = kind.identity;
   }
-  if (!listed) return { ok: false, reason: "unreadable" };
-  return { ok: true, path: current, listed };
+  return { ok: true, path: current, identity };
 }
 
 /** `file` stays inside `stateDir`, and no component below that directory is a link. */
 export function confineToState(stateDir: string, file: string, final: "file" | "directory"): ConfineResult {
   const found = locate(stateDir, file, final);
   return found.ok ? "ok" : found.reason;
+}
+
+/**
+ * The confinement check for one path, including the bigint identity the
+ * reader compares with the opened handle. The reader does not lstat again.
+ */
+export function confinedFile(
+  stateDir: string,
+  file: string,
+  final: "file" | "directory",
+): { ok: true; path: string; identity: FileIdentity } | { ok: false; reason: Exclude<ConfineResult, "ok"> } {
+  return locate(stateDir, file, final);
 }
 
 function readWindow(fd: number, length: number, position: number): Buffer {
@@ -276,8 +252,8 @@ function readWindow(fd: number, length: number, position: number): Buffer {
   return buf.subarray(0, offset);
 }
 
-/** Open the checked path and refuse when the handle is not the lstat'd file. */
-function openChecked(path: string, listed: Stats): { fd: number } | { reason: "unreadable" | "link" } {
+/** Open the checked path and refuse when the handle is not that bigint identity. */
+function openChecked(path: string, identity: FileIdentity): { fd: number } | { reason: "unreadable" | "link" } {
   let fd: number;
   try {
     fd = cryptoFileRead.openSync(path, READ_FLAGS);
@@ -285,8 +261,9 @@ function openChecked(path: string, listed: Stats): { fd: number } | { reason: "u
     return { reason: "unreadable" };
   }
   try {
-    const opened = cryptoFileRead.fstatSync(fd);
-    if (!sameFile(opened, listed)) {
+    const opened = cryptoFileRead.fstatSync(fd, { bigint: true });
+    const got = fileIdentity(opened);
+    if (!got || !sameIdentity(got, identity) || !opened.isFile()) {
       cryptoFileRead.closeSync(fd);
       return { reason: "link" };
     }
@@ -297,16 +274,17 @@ function openChecked(path: string, listed: Stats): { fd: number } | { reason: "u
   }
 }
 
-function readOpened(path: string, listed: Stats, limit: number, position: number, tail: boolean): CappedRead {
-  const opened = openChecked(path, listed);
+function readOpened(path: string, identity: FileIdentity, limit: number, position: number, tail: boolean): CappedRead {
+  const opened = openChecked(path, identity);
   if ("reason" in opened) return { ok: false, reason: opened.reason };
   try {
-    const stat = cryptoFileRead.fstatSync(opened.fd);
-    if (!stat.isFile()) return { ok: false, reason: "not-file" };
+    const stat = cryptoFileRead.fstatSync(opened.fd, { bigint: true });
+    const size = byteLength(stat);
+    if (!stat.isFile() || size === undefined) return { ok: false, reason: "unreadable" };
     if (tail) {
-      if (stat.size === 0) return { ok: true, text: "", startedMidFile: false };
-      const offset = stat.size > limit ? stat.size - limit : 0;
-      const got = readWindow(opened.fd, stat.size - offset, offset);
+      if (size === 0) return { ok: true, text: "", startedMidFile: false };
+      const offset = size > limit ? size - limit : 0;
+      const got = readWindow(opened.fd, size - offset, offset);
       return { ok: true, text: got.toString("utf8"), startedMidFile: offset > 0 };
     }
     const got = readWindow(opened.fd, limit + 1, position);
@@ -319,19 +297,21 @@ function readOpened(path: string, listed: Stats, limit: number, position: number
   }
 }
 
-function refused(reason: ConfineResult): CappedRead {
-  if (reason === "ok") return { ok: false, reason: "unreadable" };
+function refused(reason: Exclude<ConfineResult, "ok">): CappedRead {
   return { ok: false, reason };
 }
 
+type OperatorFile = { path: string; identity: FileIdentity } | { reason: "missing" | "not-file" | "unreadable" | "link" | "outside" };
+
 /**
  * The final component may be a symlink to a regular file. That file is the
- * one opened. Ancestors are not confined to a state directory.
+ * one opened. Ancestors are not confined to a state directory, and a reparse
+ * point on this path is not the state-directory rule.
  */
-function operatorFile(file: string): { path: string; listed: Stats } | { reason: ConfineResult } {
-  let listed: Stats;
+function operatorFile(file: string): OperatorFile {
+  let listed: Stats | BigIntStats;
   try {
-    listed = cryptoFileRead.lstatSync(file);
+    listed = cryptoFileRead.lstatSync(file, { bigint: true });
   } catch (err) {
     return { reason: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
@@ -342,27 +322,27 @@ function operatorFile(file: string): { path: string; listed: Stats } | { reason:
     } catch {
       return { reason: "unreadable" };
     }
-    const kind = classify(target, "file");
-    if (kind.result !== "ok" || !kind.listed) return { reason: kind.result === "ok" ? "unreadable" : kind.result };
-    return { path: target, listed: kind.listed };
+    const kind = classify(target, "file", false);
+    if (kind.result !== "ok" || !kind.identity) return { reason: kind.result === "ok" || kind.result === "synced-cloud-folder" ? "unreadable" : kind.result };
+    return { path: target, identity: kind.identity };
   }
-  const kind = classify(file, "file");
-  if (kind.result !== "ok" || !kind.listed) return { reason: kind.result };
-  return { path: file, listed: kind.listed };
+  const kind = classify(file, "file", false);
+  if (kind.result !== "ok" || !kind.identity) return { reason: kind.result === "ok" || kind.result === "synced-cloud-folder" ? "unreadable" : kind.result };
+  return { path: file, identity: kind.identity };
 }
 
 /** The final component is a regular file, or a symlink to one. The read is bounded. */
 export function readCappedFile(file: string, limit: number): CappedRead {
   const found = operatorFile(file);
-  if ("reason" in found) return refused(found.reason);
-  return readOpened(found.path, found.listed, limit, 0, false);
+  if ("reason" in found) return { ok: false, reason: found.reason };
+  return readOpened(found.path, found.identity, limit, 0, false);
 }
 
 /** Confined read of at most `limit` bytes. A larger file is `limit`, and the rest is not read. */
 export function readStateFile(stateDir: string, file: string, limit: number): CappedRead {
   const found = locate(stateDir, file, "file");
   if (!found.ok) return refused(found.reason);
-  return readOpened(found.path, found.listed, limit, 0, false);
+  return readOpened(found.path, found.identity, limit, 0, false);
 }
 
 /**
@@ -372,7 +352,7 @@ export function readStateFile(stateDir: string, file: string, limit: number): Ca
 export function readStateTail(stateDir: string, file: string, tailBytes: number): CappedRead {
   const found = locate(stateDir, file, "file");
   if (!found.ok) return refused(found.reason);
-  return readOpened(found.path, found.listed, tailBytes, 0, true);
+  return readOpened(found.path, found.identity, tailBytes, 0, true);
 }
 
 type EnvRead = { ok: true; text: string } | { ok: false; reason: "missing" | "not-file" | "limit" | "unreadable" | "link" | "outside" };
@@ -407,8 +387,8 @@ function jwksPinBytes(line: string, partial: boolean): number | null {
  */
 export function readEnvFile(file: string, pinLimit: number): EnvRead {
   const found = operatorFile(file);
-  if ("reason" in found) return { ok: false, reason: found.reason === "ok" ? "unreadable" : found.reason };
-  const opened = openChecked(found.path, found.listed);
+  if ("reason" in found) return { ok: false, reason: found.reason };
+  const opened = openChecked(found.path, found.identity);
   if ("reason" in opened) return { ok: false, reason: opened.reason };
   const parts: Buffer[] = [];
   const decoder = new StringDecoder("utf8");

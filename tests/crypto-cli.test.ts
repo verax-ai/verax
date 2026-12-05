@@ -322,8 +322,8 @@ describe("verax crypto", () => {
     writeFileSync(link, "VERAX_JWKS_PIN=not-json\n");
     const originalLstat = cryptoFileRead.lstatSync;
     const originalRealpath = cryptoFileRead.realpathSync;
-    cryptoFileRead.lstatSync = ((path: string) => {
-      const stat = originalLstat(path);
+    cryptoFileRead.lstatSync = ((path: string, options?: { bigint?: boolean }) => {
+      const stat = options?.bigint === true ? originalLstat(path, { bigint: true }) : originalLstat(path);
       if (resolve(path) !== resolve(link)) return stat;
       return new Proxy(stat, {
         get(target, prop) {
