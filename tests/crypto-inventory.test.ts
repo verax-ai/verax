@@ -1022,7 +1022,12 @@ describe("crypto inventory", () => {
     const dir = tempDir();
     try {
       const report = collect({}, dir);
-      for (const id of ["anchor-receipt-alg", "decision-cose-alg.stored", "checkpoint-cose-alg.stored"]) {
+      const decision = byId(report, "decision-cose-alg.stored");
+      assert.equal(decision.status, "not-measured");
+      assert.equal(decision.reason, "manifest-missing");
+      assert.equal(decision.scope, "stored-header");
+      assert.equal(decision.algorithm, null);
+      for (const id of ["anchor-receipt-alg", "checkpoint-cose-alg.stored"]) {
         const row = byId(report, id);
         assert.equal(row.status, "not-measured", id);
         assert.equal(row.reason, "sample-absent", id);
@@ -1087,14 +1092,27 @@ describe("crypto inventory", () => {
     }
   });
 
-  it("reads a legacy decision file when the directory has no manifest", () => {
+  it("reports a missing manifest and does not lstat it again", () => {
     const dir = tempDir();
     try {
       writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n{"coseHex":"${coseHexWithAlg(-7)}","host":"${HOST}"`);
-      const row = byId(collect({}, dir), "decision-cose-alg.stored");
-      assert.equal(row.identifier?.value, -19);
-      assert.equal(row.reason, "append-fragment");
-      assertNoSentinels(JSON.stringify(collect({}, dir)));
+      const original = ledgerFileRead.lstatSync;
+      let calls = 0;
+      ledgerFileRead.lstatSync = ((path: string, options?: { bigint?: boolean }) => {
+        calls += 1;
+        return options?.bigint === true ? original(path, { bigint: true }) : original(path);
+      }) as typeof ledgerFileRead.lstatSync;
+      try {
+        const row = byId(collect({}, dir), "decision-cose-alg.stored");
+        assert.equal(calls, 0);
+        assert.equal(row.status, "not-measured");
+        assert.equal(row.reason, "manifest-missing");
+        assert.equal(row.algorithm, null);
+        assert.equal(row.identifier, null);
+        assertNoSentinels(JSON.stringify(collect({}, dir)));
+      } finally {
+        ledgerFileRead.lstatSync = original;
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1104,6 +1122,7 @@ describe("crypto inventory", () => {
     const dir = tempDir();
     try {
       writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-999)}"}\n`);
+      writeLedgerManifest(dir, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
       const row = byId(collect({}, dir), "decision-cose-alg.stored");
       assert.equal(row.status, "measured");
       assert.equal(row.identifier?.namespace, "COSE");
@@ -1127,6 +1146,7 @@ describe("crypto inventory", () => {
       assert.equal(fragment.reason, "append-fragment");
       assert.equal(fragment.algorithm, null);
       writeFileSync(join(malformedDir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n{"host":"${HOST}","coseHex":1}\n`);
+      writeLedgerManifest(malformedDir, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
       const malformed = byId(collect({}, malformedDir), "decision-cose-alg.stored");
       assert.equal(malformed.status, "error");
       assert.equal(malformed.reason, "sample-malformed");
@@ -1153,6 +1173,7 @@ describe("crypto inventory", () => {
     const manifestDir = tempDir();
     try {
       writeFileSync(join(tailDir, "decisions.jsonl"), Buffer.alloc(CRYPTO_SAMPLE_TAIL_BYTES + 32, 0x78));
+      writeLedgerManifest(tailDir, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
       assert.equal(byId(collect({}, tailDir), "decision-cose-alg.stored").reason, "sample-limit");
       const pieces = [legacyPieceRow()];
       for (let i = 0; i < CRYPTO_DECISION_PIECE_LIMIT; i += 1) pieces.push(newPieceRow(`2026-12-${String.fromCharCode(97 + i)}`));
@@ -1189,6 +1210,7 @@ describe("crypto inventory", () => {
       const refused = byId(collect({}, confined), "decision-cose-alg.stored");
       assert.equal(refused.status, "error");
       assert.equal(refused.reason, "evidence-refused");
+      writeLedgerManifest(irregular, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
       mkdirSync(join(irregular, "decisions.jsonl"));
       writeFileSync(join(irregular, "decisions.jsonl", "note"), HOST);
       mkdirSync(join(irregular, "checkpoints.jsonl"));
@@ -1357,6 +1379,7 @@ describe("crypto inventory", () => {
     try {
       writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: receiptB64WithAlg(-35) })}\n`);
       writeFileSync(join(dir, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-7)}"}\n`);
+      writeLedgerManifest(dir, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
       writeFileSync(join(dir, "checkpoints.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n`);
       const report = collect({}, dir);
       const text = renderCryptoCbom(report);
@@ -1442,6 +1465,26 @@ describe("crypto inventory", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("checks an Ed448 JWKS combination before any other reason", () => {
+    const pin = JSON.stringify({
+      keys: [
+        { kty: "oct", crv: "X25519", alg: "Ed448" },
+        { kty: "OKP", crv: "X25519", alg: "Ed448" },
+      ],
+    });
+    const report = collect({ VERAX_JWKS_PIN: pin }, null);
+    for (const id of ["jwks-key.1", "jwks-key.2"]) {
+      const key = byId(report, id);
+      assert.equal(key.algorithm, null, id);
+      assert.equal(key.identifier, null, id);
+      assert.equal(key.reason, "jwks-alg-unexpected", id);
+    }
+    const text = renderCryptoCbom(report);
+    assert.ok(text);
+    const bom = JSON.parse(text) as { components: { name?: string }[] };
+    assert.equal(bom.components.some((component) => component.name === "Ed448"), false);
   });
 
   it("names an ML-DSA-87 public key from the lowercase type Node reports", { skip: ML_DSA_SKIP }, () => {
@@ -1746,10 +1789,14 @@ describe("crypto inventory", () => {
   });
 
   it("refuses every confined reparse point, including a cloud placeholder", { skip: process.platform === "win32" ? false : "reparse points are a Windows directory-listing distinction" }, () => {
-    const source = readFileSync(join(fileURLToPath(new URL(".", import.meta.url)), "..", "packages", "body", "src", "crypto-state-file.ts"), "utf8");
+    const root = join(fileURLToPath(new URL(".", import.meta.url)), "..", "packages", "body", "src");
+    const source = readFileSync(join(root, "crypto-state-file.ts"), "utf8");
     assert.equal(source.includes("fsutil"), false);
     assert.equal(source.includes("reparseTag"), false);
     assert.equal(source.includes("execFileSync"), false);
+    assert.equal(source.includes("synced-cloud-folder"), false);
+    assert.equal(readFileSync(join(root, "crypto-inventory.ts"), "utf8").includes("synced-cloud-folder"), false);
+    assert.equal(readFileSync(join(root, "crypto-samples.ts"), "utf8").includes("synced-cloud-folder"), false);
     const dir = tempDir();
     mkdirSync(join(dir, "keys"));
     writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
@@ -1774,18 +1821,20 @@ describe("crypto inventory", () => {
       const seen = activityDuring(() => {
         const row = byId(collect({}, dir), "record-key");
         assert.equal(row.algorithm, null);
-        assert.equal(row.reason, "synced-cloud-folder");
+        assert.equal(row.reason, "reparse-point");
       });
       assert.equal(seen.child, 0);
+      mark("keys");
+      assert.equal(byId(collect({}, dir), "record-key").reason, "reparse-point");
       mark(basename(realpathSync(dir)));
-      assert.equal(byId(collect({}, dir), "record-key").reason, "synced-cloud-folder");
+      assert.equal(byId(collect({}, dir), "record-key").reason, "reparse-point");
     } finally {
       cryptoFileRead.readdirSync = originalRead;
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("uses the exact directory entry and not another case", { skip: process.platform === "win32" ? false : "case-sensitive name matching is the Windows reparse check" }, () => {
+  it("refuses a reparse point when another case is listed as a plain file", { skip: process.platform === "win32" ? false : "case-insensitive name matching is the Windows reparse check" }, () => {
     const dir = tempDir();
     mkdirSync(join(dir, "keys"));
     writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
@@ -1818,7 +1867,60 @@ describe("crypto inventory", () => {
       ];
     }) as unknown as typeof cryptoFileRead.readdirSync;
     try {
-      assert.equal(byId(collect({}, dir), "record-key").reason, "synced-cloud-folder");
+      assert.equal(byId(collect({}, dir), "record-key").reason, "reparse-point");
+    } finally {
+      cryptoFileRead.readdirSync = originalRead;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a confined file whose directory entry differs only in case", { skip: process.platform === "win32" ? false : "case-insensitive path comparison is the Windows reparse check" }, () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "keys"));
+    writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+    const swapCase = (name: string) => [...name].map((ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase())).join("");
+    const originalRead = cryptoFileRead.readdirSync;
+    cryptoFileRead.readdirSync = ((path: string) => {
+      const entries = originalRead(path, { withFileTypes: true });
+      return entries.map((entry) => new Proxy(entry, {
+        get(target, prop) {
+          if (prop === "name") return swapCase(target.name);
+          if (prop === "isSymbolicLink") return () => false;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      }));
+    }) as unknown as typeof cryptoFileRead.readdirSync;
+    try {
+      const row = byId(collect({}, dir), "record-key");
+      assert.equal(row.algorithm, "Ed25519");
+      assert.equal(row.reason, null);
+    } finally {
+      cryptoFileRead.readdirSync = originalRead;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not refuse an ordinary directory", { skip: process.platform === "win32" ? false : "the reparse listing is a Windows directory-entry check" }, () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "keys"));
+    writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+    const originalRead = cryptoFileRead.readdirSync;
+    cryptoFileRead.readdirSync = ((path: string) => {
+      const entries = originalRead(path, { withFileTypes: true });
+      return entries.map((entry) => new Proxy(entry, {
+        get(target, prop) {
+          if (prop === "isSymbolicLink") return () => false;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      }));
+    }) as unknown as typeof cryptoFileRead.readdirSync;
+    try {
+      const row = byId(collect({}, dir), "record-key");
+      assert.equal(row.algorithm, "Ed25519");
+      assert.notEqual(row.reason, "reparse-point");
+      assert.equal(row.reason, null);
     } finally {
       cryptoFileRead.readdirSync = originalRead;
       rmSync(dir, { recursive: true, force: true });

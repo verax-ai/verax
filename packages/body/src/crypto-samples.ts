@@ -22,7 +22,7 @@ const BASE64_CANONICAL = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9
 type Tail =
   | { kind: "missing" }
   | { kind: "refused" }
-  | { kind: "cloud" }
+  | { kind: "reparse" }
   | { kind: "outside" }
   | { kind: "unreadable" }
   | { kind: "limit" }
@@ -67,7 +67,7 @@ function readTail(stateDir: string, file: string): Tail {
     if (read.reason === "missing") return { kind: "missing" };
     if (read.reason === "limit") return { kind: "limit" };
     if (read.reason === "outside") return { kind: "outside" };
-    if (read.reason === "synced-cloud-folder") return { kind: "cloud" };
+    if (read.reason === "reparse-point") return { kind: "reparse" };
     if (read.reason === "link" || read.reason === "not-file") return { kind: "refused" };
     return { kind: "unreadable" };
   }
@@ -180,7 +180,7 @@ function walk(stateDir: string, id: string, role: string, files: readonly string
     const read = readTail(stateDir, file);
     if (read.kind === "line") return rowFromLine(id, role, parse(read.line), read.skippedFragment);
     if (read.kind === "refused") return stored(id, role, "error", "evidence-not-regular");
-    if (read.kind === "cloud") return stored(id, role, "error", "synced-cloud-folder");
+    if (read.kind === "reparse") return stored(id, role, "error", "reparse-point");
     if (read.kind === "outside") return stored(id, role, "error", "evidence-refused");
     if (read.kind === "unreadable") return stored(id, role, "error", "sample-unreadable");
     if (read.kind === "limit") return stored(id, role, "not-measured", "sample-limit");
@@ -192,14 +192,15 @@ function walk(stateDir: string, id: string, role: string, files: readonly string
 
 function decisionGate(stateDir: string): Gate {
   const found = confinedFile(stateDir, join(stateDir, MANIFEST_NAME), "file");
-  if (!found.ok && found.reason !== "missing") {
+  if (!found.ok) {
+    if (found.reason === "missing") return { status: "not-measured", reason: "manifest-missing" };
     if (found.reason === "link" || found.reason === "not-file") return { status: "error", reason: "evidence-not-regular" };
-    if (found.reason === "synced-cloud-folder") return { status: "error", reason: "synced-cloud-folder" };
+    if (found.reason === "reparse-point") return { status: "error", reason: "reparse-point" };
     if (found.reason === "outside") return { status: "error", reason: "evidence-refused" };
     return { status: "error", reason: "sample-unreadable" };
   }
   try {
-    const pieces = listPieceFiles(stateDir, CRYPTO_MANIFEST_LIMIT_BYTES, found.ok ? found.identity : undefined);
+    const pieces = listPieceFiles(stateDir, CRYPTO_MANIFEST_LIMIT_BYTES, found.identity);
     return { files: [...pieces].reverse().map((piece) => piece.decisions) };
   } catch (err) {
     const message = err instanceof Error ? err.message : "";

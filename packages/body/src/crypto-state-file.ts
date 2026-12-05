@@ -11,11 +11,11 @@
  * once, and it is not an escape.
  *
  * On Windows, libuv reports only a symlink, a junction, or an AppExec link as
- * a symbolic link. Other reparse points, cloud placeholders included, are
- * retried as ordinary files. The directory listing marks every reparse point,
- * and the name is compared exactly. Any such entry is refused. A state
- * directory inside a synced cloud folder is `synced-cloud-folder`. The reparse
- * tag is not read.
+ * a symbolic link. The directory listing marks every other reparse point.
+ * A reparse point anywhere on the confined path is refused, and the reason is
+ * `reparse-point`. An ordinary directory is not refused. On Windows the
+ * directory entry is compared with the resolved path case-insensitively. The
+ * reparse tag is not read.
  *
  * A file the operator names (`--env-file`, `VERAX_JWKS_FILE`, `VERAX_DOWNSTREAM`,
  * `VERAX_KEYS_DIR`) is read where it points. A final symlink to a regular file
@@ -27,7 +27,9 @@
  * `statSync(path, { bigint: true })`, compared with
  * `fstatSync(fd, { bigint: true })` on the opened handle. A mismatch, or a
  * zero device or inode, is refused. The manifest reader is given that identity
- * and does not take a second lstat. Replacing an intermediate directory between
+ * and does not take a second lstat. When that check finds the manifest
+ * missing, the caller reports it missing and does not read it again.
+ * Replacing an intermediate directory between
  * the walk and that stat is still a race, and it needs write access to the
  * state directory.
  *
@@ -51,11 +53,11 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
-export type ConfineResult = "ok" | "missing" | "link" | "outside" | "not-file" | "unreadable" | "synced-cloud-folder";
+export type ConfineResult = "ok" | "missing" | "link" | "outside" | "not-file" | "unreadable" | "reparse-point";
 
 export type CappedRead =
   | { ok: true; text: string; startedMidFile: boolean }
-  | { ok: false; reason: "missing" | "not-file" | "limit" | "unreadable" | "link" | "outside" | "synced-cloud-folder" };
+  | { ok: false; reason: "missing" | "not-file" | "limit" | "unreadable" | "link" | "outside" | "reparse-point" };
 
 /** Device and inode from a bigint stat. Zero is not an identity. */
 export type FileIdentity = { dev: bigint; ino: bigint };
@@ -129,12 +131,19 @@ function byteLength(stat: { size: number | bigint }): number | undefined {
   return size;
 }
 
+/** On Windows the volume may not preserve the case `realpath` kept from the caller. */
+function sameEntryName(entryName: string, pathName: string): boolean {
+  if (process.platform !== "win32") return entryName === pathName;
+  return entryName.toLowerCase() === pathName.toLowerCase();
+}
+
 /**
- * The listing marks every reparse point, and libuv does not. The comparison
- * is the entry's own name: a different case is a different file. A miss, or a
- * listing that cannot be read, is not treated as a plain file.
+ * The listing marks every reparse point, and libuv does not. On Windows the
+ * entry is the one whose name matches the resolved path case-insensitively.
+ * A miss, or a listing that cannot be read, is not treated as a plain file.
+ * An ordinary directory is plain.
  */
-function cloudReparse(path: string): "reparse" | "plain" | "unreadable" {
+function listedReparse(path: string): "reparse" | "plain" | "unreadable" {
   if (process.platform !== "win32") return "plain";
   let entries: Dirent[];
   try {
@@ -143,9 +152,9 @@ function cloudReparse(path: string): "reparse" | "plain" | "unreadable" {
     return "unreadable";
   }
   const name = basename(path);
-  const entry = entries.find((item) => item.name === name);
-  if (!entry) return "unreadable";
-  return entry.isSymbolicLink() ? "reparse" : "plain";
+  const matches = entries.filter((item) => sameEntryName(item.name, name));
+  if (matches.length === 0) return "unreadable";
+  return matches.some((item) => item.isSymbolicLink()) ? "reparse" : "plain";
 }
 
 function classify(path: string, expect: "file" | "directory", confined: boolean): { result: ConfineResult; identity?: FileIdentity } {
@@ -157,9 +166,9 @@ function classify(path: string, expect: "file" | "directory", confined: boolean)
   }
   if (listed.isSymbolicLink()) return { result: "link" };
   if (confined) {
-    const reparse = cloudReparse(path);
+    const reparse = listedReparse(path);
     if (reparse === "unreadable") return { result: "unreadable" };
-    if (reparse === "reparse") return { result: "synced-cloud-folder" };
+    if (reparse === "reparse") return { result: "reparse-point" };
   }
   const listedId = fileIdentity(listed);
   if (!listedId) return { result: "link" };
@@ -323,11 +332,11 @@ function operatorFile(file: string): OperatorFile {
       return { reason: "unreadable" };
     }
     const kind = classify(target, "file", false);
-    if (kind.result !== "ok" || !kind.identity) return { reason: kind.result === "ok" || kind.result === "synced-cloud-folder" ? "unreadable" : kind.result };
+    if (kind.result !== "ok" || !kind.identity) return { reason: kind.result === "ok" || kind.result === "reparse-point" ? "unreadable" : kind.result };
     return { path: target, identity: kind.identity };
   }
   const kind = classify(file, "file", false);
-  if (kind.result !== "ok" || !kind.identity) return { reason: kind.result === "ok" || kind.result === "synced-cloud-folder" ? "unreadable" : kind.result };
+  if (kind.result !== "ok" || !kind.identity) return { reason: kind.result === "ok" || kind.result === "reparse-point" ? "unreadable" : kind.result };
   return { path: file, identity: kind.identity };
 }
 

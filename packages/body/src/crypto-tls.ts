@@ -126,35 +126,15 @@ function asBuffer(value: unknown): Buffer | null {
   return null;
 }
 
-/**
- * RFC 5280 section 4.2.1.3 bit names. Node 24.22.1's `X509Certificate.keyUsage`
- * is the extended-key-usage OID list: `ncrypto` `X509View::getKeyUsage` calls
- * `X509_get_ext_d2i` with `NID_ext_key_usage`
- * (https://github.com/nodejs/node/blob/v24.22.1/deps/ncrypto/ncrypto.cc).
- * A leaf with digitalSignature and serverAuth therefore reports
- * `1.3.6.1.5.5.7.3.1`, and a keyAgreement-only leaf reports nothing. Those
- * two are the same result here: the key-usage extension was not read. A
- * runtime that returns these bit names is honored, and a name that is not a
- * signature use is not replaced by the handshake.
- */
-const SIGNATURE_KEY_USAGE = new Set(["digitalSignature", "nonRepudiation", "contentCommitment", "keyCertSign", "cRLSign"]);
-const KEY_USAGE_NAMES = new Set([
-  ...SIGNATURE_KEY_USAGE,
-  "keyEncipherment",
-  "dataEncipherment",
-  "keyAgreement",
-  "encipherOnly",
-  "decipherOnly",
-]);
-
-const NAMED_CURVE: Record<string, { curve: string; signature: string; bare: string }> = {
-  prime256v1: { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
-  secp256r1: { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
-  "P-256": { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
-  secp384r1: { curve: "P-384", signature: "ECDSA-P384", bare: "P-384" },
-  "P-384": { curve: "P-384", signature: "ECDSA-P384", bare: "P-384" },
-  secp521r1: { curve: "P-521", signature: "ECDSA-P521", bare: "P-521" },
-  "P-521": { curve: "P-521", signature: "ECDSA-P521", bare: "P-521" },
+/** Node curve name to the bare inventory curve. Key usage does not choose a signature name. */
+const NAMED_CURVE: Record<string, string> = {
+  prime256v1: "P-256",
+  secp256r1: "P-256",
+  "P-256": "P-256",
+  secp384r1: "P-384",
+  "P-384": "P-384",
+  secp521r1: "P-521",
+  "P-521": "P-521",
 };
 
 const RSA_BITS: Record<number, string> = {
@@ -178,33 +158,17 @@ function measuredKey(algorithm: string, details?: CryptoDetails): PeerKey {
 }
 
 /**
- * `signature` is a documented RFC 5280 bit name on `certificate.keyUsage`.
- * `other` is a documented bit name that is not a signature use. `absent` is
- * an empty property, or a property that contains only OIDs. The serverAuth
- * OID is not a signature use.
- */
-type KeyUsageState = "signature" | "other" | "absent";
-
-function nodeKeyUsage(certificate: X509Certificate): KeyUsageState {
-  const reported = certificate.keyUsage;
-  if (!reported || reported.length === 0) return "absent";
-  const names = reported.filter((entry) => KEY_USAGE_NAMES.has(entry));
-  if (names.length === 0) return "absent";
-  return names.some((entry) => SIGNATURE_KEY_USAGE.has(entry)) ? "signature" : "other";
-}
-
-/**
- * Key type and curve or modulus come from `X509Certificate.publicKey`.
- * An EC key is the signature entry for its curve only when Node reports a
- * signature key-usage name. Otherwise the EC key stays the curve. The probe
- * then applies the TLS 1.3 rule, which does not read a signature-algorithm list.
+ * Key type, curve, and modulus come from `X509Certificate.publicKey`.
+ * Key usage is not read. Node's `X509Certificate` does not expose the
+ * RFC 5280 key-usage bits. An EC key stays its curve. The probe then names
+ * that key by the TLS 1.3 rule of RFC 8446 section 4.2.3, which does not
+ * read a signature-algorithm list.
  */
 export function peerKeyFromCertificate(raw: Buffer): PeerKey {
   try {
     const certificate = new X509Certificate(raw);
     const key: KeyObject = certificate.publicKey;
     const type = key.asymmetricKeyType;
-    const signs = nodeKeyUsage(certificate) === "signature";
     if (type === "ed25519") return measuredKey("Ed25519");
     if (type === "ed448") return measuredKey("Ed448");
     if (type === "ec") {
@@ -216,7 +180,7 @@ export function peerKeyFromCertificate(raw: Buffer): PeerKey {
         if (curve) details.namedCurve = curve;
         return measuredKey("ec", details);
       }
-      return measuredKey(signs ? known.signature : known.bare, { namedCurve: known.curve });
+      return measuredKey(known, { namedCurve: known });
     }
     if (type === "rsa" || type === "rsa-pss") {
       const modulus = key.asymmetricKeyDetails?.modulusLength;
@@ -341,15 +305,13 @@ function connectionOptions(target: CryptoTlsTarget, ca: TlsProbeOptions["ca"]): 
 
 /**
  * Node emits its certificate warning once per process, from tls.connect, when
- * NODE_TLS_REJECT_UNAUTHORIZED is "0". Node 24.22.1's getAllowUnauthorized
- * passes that sentence and no code. The socket still sets rejectUnauthorized.
+ * NODE_TLS_REJECT_UNAUTHORIZED is "0". The socket still sets rejectUnauthorized.
  * The variable is cleared for this call and restored before this function
- * returns, so the one-shot warning remains for a later connection. The filter
- * is installed for the first overlapping probe and removed when the last one
- * returns. It swallows only the warning this function's own tls.connect
- * triggers: the code NODE_TLS_REJECT_UNAUTHORIZED when a runtime sets one,
- * otherwise that exact sentence, and only while this function is on the stack.
- * Every other warning reaches the process as before.
+ * returns, so this connection does not consume that one-shot warning. The
+ * filter is installed for the first overlapping probe and removed when the
+ * last one returns. It matches the forced-validation warning by the code
+ * NODE_TLS_REJECT_UNAUTHORIZED only. It does not match warning text. Every
+ * other warning reaches the process as before.
  */
 function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
   const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -364,9 +326,7 @@ function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
 let warningDepth = 0;
 let savedEmitWarning: typeof process.emitWarning | undefined;
 
-/** The sentence Node 24.22.1 emits, and the code a runtime may attach to it. */
-const FORCED_VALIDATION_WARNING =
-  "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable to '0' makes TLS connections and HTTPS requests insecure by disabling certificate verification.";
+/** The code of the warning Node emits when certificate checks were forced off. */
 const FORCED_VALIDATION_CODE = "NODE_TLS_REJECT_UNAUTHORIZED";
 
 function warningCode(warning: string | Error, args: unknown[]): string | undefined {
@@ -385,12 +345,7 @@ function warningCode(warning: string | Error, args: unknown[]): string | undefin
 }
 
 function isForcedValidationWarning(warning: string | Error, args: unknown[]): boolean {
-  const stack = new Error().stack ?? "";
-  if (!stack.includes("defaultConnect")) return false;
-  const named = warningCode(warning, args);
-  if (named !== undefined) return named === FORCED_VALIDATION_CODE;
-  const message = typeof warning === "string" ? warning : warning.message;
-  return message === FORCED_VALIDATION_WARNING;
+  return warningCode(warning, args) === FORCED_VALIDATION_CODE;
 }
 
 function suppressRejectUnauthorizedWarning(): () => void {

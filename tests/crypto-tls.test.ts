@@ -392,11 +392,40 @@ async function probeService(port: number, host: string, ca: string | undefined):
 }
 
 describe("verax crypto TLS probe", () => {
-  it("reads key usage from Node and does not walk the certificate DER", () => {
+  it("does not read key usage and does not walk the certificate DER", () => {
     const source = readFileSync(join(root, "packages", "body", "src", "crypto-tls.ts"), "utf8");
     assert.equal(source.includes("function readTlv"), false);
     assert.equal(source.includes("function keyUsageBit"), false);
     assert.equal(source.includes("function keyUsageState"), false);
+    assert.equal(source.includes("keyUsage"), false);
+    assert.equal(source.includes("digitalSignature"), false);
+  });
+
+  it("leaves a signature-use EC leaf on its curve until the TLS 1.3 rule", async () => {
+    const signer = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey;
+    const leaf = issue("signed-leaf", directoryName("verax-probe-ca"), signer, [
+      extension(KEY_USAGE, true, bitString(Buffer.from([0x80]))),
+    ], 29);
+    const described = peerKeyFromCertificate(leaf.der);
+    assert.equal(described.algorithm, "P-256");
+    assert.equal(described.reason, null);
+    assert.equal(described.details?.namedCurve, "P-256");
+    const id = "outbound-tls.anchor.anchor-1";
+    const probe = async (socket: FakeSocket) =>
+      applyTlsProbes(blankReport([tlsPlaceholder(id)]), [{ id, role: "anchor", host: "localhost", port: 443 }], {
+        connect: () => {
+          setTimeout(() => socket.emit("secureConnect"), 0);
+          return socket;
+        },
+      });
+    const current = new FakeSocket({ type: "ECDH", name: "X25519", size: 253 }, leaf.der);
+    const report = await probe(current);
+    assert.equal(byId(report, `${id}.peer-key`).algorithm, "ECDSA-P256");
+    assert.equal(byId(report, `${id}.peer-key`).reason, null);
+    current.protocol = "TLSv1.2";
+    const older = await probe(current);
+    assert.equal(byId(older, `${id}.peer-key`).algorithm, "P-256");
+    assert.equal(byId(older, `${id}.peer-key`).reason, "protocol-not-tls13");
   });
 
   it("classifies only the ephemeral group name", () => {
@@ -1493,6 +1522,40 @@ describe("verax crypto TLS probe", () => {
       process.emitWarning = original;
       if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
       else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+    }
+  });
+
+  it("matches the forced-validation warning by its code only", async () => {
+    const source = readFileSync(join(root, "packages", "body", "src", "crypto-tls.ts"), "utf8");
+    assert.equal(source.includes("Setting the NODE_TLS_REJECT_UNAUTHORIZED"), false);
+    assert.equal(source.includes("stack.includes"), false);
+    const original = process.emitWarning;
+    const seen: string[] = [];
+    const wrapped = ((warning: string | Error, ...args: unknown[]) => {
+      const message = typeof warning === "string" ? warning : warning.message;
+      seen.push(message);
+      return (original as (...values: unknown[]) => void).call(process, warning, ...args);
+    }) as typeof process.emitWarning;
+    process.emitWarning = wrapped;
+    const socket = new FakeSocket({ type: "ECDH", name: "X25519", size: 253 }, issueMaterial().leafDer);
+    const id = "outbound-tls.anchor.anchor-1";
+    const sentence =
+      "Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable to '0' makes TLS connections and HTTPS requests insecure by disabling certificate verification.";
+    try {
+      await applyTlsProbes(blankReport([tlsPlaceholder(id)]), [{ id, role: "anchor", host: "127.0.0.1", port: 1 }], {
+        connect: () => {
+          process.emitWarning(sentence);
+          process.emitWarning("coded-forced", "Warning", "NODE_TLS_REJECT_UNAUTHORIZED");
+          process.emitWarning("probe-unrelated", "Warning", "PROBE_UNRELATED");
+          setTimeout(() => socket.emit("secureConnect"), 0);
+          return socket;
+        },
+      });
+      assert.equal(seen.includes(sentence), true);
+      assert.equal(seen.includes("coded-forced"), false);
+      assert.equal(seen.includes("probe-unrelated"), true);
+    } finally {
+      process.emitWarning = original;
     }
   });
 });

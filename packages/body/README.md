@@ -89,24 +89,28 @@ Two kinds of files. A key, a ledger piece, the manifest, or a stored-header
 sample that the command finds under the selected state directory is confined.
 That directory is resolved once with `realpath`. Every component below it must
 be a plain directory or a regular file. A symbolic link or a junction on that
-walk is refused. On Windows every other reparse point on that walk is refused
-too, a cloud placeholder included. The reparse tag is not read, and `fsutil`
-is not called. A state directory inside a synced cloud folder is refused as
-`synced-cloud-folder`. A junction above the selected directory is the
-operator's choice of location, not an escape. Identity is the device and the
-inode from `statSync(path, { bigint: true })`, compared with
+walk is refused as `evidence-not-regular`. The confinement rule for every
+other reparse point is only this: a reparse point anywhere on that path is
+refused, and the reason is `reparse-point`. An ordinary directory is not
+refused. The reparse tag is not read, and `fsutil` is not called. A junction
+above the selected directory is the operator's choice of location, not an
+escape. On Windows the directory entry is compared with the resolved path
+case-insensitively. Identity is the device and the inode from
+`statSync(path, { bigint: true })`, compared with
 `fstatSync(fd, { bigint: true })` on the opened handle. A mismatch is refused,
-and device 0 or inode 0 is not an identity. The manifest is opened with the
-identity from that check. The reader does not take a second `lstat`.
-Replacing an intermediate directory between the walk and that stat is still
-a race, and it needs write access to the state directory.
+and device 0 or inode 0 is not an identity. When the manifest is present, it
+is opened with the identity from that check, and the reader does not take a
+second `lstat`. When that check finds the manifest missing, the decision row
+reports it missing. `listPieceFiles` is not called, and there is no second
+`lstat`. Replacing an intermediate directory between the walk and that stat
+is still a race, and it needs write access to the state directory.
 
 `--env-file`, `VERAX_JWKS_FILE`, a `VERAX_DOWNSTREAM` file, and `VERAX_KEYS_DIR`
 are paths the operator names. They are read where they point. A final symlink
 to a regular file is followed, and that file is what is read. The read stops
 at its byte limit. The limit covers the whole `--env-file`, not one parsed
 value. A directory, or a link that does not name a regular file, is refused.
-Ancestors of those paths are not confined, and the synced-folder rule is not
+Ancestors of those paths are not confined, and the reparse rule is not
 applied to them.
 
 On a TLS 1.3 handshake, an EC P-256 peer key is `ECDSA-P256`
@@ -115,17 +119,19 @@ says that key signs CertificateVerify only with `ecdsa_secp256r1_sha256`.
 P-384 maps to `ECDSA-P384` (`ecdsa_secp384r1_sha384`) and P-521 maps to
 `ECDSA-P521` (`ecdsa_secp521r1_sha512`) on the same rule. Any other protocol
 version keeps the bare curve, and the row reason is `protocol-not-tls13`.
-The peers' list of signature algorithms is not an input.
+The peers' list of signature algorithms is not an input. Key usage is not
+reported. Node's `X509Certificate` does not expose the key-usage bits, and
+the peer key is named by this TLS 1.3 rule.
 
 A JWKS key with `alg` `Ed448` is that algorithm only when `kty` is `OKP` and
-`crv` is `Ed448` (RFC 9864 section 4.1.1, RFC 8037 section 3.1). Any other
+`crv` is `Ed448` (RFC 9864 section 4.1.1, RFC 8037 section 3.1). That
+combination is checked before any other reason is assigned. Any other
 combination is `jwks-alg-unexpected` and is not an Ed448 asset.
 
-While a probe runs, the only warning swallowed is the one this command's own
-connection triggers when `NODE_TLS_REJECT_UNAUTHORIZED` is `0`. Node 24.22.1
-emits that warning with no code, so the filter matches that exact sentence,
-and it matches the code `NODE_TLS_REJECT_UNAUTHORIZED` when a runtime sets
-one. Every other warning reaches the process as before.
+While a probe runs, the only warning swallowed is the forced-validation
+warning, matched by the code `NODE_TLS_REJECT_UNAUTHORIZED` only. The filter
+does not match warning text. Every other warning reaches the process as
+before.
 
 `verax install` and an elevated
 `verax approve` need an administrator-owned copy of this program (Windows,
