@@ -9,10 +9,10 @@ are stated separately before the historical record. Everything under
 commit that added it, not the tree today, and an early phase says things
 that later phases replaced. Read the matrix first.
 
-## Capability matrix — 0.11.0
+## Capability matrix — 0.12.0
 
 Released on npm as `@verax-ai/body`, `@verax-ai/proxy` and
-`@verax-ai/inventory` 0.11.0, and in the MCP registry as
+`@verax-ai/inventory` 0.12.0, and in the MCP registry as
 `io.github.verax-ai/verax`. `Since` is the earliest published version
 whose tree already carried that row's guard, read off the `v0.1.1` tag
 and the `0.1.0` release commit, so a customer can tell a capability that
@@ -56,6 +56,7 @@ what that test covers, not a wider claim.
 | HTTP downstream credential | 0.10.0 | On attach and on `verax doctor --env-file`, one MCP `initialize` is sent to each HTTP child with no configured headers, using the protocol version the real connection sends. The probe reads the stream as it arrives and counts only the message whose `id` is that request. A body with no JWKS file refuses; a body with a JWKS file refuses when `VERAX_INSTALLED=1` (written by `verax install`). It refuses a child with no credential header, one that returns a JSON-RPC result (`"error": null` counts), or a 2xx the probe cannot read (timeout after the headers, 1 MiB cap, or bytes that are not that message) as `downstream-http-credential-required`. Any other outcome is `downstream-http-credential-undecided`: a status other than 401 or 403, a JSON-RPC `error`, a connection error, or a timeout before the headers. Only 401 and 403 allow attach when a header is set. An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. `verax doctor --env-file` loads the file the way `verax serve --env-file` does and does not open `verax.env` on its own. Local mode (`verax init --local`) only warns, including one line on stderr at attach. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. A non-empty header counts as a credential; the probe is what decides the call. | `downstream-http-credential` |
 | Tool description scan | 0.11.0 | When `verax downstream pin` lists a child, and again when a downstream attaches, the body scans each selected tool's name, description, and every key and string value in its input schema against rule list 1 (`docs/design/tool-pinning.md`). The list flags phrases that address the model (`ignore`, `instead`, `before using`, `do not tell`, `system prompt`, `you must`, `always call`), another tool's name from this child or another child (at pin time from their configured tool lists or manifests whose digest checks, at attach the tools actually attached), `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address, and a description longer than 2048 UTF-8 bytes. Characters the pin screen escapes are removed before the match, except tab, line breaks and space separators. Every rule reads one normal form. For a phrase, a secret path and a shadow name, a removed mark is nothing between the letters of a word and an optional space at a word boundary, so a mark in both places does not hide a phrase. A phrase gap is any whitespace run (tab, line break, NBSP, U+3000, U+2028, or more than one ordinary space), that optional space, or `_`. The finding keeps the original span and the pin prints it escaped. A URL and an e-mail read that same normal form with the removed marks deleted, and the span is mapped back to the original text, so one mark does not hide the address or shorten it. A URL or an e-mail is found from `://` or `@` on that deleted text, extended a bounded distance on each side. On either side of a phrase or a secret path, a word is an ASCII letter or digit, so `_` does not hide the match. The `i` flag also folds U+212A to `k` and U+017F to `s`. A URL scheme starts at the first letter whose previous character is not a letter. An e-mail may start at `_` and ends at a valid domain; `_` after it, or a digit run after a letter TLD, does not swallow the address. A dotted numeric host is not an address. A shadow name skips a run of `_` or `-` on either side and is a hit unless a letter or digit follows that run. Each string is matched only through its first 64 KiB. When a tool has more than 32 findings, it keeps 32, at least one of each rule, and adds a last line, `N more`, whose id is a digest of the ids the cap skipped. Findings and `descriptionRules` (`"1"`) are written into the pin manifest, and a later pin prints a finding the named manifest did not have. `"toolDescriptionFindings": "refuse"` on the policy stops the body's start unless each child's `ackFindings` lists every finding id. Absent, or `record`, the body attaches, writes one stderr line per child with the finding count and ids, and records that count on the child's start line when it is not zero. | Prove a description is safe. The list is fixed: other words for the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not scanned. A name shorter than 3 characters is not a shadow hit. It does not refuse unless the operator sets `refuse`. Hits past the 32 are not listed on their own. The `more` line names their count. A rule that already has a kept finding can be among them. Pattern matching stops at 64 KiB of a string; the length rule still counts the whole description. | `tool-description-scan` |
 | Model pin | 0.11.0 | `verax model pin --file <roster> --brain <id>` hashes that brain's weights file, shows the digest, the size and the path, and writes a content-addressed manifest beside the roster only after the operator types `yes`. Verax hashes a pinned weights file when it starts, and again on a later check when the file's identity, size, modification time or change time differs from its last measurement. If the file is missing or cannot be read, changes while it is hashed, or its bytes no longer match the pin, or the pin manifest does not match the declaration, Verax writes a signed `verax.model-incident.v1` envelope with the record key and refuses that brain's decisions until the operator pins again. A mismatch already present at start stops the start, as `downstream-definition-changed` does; before that, Verax tries to write the signed envelope, and when it is written and an alarm webhook is set, puts it in the alarm outbox and tries one delivery. When model pinning is in use, a roster file that exists and cannot be read, is not JSON, or does not parse stops the start with `model-roster-invalid`. `verax verify` and `verax doctor` read each model incident and say whether its signature verifies. | It does not hash the file on every decision while its identity, size, modification time and change time are unchanged. A hosted model has no weights file, so the pin records the identifier only. It does not halt the other brains. This is not a `verax.incident.v1` record: that purpose stays a global memory-integrity halt. The envelope does not carry the weights path, memory contents, or a tool argument. | `model-pin` |
+| Cryptographic inventory | 0.12.0 | `verax crypto` prints one inventory of this process. The observer is the Node version, the OpenSSL version and this body's package version. The rows are profiles of algorithms the code names, metadata from a state directory (`--state`, otherwise `VERAX_STATE_DIR`) or from `--env-file`, and at most one stored decision header, one stored checkpoint header and one stored anchor receipt header. A stored header is the algorithm id in one file tail. The default is text on stdout. `--json` prints the same report. `--format cbom` prints CycloneDX 1.6 JSON on stdout (`bomFormat` CycloneDX, `specVersion` 1.6); a shell redirect stores that stream as a file. A row whose algorithm is named and whose status is measured, configured or supported is also a cryptographic-asset component. `X25519MLKEM768` is that hybrid and, as further assets, ML-KEM-768 and X25519, with a dependency from the hybrid to them. A version row, and a row with no algorithm, stay metadata only. `--probe-tls` opens a direct TLS connection to each configured HTTPS target, at most 16 targets and four handshakes at a time, and records the negotiated key-exchange group, the TLS version, the cipher and the peer certificate's public key. The group is read only from the authorized socket. `X25519MLKEM768` is the one hybrid name; other ML-KEM group names stay unclassified. The peer key is the type, curve or modulus from the certificate's public key. On TLS 1.3, P-256, P-384 and P-521 are named by the CertificateVerify scheme (ECDSA-P256, ECDSA-P384, ECDSA-P521); any other protocol version keeps the bare curve. The probe sends no HTTP request. A handshake that fails still exits 0. Without the flag the command opens no connection. `--env-file` is applied to a copy of the environment, and `--state` replaces the state directory on that copy. A state directory that cannot be listed exits 77. An env file that cannot be read exits 78. An argument the command does not implement, or `--json` together with `--format cbom`, exits 64 and writes nothing on stdout. A symlink, a junction or another reparse point on a confined path is refused as `reparse-point`. An elevated process is refused by the same code check as the other commands, before anything is collected; `verax crypto --help` is answered first and is not refused. | Check the signature on a stored header, read the rest of the ledger, or say which process wrote the line. Hash the installed files: a hash or MAC row names the algorithm the code uses. Treat a code profile as evidence that this installation used that algorithm. Treat a public key file as evidence that the matching private key is present or that a service is using it; a file that is not an SPKI public key is `public-key-not-spki` and its bytes are not copied into the report. Read a private key. Read certificate key-usage bits, or walk the certificate DER. Describe the socket a Verax request uses. Observe inbound TLS: that row stays `not-measured` with `external-termination-unobserved`. Say that a service authenticates with a post-quantum algorithm. A hybrid group describes the key exchange of this probe's handshake. Discover an installed service, or judge installation readiness. Print an HTTPS target's host, a credential from the environment, or a PEM. Open a connection unless `--probe-tls` is set. Disable certificate checks: a bad trust anchor or the wrong host is rejected, including when the process environment would otherwise allow it. | `crypto-inventory`, `crypto-cbom`, `crypto-tls`, `crypto-cli` |
 
 What stays unproven for every row above: none of it has run against a
 paying customer's production traffic. The pilot drills in
@@ -629,7 +630,7 @@ it into JSON text, so the agent saw the base64 bytes as text.
 ### Upgrading an installed service from 0.8.0, 0.8.1 or 0.8.2 on Windows
 
 Update the command first, in an elevated shell:
-`npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.11.0`.
+`npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.12.0`.
 `verax uninstall --keep-state` keeps the service account only from 0.8.1 on. Run
 the rest from that copy, because `--prefix` does not change `PATH`:
 `& "$env:ProgramFiles\verax-cli\verax.cmd" uninstall --keep-state`, which stops
@@ -961,26 +962,19 @@ is `model unverified`.
 
 Guards: `model-pin`.
 
-## Unreleased
+## Cryptographic inventory — since 0.12.0
 
-`verax crypto` is not part of the 0.11.0 matrix above. It prints one inventory
-of this process: Node and OpenSSL versions, profiles of algorithms the code
-names, metadata from a state directory or env file the operator passes, and
-at most one stored decision header, one stored checkpoint header, and one
-stored anchor receipt header from that state directory. A stored header is
-the algorithm id in one file tail. The command does not check the signature,
-the rest of the ledger, or which process wrote the line. The default is text
-on stdout. `--json` prints the same report. `--format cbom` prints CycloneDX
-1.6 JSON on stdout; a shell redirect stores that stream as a file.
-`--probe-tls` opens a direct TLS connection to each configured HTTPS target
-and records the negotiated group, TLS version, cipher, and peer public-key
-type. It sends no HTTP request. A hybrid group describes that handshake's key
-exchange. It does not describe the socket used by a Verax request, inbound
-TLS, or whether a service authenticates with a post-quantum algorithm. Without
-the flag, the command opens no connection. The command does not read a private
-key. A code profile is support in the source, not evidence that an installation
-used that algorithm. A public key file is not evidence that the matching private
-key is present or that a service is using it.
+`verax crypto` prints one inventory of this process: Node and OpenSSL
+versions, profiles of algorithms the code names, metadata from a state
+directory or env file the operator passes, and at most one stored
+decision header, one stored checkpoint header, and one stored anchor
+receipt header. `--format cbom` prints CycloneDX 1.6 JSON. `--probe-tls`
+records the negotiated key-exchange group and the peer certificate key
+on a direct TLS connection. The command does not read a private key,
+check a stored signature, or open a connection unless `--probe-tls` is
+set.
+
+Guards: `crypto-inventory`, `crypto-cbom`, `crypto-tls`, `crypto-cli`.
 
 ## Historical record
 

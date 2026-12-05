@@ -435,7 +435,7 @@ describe("crypto inventory", () => {
     assert.equal(report.observer.process, "verax crypto");
     assert.equal(report.observer.node, process.versions.node);
     assert.equal(report.observer.openssl, process.versions.openssl);
-    assert.equal(report.observer.bodyVersion, "0.11.0");
+    assert.equal(report.observer.bodyVersion, "0.12.0");
     for (const id of CODE_PROFILE) {
       const row = byId(report, id);
       assert.equal(row.status, "supported", id);
