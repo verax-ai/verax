@@ -12,10 +12,10 @@
  *
  * On Windows, libuv reports only a symlink, a junction, or an AppExec link as
  * a symbolic link. The directory listing marks every other reparse point.
- * A reparse point anywhere on the confined path is refused, and the reason is
- * `reparse-point`. An ordinary directory is not refused. On Windows the
- * directory entry is compared with the resolved path case-insensitively. The
- * reparse tag is not read.
+ * A symlink, a junction, or another reparse point on the confined path is
+ * refused, and the reason is `reparse-point`. An ordinary directory is not
+ * refused. On Windows the directory entry is compared with the resolved path
+ * case-insensitively. The reparse tag is not read.
  *
  * A file the operator names (`--env-file`, `VERAX_JWKS_FILE`, `VERAX_DOWNSTREAM`,
  * `VERAX_KEYS_DIR`) is read where it points. A final symlink to a regular file
@@ -164,7 +164,7 @@ function classify(path: string, expect: "file" | "directory", confined: boolean)
   } catch (err) {
     return { result: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable" };
   }
-  if (listed.isSymbolicLink()) return { result: "link" };
+  if (listed.isSymbolicLink()) return { result: confined ? "reparse-point" : "link" };
   if (confined) {
     const reparse = listedReparse(path);
     if (reparse === "unreadable") return { result: "unreadable" };

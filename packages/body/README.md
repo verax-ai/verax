@@ -88,14 +88,15 @@ judge whether an installation is ready.
 Two kinds of files. A key, a ledger piece, the manifest, or a stored-header
 sample that the command finds under the selected state directory is confined.
 That directory is resolved once with `realpath`. Every component below it must
-be a plain directory or a regular file. A symbolic link or a junction on that
-walk is refused as `evidence-not-regular`. The confinement rule for every
-other reparse point is only this: a reparse point anywhere on that path is
-refused, and the reason is `reparse-point`. An ordinary directory is not
-refused. The reparse tag is not read, and `fsutil` is not called. A junction
-above the selected directory is the operator's choice of location, not an
-escape. On Windows the directory entry is compared with the resolved path
-case-insensitively. Identity is the device and the inode from
+be a plain directory or a regular file. A symbolic link, a junction, or any
+other reparse point on that walk is refused, and the reason is `reparse-point`.
+An ordinary directory is not refused. The reparse tag is not read, and `fsutil`
+is not called. A junction above the selected directory is the operator's choice
+of location, not an escape. On Windows the directory entry is compared with the
+resolved path case-insensitively, which is the Windows default. A case-sensitive
+NTFS directory is a known limit of that comparison: names that differ only in
+case are the same path, and one entry of another case can decide the result.
+Identity is the device and the inode from
 `statSync(path, { bigint: true })`, compared with
 `fstatSync(fd, { bigint: true })` on the opened handle. A mismatch is refused,
 and device 0 or inode 0 is not an identity. When the manifest is present, it

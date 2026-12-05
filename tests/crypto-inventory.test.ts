@@ -982,6 +982,91 @@ describe("crypto inventory", () => {
     }
   });
 
+  it("refuses a credentials link as reparse-point", () => {
+    const dir = tempDir();
+    const outside = tempDir();
+    try {
+      writeFileSync(join(outside, "secret.json"), JSON.stringify({ credentials: [{ id: CREDENTIAL }] }));
+      if (process.platform === "win32") symlinkSync(outside, join(dir, "operator-credentials.json"), "junction");
+      else symlinkSync(outside, join(dir, "operator-credentials.json"), "dir");
+      const outsideFile = realpathSync(join(outside, "secret.json"));
+      let report: CryptoInventoryReport | undefined;
+      const opened = pathsOpenedDuring(() => {
+        report = collect({}, dir);
+      });
+      assert.ok(report);
+      const row = byId(report, "passkey-enrolled");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "reparse-point");
+      assert.equal(row.details, undefined);
+      assert.equal(report.rows.some((item) => item.id.startsWith("passkey-enrolled.")), false);
+      assert.equal(opened.includes(outsideFile), false);
+      assert.equal(JSON.stringify(report).includes(CREDENTIAL), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an operator-removed link as reparse-point", () => {
+    const dir = tempDir();
+    const outside = tempDir();
+    try {
+      writeFileSync(join(dir, "operator-credentials.json"), JSON.stringify({ credentials: [] }));
+      writeFileSync(join(outside, "mark"), CREDENTIAL);
+      if (process.platform === "win32") symlinkSync(outside, join(dir, "operator-removed"), "junction");
+      else symlinkSync(outside, join(dir, "operator-removed"), "dir");
+      const outsideMark = realpathSync(join(outside, "mark"));
+      let report: CryptoInventoryReport | undefined;
+      const opened = pathsOpenedDuring(() => {
+        report = collect({}, dir);
+      });
+      assert.ok(report);
+      const row = byId(report, "passkey-enrolled");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "reparse-point");
+      assert.equal(row.details, undefined);
+      assert.equal(report.rows.some((item) => item.id.startsWith("passkey-enrolled.")), false);
+      assert.equal(opened.includes(outsideMark), false);
+      assert.equal(JSON.stringify(report).includes(CREDENTIAL), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a listed reparse point on operator-removed as reparse-point", { skip: process.platform === "win32" ? false : "reparse points are a Windows directory-listing distinction" }, () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "operator-removed"));
+    writeFileSync(join(dir, "operator-credentials.json"), JSON.stringify({ credentials: [] }));
+    const originalRead = cryptoFileRead.readdirSync;
+    cryptoFileRead.readdirSync = ((path: string) => {
+      const entries = originalRead(path, { withFileTypes: true });
+      return entries.map((entry) => {
+        if (entry.name !== "operator-removed") return entry;
+        return new Proxy(entry, {
+          get(target, prop) {
+            if (prop === "isSymbolicLink") return () => true;
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      });
+    }) as unknown as typeof cryptoFileRead.readdirSync;
+    try {
+      const listed = lstatSync(join(dir, "operator-removed"));
+      assert.equal(listed.isDirectory(), true);
+      assert.equal(listed.isSymbolicLink(), false);
+      const row = byId(collect({}, dir), "passkey-enrolled");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "reparse-point");
+      assert.equal(row.details, undefined);
+    } finally {
+      cryptoFileRead.readdirSync = originalRead;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("classifies anchor and alarm URLs without opening them", () => {
     const https = collect({
       VERAX_ANCHOR_SERVICE: `https://${HOST}/${PATH}`,
@@ -1224,7 +1309,7 @@ describe("crypto inventory", () => {
       else symlinkSync(join(targetDir, "row.jsonl"), join(linked, "checkpoint-anchors.jsonl"));
       const link = byId(collect({}, linked), "anchor-receipt-alg");
       assert.equal(link.status, "error");
-      assert.equal(link.reason, "evidence-not-regular");
+      assert.equal(link.reason, "reparse-point");
       assert.equal(link.algorithm, null);
       assertNoSentinels(JSON.stringify(collect({}, confined)) + JSON.stringify(directory) + JSON.stringify(collect({}, linked)));
     } finally {
@@ -1281,8 +1366,8 @@ describe("crypto inventory", () => {
       });
       assert.ok(report);
       assert.equal(byId(report, "record-key").status, "error");
-      assert.equal(byId(report, "record-key").reason, "evidence-not-regular");
-      assert.equal(byId(report, "effect-key").reason, "evidence-not-regular");
+      assert.equal(byId(report, "record-key").reason, "reparse-point");
+      assert.equal(byId(report, "effect-key").reason, "reparse-point");
       assert.equal(JSON.stringify(report).includes(sentinel), false);
       assert.equal(opened.includes(outsideRecord), false);
       assert.equal(opened.includes(outsideEffect), false);
@@ -1310,7 +1395,7 @@ describe("crypto inventory", () => {
       });
       assert.ok(row);
       assert.equal(row.status, "error");
-      assert.equal(row.reason, "evidence-not-regular");
+      assert.equal(row.reason, "reparse-point");
       assert.equal(row.algorithm, null);
       assert.equal(opened.includes(outsidePiece), false);
       assertNoSentinels(JSON.stringify(collect({}, dir)));
@@ -1335,7 +1420,7 @@ describe("crypto inventory", () => {
       else symlinkSync(outside, join(dir, "ledger-manifest.json"), "dir");
       assert.throws(() => listPieceFiles(dir, 1024), (err: unknown) => err instanceof Error && err.message === "ledger-manifest-refused");
       const row = byId(collect({}, dir), "decision-cose-alg.stored");
-      assert.equal(row.reason, "evidence-not-regular");
+      assert.equal(row.reason, "reparse-point");
       assertNoSentinels(JSON.stringify(collect({}, dir)));
     } finally {
       rmSync(dir, { recursive: true, force: true });

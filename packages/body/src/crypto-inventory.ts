@@ -3,9 +3,9 @@
  * code profiles read from the functions that use them, metadata from paths
  * the caller named, and at most one stored header each for a decision, a
  * checkpoint, and an anchor receipt. No private keys, no network, and no
- * readiness verdict. On Windows, a reparse point anywhere on a confined path
- * is refused as `reparse-point`. An ordinary directory is not refused, and
- * the tag is not read.
+ * readiness verdict. A symlink, a junction, or another reparse point on a
+ * confined path is refused as `reparse-point`. An ordinary directory is not
+ * refused, and the tag is not read.
  * An HTTPS target's host and port are
  * returned beside the report for an optional probe; they are not report fields.
  */
@@ -1001,9 +1001,9 @@ function downstreamRows(
   return { rows, targets };
 }
 
-function confineRemoved(stateDir: string): "ok" | "missing" | "bad" {
+function confineRemoved(stateDir: string): "ok" | "missing" | "bad" | "reparse-point" {
   const confined = confineToState(stateDir, removedPath(stateDir), "directory");
-  if (confined === "ok" || confined === "missing") return confined;
+  if (confined === "ok" || confined === "missing" || confined === "reparse-point") return confined;
   return "bad";
 }
 
@@ -1038,6 +1038,7 @@ function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
     });
   if (!stateDir) return [...offers, summary("not-configured", null)];
   const removedState = confineRemoved(stateDir);
+  if (removedState === "reparse-point") return [...offers, summary("error", "reparse-point")];
   if (removedState === "bad") return [...offers, summary("error", "removal-unreadable")];
   const read = readStateFile(stateDir, credentialsPath(stateDir), CRYPTO_JSON_LIMIT);
   if (!read.ok) {
