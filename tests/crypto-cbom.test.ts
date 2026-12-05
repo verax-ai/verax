@@ -12,6 +12,18 @@ import { ALGORITHM_TABLE, type AlgorithmFact } from "../packages/body/src/crypto
 import { renderCryptoCbom } from "../packages/body/src/crypto-cbom.ts";
 import { collectCryptoInventory, type CryptoInventoryReport, type CryptoInventoryRow } from "../packages/body/src/crypto-inventory.ts";
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
+import { defaultElevated } from "../packages/body/src/install.ts";
+
+// An elevated test process (the Windows CI runner) runs the built CLI elevated, and an elevated
+// run refuses code the user can change (R14-9). That refusal is what such a run checks; the
+// non-elevated runners check the document.
+const ELEVATED = defaultElevated();
+function refusedAsElevated(status: number | null, stderr: string): boolean {
+  if (!ELEVATED) return false;
+  assert.equal(status, 78, stderr);
+  assert.match(stderr, /the verax code at .+ can be changed by/);
+  return true;
+}
 
 const require = createRequire(import.meta.url);
 type Validator = ((data: unknown) => boolean) & { errors?: unknown };
@@ -387,6 +399,7 @@ describe("cyclonedx cbom", () => {
         env,
         encoding: "utf8",
       });
+      if (refusedAsElevated(ran.status, ran.stderr ?? "")) return;
       assert.equal(ran.status, 0, ran.stderr ?? "");
       assert.equal(ran.stderr, "");
       assert.ok(ran.stdout?.endsWith("\n"));

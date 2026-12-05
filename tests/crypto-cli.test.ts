@@ -13,6 +13,18 @@ import { runCli } from "../packages/body/src/cli.ts";
 import { runCrypto } from "../packages/body/src/crypto-cli.ts";
 import { CRYPTO_JSON_LIMIT, type CryptoInventoryReport, type CryptoInventoryRow, type CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
 import { cryptoFileRead } from "../packages/body/src/crypto-state-file.ts";
+import { defaultElevated } from "../packages/body/src/install.ts";
+
+// An elevated test process (the Windows CI runner) runs the built CLI elevated, and an elevated
+// run refuses code the user can change (R14-9). That refusal is what such a run checks; the
+// non-elevated runners check the command itself.
+const ELEVATED = defaultElevated();
+function refusedAsElevated(status: number | null, stderr: string): boolean {
+  if (!ELEVATED) return false;
+  assert.equal(status, 78, stderr);
+  assert.match(stderr, /the verax code at .+ can be changed by/);
+  return true;
+}
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const distCli = join(root, "packages", "body", "dist", "cli.js");
@@ -591,6 +603,10 @@ describe("verax crypto", () => {
       const before = treeHash(dir);
       const env = cleanEnv({ VERAX_ANCHOR_TOKEN: TOKEN, VERAX_ANCHOR_SERVICE: `https://${HOST}/anchor` });
       const help = spawnSync(process.execPath, [distCli, "crypto", "--help"], { cwd: dir, env, encoding: "utf8" });
+      if (refusedAsElevated(help.status, help.stderr)) {
+        assert.equal(treeHash(dir), before);
+        return;
+      }
       assert.equal(help.status, 0, help.stderr);
       assert.match(help.stdout, /^verax - /);
       assert.match(help.stdout, /\[--probe-tls\]/);
