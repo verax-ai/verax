@@ -88,19 +88,23 @@ judge whether an installation is ready.
 Two kinds of files. A key, a ledger piece, the manifest, or a stored-header
 sample that the command finds under the selected state directory is confined.
 That directory is resolved once with `realpath`. Every component below it must
-be a plain directory or a regular file. A symbolic link, a junction, or another
-reparse point on that walk is refused. A junction above the selected directory
-is the operator's choice of location, not an escape. After a confined file is
-opened, its device and inode are compared with the `lstat` from that walk, and
-a mismatch is refused. Replacing an intermediate directory between the walk and
-that `lstat` is still a race, and it needs write access to the state directory.
-A cloud placeholder, such as a OneDrive file, is not a link. When `lstat` and
-`stat` name the same file, the read is allowed.
+be a plain directory or a regular file. A symbolic link or a junction on that
+walk is refused. A cloud placeholder, such as a OneDrive file, is not a link.
+It is read when its reparse tag is in the Cloud Files family,
+`IO_REPARSE_TAG_CLOUD` through `IO_REPARSE_TAG_CLOUD_F`. Any other reparse tag,
+or a tag that cannot be read, is refused. A junction above the selected
+directory is the operator's choice of location, not an escape. After a confined
+file is opened, its device and inode are compared with the `lstat` from that
+walk. A mismatch is refused, and device 0 or inode 0 is not an identity.
+Replacing an intermediate directory between the walk and that `lstat` is still
+a race, and it needs write access to the state directory.
 
 `--env-file`, `VERAX_JWKS_FILE`, a `VERAX_DOWNSTREAM` file, and `VERAX_KEYS_DIR`
-are paths the operator names. They are read where they point. The named file
-must be a regular file, and the read stops at its byte limit. Ancestors of
-those paths are not confined.
+are paths the operator names. They are read where they point. A final symlink
+to a regular file is followed, and that file is what is read. The read stops
+at its byte limit. The limit covers the whole `--env-file`, not one parsed
+value. A directory, or a link that does not name a regular file, is refused.
+Ancestors of those paths are not confined.
 
 `verax install` and an elevated
 `verax approve` need an administrator-owned copy of this program (Windows,

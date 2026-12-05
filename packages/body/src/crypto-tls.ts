@@ -128,10 +128,26 @@ function asBuffer(value: unknown): Buffer | null {
   return null;
 }
 
-/** RFC 5280 section 4.2.1.3. id-ce-keyUsage is 2.5.29.15. */
-const KEY_USAGE_OID = Buffer.from([0x55, 0x1d, 0x0f]);
-/** digitalSignature, nonRepudiation (contentCommitment), keyCertSign, cRLSign. */
-const SIGNATURE_KEY_USAGE_BITS = [0, 1, 5, 6];
+/**
+ * RFC 5280 section 4.2.1.3 bit names. Node 24.22.1's `X509Certificate.keyUsage`
+ * is the extended-key-usage OID list: `ncrypto` `X509View::getKeyUsage` calls
+ * `X509_get_ext_d2i` with `NID_ext_key_usage`
+ * (https://github.com/nodejs/node/blob/v24.22.1/deps/ncrypto/ncrypto.cc).
+ * A leaf with digitalSignature and serverAuth therefore reports
+ * `1.3.6.1.5.5.7.3.1`, and a keyAgreement-only leaf reports nothing. Those
+ * two are the same result here: the key-usage extension was not read. A
+ * runtime that returns these bit names is honored, and a name that is not a
+ * signature use is not replaced by the handshake.
+ */
+const SIGNATURE_KEY_USAGE = new Set(["digitalSignature", "nonRepudiation", "contentCommitment", "keyCertSign", "cRLSign"]);
+const KEY_USAGE_NAMES = new Set([
+  ...SIGNATURE_KEY_USAGE,
+  "keyEncipherment",
+  "dataEncipherment",
+  "keyAgreement",
+  "encipherOnly",
+  "decipherOnly",
+]);
 
 const NAMED_CURVE: Record<string, { curve: string; signature: string; bare: string }> = {
   prime256v1: { curve: "P-256", signature: "ECDSA-P256", bare: "P-256" },
@@ -163,104 +179,34 @@ function measuredKey(algorithm: string, details?: CryptoDetails): PeerKey {
   return { algorithm, class: classForAlgorithm(algorithm), reason: null, status: "measured", details: present };
 }
 
-function readTlv(buf: Buffer, offset: number): { tag: number; valueStart: number; end: number } | undefined {
-  if (offset < 0 || offset >= buf.length) return undefined;
-  const tag = buf[offset];
-  if (tag === undefined) return undefined;
-  let cursor = offset + 1;
-  if (cursor >= buf.length) return undefined;
-  const first = buf[cursor];
-  if (first === undefined) return undefined;
-  cursor += 1;
-  let length = first;
-  if ((first & 0x80) !== 0) {
-    const count = first & 0x7f;
-    if (count === 0 || count > 4 || cursor + count > buf.length) return undefined;
-    length = 0;
-    for (let index = 0; index < count; index += 1) length = length * 256 + (buf[cursor + index] ?? 0);
-    cursor += count;
-  }
-  const end = cursor + length;
-  if (end > buf.length) return undefined;
-  return { tag, valueStart: cursor, end };
-}
-
-function keyUsageBit(payload: Buffer, unused: number, bit: number): boolean {
-  const width = payload.length * 8 - unused;
-  if (bit < 0 || bit >= width || unused > 7) return false;
-  const byte = payload[Math.floor(bit / 8)];
-  if (byte === undefined) return false;
-  return (byte & (1 << (7 - (bit % 8)))) !== 0;
-}
-
 /**
- * RFC 5280 keyUsage bits from the certificate's extension, walked as DER.
- * `X509Certificate.keyUsage` on Node 24.22.1 is the extended-key-usage OID
- * list (`ncrypto` reads `NID_ext_key_usage`), so a leaf with digitalSignature
- * and serverAuth reports the serverAuth OID from that property.
- *
- * `signature` is a signature bit. `other` is a keyUsage extension without
- * one. `absent` is a certificate that has no keyUsage extension. A walker
- * that cannot finish does not claim the extension is absent.
+ * `signature` is a documented RFC 5280 bit name on `certificate.keyUsage`.
+ * `other` is a documented bit name that is not a signature use. `absent` is
+ * an empty property, or a property that contains only OIDs. The serverAuth
+ * OID is not a signature use.
  */
 type KeyUsageState = "signature" | "other" | "absent";
 
-function keyUsageState(raw: Buffer): KeyUsageState {
-  const certificate = readTlv(raw, 0);
-  if (!certificate || certificate.tag !== 0x30) return "other";
-  const tbs = readTlv(raw, certificate.valueStart);
-  if (!tbs || tbs.tag !== 0x30 || tbs.end > certificate.end) return "other";
-  let extensions: { valueStart: number; end: number } | undefined;
-  for (let offset = tbs.valueStart; offset < tbs.end; ) {
-    const field = readTlv(raw, offset);
-    if (!field || field.end <= offset) return "other";
-    if (field.tag === 0xa3) {
-      const inner = readTlv(raw, field.valueStart);
-      if (!inner || inner.tag !== 0x30 || inner.end > field.end) return "other";
-      extensions = inner;
-      break;
-    }
-    offset = field.end;
-  }
-  if (!extensions) return "absent";
-  for (let offset = extensions.valueStart; offset < extensions.end; ) {
-    const extension = readTlv(raw, offset);
-    if (!extension || extension.tag !== 0x30 || extension.end <= offset) return "other";
-    offset = extension.end;
-    const id = readTlv(raw, extension.valueStart);
-    if (!id || id.tag !== 0x06 || id.end > extension.end) continue;
-    if (!raw.subarray(id.valueStart, id.end).equals(KEY_USAGE_OID)) continue;
-    let cursor = id.end;
-    const marker = readTlv(raw, cursor);
-    if (marker && marker.tag === 0x01 && marker.end <= extension.end) cursor = marker.end;
-    const value = readTlv(raw, cursor);
-    if (!value || value.tag !== 0x04 || value.end > extension.end) return "other";
-    const bits = readTlv(raw, value.valueStart);
-    if (!bits || bits.tag !== 0x03 || bits.end > value.end || bits.valueStart >= bits.end) return "other";
-    const unused = raw[bits.valueStart];
-    if (unused === undefined || unused > 7) return "other";
-    const payload = raw.subarray(bits.valueStart + 1, bits.end);
-    return SIGNATURE_KEY_USAGE_BITS.some((bit) => keyUsageBit(payload, unused, bit)) ? "signature" : "other";
-  }
-  return "absent";
-}
-
-function signatureKeyUsage(raw: Buffer): boolean {
-  return keyUsageState(raw) === "signature";
+function nodeKeyUsage(certificate: X509Certificate): KeyUsageState {
+  const reported = certificate.keyUsage;
+  if (!reported || reported.length === 0) return "absent";
+  const names = reported.filter((entry) => KEY_USAGE_NAMES.has(entry));
+  if (names.length === 0) return "absent";
+  return names.some((entry) => SIGNATURE_KEY_USAGE.has(entry)) ? "signature" : "other";
 }
 
 /**
  * Key type and curve or modulus come from `X509Certificate.publicKey`.
- * An EC key whose keyUsage extension has a signature bit is the signature
- * entry for that curve. Absent that bit, the EC key stays the curve.
- * The probe applies the handshake scheme only when keyUsage itself is absent.
+ * An EC key is the signature entry for its curve only when Node reports a
+ * signature key-usage name. Otherwise the EC key stays the curve. The probe
+ * reads the handshake scheme only when no key-usage bit name was reported.
  */
 export function peerKeyFromCertificate(raw: Buffer): PeerKey {
   try {
     const certificate = new X509Certificate(raw);
     const key: KeyObject = certificate.publicKey;
     const type = key.asymmetricKeyType;
-    const signs = signatureKeyUsage(raw);
+    const signs = nodeKeyUsage(certificate) === "signature";
     if (type === "ed25519") return measuredKey("Ed25519");
     if (type === "ed448") return measuredKey("Ed448");
     if (type === "ec") {
@@ -311,40 +257,25 @@ function sharedSigalgs(socket: TlsProbeSocket): string[] | undefined {
   return names.length === 0 ? undefined : names;
 }
 
-function negotiatedProtocol(socket: TlsProbeSocket): string | undefined {
-  if (typeof socket.getProtocol !== "function") return undefined;
-  try {
-    const value = socket.getProtocol();
-    return typeof value === "string" && value.length > 0 ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 /**
- * A certificate with no keyUsage extension does not say whether the key
- * signs. In TLS 1.3 the client still verifies CertificateVerify with that
- * key (RFC 8446 section 4.4.3). Section 4.2.3 allows one ECDSA scheme for
- * each of these curves.
- *
- * getSharedSigalgs() is SSL_get_shared_sigalgs. On a TLS 1.3 client the
- * list is empty: the server sends signature_algorithms only in
- * CertificateRequest, and this probe does not offer a client certificate.
- * OpenSSL keeps the CertificateVerify scheme for
- * SSL_get_peer_signature_type_nid. Node's socket does not expose that call.
- *
- * An empty or missing list is not a read of the scheme. The negotiated
- * protocol is the value this socket does expose. TLSv1.3 and one of these
- * curves fix the scheme, so the row is the signature entry. A non-empty
- * list is used as given: a matching name selects that entry, and any other
- * list leaves the curve with signature-scheme-unrecognized. When the list
- * is missing and the protocol is not TLSv1.3, the curve stays and the
- * reason is signature-scheme-unreadable. A keyUsage extension that is
- * present is the certificate's answer and is not replaced.
+ * getSharedSigalgs() is SSL_get_shared_sigalgs, the shared list, not the
+ * CertificateVerify scheme. A non-empty list that names this curve's ECDSA
+ * scheme selects the signature entry. Any other non-empty list leaves the
+ * curve with signature-scheme-unrecognized. An empty or missing list is not
+ * a read of the scheme: the curve stays bare and the reason is
+ * signature-scheme-unreadable. The negotiated protocol is not a substitute
+ * for that scheme. A reported key-usage bit name is the certificate's answer
+ * and is not replaced. The issuer's signature algorithm is not the peer key.
  */
 function applyHandshakeScheme(socket: TlsProbeSocket, raw: Buffer, peer: PeerKey): PeerKey {
   if (peer.status !== "measured" || peer.algorithm === null) return peer;
-  if (keyUsageState(raw) !== "absent") return peer;
+  let usage: KeyUsageState;
+  try {
+    usage = nodeKeyUsage(new X509Certificate(raw));
+  } catch {
+    return peer;
+  }
+  if (usage !== "absent") return peer;
   const known = HANDSHAKE_CURVE[peer.algorithm];
   if (!known) return peer;
   const schemes = sharedSigalgs(socket);
@@ -352,7 +283,6 @@ function applyHandshakeScheme(socket: TlsProbeSocket, raw: Buffer, peer: PeerKey
     if (schemes.some((name) => known.schemes.includes(name))) return measuredKey(known.signature, peer.details);
     return { ...peer, reason: "signature-scheme-unrecognized" };
   }
-  if (negotiatedProtocol(socket) === "TLSv1.3") return measuredKey(known.signature, peer.details);
   return { ...peer, reason: "signature-scheme-unreadable" };
 }
 
@@ -434,8 +364,10 @@ function connectionOptions(target: CryptoTlsTarget, ca: TlsProbeOptions["ca"]): 
  * NODE_TLS_REJECT_UNAUTHORIZED is "0". The stack names this file. The socket
  * still sets rejectUnauthorized. The variable is cleared for that call and
  * restored before this function returns, so the one-shot warning remains for
- * a later connection. The probe also filters the warning, and that filter is
- * removed when applyTlsProbes returns.
+ * a later connection. The probe also filters the warning. The filter is
+ * installed for the first overlapping call and removed when the last one
+ * returns, so one probe cannot restore the process handler while another
+ * is still running.
  */
 function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
   const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
@@ -447,15 +379,28 @@ function defaultConnect(options: tls.ConnectionOptions): TlsProbeSocket {
   }
 }
 
+let warningDepth = 0;
+let savedEmitWarning: typeof process.emitWarning | undefined;
+
 function suppressRejectUnauthorizedWarning(): () => void {
-  const original = process.emitWarning;
-  process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
-    const message = typeof warning === "string" ? warning : warning.message;
-    if (message.includes("NODE_TLS_REJECT_UNAUTHORIZED")) return;
-    return (original as (...values: unknown[]) => void).call(process, warning, ...args);
-  }) as typeof process.emitWarning;
+  if (warningDepth === 0) {
+    savedEmitWarning = process.emitWarning;
+    const original = process.emitWarning;
+    process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
+      const message = typeof warning === "string" ? warning : warning.message;
+      if (message.includes("NODE_TLS_REJECT_UNAUTHORIZED")) return;
+      return (original as (...values: unknown[]) => void).call(process, warning, ...args);
+    }) as typeof process.emitWarning;
+  }
+  warningDepth += 1;
+  let released = false;
   return () => {
-    process.emitWarning = original;
+    if (released) return;
+    released = true;
+    warningDepth -= 1;
+    if (warningDepth > 0 || savedEmitWarning === undefined) return;
+    process.emitWarning = savedEmitWarning;
+    savedEmitWarning = undefined;
   };
 }
 

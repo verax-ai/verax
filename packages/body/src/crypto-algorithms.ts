@@ -6,7 +6,10 @@
  * `nistQuantumSecurityLevel` 0 is the CycloneDX 1.6 value for meeting none of
  * the NIST categories. Ed25519, Ed448, EdDSA, ES256, ES384, RS256, RSASSA-PSS,
  * a named curve, and a named RSA modulus get 0 because Shor's algorithm breaks
- * the elliptic-curve discrete logarithm and integer factorization those keys use.
+ * the elliptic-curve discrete logarithm and integer factorization those keys use
+ * (Shor, SIAM J. Comput. 26(5) 1997, https://doi.org/10.1137/S0097539795293172).
+ * NIST IR 8105 states that Shor's algorithm breaks RSA, DSA, and ECC
+ * (https://nvlpubs.nist.gov/nistpubs/ir/2016/NIST.IR.8105.pdf).
  * SHA-256 and HMAC-SHA256 get no quantum category: the NIST criteria use
  * SHA-256 as a reference target and do not assign either algorithm a category.
  *
@@ -164,12 +167,11 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   // The named curve is a parameter of that algorithm (section 2.1.1.1) and stays
   // in `curve`. secp256r1 = 1.2.840.10045.3.1.7 is not this field.
   // SP 800-57 Part 1 Rev. 5 Table 2: ECC f = 256-383 is strength 128.
-  // ECDSA-P256 is used when the certificate key usage includes a signature
-  // use, or when a TLS 1.3 handshake verifies CertificateVerify with this
-  // P-256 key. RFC 8446 section 4.2.3 names that scheme ecdsa_secp256r1_sha256.
-  // The TLS client verifies it.
-  // P-256 is the same curve when keyUsage is present without a signature bit,
-  // and when keyUsage is absent but the handshake scheme was not read as ECDSA.
+  // ECDSA-P256 is used when Node reports a signature key-usage name, or when
+  // the shared signature-algorithm list names this curve's ECDSA scheme.
+  // RFC 8446 section 4.2.3 names that scheme ecdsa_secp256r1_sha256.
+  // An empty list leaves the bare P-256 curve, and the row says the scheme
+  // was not read.
   "ECDSA-P256": {
     class: "classical",
     primitive: "signature",
@@ -192,8 +194,9 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   },
   // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp384r1; the curve
   // stays in `curve`. SP 800-57 Table 2: ECC f = 384-511 is strength 192.
-  // The TLS client verifies the handshake signature when the certificate states that use,
-  // or when the TLS 1.3 scheme for this curve is ECDSA.
+  // The signature entry is used when Node reports a signature key-usage name,
+  // or when the shared signature-algorithm list names this curve's ECDSA scheme.
+  // An empty list leaves the bare curve, and the row says the scheme was not read.
   "ECDSA-P384": {
     class: "classical",
     primitive: "signature",
@@ -216,8 +219,9 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   },
   // RFC 5480 section 2.1.1: id-ecPublicKey. Section 2.1.1.1 names secp521r1; the curve
   // stays in `curve`. SP 800-57 Table 2: ECC f >= 512 is strength 256.
-  // The TLS client verifies the handshake signature when the certificate states that use,
-  // or when the TLS 1.3 scheme for this curve is ECDSA.
+  // The signature entry is used when Node reports a signature key-usage name,
+  // or when the shared signature-algorithm list names this curve's ECDSA scheme.
+  // An empty list leaves the bare curve, and the row says the scheme was not read.
   "ECDSA-P521": {
     class: "classical",
     primitive: "signature",

@@ -253,6 +253,12 @@ describe("cyclonedx cbom", () => {
     assert.equal(readme.includes("Apache-2.0"), true);
   });
 
+  it("cites Shor and NIST IR 8105 for a quantum level of zero", () => {
+    const source = readFileSync(join(root, "packages", "body", "src", "crypto-algorithms.ts"), "utf8");
+    assert.equal(source.includes("10.1137/S0097539795293172"), true);
+    assert.equal(source.includes("NIST.IR.8105"), true);
+  });
+
   it("matches every row, keeps version rows as metadata, and validates offline", () => {
     const fixed: CryptoInventoryReport = {
       schemaVersion: 1,

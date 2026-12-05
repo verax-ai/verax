@@ -2,8 +2,10 @@
  * Offline cryptographic inventory. One report per call: runtime versions,
  * code profiles read from the functions that use them, metadata from paths
  * the caller named, and at most one stored header each for a decision, a
- * checkpoint, and an anchor receipt. No private keys, no network, no child
- * processes, and no readiness verdict. An HTTPS target's host and port are
+ * checkpoint, and an anchor receipt. No private keys, no network, and no
+ * readiness verdict. On Windows, a directory entry that is a reparse point
+ * and not a symlink has its tag read with fsutil; a plain file does not.
+ * An HTTPS target's host and port are
  * returned beside the report for an optional probe; they are not report fields.
  */
 import * as nodeCrypto from "node:crypto";
@@ -41,7 +43,7 @@ import { classForAlgorithm, type AlgorithmClass } from "./crypto-algorithms.ts";
 import { renderCryptoCbom } from "./crypto-cbom.ts";
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "./crypto-ml-dsa-vector.ts";
 import { collectStoredHeaderRows } from "./crypto-samples.ts";
-import { confineToState, readCappedFile, readStateFile } from "./crypto-state-file.ts";
+import { confineToState, readCappedFile, readStateFile, withStateRoot } from "./crypto-state-file.ts";
 import { DEMO_JOSE_ALG } from "./demo.ts";
 import { parseDownstreamDocument, type DownstreamSpec } from "./downstream.ts";
 import { START_ROW_SIGN_ALG } from "./heartbeat.ts";
@@ -795,10 +797,20 @@ function projectJwk(ordinal: number, key: Record<string, unknown>): CryptoInvent
   else if (crv !== undefined && (typeof crv !== "string" || !JOSE_CRV.has(crv))) reason = "jwks-crv-unexpected";
   let algorithm = typeof alg === "string" && JOSE_ALGS.has(alg) ? alg : null;
   if (reason === null && crv === "Ed448" && kty === "OKP" && (alg === undefined || alg === "EdDSA" || alg === "Ed448")) algorithm = "Ed448";
+  // RFC 9864 section 4.1.1 binds the JOSE algorithm Ed448 to the Ed448 parameter set.
+  if (reason === null && alg === "Ed448" && crv !== undefined && crv !== "Ed448") {
+    reason = "jwks-alg-unexpected";
+    algorithm = null;
+  }
   const details: CryptoDetails = {};
   if (typeof crv === "string" && JOSE_CRV.has(crv)) details.namedCurve = crv;
   if (kty === "EC" || kty === "OKP" || kty === "RSA") details.kty = kty;
-  const identifier = typeof alg === "string" && JOSE_ALGS.has(alg) ? joseIdentifier(alg) : null;
+  const identifier =
+    reason === "jwks-alg-unexpected" && alg === "Ed448"
+      ? null
+      : typeof alg === "string" && JOSE_ALGS.has(alg)
+        ? joseIdentifier(alg)
+        : null;
   return row({
     id: `jwks-key.${ordinal}`,
     component: "jwks",
@@ -1103,8 +1115,17 @@ export function collectCryptoInventory(options: CollectCryptoOptions): CryptoInv
 /**
  * The report, plus the HTTPS endpoints it classified. The endpoints are not
  * on the report object, so rendering cannot print a host or a port.
+ * A state directory is resolved once for every confined read in the report.
  */
 export function collectCryptoInventoryObservation(options: CollectCryptoOptions): {
+  report: CryptoInventoryReport;
+  tlsTargets: readonly CryptoTlsTarget[];
+} {
+  if (options.stateDir === null) return observeCryptoInventory(options);
+  return withStateRoot(options.stateDir, (root) => observeCryptoInventory({ ...options, stateDir: root }));
+}
+
+function observeCryptoInventory(options: CollectCryptoOptions): {
   report: CryptoInventoryReport;
   tlsTargets: readonly CryptoTlsTarget[];
 } {

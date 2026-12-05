@@ -1,4 +1,15 @@
-import { closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  type Stats,
+} from "node:fs";
 import { join, posix, relative, resolve, win32 } from "node:path";
 
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -119,42 +130,87 @@ export function nextPieceId(existingIds: string[], atMs: number): string {
 }
 
 /**
+ * The live `node:fs` bindings. A wrapper that copied `readSync` at load time
+ * would hide a test that mocks the module export.
+ */
+export const ledgerFileRead = {
+  closeSync(fd: number): void {
+    closeSync(fd);
+  },
+  fstatSync(fd: number): Stats {
+    return fstatSync(fd);
+  },
+  lstatSync(path: string): Stats {
+    return lstatSync(path);
+  },
+  openSync(path: string, flags: number): number {
+    return openSync(path, flags);
+  },
+  readSync(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null): number {
+    return readSync(fd, buffer, offset, length, position);
+  },
+  statSync(path: string): Stats {
+    return statSync(path);
+  },
+};
+
+/** Device 0 and inode 0 are not an identity, on either side of the comparison. */
+function sameIdentity(left: Stats, right: Stats): boolean {
+  return left.dev !== 0 && right.dev !== 0 && left.ino !== 0 && right.ino !== 0 && left.dev === right.dev && left.ino === right.ino;
+}
+
+/**
  * Null only when there is no manifest (the flat legacy layout). A manifest
  * that is there but cannot be read or parsed throws: opening as a single
  * legacy piece would chain new rows onto a closed file and hide every piece
  * the manifest named.
+ *
+ * The opened handle is compared with the lstat from the check. A mismatch,
+ * or a zero device or inode, is refused. The bytes are read from that handle.
  */
-function readManifestCapped(file: string, maxBytes: number): string {
-  const listed = lstatSync(file);
+function readManifestText(file: string, maxBytes: number | undefined): string {
+  const listed = ledgerFileRead.lstatSync(file);
   if (listed.isSymbolicLink() || !listed.isFile()) throw new Error("ledger-manifest-refused");
   if (process.platform === "win32") {
-    const followed = statSync(file);
-    if (listed.ino !== 0 && followed.ino !== 0 && (listed.dev !== followed.dev || listed.ino !== followed.ino)) {
-      throw new Error("ledger-manifest-refused");
-    }
+    const followed = ledgerFileRead.statSync(file);
+    if (!sameIdentity(listed, followed)) throw new Error("ledger-manifest-refused");
   }
-  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const fd = ledgerFileRead.openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
+    const opened = ledgerFileRead.fstatSync(fd);
+    if (!sameIdentity(listed, opened) || !opened.isFile()) throw new Error("ledger-manifest-refused");
+    if (maxBytes === undefined) return readManifestAll(fd);
     const buf = Buffer.alloc(maxBytes + 1);
     let offset = 0;
     while (offset <= maxBytes) {
-      const n = readSync(fd, buf, offset, maxBytes + 1 - offset, offset);
+      const n = ledgerFileRead.readSync(fd, buf, offset, maxBytes + 1 - offset, offset);
       if (n === 0) break;
       offset += n;
     }
     if (offset > maxBytes) throw new Error("ledger-manifest-limit");
     return buf.subarray(0, offset).toString("utf8");
   } finally {
-    closeSync(fd);
+    ledgerFileRead.closeSync(fd);
   }
+}
+
+function readManifestAll(fd: number): string {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.alloc(64 * 1024);
+  let position = 0;
+  for (;;) {
+    const n = ledgerFileRead.readSync(fd, buf, 0, buf.length, position);
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+    position += n;
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function readLedgerManifest(dir: string, maxManifestBytes?: number): LedgerManifest | null {
   let text: string;
   try {
-    text = maxManifestBytes === undefined
-      ? readFileSync(manifestPath(dir), "utf8")
-      : readManifestCapped(manifestPath(dir), maxManifestBytes);
+    text = readManifestText(manifestPath(dir), maxManifestBytes);
   } catch (err) {
     if (err instanceof Error && (err.message === "ledger-manifest-limit" || err.message === "ledger-manifest-refused")) throw err;
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;

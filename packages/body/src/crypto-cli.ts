@@ -4,7 +4,7 @@ import type { ConnectionOptions } from "node:tls";
 
 import { loadEnvText } from "./init-local.ts";
 import { collectCryptoInventoryObservation, CRYPTO_JSON_LIMIT, presentCryptoReport, type CryptoOutputFormat } from "./crypto-inventory.ts";
-import { readEnvFile } from "./crypto-state-file.ts";
+import { readEnvFile, withStateRoot } from "./crypto-state-file.ts";
 import { applyTlsProbes } from "./crypto-tls.ts";
 
 const USAGE = "crypto-usage\n";
@@ -159,18 +159,23 @@ export async function runCrypto(args: readonly string[], env: NodeJS.ProcessEnv,
     }
   }
   const stateRaw = selectedState(parsed.state, copied);
-  let stateDir: string | null = null;
-  if (stateRaw !== null) {
-    stateDir = resolve(cwd, stateRaw);
-    if (!cryptoStateDirUsable(stateDir)) {
-      io.stderr.write(STATE_DIR);
-      return 77;
-    }
-    copied.VERAX_STATE_DIR = stateDir;
-  }
   let presented: ReturnType<typeof presentCryptoReport>;
   try {
-    const collected = collectCryptoInventoryObservation({ env: copied, stateDir, cwd });
+    let collected: ReturnType<typeof collectCryptoInventoryObservation>;
+    if (stateRaw === null) {
+      collected = collectCryptoInventoryObservation({ env: copied, stateDir: null, cwd });
+    } else {
+      const held = withStateRoot(resolve(cwd, stateRaw), (root) => {
+        if (!cryptoStateDirUsable(root)) return null;
+        copied.VERAX_STATE_DIR = root;
+        return collectCryptoInventoryObservation({ env: copied, stateDir: root, cwd });
+      });
+      if (held === null) {
+        io.stderr.write(STATE_DIR);
+        return 77;
+      }
+      collected = held;
+    }
     const report = parsed.probeTls
       ? await applyTlsProbes(collected.report, collected.tlsTargets, io.tlsCa === undefined ? {} : { ca: io.tlsCa })
       : collected.report;

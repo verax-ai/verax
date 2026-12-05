@@ -6,7 +6,7 @@ import { createHash, createPublicKey, generateKeyPairSync, verify } from "node:c
 import fs, { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it, mock } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -36,7 +36,7 @@ import { cryptoFileRead } from "../packages/body/src/crypto-state-file.ts";
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { storedCoseKeyAlgorithm } from "../packages/body/src/webauthn-verify.ts";
-import { legacyPieceRow, listPieceFiles, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
+import { ledgerFileRead, legacyPieceRow, listPieceFiles, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
 import { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "../packages/proxy/src/signed-statement.ts";
 import { RECEIPT_ACCEPTANCE, RECEIPT_PROOF_HASH, decodeSign1, rootFromInclusion } from "../packages/proxy/src/transparency-receipt.ts";
 
@@ -1421,6 +1421,11 @@ describe("crypto inventory", () => {
       assert.equal(namedKey.reason, null);
       assert.equal(namedKey.identifier?.namespace, "JOSE");
       assert.equal(namedKey.identifier?.value, "Ed448");
+      const clash = collect({ VERAX_JWKS_PIN: JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519", alg: "Ed448" }] }) }, null);
+      const clashKey = byId(clash, "jwks-key.1");
+      assert.equal(clashKey.algorithm, null);
+      assert.equal(clashKey.reason, "jwks-alg-unexpected");
+      assert.equal(clashKey.identifier, null);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1656,6 +1661,243 @@ describe("crypto inventory", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the state directory once for a report", () => {
+    const dir = tempDir();
+    const other = tempDir();
+    const original = cryptoFileRead.realpathSync;
+    let calls = 0;
+    cryptoFileRead.realpathSync = ((path: string) => {
+      calls += 1;
+      return calls === 1 ? original(path) : other;
+    }) as typeof cryptoFileRead.realpathSync;
+    try {
+      mkdirSync(join(dir, "keys"));
+      writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+      const row = byId(collect({}, dir), "record-key");
+      assert.equal(row.algorithm, "Ed25519");
+      assert.equal(calls, 1);
+    } finally {
+      cryptoFileRead.realpathSync = original;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a confined file whose device or inode is zero", () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "keys"));
+    writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+    const originals = {
+      lstat: cryptoFileRead.lstatSync,
+      stat: cryptoFileRead.statSync,
+      fstat: cryptoFileRead.fstatSync,
+    };
+    const identified = <T extends object>(stat: T, dev: number, ino: number): T =>
+      new Proxy(stat, {
+        get(target, prop) {
+          if (prop === "dev") return dev;
+          if (prop === "ino") return ino;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    const restore = () => {
+      cryptoFileRead.lstatSync = originals.lstat;
+      cryptoFileRead.statSync = originals.stat;
+      cryptoFileRead.fstatSync = originals.fstat;
+    };
+    const stubRecord = (listedDev: number, listedIno: number, followedDev: number, followedIno: number) => {
+      cryptoFileRead.lstatSync = ((path: string) => {
+        const stat = originals.lstat(path);
+        return String(path).endsWith("record.public.pem") ? identified(stat, listedDev, listedIno) : stat;
+      }) as typeof cryptoFileRead.lstatSync;
+      cryptoFileRead.statSync = ((path: string) => {
+        const stat = originals.stat(path);
+        return String(path).endsWith("record.public.pem") ? identified(stat, followedDev, followedIno) : stat;
+      }) as typeof cryptoFileRead.statSync;
+      cryptoFileRead.fstatSync = ((fd: number) => identified(originals.fstat(fd), listedDev, listedIno)) as typeof cryptoFileRead.fstatSync;
+    };
+    try {
+      stubRecord(7, 0, 9, 0);
+      assert.equal(byId(collect({}, dir), "record-key").reason, "evidence-not-regular");
+      restore();
+      stubRecord(0, 5, 0, 5);
+      assert.equal(byId(collect({}, dir), "record-key").reason, "evidence-not-regular");
+    } finally {
+      restore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a non-cloud reparse point and reads an identified cloud placeholder", { skip: process.platform === "win32" ? false : "reparse tags are a Windows directory-listing distinction" }, () => {
+    const dir = tempDir();
+    mkdirSync(join(dir, "keys"));
+    writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+    const originalRead = cryptoFileRead.readdirSync;
+    const originalTag = cryptoFileRead.reparseTag;
+    const mark = (tag: number) => {
+      cryptoFileRead.readdirSync = ((path: string) => {
+        const entries = originalRead(path, { withFileTypes: true });
+        return entries.map((entry) => {
+          if (entry.name !== "record.public.pem") return entry;
+          return new Proxy(entry, {
+            get(target, prop) {
+              if (prop === "isSymbolicLink") return () => true;
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+            },
+          });
+        });
+      }) as unknown as typeof cryptoFileRead.readdirSync;
+      cryptoFileRead.reparseTag = (() => tag) as typeof cryptoFileRead.reparseTag;
+    };
+    try {
+      mark(0x80000013);
+      assert.equal(byId(collect({}, dir), "record-key").reason, "evidence-not-regular");
+      mark(0x9000001a);
+      assert.equal(byId(collect({}, dir), "record-key").algorithm, "Ed25519");
+      mark(0x9000f01a);
+      assert.equal(byId(collect({}, dir), "record-key").algorithm, "Ed25519");
+      mark(0x9000001c);
+      assert.equal(byId(collect({}, dir), "record-key").reason, "evidence-not-regular");
+    } finally {
+      cryptoFileRead.readdirSync = originalRead;
+      cryptoFileRead.reparseTag = originalTag;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not query a reparse tag for a plain file", () => {
+    const dir = tempDir();
+    let calls = 0;
+    const original = cryptoFileRead.reparseTag;
+    cryptoFileRead.reparseTag = ((path: string) => {
+      calls += 1;
+      return original(path);
+    }) as typeof cryptoFileRead.reparseTag;
+    try {
+      mkdirSync(join(dir, "keys"));
+      writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+      assert.equal(byId(collect({}, dir), "record-key").algorithm, "Ed25519");
+      assert.equal(calls, 0);
+    } finally {
+      cryptoFileRead.reparseTag = original;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("follows a JWKS symlink to the regular file it names", () => {
+    const dir = tempDir();
+    const secret = join(dir, "jwks.json");
+    const link = join(dir, "link.json");
+    writeFileSync(secret, JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519" }] }));
+    writeFileSync(link, "{\"keys\":[]}");
+    const originalLstat = cryptoFileRead.lstatSync;
+    const originalRealpath = cryptoFileRead.realpathSync;
+    cryptoFileRead.lstatSync = ((path: string) => {
+      const stat = originalLstat(path);
+      if (resolve(path) !== resolve(link)) return stat;
+      return new Proxy(stat, {
+        get(target, prop) {
+          if (prop === "isSymbolicLink") return () => true;
+          if (prop === "isFile") return () => false;
+          if (prop === "isDirectory") return () => false;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    }) as typeof cryptoFileRead.lstatSync;
+    cryptoFileRead.realpathSync = ((path: string) => (resolve(path) === resolve(link) ? secret : originalRealpath(path))) as typeof cryptoFileRead.realpathSync;
+    try {
+      const report = collect({ VERAX_JWKS_FILE: link }, null);
+      assert.equal(byId(report, "jwks-source").status, "configured");
+      assert.equal(byId(report, "jwks-key.1").details?.namedCurve, "Ed25519");
+    } finally {
+      cryptoFileRead.lstatSync = originalLstat;
+      cryptoFileRead.realpathSync = originalRealpath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a JWKS file through a final symlink to a regular file", (t) => {
+    const dir = tempDir();
+    const secret = join(dir, "jwks.json");
+    const link = join(dir, "link.json");
+    writeFileSync(secret, JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed25519" }] }));
+    try {
+      symlinkSync(secret, link, "file");
+    } catch {
+      rmSync(dir, { recursive: true, force: true });
+      t.skip("this process cannot create a file link");
+      return;
+    }
+    try {
+      const report = collect({ VERAX_JWKS_FILE: link }, null);
+      assert.equal(byId(report, "jwks-source").status, "configured");
+      assert.equal(byId(report, "jwks-key.1").details?.namedCurve, "Ed25519");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a manifest whose opened handle is not the checked file", () => {
+    const dir = tempDir();
+    try {
+      writeLedgerManifest(dir, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
+      const original = ledgerFileRead.fstatSync;
+      ledgerFileRead.fstatSync = ((fd: number) => {
+        const stat = original(fd);
+        const dev = stat.dev;
+        return new Proxy(stat, {
+          get(target, prop) {
+            if (prop === "dev") return typeof dev === "bigint" ? dev + 1n : dev + 1;
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      }) as typeof ledgerFileRead.fstatSync;
+      try {
+        assert.throws(
+          () => listPieceFiles(dir, 1024),
+          (err: unknown) => err instanceof Error && err.message === "ledger-manifest-refused",
+        );
+      } finally {
+        ledgerFileRead.fstatSync = original;
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a manifest whose device or inode is zero", () => {
+    const dir = tempDir();
+    try {
+      writeLedgerManifest(dir, { version: 1, pieces: [legacyPieceRow()], countedAtMs: [] });
+      const original = ledgerFileRead.lstatSync;
+      ledgerFileRead.lstatSync = ((path: string) => {
+        const stat = original(path);
+        if (!String(path).endsWith("ledger-manifest.json")) return stat;
+        return new Proxy(stat, {
+          get(target, prop) {
+            if (prop === "ino") return 0;
+            const value = Reflect.get(target, prop, target);
+            return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+          },
+        });
+      }) as typeof ledgerFileRead.lstatSync;
+      try {
+        assert.throws(
+          () => listPieceFiles(dir, 1024),
+          (err: unknown) => err instanceof Error && err.message === "ledger-manifest-refused",
+        );
+      } finally {
+        ledgerFileRead.lstatSync = original;
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
