@@ -53,10 +53,10 @@ type Bom = {
 const PROPERTY_KEYS = ["primitive", "parameterSetIdentifier", "curve", "cryptoFunctions", "classicalSecurityLevel", "nistQuantumSecurityLevel"];
 
 /** Primary-source values. These are not read back from ALGORITHM_TABLE. */
-const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string; primitive?: string; cryptoFunctions?: readonly string[] }> = {
-  "ML-DSA-87": { oid: "2.16.840.1.101.3.4.3.19", quantum: 5 },
+const PINNED: Record<string, { oid?: string; classical?: number; quantum?: number; curve?: string; primitive?: string; parameterSetIdentifier?: string; cryptoFunctions?: readonly string[] }> = {
+  "ML-DSA-87": { oid: "2.16.840.1.101.3.4.3.19", quantum: 5, primitive: "signature", parameterSetIdentifier: "ML-DSA-87" },
   Ed25519: { oid: "1.3.101.112", classical: 128, quantum: 0 },
-  Ed448: { oid: "1.3.101.113", quantum: 0 },
+  Ed448: { oid: "1.3.101.113", quantum: 0, primitive: "signature" },
   EdDSA: { quantum: 0 },
   ES256: { oid: "1.2.840.10045.4.3.2", classical: 128, quantum: 0 },
   ES384: { oid: "1.2.840.10045.4.3.3", classical: 192, quantum: 0 },
@@ -131,7 +131,12 @@ function assertComponentFacts(report: CryptoInventoryReport, bom: Bom): void {
     assert.ok(props, component.name);
     assert.equal(props.primitive, fact.primitive, component.name);
     assert.deepEqual(props.cryptoFunctions, [...fact.cryptoFunctions], component.name);
-    assert.equal(props.parameterSetIdentifier, fact.parameterSetIdentifier, component.name);
+    if (pinned.parameterSetIdentifier !== undefined) {
+      assert.equal(fact.parameterSetIdentifier, pinned.parameterSetIdentifier, component.name);
+      assert.equal(props.parameterSetIdentifier, pinned.parameterSetIdentifier, component.name);
+    } else {
+      assert.equal(props.parameterSetIdentifier, fact.parameterSetIdentifier, component.name);
+    }
     assert.equal(props.curve, pinned.curve, component.name);
     assert.equal(fact.curve, pinned.curve, component.name);
     assert.equal(props.classicalSecurityLevel, pinned.classical, component.name);

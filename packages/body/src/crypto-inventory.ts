@@ -71,7 +71,8 @@ const COSE_NAME: Record<number, string> = {
   [-35]: "ES384",
   [-257]: "RS256",
 };
-const JOSE_ALGS = new Set<string>(["ES256", "EdDSA", "RS256"]);
+/** RFC 9864 §4.1.1 registers `Ed448` as the fully-specified JOSE `alg`. `EdDSA` stays the polymorphic name. */
+const JOSE_ALGS = new Set<string>(["ES256", "EdDSA", "RS256", "Ed448"]);
 const JOSE_KTY = new Set<string>(["EC", "OKP", "RSA"]);
 const JOSE_CRV = new Set<string>(["P-256", "Ed25519", "Ed448"]);
 const KEY_TYPES = ["ed25519", "ec", "rsa", "dsa"] as const;
@@ -214,8 +215,7 @@ function describePublicKey(pem: string): { type: string; curve?: string } | null
   }
 }
 
-function readPublic(stateDir: string, file: string): PublicRead {
-  const read = readStateFile(stateDir, file, CRYPTO_PEM_LIMIT);
+function publicFromRead(read: ReturnType<typeof readStateFile>): PublicRead {
   if (!read.ok) {
     if (read.reason === "missing") return { kind: "missing" };
     if (read.reason === "limit") return { kind: "bad", reason: "public-key-limit" };
@@ -229,6 +229,21 @@ function readPublic(stateDir: string, file: string): PublicRead {
   const described = describePublicKey(pem);
   if (!described) return { kind: "bad", reason: "public-key-malformed" };
   return { kind: "spki", pem, type: described.type, curve: described.curve };
+}
+
+function readPublic(stateDir: string, file: string): PublicRead {
+  return publicFromRead(readStateFile(stateDir, file, CRYPTO_PEM_LIMIT));
+}
+
+/** An operator-named key file. Ancestors are not confined. The read is bounded. */
+function readOperatorPublic(file: string): PublicRead {
+  return publicFromRead(readCappedFile(file, CRYPTO_PEM_LIMIT));
+}
+
+function readKeysPublic(stateDir: string, cwd: string, env: NodeJS.ProcessEnv, name: string): PublicRead {
+  const explicit = env.VERAX_KEYS_DIR?.trim() ?? "";
+  const file = join(resolve(cwd, resolveKeysDir(stateDir, explicit === "" ? undefined : explicit)), name);
+  return explicit === "" ? readPublic(stateDir, file) : readOperatorPublic(file);
 }
 
 function coseIdentifier(alg: number): CryptoIdentifier {
@@ -779,15 +794,11 @@ function projectJwk(ordinal: number, key: Record<string, unknown>): CryptoInvent
   else if (kty !== undefined && (typeof kty !== "string" || !JOSE_KTY.has(kty))) reason = "jwks-kty-unexpected";
   else if (crv !== undefined && (typeof crv !== "string" || !JOSE_CRV.has(crv))) reason = "jwks-crv-unexpected";
   let algorithm = typeof alg === "string" && JOSE_ALGS.has(alg) ? alg : null;
-  if (reason === null && crv === "Ed448" && kty === "OKP" && (alg === undefined || alg === "EdDSA")) algorithm = "Ed448";
+  if (reason === null && crv === "Ed448" && kty === "OKP" && (alg === undefined || alg === "EdDSA" || alg === "Ed448")) algorithm = "Ed448";
   const details: CryptoDetails = {};
   if (typeof crv === "string" && JOSE_CRV.has(crv)) details.namedCurve = crv;
   if (kty === "EC" || kty === "OKP" || kty === "RSA") details.kty = kty;
-  const identifier = typeof alg === "string" && JOSE_ALGS.has(alg)
-    ? joseIdentifier(alg)
-    : algorithm === "Ed448"
-      ? joseIdentifier("Ed448")
-      : null;
+  const identifier = typeof alg === "string" && JOSE_ALGS.has(alg) ? joseIdentifier(alg) : null;
   return row({
     id: `jwks-key.${ordinal}`,
     component: "jwks",
@@ -905,8 +916,7 @@ function downstreamRows(
   if (stateDir) {
     if (recordOk) pems.push(record.pem);
     if (effectOk) pems.push(effect.pem);
-    const keysDir = resolve(cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR));
-    const witness = readPublic(stateDir, join(keysDir, "witness.public.pem"));
+    const witness = readKeysPublic(stateDir, cwd, env, "witness.public.pem");
     if (witness.kind === "spki") pems.push(witness.pem);
     else if (witness.kind === "bad") witnessBad = true;
   }
@@ -1036,9 +1046,9 @@ function passkeyRows(stateDir: string | null): CryptoInventoryRow[] {
   }
   const credentials = (parsed as { credentials?: unknown } | null)?.credentials;
   if (!parsed || typeof parsed !== "object" || !Array.isArray(credentials)) return [...offers, summary("error", "credentials-malformed")];
-  if (credentials.length === 0) return [...offers, summary("measured", null, 0)];
   const removed = removedState === "missing" ? { has: () => false } : readRemoved(stateDir);
   if (!removed) return [...offers, summary("error", "removal-unreadable")];
+  if (credentials.length === 0) return [...offers, summary("measured", null, 0)];
   const counts = new Map<number, number>();
   for (const entry of credentials) {
     if (!entry || typeof entry !== "object") return [...offers, summary("error", "credential-entry-invalid")];
@@ -1101,8 +1111,8 @@ export function collectCryptoInventoryObservation(options: CollectCryptoOptions)
   const env = options.env;
   const stateDir = options.stateDir;
   const openssl = process.versions.openssl;
-  const record = stateDir ? readPublic(stateDir, join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "record.public.pem")) : "absent";
-  const effect = stateDir ? readPublic(stateDir, join(resolve(options.cwd, resolveKeysDir(stateDir, env.VERAX_KEYS_DIR)), "effect.public.pem")) : "absent";
+  const record = stateDir ? readKeysPublic(stateDir, options.cwd, env, "record.public.pem") : "absent";
+  const effect = stateDir ? readKeysPublic(stateDir, options.cwd, env, "effect.public.pem") : "absent";
   const witness = stateDir ? readPublic(stateDir, join(stateDir, "keys", "witness.public.pem")) : "absent";
   const jwks = jwksRows(env, options.cwd);
   const downstream = downstreamRows(env, options.cwd, stateDir, record, effect);

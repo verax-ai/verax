@@ -3,7 +3,7 @@ import { createHook } from "node:async_hooks";
 import childProcess from "node:child_process";
 import nodeCrypto from "node:crypto";
 import { createHash, createPublicKey, generateKeyPairSync, verify } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -32,6 +32,7 @@ import {
   type CryptoInventoryRow,
 } from "../packages/body/src/crypto-inventory.ts";
 import { CRYPTO_DECISION_PIECE_LIMIT, CRYPTO_MANIFEST_LIMIT_BYTES, CRYPTO_SAMPLE_TAIL_BYTES } from "../packages/body/src/crypto-samples.ts";
+import { cryptoFileRead } from "../packages/body/src/crypto-state-file.ts";
 import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { storedCoseKeyAlgorithm } from "../packages/body/src/webauthn-verify.ts";
@@ -201,6 +202,26 @@ function treeHash(dir: string): string {
   return hash.digest("hex");
 }
 
+const CHILD_EXPORTS = ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const;
+
+/** Public child_process entry points. `execFileSync` calls a module-local `spawnSync`, not the export. */
+function hookChildExports(count: () => void): () => void {
+  const restores: Array<() => void> = [];
+  for (const name of CHILD_EXPORTS) {
+    const original = childProcess[name];
+    const wrapped = mock.method(childProcess, name, ((...args: unknown[]) => {
+      count();
+      return (original as (...values: unknown[]) => unknown)(...args);
+    }) as typeof original);
+    restores.push(() => wrapped.mock.restore());
+  }
+  syncBuiltinESMExports();
+  return () => {
+    for (const restore of restores) restore();
+    syncBuiltinESMExports();
+  };
+}
+
 function activityDuring(fn: () => void): { tcp: number; child: number; fetch: number } {
   let tcp = 0;
   let child = 0;
@@ -216,22 +237,107 @@ function activityDuring(fn: () => void): { tcp: number; child: number; fetch: nu
       if (type === "PROCESSWRAP") child += 1;
     },
   });
-  const originalSpawn = childProcess.spawnSync;
-  const spawn = mock.method(childProcess, "spawnSync", ((...args: unknown[]) => {
+  const unhook = hookChildExports(() => {
     child += 1;
-    return (originalSpawn as (...values: unknown[]) => unknown)(...args);
-  }) as typeof childProcess.spawnSync);
-  syncBuiltinESMExports();
+  });
   hook.enable();
   try {
     fn();
   } finally {
-    spawn.mock.restore();
-    syncBuiltinESMExports();
+    unhook();
     hook.disable();
     globalThis.fetch = original;
   }
   return { tcp, child, fetch: fetches };
+}
+
+function pathsOpenedDuring(fn: () => void): string[] {
+  const opened: string[] = [];
+  const note = (path: unknown) => {
+    if (typeof path !== "string") return;
+    try {
+      opened.push(realpathSync(path));
+    } catch {
+      opened.push(path);
+    }
+  };
+  const originalOpen = cryptoFileRead.openSync;
+  cryptoFileRead.openSync = ((path: string, flags: Parameters<typeof originalOpen>[1]) => {
+    note(path);
+    return originalOpen(path, flags);
+  }) as typeof cryptoFileRead.openSync;
+  const openSync = fs.openSync;
+  const readFile = fs.readFileSync;
+  const openMock = mock.method(fs, "openSync", ((path: fs.PathLike, ...args: unknown[]) => {
+    note(path);
+    return (openSync as (...values: unknown[]) => number)(path, ...args);
+  }) as typeof fs.openSync);
+  const readMock = mock.method(fs, "readFileSync", ((path: fs.PathLike, ...args: unknown[]) => {
+    note(path);
+    return (readFile as (...values: unknown[]) => unknown)(path, ...args);
+  }) as typeof fs.readFileSync);
+  syncBuiltinESMExports();
+  try {
+    fn();
+    return opened;
+  } finally {
+    cryptoFileRead.openSync = originalOpen;
+    openMock.mock.restore();
+    readMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+function manifestBytesRead(fn: () => void): number {
+  let bytes = 0;
+  const readSync = fs.readSync;
+  const readFile = fs.readFileSync;
+  const readMock = mock.method(fs, "readSync", ((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null) => {
+    const n = readSync(fd, buffer, offset, length, position);
+    bytes += n;
+    return n;
+  }) as typeof fs.readSync);
+  const fileMock = mock.method(fs, "readFileSync", ((path: fs.PathLike, ...args: unknown[]) => {
+    const result = (readFile as (...values: unknown[]) => unknown)(path, ...args);
+    const name = typeof path === "string" ? path : "";
+    if (name.endsWith("ledger-manifest.json")) bytes += Buffer.isBuffer(result) ? result.length : Buffer.byteLength(String(result));
+    return result;
+  }) as typeof fs.readFileSync);
+  syncBuiltinESMExports();
+  try {
+    fn();
+    return bytes;
+  } finally {
+    readMock.mock.restore();
+    fileMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+function seamBytesRead(fileSuffix: string, fn: () => void): number {
+  let bytes = 0;
+  const original = cryptoFileRead.readSync;
+  cryptoFileRead.readSync = ((fd, buffer, offset, length, position) => {
+    const n = original(fd, buffer, offset, length, position ?? null);
+    bytes += n;
+    return n;
+  }) as typeof cryptoFileRead.readSync;
+  const readFile = fs.readFileSync;
+  const fileMock = mock.method(fs, "readFileSync", ((path: fs.PathLike, ...args: unknown[]) => {
+    const result = (readFile as (...values: unknown[]) => unknown)(path, ...args);
+    const name = typeof path === "string" ? path : "";
+    if (fileSuffix !== "" && name.endsWith(fileSuffix)) bytes += Buffer.isBuffer(result) ? result.length : Buffer.byteLength(String(result));
+    return result;
+  }) as typeof fs.readFileSync);
+  syncBuiltinESMExports();
+  try {
+    fn();
+    return bytes;
+  } finally {
+    cryptoFileRead.readSync = original;
+    fileMock.mock.restore();
+    syncBuiltinESMExports();
+  }
 }
 
 function coseAlg(coseHex: string): number {
@@ -309,6 +415,15 @@ function parseTextRow(line: string): { id: string; algorithm: string | null; ide
     identifier: fields.get("identifier") ?? "",
   };
 }
+
+const ML_DSA_SKIP = (() => {
+  try {
+    (generateKeyPairSync as (type: string) => unknown)("ml-dsa-87");
+    return false;
+  } catch {
+    return "ml-dsa-87 key generation is unavailable; Node added it in 24.6";
+  }
+})();
 
 describe("crypto inventory", () => {
   it("pins the static rows, code profiles, and both renderings of one report", () => {
@@ -823,6 +938,50 @@ describe("crypto inventory", () => {
     }
   });
 
+  it("does not report zero passkeys when operator-removed cannot be listed", (t) => {
+    const dir = tempDir();
+    const removed = join(dir, "operator-removed");
+    mkdirSync(removed);
+    writeFileSync(join(dir, "operator-credentials.json"), JSON.stringify({ credentials: [] }));
+    const user = process.env.USERNAME ?? "";
+    try {
+      if (process.platform === "win32") {
+        assert.notEqual(user, "");
+        assert.equal(childProcess.spawnSync("icacls", [removed, "/inheritance:r"], { encoding: "utf8" }).status, 0);
+        assert.equal(childProcess.spawnSync("icacls", [removed, "/deny", `${user}:(RD)`], { encoding: "utf8" }).status, 0);
+      } else {
+        chmodSync(removed, 0);
+      }
+      let blocked = false;
+      try {
+        readdirSync(removed);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        blocked = code === "EPERM" || code === "EACCES";
+      }
+      if (!blocked) {
+        t.skip("this account can still list operator-removed");
+        return;
+      }
+      const listed = lstatSync(removed);
+      assert.equal(listed.isDirectory(), true);
+      assert.equal(listed.isSymbolicLink(), false);
+      const row = byId(collect({}, dir), "passkey-enrolled");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "removal-unreadable");
+      assert.equal(row.details?.count, undefined);
+    } finally {
+      if (process.platform === "win32") {
+        childProcess.spawnSync("icacls", [removed, "/remove:d", user], { encoding: "utf8" });
+        childProcess.spawnSync("icacls", [removed, "/reset"], { encoding: "utf8" });
+        childProcess.spawnSync("icacls", [removed, "/grant", `${user}:(OI)(CI)F`], { encoding: "utf8" });
+      } else {
+        chmodSync(removed, 0o700);
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("classifies anchor and alarm URLs without opening them", () => {
     const https = collect({
       VERAX_ANCHOR_SERVICE: `https://${HOST}/${PATH}`,
@@ -960,6 +1119,7 @@ describe("crypto inventory", () => {
   it("names a partial append and treats a malformed selected line as an error", () => {
     const fragmentDir = tempDir();
     const malformedDir = tempDir();
+    const older = tempDir();
     try {
       writeFileSync(join(fragmentDir, "checkpoints.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}","host":"${HOST}"`);
       const fragment = byId(collect({}, fragmentDir), "checkpoint-cose-alg.stored");
@@ -972,9 +1132,18 @@ describe("crypto inventory", () => {
       assert.equal(malformed.reason, "sample-malformed");
       assert.equal(malformed.algorithm, null);
       assertNoSentinels(JSON.stringify(collect({}, fragmentDir)) + JSON.stringify(collect({}, malformedDir)));
+      writeFileSync(join(older, "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-19)}"}\n`);
+      mkdirSync(join(older, "pieces", "2026-12-a"), { recursive: true });
+      writeFileSync(join(older, "pieces", "2026-12-a", "decisions.jsonl"), `{"coseHex":"${coseHexWithAlg(-7)}"`);
+      writeLedgerManifest(older, { version: 1, pieces: [legacyPieceRow(), newPieceRow("2026-12-a")], countedAtMs: [] });
+      const newest = byId(collect({}, older), "decision-cose-alg.stored");
+      assert.equal(newest.status, "not-measured");
+      assert.equal(newest.reason, "append-fragment");
+      assert.equal(newest.algorithm, null);
     } finally {
       rmSync(fragmentDir, { recursive: true, force: true });
       rmSync(malformedDir, { recursive: true, force: true });
+      rmSync(older, { recursive: true, force: true });
     }
   });
 
@@ -1082,11 +1251,19 @@ describe("crypto inventory", () => {
       writeFileSync(join(outside, "effect.public.pem"), `-----BEGIN PRIVATE KEY-----\n${sentinel}\n-----END PRIVATE KEY-----\n`);
       if (process.platform === "win32") symlinkSync(outside, join(dir, "keys"), "junction");
       else symlinkSync(outside, join(dir, "keys"), "dir");
-      const report = collect({}, dir);
+      const outsideRecord = realpathSync(join(outside, "record.public.pem"));
+      const outsideEffect = realpathSync(join(outside, "effect.public.pem"));
+      let report: CryptoInventoryReport | undefined;
+      const opened = pathsOpenedDuring(() => {
+        report = collect({}, dir);
+      });
+      assert.ok(report);
       assert.equal(byId(report, "record-key").status, "error");
       assert.equal(byId(report, "record-key").reason, "evidence-not-regular");
       assert.equal(byId(report, "effect-key").reason, "evidence-not-regular");
       assert.equal(JSON.stringify(report).includes(sentinel), false);
+      assert.equal(opened.includes(outsideRecord), false);
+      assert.equal(opened.includes(outsideEffect), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
@@ -1104,10 +1281,16 @@ describe("crypto inventory", () => {
       if (process.platform === "win32") symlinkSync(current, join(dir, "pieces", "current"), "junction");
       else symlinkSync(current, join(dir, "pieces", "current"), "dir");
       writeLedgerManifest(dir, { version: 1, pieces: [newPieceRow("current")], countedAtMs: [] });
-      const row = byId(collect({}, dir), "decision-cose-alg.stored");
+      const outsidePiece = realpathSync(join(current, "decisions.jsonl"));
+      let row: CryptoInventoryRow | undefined;
+      const opened = pathsOpenedDuring(() => {
+        row = byId(collect({}, dir), "decision-cose-alg.stored");
+      });
+      assert.ok(row);
       assert.equal(row.status, "error");
       assert.equal(row.reason, "evidence-not-regular");
       assert.equal(row.algorithm, null);
+      assert.equal(opened.includes(outsidePiece), false);
       assertNoSentinels(JSON.stringify(collect({}, dir)));
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1120,7 +1303,10 @@ describe("crypto inventory", () => {
     const outside = tempDir();
     try {
       writeFileSync(join(dir, "ledger-manifest.json"), Buffer.alloc(80, 0x61));
-      assert.throws(() => listPieceFiles(dir, 40), (err: unknown) => err instanceof Error && err.message === "ledger-manifest-limit");
+      const bytes = manifestBytesRead(() => {
+        assert.throws(() => listPieceFiles(dir, 40), (err: unknown) => err instanceof Error && err.message === "ledger-manifest-limit");
+      });
+      assert.ok(bytes > 0 && bytes <= 41, `manifest bytes=${bytes}`);
       writeFileSync(join(outside, "note"), HOST);
       rmSync(join(dir, "ledger-manifest.json"));
       if (process.platform === "win32") symlinkSync(outside, join(dir, "ledger-manifest.json"), "junction");
@@ -1146,6 +1332,16 @@ describe("crypto inventory", () => {
         writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: unpadded })}\n`);
         assert.equal(byId(collect({}, dir), "anchor-receipt-alg").reason, "sample-malformed");
       }
+      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const pad = canonical.endsWith("==") ? 2 : canonical.endsWith("=") ? 1 : 0;
+      assert.notEqual(pad, 0);
+      const at = canonical.length - 1 - pad;
+      const index = alphabet.indexOf(canonical[at] ?? "");
+      assert.ok(index >= 0);
+      const flipped = `${canonical.slice(0, at)}${alphabet[index ^ 1]}${canonical.slice(at + 1)}`;
+      assert.equal(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(flipped), true);
+      writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: flipped })}\n`);
+      assert.equal(byId(collect({}, dir), "anchor-receipt-alg").reason, "sample-malformed");
       writeFileSync(join(dir, "checkpoint-anchors.jsonl"), `${JSON.stringify({ receiptB64: canonical })}\n`);
       const ok = byId(collect({}, dir), "anchor-receipt-alg");
       assert.equal(ok.status, "measured");
@@ -1214,12 +1410,23 @@ describe("crypto inventory", () => {
       assert.equal(key.details?.kty, "OKP");
       assert.equal(key.details?.namedCurve, "Ed448");
       assert.equal(key.identifier?.value, "EdDSA");
+      const bare = collect({ VERAX_JWKS_PIN: JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed448" }] }) }, null);
+      const bareKey = byId(bare, "jwks-key.1");
+      assert.equal(bareKey.algorithm, "Ed448");
+      assert.equal(bareKey.identifier, null);
+      assert.equal(bareKey.reason, null);
+      const named = collect({ VERAX_JWKS_PIN: JSON.stringify({ keys: [{ kty: "OKP", crv: "Ed448", alg: "Ed448" }] }) }, null);
+      const namedKey = byId(named, "jwks-key.1");
+      assert.equal(namedKey.algorithm, "Ed448");
+      assert.equal(namedKey.reason, null);
+      assert.equal(namedKey.identifier?.namespace, "JOSE");
+      assert.equal(namedKey.identifier?.value, "Ed448");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("names an ML-DSA-87 public key from the lowercase type Node reports", { skip: Number(process.versions.node.split(".")[0]) >= 24 ? false : "Node 24 reports ml-dsa-87" }, () => {
+  it("names an ML-DSA-87 public key from the lowercase type Node reports", { skip: ML_DSA_SKIP }, () => {
     const dir = tempDir();
     try {
       mkdirSync(join(dir, "keys"));
@@ -1233,7 +1440,7 @@ describe("crypto inventory", () => {
     }
   });
 
-  it("keeps a measured ML-DSA signature when verify is unsupported", { skip: Number(process.versions.node.split(".")[0]) >= 24 ? false : "Node 24 is the runtime that signs ml-dsa-87" }, () => {
+  it("keeps a measured ML-DSA signature when verify is unsupported", { skip: ML_DSA_SKIP }, () => {
     const mocked = mock.method(nodeCrypto, "verify", (() => {
       const err = new Error("unsupported");
       (err as { code?: string }).code = "ERR_CRYPTO_UNSUPPORTED_OPERATION";
@@ -1252,7 +1459,7 @@ describe("crypto inventory", () => {
     }
   });
 
-  it("fails ML-DSA verify when a changed message is accepted", { skip: Number(process.versions.node.split(".")[0]) >= 24 ? false : "Node 24 verifies the ML-DSA vector" }, () => {
+  it("fails ML-DSA verify when a changed message is accepted", { skip: ML_DSA_SKIP }, () => {
     const flipped = Buffer.from(ML_DSA_MESSAGE_UTF8);
     flipped[0] = flipped[0]! ^ 0xff;
     let sawFlipped = false;
@@ -1340,13 +1547,115 @@ describe("crypto inventory", () => {
 
   it("freezes the receipt rules handed to the inventory", () => {
     assert.equal(Object.isFrozen(RECEIPT_ACCEPTANCE), true);
-    assert.equal(Object.isFrozen(RECEIPT_ACCEPTANCE[0]), true);
-    assert.throws(() => {
-      (RECEIPT_ACCEPTANCE as unknown as { alg: number }[]).splice(0, 1);
-    });
     assert.deepEqual(
       RECEIPT_ACCEPTANCE.map((rule) => rule.alg),
       [-8, -19, -7, -35],
     );
+    for (const rule of RECEIPT_ACCEPTANCE) {
+      assert.equal(Object.isFrozen(rule), true, String(rule.alg));
+      assert.throws(() => {
+        (rule as { alg: number }).alg = 0;
+      });
+    }
+    assert.throws(() => {
+      (RECEIPT_ACCEPTANCE as unknown as { alg: number }[]).splice(0, 1);
+    });
+    const es384 = RECEIPT_ACCEPTANCE.find((rule) => rule.alg === -35);
+    assert.ok(es384);
+    assert.equal(Object.isFrozen(es384), true);
+  });
+
+  it("counts execFileSync and execSync as child processes", () => {
+    const seen = activityDuring(() => {
+      childProcess.execFileSync(process.execPath, ["-p", "1"], { encoding: "utf8", windowsHide: true });
+      childProcess.execSync(`"${process.execPath}" -p 1`, { encoding: "utf8", windowsHide: true });
+      childProcess.spawnSync(process.execPath, ["-p", "1"], { encoding: "utf8", windowsHide: true });
+    });
+    assert.ok(seen.child >= 3, `child=${seen.child}`);
+  });
+
+  it("reads a key through a junction that is the state directory or above it", () => {
+    const real = tempDir();
+    const parent = tempDir();
+    try {
+      mkdirSync(join(real, "state", "keys"), { recursive: true });
+      writeFileSync(join(real, "state", "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+      const alias = join(parent, "alias");
+      const selected = join(parent, "state");
+      if (process.platform === "win32") {
+        symlinkSync(real, alias, "junction");
+        symlinkSync(join(real, "state"), selected, "junction");
+      } else {
+        symlinkSync(real, alias, "dir");
+        symlinkSync(join(real, "state"), selected, "dir");
+      }
+      assert.equal(byId(collect({}, join(alias, "state")), "record-key").algorithm, "Ed25519");
+      assert.equal(byId(collect({}, selected), "record-key").algorithm, "Ed25519");
+    } finally {
+      rmSync(real, { recursive: true, force: true });
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a confined file whose opened identity is not the checked identity", () => {
+    const dir = tempDir();
+    const original = cryptoFileRead.fstatSync;
+    cryptoFileRead.fstatSync = ((fd: number) => {
+      const stat = original(fd);
+      const dev = stat.dev;
+      const ino = stat.ino;
+      return new Proxy(stat, {
+        get(target, prop) {
+          if (prop === "dev") return typeof dev === "bigint" ? dev + 1n : dev + 1;
+          if (prop === "ino") return typeof ino === "bigint" ? ino + 1n : ino + 1;
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+        },
+      });
+    }) as typeof cryptoFileRead.fstatSync;
+    try {
+      mkdirSync(join(dir, "keys"));
+      writeFileSync(join(dir, "keys", "record.public.pem"), ed25519Pem().publicKeyPem);
+      const row = byId(collect({}, dir), "record-key");
+      assert.equal(row.status, "error");
+      assert.equal(row.reason, "evidence-not-regular");
+    } finally {
+      cryptoFileRead.fstatSync = original;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops an operator-named file at the bytes it reads", () => {
+    const dir = tempDir();
+    const outside = tempDir();
+    try {
+      const jwks = join(dir, "jwks.json");
+      writeFileSync(jwks, Buffer.alloc(CRYPTO_JSON_LIMIT + 50, 0x61));
+      const jwksBytes = seamBytesRead("jwks.json", () => {
+        assert.equal(byId(collect({ VERAX_JWKS_FILE: jwks }, null), "jwks-source").reason, "jwks-file-limit");
+      });
+      assert.ok(jwksBytes > 0 && jwksBytes <= CRYPTO_JSON_LIMIT + 1, `jwks bytes=${jwksBytes}`);
+      const down = join(dir, "down.json");
+      writeFileSync(down, Buffer.alloc(CRYPTO_JSON_LIMIT + 50, 0x7b));
+      const downBytes = seamBytesRead("down.json", () => {
+        assert.equal(byId(collect({ VERAX_DOWNSTREAM: down }, null), "downstream-config").reason, "downstream-config");
+      });
+      assert.ok(downBytes > 0 && downBytes <= CRYPTO_JSON_LIMIT + 1, `downstream bytes=${downBytes}`);
+      writeFileSync(join(outside, "record.public.pem"), ed25519Pem().publicKeyPem);
+      const state = tempDir();
+      try {
+        assert.equal(byId(collect({ VERAX_KEYS_DIR: outside }, state), "record-key").algorithm, "Ed25519");
+        writeFileSync(join(outside, "record.public.pem"), Buffer.alloc(CRYPTO_PEM_LIMIT + 20, 0x41));
+        const pemBytes = seamBytesRead("record.public.pem", () => {
+          assert.equal(byId(collect({ VERAX_KEYS_DIR: outside }, state), "record-key").reason, "public-key-limit");
+        });
+        assert.ok(pemBytes > 0 && pemBytes <= CRYPTO_PEM_LIMIT + 1, `pem bytes=${pemBytes}`);
+      } finally {
+        rmSync(state, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });

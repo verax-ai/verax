@@ -83,7 +83,26 @@ handshake. It sends no application data. A hybrid group is the key exchange on
 that connection. It does not describe the socket Verax uses for a request, and
 it does not say that a service or the inbound listener is post-quantum. Without
 the flag, the command opens no connection. It does not read a private key or
-judge whether an installation is ready. `verax install` and an elevated
+judge whether an installation is ready.
+
+Two kinds of files. A key, a ledger piece, the manifest, or a stored-header
+sample that the command finds under the selected state directory is confined.
+That directory is resolved once with `realpath`. Every component below it must
+be a plain directory or a regular file. A symbolic link, a junction, or another
+reparse point on that walk is refused. A junction above the selected directory
+is the operator's choice of location, not an escape. After a confined file is
+opened, its device and inode are compared with the `lstat` from that walk, and
+a mismatch is refused. Replacing an intermediate directory between the walk and
+that `lstat` is still a race, and it needs write access to the state directory.
+A cloud placeholder, such as a OneDrive file, is not a link. When `lstat` and
+`stat` name the same file, the read is allowed.
+
+`--env-file`, `VERAX_JWKS_FILE`, a `VERAX_DOWNSTREAM` file, and `VERAX_KEYS_DIR`
+are paths the operator names. They are read where they point. The named file
+must be a regular file, and the read stops at its byte limit. Ancestors of
+those paths are not confined.
+
+`verax install` and an elevated
 `verax approve` need an administrator-owned copy of this program (Windows,
 Administrator PowerShell: `npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body`;
 Linux and macOS: `sudo npm install -g --prefix /opt/verax-cli @verax-ai/body`). That

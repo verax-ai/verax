@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { createSign, generateKeyPairSync, type KeyObject } from "node:crypto";
+import { createSign, generateKeyPairSync, X509Certificate, type KeyObject } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type Server as NetServer, type Socket } from "node:net";
@@ -41,6 +41,17 @@ const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const schemaDir = join(root, "tests", "fixtures", "cyclonedx-1.6");
 
 const NODE_MAJOR = Number(process.versions.node.split(".")[0]);
+const SIGNATURE_USE = new Set(["digitalSignature", "nonRepudiation", "contentCommitment", "keyCertSign", "cRLSign"]);
+
+/** What `X509Certificate.keyUsage` itself lists. Not a scan of the certificate bytes. */
+function nodeSignatureUse(raw: Buffer): boolean {
+  const usage = new X509Certificate(raw).keyUsage ?? [];
+  return usage.some((name) => SIGNATURE_USE.has(name));
+}
+
+function expectedEcPeer(raw: Buffer): "ECDSA-P256" | "P-256" {
+  return nodeSignatureUse(raw) ? "ECDSA-P256" : "P-256";
+}
 const CN = "sentinel-cn-pqv0";
 const PASS = "sentinel-pass-pqv0";
 const HOST = "sentinel-host-pqv0.invalid";
@@ -441,7 +452,7 @@ describe("verax crypto TLS probe", () => {
     assert.equal(row.details?.protocolVersion, "TLSv1.3");
     assert.equal(row.source, "tls-handshake");
     const peer = byId(report, `${id}.peer-key`);
-    assert.equal(peer.algorithm, "ECDSA-P256");
+    assert.equal(peer.algorithm, expectedEcPeer(material.leafDer));
     assert.equal(peer.class, "classical");
     assert.equal(peer.details?.namedCurve, "P-256");
     const rendered = `${renderCryptoText(report)}${renderCryptoJson(report)}`;
@@ -698,7 +709,8 @@ describe("verax crypto TLS probe", () => {
       assert.notEqual(row.algorithm, row.details?.cipher);
       t.diagnostic(`x25519-loopback:algorithm=${row.algorithm ?? "-"} class=${row.class ?? "-"} reason=${row.reason ?? "-"}`);
       const peer = byId(report, "outbound-tls.anchor.anchor-1.peer-key");
-      assert.equal(peer.algorithm, "ECDSA-P256");
+      const peerName = expectedEcPeer(material.leafDer);
+      assert.equal(peer.algorithm, peerName);
       assert.equal(peer.details?.namedCurve, "P-256");
       assert.equal(stdout.includes(CN), false);
       assert.equal(stdout.includes("localhost"), false);
@@ -747,9 +759,14 @@ describe("verax crypto TLS probe", () => {
         assert.equal(props?.nistQuantumSecurityLevel, undefined);
       }
       const peerAsset = bom.components.find((component) => component["bom-ref"] === "verax:crypto:outbound-tls.anchor.anchor-1.peer-key");
-      assert.equal(peerAsset?.name, "ECDSA-P256");
-      assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.primitive, "signature");
-      assert.deepEqual(peerAsset?.cryptoProperties.algorithmProperties?.cryptoFunctions, ["verify"]);
+      assert.equal(peerAsset?.name, peerName);
+      if (peerName === "ECDSA-P256") {
+        assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.primitive, "signature");
+        assert.deepEqual(peerAsset?.cryptoProperties.algorithmProperties?.cryptoFunctions, ["verify"]);
+      } else {
+        assert.equal(peerAsset?.cryptoProperties.algorithmProperties?.primitive, "unknown");
+        assert.deepEqual(peerAsset?.cryptoProperties.algorithmProperties?.cryptoFunctions, []);
+      }
       assert.equal(peerAsset?.cryptoProperties.oid, "1.2.840.10045.2.1");
       assert.notEqual(peerAsset?.cryptoProperties.oid, "1.2.840.10045.3.1.7");
       assert.notEqual(peerAsset?.cryptoProperties.oid, "1.2.840.10045.4.3.2");
@@ -909,6 +926,14 @@ describe("verax crypto TLS probe", () => {
     assert.equal(asset?.cryptoProperties.algorithmProperties?.nistQuantumSecurityLevel, 0);
     assert.equal(asset?.cryptoProperties.algorithmProperties?.curve, undefined);
     assert.equal(text.includes("rsa-leaf"), false);
+    const bait = Buffer.from([0x06, 0x03, 0x55, 0x1d, 0x0f, 0x04, 0x04, 0x03, 0x02, 0x00, 0x80]);
+    const decoy = issue("decoy-leaf", issuer, signer, [
+      extension("2.5.29.14", false, bait),
+      extension(KEY_USAGE, true, bitString(Buffer.from([0x08]))),
+    ], 13);
+    assert.equal(nodeSignatureUse(decoy.der), false);
+    assert.equal(peerKeyFromCertificate(decoy.der).algorithm, "P-256");
+    assert.equal(peerKeyFromCertificate(decoy.der).details?.namedCurve, "P-256");
   });
 
   it("names an RSA-PSS peer key", () => {
@@ -974,8 +999,8 @@ describe("verax crypto TLS probe", () => {
     assert.equal(byId(shared, alarm.id).algorithm, "X25519");
     assert.equal(byId(shared, alarm.id).class, "classical");
     assert.equal(byId(shared, alarm.id).role, "alarm");
-    assert.equal(byId(shared, `${anchor.id}.peer-key`).algorithm, "ECDSA-P256");
-    assert.equal(byId(shared, `${alarm.id}.peer-key`).algorithm, "ECDSA-P256");
+    assert.equal(byId(shared, `${anchor.id}.peer-key`).algorithm, expectedEcPeer(material.leafDer));
+    assert.equal(byId(shared, `${alarm.id}.peer-key`).algorithm, expectedEcPeer(material.leafDer));
     assert.equal(byId(shared, `${alarm.id}.peer-key`).role, "alarm");
 
     connects = 0;

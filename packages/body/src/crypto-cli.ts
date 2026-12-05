@@ -2,8 +2,9 @@ import { readdirSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ConnectionOptions } from "node:tls";
 
-import { loadEnvFile } from "./init-local.ts";
-import { collectCryptoInventoryObservation, presentCryptoReport, type CryptoOutputFormat } from "./crypto-inventory.ts";
+import { loadEnvText } from "./init-local.ts";
+import { collectCryptoInventoryObservation, CRYPTO_JSON_LIMIT, presentCryptoReport, type CryptoOutputFormat } from "./crypto-inventory.ts";
+import { readEnvFile } from "./crypto-state-file.ts";
 import { applyTlsProbes } from "./crypto-tls.ts";
 
 const USAGE = "crypto-usage\n";
@@ -150,7 +151,8 @@ export async function runCrypto(args: readonly string[], env: NodeJS.ProcessEnv,
   const copied = copyEnv(env);
   const cwd = process.cwd();
   if (parsed.envFile !== null) {
-    const loaded = loadEnvFile(resolve(cwd, parsed.envFile), copied);
+    const read = readEnvFile(resolve(cwd, parsed.envFile), CRYPTO_JSON_LIMIT);
+    const loaded = read.ok ? loadEnvText(read.text, copied) : { ok: false as const };
     if (!loaded.ok) {
       io.stderr.write(ENV_FILE);
       return 78;

@@ -174,7 +174,6 @@ function rowFromLine(id: string, role: string, parsed: ParsedLine, skippedFragme
 }
 
 function walk(stateDir: string, id: string, role: string, files: readonly string[], cap: number, parse: (line: string) => ParsedLine): CryptoInventoryRow {
-  let fragment = false;
   for (const file of files.slice(0, cap)) {
     const read = readTail(stateDir, file);
     if (read.kind === "line") return rowFromLine(id, role, parse(read.line), read.skippedFragment);
@@ -182,10 +181,9 @@ function walk(stateDir: string, id: string, role: string, files: readonly string
     if (read.kind === "outside") return stored(id, role, "error", "evidence-refused");
     if (read.kind === "unreadable") return stored(id, role, "error", "sample-unreadable");
     if (read.kind === "limit") return stored(id, role, "not-measured", "sample-limit");
-    if (read.kind === "fragment") fragment = true;
+    if (read.kind === "fragment") return stored(id, role, "not-measured", "append-fragment");
   }
   if (files.length > cap) return stored(id, role, "not-measured", "sample-limit");
-  if (fragment) return stored(id, role, "not-measured", "append-fragment");
   return stored(id, role, "not-measured", "sample-absent");
 }
 

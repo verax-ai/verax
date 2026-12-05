@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { createHook } from "node:async_hooks";
 import childProcess, { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 
 import { runCli } from "../packages/body/src/cli.ts";
 import { runCrypto } from "../packages/body/src/crypto-cli.ts";
-import type { CryptoInventoryReport, CryptoInventoryRow, CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
+import { CRYPTO_JSON_LIMIT, type CryptoInventoryReport, type CryptoInventoryRow, type CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
+import { cryptoFileRead } from "../packages/body/src/crypto-state-file.ts";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const distCli = join(root, "packages", "body", "dist", "cli.js");
@@ -52,6 +53,25 @@ async function crypto(args: string[], env: NodeJS.ProcessEnv = {}, present?: (re
   return { status, stdout, stderr };
 }
 
+const CHILD_EXPORTS = ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"] as const;
+
+function hookChildExports(count: () => void): () => void {
+  const restores: Array<() => void> = [];
+  for (const name of CHILD_EXPORTS) {
+    const original = childProcess[name];
+    const wrapped = mock.method(childProcess, name, ((...args: unknown[]) => {
+      count();
+      return (original as (...values: unknown[]) => unknown)(...args);
+    }) as typeof original);
+    restores.push(() => wrapped.mock.restore());
+  }
+  syncBuiltinESMExports();
+  return () => {
+    for (const restore of restores) restore();
+    syncBuiltinESMExports();
+  };
+}
+
 async function throughCli(args: string[], env: NodeJS.ProcessEnv = {}, elevated = false): Promise<{ status: number; stdout: string; stderr: string; tcp: number; child: number }> {
   let stdout = "";
   let stderr = "";
@@ -63,12 +83,9 @@ async function throughCli(args: string[], env: NodeJS.ProcessEnv = {}, elevated 
       if (type === "PROCESSWRAP") child += 1;
     },
   });
-  const originalSpawn = childProcess.spawnSync;
-  const spawn = mock.method(childProcess, "spawnSync", ((...spawnArgs: unknown[]) => {
+  const unhook = hookChildExports(() => {
     child += 1;
-    return (originalSpawn as (...values: unknown[]) => unknown)(...spawnArgs);
-  }) as typeof childProcess.spawnSync);
-  syncBuiltinESMExports();
+  });
   hook.enable();
   try {
     const status = await runCli(args, {
@@ -80,8 +97,7 @@ async function throughCli(args: string[], env: NodeJS.ProcessEnv = {}, elevated 
     });
     return { status, stdout, stderr, tcp, child };
   } finally {
-    spawn.mock.restore();
-    syncBuiltinESMExports();
+    unhook();
     hook.disable();
   }
 }
@@ -211,6 +227,87 @@ describe("verax crypto", () => {
       assert.equal(regular.stdout.includes(PRIVATE), false);
       assert.equal(regular.stderr.includes(PRIVATE), false);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("stops an env file when the pin value exceeds the byte limit", async () => {
+    const dir = tempDir();
+    const file = join(dir, "huge.env");
+    const pin = "A".repeat(5 * 1024 * 1024);
+    writeFileSync(file, `VERAX_JWKS_PIN=${pin}\n`);
+    let bytes = 0;
+    const original = cryptoFileRead.readSync;
+    cryptoFileRead.readSync = ((fd, buffer, offset, length, position) => {
+      const n = original(fd, buffer, offset, length, position ?? null);
+      bytes += n;
+      return n;
+    }) as typeof cryptoFileRead.readSync;
+    const readFile = fs.readFileSync;
+    const fileMock = mock.method(fs, "readFileSync", ((path: fs.PathLike, ...args: unknown[]) => {
+      const result = (readFile as (...values: unknown[]) => unknown)(path, ...args);
+      if (path === file) bytes += Buffer.isBuffer(result) ? result.length : Buffer.byteLength(String(result));
+      return result;
+    }) as typeof fs.readFileSync);
+    syncBuiltinESMExports();
+    try {
+      const ran = await crypto(["--env-file", file]);
+      assert.equal(ran.status, 78);
+      assert.equal(ran.stderr, "crypto-env-file\n");
+      assert.equal(ran.stdout, "");
+      assert.ok(bytes > 0, `bytes=${bytes}`);
+      assert.ok(bytes < pin.length, `bytes=${bytes}`);
+      assert.ok(bytes <= CRYPTO_JSON_LIMIT + 64 * 1024, `bytes=${bytes}`);
+    } finally {
+      cryptoFileRead.readSync = original;
+      fileMock.mock.restore();
+      syncBuiltinESMExports();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not open the target of an env-file link", async (t) => {
+    const dir = tempDir();
+    const secret = join(dir, "secret.env");
+    const link = join(dir, "link.env");
+    writeFileSync(secret, "VERAX_JWKS_PIN=ok\n");
+    try {
+      symlinkSync(secret, link, "file");
+    } catch {
+      rmSync(dir, { recursive: true, force: true });
+      t.skip("this process cannot create a file link");
+      return;
+    }
+    const opened: string[] = [];
+    const original = cryptoFileRead.openSync;
+    cryptoFileRead.openSync = ((path: string, flags: Parameters<typeof original>[1]) => {
+      opened.push(path);
+      return original(path, flags);
+    }) as typeof cryptoFileRead.openSync;
+    const readFile = fs.readFileSync;
+    const fileMock = mock.method(fs, "readFileSync", ((path: fs.PathLike, ...args: unknown[]) => {
+      if (typeof path === "string") opened.push(path);
+      return (readFile as (...values: unknown[]) => unknown)(path, ...args);
+    }) as typeof fs.readFileSync);
+    syncBuiltinESMExports();
+    try {
+      const ran = await crypto(["--env-file", link]);
+      assert.equal(ran.status, 78);
+      assert.equal(ran.stderr, "crypto-env-file\n");
+      const secretReal = realpathSync(secret);
+      for (const path of opened) {
+        let resolved = path;
+        try {
+          resolved = realpathSync(path);
+        } catch {
+          resolved = path;
+        }
+        assert.notEqual(resolved, secretReal);
+      }
+    } finally {
+      cryptoFileRead.openSync = original;
+      fileMock.mock.restore();
+      syncBuiltinESMExports();
       rmSync(dir, { recursive: true, force: true });
     }
   });

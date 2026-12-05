@@ -30,13 +30,7 @@ export type InitIo = {
   stderr: { write(s: string): unknown };
 };
 
-export function loadEnvFile(path: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch {
-    return { ok: false, reason: "env file is missing or unreadable" };
-  }
+export function loadEnvText(text: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
   const parsed: Array<[string, string]> = [];
   for (const line of text.split(/\r?\n/)) {
     let trimmed = line.trim();
@@ -60,6 +54,17 @@ export function loadEnvFile(path: string, env: NodeJS.ProcessEnv = process.env):
   clearVeraxEnv(env);
   for (const [key, value] of parsed) env[key] = value;
   return { ok: true };
+}
+
+/** `serve` and `doctor` read the whole file. `verax crypto` uses a bounded read, then this parser. */
+export function loadEnvFile(path: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return { ok: false, reason: "env file is missing or unreadable" };
+  }
+  return loadEnvText(text, env);
 }
 
 /**
