@@ -12,8 +12,10 @@
   --no: #c45c5c;
   color: var(--ink);
   background: var(--paper);
-  font-family: "Palatino Linotype", Palatino, "Iowan Old Style", Georgia, serif;
-  font-size: 17px;
+  /* One family across the panel: the black box's DM Sans, served from the
+     panel itself (fonts.css, imported in main.tsx). */
+  font-family: "DM Sans", "Segoe UI", system-ui, sans-serif;
+  font-size: 16px;
 }
 body {
   margin: 0;
@@ -65,6 +67,29 @@ body {
 }
 .pending-approvals ul {
   padding-left: 1.2rem;
+}
+/* The control sits on its own line under the waiting row. Inline, it landed on
+   the wrapped end of the row and covered the payee's name. */
+.pending-approvals li {
+  margin: 0 0 0.9rem;
+  line-height: 1.6;
+}
+.pending-approvals li > .approve,
+.pending-approvals li > .approve-confirm,
+.pending-approvals li > .approve-outcome {
+  display: block;
+  margin-top: 0.45rem;
+}
+/* The approve button had no style of its own and drew as the browser's white
+   default; it takes the same dark frame as the other buttons, in the colour
+   the black box gives an approval. */
+.approve {
+  font: inherit;
+  background: #162033;
+  color: inherit;
+  border: 1px solid #5895ff;
+  padding: 0.4rem 0.9rem;
+  cursor: pointer;
 }
 .obs-left {
   grid-area: left;
