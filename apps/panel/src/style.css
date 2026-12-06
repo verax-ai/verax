@@ -681,6 +681,13 @@ aside {
   font-weight: 600;
   color: var(--ink);
 }
+/* The last-activity stamp is the widest cell and the one the pane cut off. It
+   may break after its date (BreakableStamp), so the table fits the pane at the
+   widths the panel opens at instead of hiding its last column. */
+.agents-table td.agents-last {
+  white-space: normal;
+  min-width: 6.5rem;
+}
 .agents-table tr.has-pending td {
   font-weight: 600;
 }
