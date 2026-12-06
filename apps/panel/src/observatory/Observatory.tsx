@@ -695,6 +695,23 @@ function StatusView({
 }
 
 /**
+ * A stamp that may break after its date when its column is narrow. The text is
+ * the whole stamp either way: <wbr> only offers the line a place to break.
+ */
+function BreakableStamp({ ms }: { ms: number }) {
+  const stamp = formatStamp(ms);
+  const at = stamp.indexOf("T");
+  if (at < 0) return <>{stamp}</>;
+  return (
+    <time dateTime={stamp}>
+      {stamp.slice(0, at)}
+      <wbr />
+      {stamp.slice(at)}
+    </time>
+  );
+}
+
+/**
  * One row per agent, as the body counted it: the roster's agents are on the
  * list whether or not they acted, and an agent the ledger heard from that
  * the roster does not name is marked as such rather than left out.
@@ -792,7 +809,7 @@ function AgentsTable({
                         <td>{row.decisions}</td>
                         <td>{row.denied}</td>
                         <td>{row.pending}</td>
-                        <td>{row.lastMs === null ? copy.unmeasured : formatStamp(row.lastMs)}</td>
+                        <td className="agents-last">{row.lastMs === null ? copy.unmeasured : <BreakableStamp ms={row.lastMs} />}</td>
                       </tr>
                     ))
                   : null}

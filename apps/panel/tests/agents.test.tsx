@@ -79,6 +79,12 @@ describe("status tab agents", () => {
     expect(cells(rows[0]!)).toEqual(["Agent A", "This PC", "canlı", "4", "1", "1", "2023-11-14T22:03:20Z"]);
     expect(cells(rows[1]!)).toEqual(["agent-b", "", "listede yok", "2", "0", "0", "2023-11-14T21:53:20Z"]);
     expect(cells(rows[2]!)).toEqual(["Agent C", "", "izlenmiyor", "0", "0", "0", "ölçülemedi"]);
+    // The last-activity stamp may break after its date when the column is narrow;
+    // the cell's text stays the whole stamp.
+    const last = rows[0]!.querySelector("td:last-child");
+    expect(last?.classList.contains("agents-last")).toBe(true);
+    expect(last?.querySelector("time wbr")).toBeTruthy();
+    expect(last?.querySelector("time")?.getAttribute("datetime")).toBe("2023-11-14T22:03:20Z");
     expect(screen.getByText("Ajanlar · son 24 saat · 3 ajan")).toBeTruthy();
   });
 
