@@ -6,6 +6,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const copyDir = join(here, "..", "src", "copy");
 const golden = join(here, "..", "..", "..", "packages", "proxy", "tests", "fixtures", "ledger-golden");
 const defaultPolicy = join(here, "..", "..", "..", "packages", "proxy", "policy", "default.json");
+const demoTr = join(here, "..", "src", "observatory", "demo-tr.json");
 
 function collectStrings(value: unknown, out: Set<string>): void {
   if (typeof value === "string" && value.length > 0) {
@@ -37,6 +38,8 @@ export function demoLedgerValues(): string[] {
   const out = new Set<string>();
   collectStrings(JSON.parse(readFileSync(join(golden, "policy-store.json"), "utf8")), out);
   collectStrings(JSON.parse(readFileSync(defaultPolicy, "utf8")), out);
+  // The Turkish sample's own values: rule texts and the fictional payee.
+  collectStrings(JSON.parse(readFileSync(demoTr, "utf8")), out);
   collectJsonl(join(golden, "decisions.jsonl"), out);
   collectJsonl(join(golden, "effects.jsonl"), out);
   collectJsonl(join(golden, "inputs.jsonl"), out);

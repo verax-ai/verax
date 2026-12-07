@@ -7,6 +7,7 @@ import decisionsText from "../../../../packages/proxy/tests/fixtures/ledger-gold
 import effectsText from "../../../../packages/proxy/tests/fixtures/ledger-golden/effects.jsonl?raw";
 import inputsText from "../../../../packages/proxy/tests/fixtures/ledger-golden/inputs.jsonl?raw";
 import policyStore from "../../../../packages/proxy/tests/fixtures/ledger-golden/policy-store.json";
+import demoTr from "./demo-tr.json";
 
 const DEMO_REQUEST_HASH =
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -44,9 +45,9 @@ const DEMO_WAITING_MINOR_TR = 18_500_000;
 const DEMO_CURRENCY_TR = "TRY";
 
 const DEMO_RULE_EN = "Sample spend needs operator approval.";
-const DEMO_RULE_TR = "Örnek harcama için operatör onayı gerekir.";
+const DEMO_RULE_TR = demoTr.rule;
 const DEMO_PAYEE_EN = "example-payee";
-const DEMO_PAYEE_TR = "Örnek Tedarikçi A.Ş.";
+const DEMO_PAYEE_TR = demoTr.payee;
 
 function sampleMoney(lang: Lang): { approved: number; waiting: number; currency: string; rule: string; payee: string } {
   if (lang === "tr") {
@@ -69,15 +70,11 @@ function sampleMoney(lang: Lang): { approved: number; waiting: number; currency:
 
 /**
  * The golden fixture carries the default policy's English rule text. The
- * Turkish sample shows the same rules, by id, in Turkish. The fixture itself
+ * Turkish sample shows the same rules, by id, in Turkish, from demo-tr.json
+ * (the Turkish screen test reads the same file). The fixture itself
  * is not changed, and the panel shows a rule's text without hashing it.
  */
-const GOLDEN_RULE_TEXT_TR: Record<string, string> = {
-  "memory-get": "Belleği okumak için okuma kapsamı gerekir.",
-  "memory-put": "Belleğe yazmak için bellek kapsamı gerekir.",
-  "audit-explain": "Açıklamayı okumak için okuma kapsamı gerekir.",
-  "message-read": "Gelen kutusunu okumak için okuma kapsamı gerekir.",
-};
+const GOLDEN_RULE_TEXT_TR: Record<string, string> = demoTr.goldenRules;
 
 function goldenPolicies(lang: Lang): PolicyStore {
   const store = policyStore as PolicyStore;
