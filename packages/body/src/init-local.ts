@@ -14,6 +14,9 @@ import { EX_CONFIG, readOperatorDoor, type OperatorDoorConfig } from "./config.t
 import { shippedPolicyPath } from "./shipped-policy.ts";
 
 const ISSUER = "verax-local";
+
+/** JOSE `alg` passed to this issuer's keygen, PKCS8 import, and token header. */
+export const INIT_LOCAL_JOSE_ALG = "ES256";
 const SUBJECT = "local-agent";
 const SCOPE = "verax:read verax:memory";
 const DEFAULT_DAYS = 30;
@@ -27,13 +30,7 @@ export type InitIo = {
   stderr: { write(s: string): unknown };
 };
 
-export function loadEnvFile(path: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch {
-    return { ok: false, reason: "env file is missing or unreadable" };
-  }
+export function loadEnvText(text: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
   const parsed: Array<[string, string]> = [];
   for (const line of text.split(/\r?\n/)) {
     let trimmed = line.trim();
@@ -57,6 +54,17 @@ export function loadEnvFile(path: string, env: NodeJS.ProcessEnv = process.env):
   clearVeraxEnv(env);
   for (const [key, value] of parsed) env[key] = value;
   return { ok: true };
+}
+
+/** `serve` and `doctor` read the whole file. `verax crypto` uses a bounded read, then this parser. */
+export function loadEnvFile(path: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return { ok: false, reason: "env file is missing or unreadable" };
+  }
+  return loadEnvText(text, env);
 }
 
 /**
@@ -247,18 +255,18 @@ async function runInitLocalBody(
     return EX_CONFIG;
   }
 
-  const { privateKey, publicKey } = await generateKeyPair("ES256", { extractable: true });
+  const { privateKey, publicKey } = await generateKeyPair(INIT_LOCAL_JOSE_ALG, { extractable: true });
   const pem = await exportPKCS8(privateKey);
   const jwk = await exportJWK(publicKey);
   const thumb = await calculateJwkThumbprint(jwk, "sha256");
   const hex = Buffer.from(thumb, "base64url").toString("hex").slice(0, 8);
   const kid = `verax-local-${hex}`;
-  const publicJwk = { ...jwk, alg: "ES256", use: "sig", kid };
-  const key = await importPKCS8(pem, "ES256");
+  const publicJwk = { ...jwk, alg: INIT_LOCAL_JOSE_ALG, use: "sig", kid };
+  const key = await importPKCS8(pem, INIT_LOCAL_JOSE_ALG);
   const now = Math.floor(Date.now() / 1000);
   const origin = `http://127.0.0.1:${parsed.port}`;
   const token = await new SignJWT({ scope: SCOPE })
-    .setProtectedHeader({ alg: "ES256", kid })
+    .setProtectedHeader({ alg: INIT_LOCAL_JOSE_ALG, kid })
     .setIssuer(ISSUER)
     .setAudience(origin)
     .setSubject(SUBJECT)

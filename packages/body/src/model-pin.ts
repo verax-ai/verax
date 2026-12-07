@@ -101,9 +101,12 @@ function errorText(err: unknown): string {
   return err instanceof Error && err.message !== "" ? err.message : "model-pin-failed";
 }
 
+/** Hash name the weights-file digest uses. */
+export const WEIGHTS_FILE_HASH = "sha256";
+
 /** SHA-256 of the file's bytes, streamed so a multi-gigabyte file is not held in memory. */
 export async function hashWeightsFile(file: string): Promise<string> {
-  const hash = createHash("sha256");
+  const hash = createHash(WEIGHTS_FILE_HASH);
   await new Promise<void>((resolve, reject) => {
     const stream = createReadStream(file);
     stream.on("error", reject);

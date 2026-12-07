@@ -5,7 +5,10 @@
  */
 import { createHash } from "node:crypto";
 
-const sha256 = (...parts: Uint8Array[]) => createHash("sha256").update(Buffer.concat(parts)).digest();
+/** Hash this Merkle tree uses for leaves and interior nodes. */
+export const MERKLE_HASH = "sha256";
+
+const sha256 = (...parts: Uint8Array[]) => createHash(MERKLE_HASH).update(Buffer.concat(parts)).digest();
 
 export function leafHash(entry: Uint8Array): Buffer {
   return sha256(Buffer.of(0x00), entry);

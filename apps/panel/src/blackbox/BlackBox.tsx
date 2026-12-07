@@ -8,7 +8,11 @@ import type { ApproveOutcome } from "../observatory/Observatory.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { approveFailureText, approveOutcomeText } from "../records/approve-outcome.ts";
 import { usePinnedApproval } from "../records/approve-pin.ts";
+import { buildAuditPack, downloadAuditPack } from "../audit-pack.ts";
+import { panelBuildStamp } from "../build-stamp.ts";
 import { formatMinor } from "../records/money.ts";
+import { LocalTime } from "../records/LocalTime.tsx";
+import { localStamp, utcStamp } from "../records/time.ts";
 import { formatStamp } from "../records/timeline.ts";
 import { consoleView, splitMoney, type ConsoleView } from "./console.ts";
 import { chainFor, gapWords, layTape, recordHealth, type ChainLink, type Tape, type TapeMark } from "./recorder.ts";
@@ -19,6 +23,9 @@ export type BlackBoxProps = {
   /** The body's own decision count when it gave one; otherwise the rows read. */
   decisions?: number;
   demo: boolean;
+  /** Ledger rows for the audit pack, as the panel holds them. */
+  ledgerDecisions: readonly unknown[];
+  ledgerEffects: readonly unknown[];
   canApprove: boolean;
   onApprove?: (ref: string, requestHash: string) => Promise<ApproveOutcome>;
   onOpenRecord: (ref: string) => void;
@@ -54,6 +61,17 @@ export function BlackBox(props: BlackBoxProps) {
   );
 }
 
+function Expires({ when, ms }: { when: string; ms: number }) {
+  const [before, after] = when.split("{when}");
+  return (
+    <>
+      {before}
+      <LocalTime ms={ms} />
+      {after ?? ""}
+    </>
+  );
+}
+
 function clock(ms: number | undefined | null): string {
   if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
   return formatStamp(ms).slice(11, 19);
@@ -83,6 +101,26 @@ function Recorder(props: BlackBoxProps) {
           })}
         </p>
         <div className="rec-source">
+          <button
+            type="button"
+            className="ghost"
+            data-testid="box-audit"
+            onClick={() => {
+              const at = new Date();
+              downloadAuditPack(
+                buildAuditPack({
+                  demo: props.demo,
+                  decisions: props.ledgerDecisions,
+                  effects: props.ledgerEffects,
+                  buildStamp: panelBuildStamp,
+                  downloadedAt: at,
+                }),
+                at,
+              );
+            }}
+          >
+            {copy["box.audit"]}
+          </button>
           <span className={props.demo ? "src sample" : "src live"}>
             {props.demo ? copy["box.console.sample"] : copy["box.console.live"]}
           </span>
@@ -171,11 +209,11 @@ function TapeView({
                     style={{ left: `${m.x}%` } as CSSProperties}
                     aria-pressed={m.action === selected}
                     aria-label={fillCopy(copy["rec.mark"], {
-                      time: formatStamp(m.timestampMs),
+                      time: localStamp(m.timestampMs, lang),
                       subject: m.subject,
                       decision: copy[DECISION_WORD[m.decision]] ?? m.decision,
                     })}
-                    title={`${formatStamp(m.timestampMs)}  ${m.subject}`}
+                    title={utcStamp(m.timestampMs)}
                     onClick={() => onPick(m.action)}
                   >
                     <i />
@@ -186,8 +224,8 @@ function TapeView({
         ))}
       </div>
       <div className="axis">
-        <time>{tape.firstMs === null ? "—" : formatStamp(tape.firstMs)}</time>
-        <time>{tape.lastMs === null ? "—" : formatStamp(tape.lastMs)}</time>
+        {tape.firstMs === null ? <time>—</time> : <LocalTime ms={tape.firstMs} />}
+        {tape.lastMs === null ? <time>—</time> : <LocalTime ms={tape.lastMs} />}
       </div>
       <p className="tape-note">{copy["rec.tape.note"]}</p>
     </section>
@@ -222,7 +260,7 @@ function ChainView({
       <div className="chain-head">
         <h3 id="rec-chain-title">{copy["rec.chain.title"]}</h3>
         <span className="when">
-          <time>{formatStamp(c.timestampMs)}</time>
+          <LocalTime ms={c.timestampMs} />
           {c.ref ? <code>{c.ref}</code> : null}
         </span>
       </div>
@@ -337,7 +375,11 @@ function WaitingBody({
         )}
       </div>
       <p className="rule">{fillCopy(copy["box.request.rule"], { rule: row.ruleText ?? copy["line.rule.none"] })}</p>
-      {waiting ? <p className="quiet">{fillCopy(copy["box.request.expires"], { when: formatStamp(row.expiresAtMs) })}</p> : null}
+      {waiting ? (
+        <p className="quiet">
+          <Expires when={copy["box.request.expires"]} ms={row.expiresAtMs} />
+        </p>
+      ) : null}
       {!waiting && approver ? <p className="quiet">{`${approver.id}${approver.via ? ` / ${approver.via}` : ""}`}</p> : null}
       {waiting ? (
         canApprove && onApprove ? (

@@ -1,0 +1,10 @@
+{
+  "rule": "Örnek harcama için operatör onayı gerekir.",
+  "payee": "Örnek Tedarikçi A.Ş.",
+  "goldenRules": {
+    "memory-get": "Belleği okumak için okuma kapsamı gerekir.",
+    "memory-put": "Belleğe yazmak için bellek kapsamı gerekir.",
+    "audit-explain": "Açıklamayı okumak için okuma kapsamı gerekir.",
+    "message-read": "Gelen kutusunu okumak için okuma kapsamı gerekir."
+  }
+}

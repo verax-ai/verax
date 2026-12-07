@@ -8,6 +8,9 @@ import { isAllowedAlarmWebhookUrl } from "./config.ts";
 import { recordKeyId, tryLoadRecordKeys } from "./incidents.ts";
 import { resolveKeysDir } from "./keys.ts";
 
+/** Algorithm argument of the model-incident `sign` call. Null selects the record key type. */
+export const MODEL_INCIDENT_SIGN_ALG: null = null;
+
 /**
  * A model incident is not `verax.incident.v1`. That purpose is a global
  * memory-integrity halt. This one is a brain-scoped refusal: the body does
@@ -123,7 +126,7 @@ export async function raiseModelIncident(opts: {
     measured: opts.measured,
     publicKeyPem: keys.publicKeyPem,
   });
-  const sig = sign(null, Buffer.from(canonical(payload), "utf8"), createPrivateKey(keys.privateKeyPem)).toString(
+  const sig = sign(MODEL_INCIDENT_SIGN_ALG, Buffer.from(canonical(payload), "utf8"), createPrivateKey(keys.privateKeyPem)).toString(
     "base64",
   );
   const envelope = { payload, sig };

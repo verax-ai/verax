@@ -1,5 +1,5 @@
 import { panelCopy } from "./copy.ts";
-import { formatStamp } from "./records/timeline.ts";
+import { LocalTime } from "./records/LocalTime.tsx";
 export type ReconcileMatch = {
   effect?: { ref?: string };
 };
@@ -16,6 +16,29 @@ export type ReconcileCardReport = {
   authorizedUnpaid?: { ref?: string }[];
 };
 
+function ReconcileScope({
+  copy,
+  report,
+}: {
+  copy: ReturnType<typeof panelCopy>;
+  report: ReconcileCardReport;
+}) {
+  const template = copy["reconcile.scope"]
+    .replace("{channel}", report.scope.channel)
+    .replace("{ghosts}", String(report.ghost.length));
+  const [head, rest] = template.split("{from}");
+  const [mid, tail] = (rest ?? "").split("{to}");
+  return (
+    <p>
+      {head}
+      <LocalTime ms={report.scope.windowStartMs} />
+      {mid}
+      <LocalTime ms={report.scope.windowEndMs} />
+      {tail ?? ""}
+    </p>
+  );
+}
+
 export function ReconcileCard({ report }: { report: ReconcileCardReport | null }) {
   const copy = panelCopy();
   if (report === null) {
@@ -27,13 +50,7 @@ export function ReconcileCard({ report }: { report: ReconcileCardReport | null }
   }
   return (
     <section className="reconcile-card" data-connected="yes">
-      <p>
-        {copy["reconcile.scope"]
-          .replace("{channel}", report.scope.channel)
-          .replace("{from}", formatStamp(report.scope.windowStartMs))
-          .replace("{to}", formatStamp(report.scope.windowEndMs))
-          .replace("{ghosts}", String(report.ghost.length))}
-      </p>
+      <ReconcileScope copy={copy} report={report} />
     </section>
   );
 }

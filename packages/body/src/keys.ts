@@ -32,8 +32,11 @@ export function assertEd25519PublicKey(pem: string, which: string): void {
   if (type !== "ed25519") throw new KeyAlgorithmError(which);
 }
 
+/** Key type `loadOrCreateSigners` generates for the record and effect signers. */
+export const RECORD_KEY_TYPE = "ed25519";
+
 function pair(): KeyPair {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const { publicKey, privateKey } = generateKeyPairSync(RECORD_KEY_TYPE);
   return {
     publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
     privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),

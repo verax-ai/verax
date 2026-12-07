@@ -38,6 +38,9 @@ export type SignedStartRow = StartRow & { v: 2; prevStartHash: string | null; si
 
 const START_DOMAIN = "verax-start-v2\n";
 
+/** Algorithm argument of the start-row `sign` call. Null selects the record key type. */
+export const START_ROW_SIGN_ALG: null = null;
+
 function startSigningBytes(row: Omit<SignedStartRow, "sig">): Buffer {
   return Buffer.from(START_DOMAIN + canonical(row), "utf8");
 }
@@ -119,7 +122,7 @@ export function recordBodyStart(
   if (signer) {
     const prev = lastLine(path);
     const unsigned = { v: 2 as const, ...base, prevStartHash: prev === null ? null : lineHash(prev) };
-    const sig = sign(null, startSigningBytes(unsigned), createPrivateKey(signer.privateKeyPem)).toString("base64");
+    const sig = sign(START_ROW_SIGN_ALG, startSigningBytes(unsigned), createPrivateKey(signer.privateKeyPem)).toString("base64");
     row = { ...unsigned, sig };
   }
   appendFileSync(path, `${JSON.stringify(row)}\n`, { encoding: "utf8", mode: 0o600 });

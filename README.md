@@ -469,6 +469,33 @@ computes the findings from the live tools. The scan cannot prove a description i
 the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not
 scanned. Rule list 1 is in [docs/design/tool-pinning.md](docs/design/tool-pinning.md).
 
+## Cryptographic inventory
+
+`verax crypto` prints one inventory of this process. It names the Node
+version, the OpenSSL version and the body version, profiles of algorithms
+the code names, metadata from a state directory or an env file the operator
+passes, and at most one stored header each for a decision, a checkpoint and
+an anchor receipt. A stored header is the algorithm id in one file tail. The
+command does not check that signature, the rest of the ledger, or which
+process wrote the line.
+
+The default is text on stdout. `--json` prints the same report. `--format cbom`
+prints CycloneDX 1.6 JSON; a shell redirect stores that stream as a file. A
+row with a named algorithm is a cryptographic asset. `X25519MLKEM768` is
+recorded as that hybrid and as ML-KEM-768 and X25519.
+
+`--probe-tls` opens a direct TLS connection to each configured HTTPS target
+and records the negotiated key-exchange group, the TLS version, the cipher,
+and the peer certificate's public key. It sends no HTTP request. A hybrid
+group describes that handshake's key exchange. It does not describe the socket
+a Verax request uses, inbound TLS, or whether a service authenticates with a
+post-quantum algorithm. Without the flag the command opens no connection.
+
+The command does not read a private key. A code profile is support in the
+source, not evidence that an installation used that algorithm. A public key
+file is not evidence that the matching private key is present or that a
+service is using it.
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in

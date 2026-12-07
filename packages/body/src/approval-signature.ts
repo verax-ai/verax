@@ -21,6 +21,9 @@ import {
 import { readRpConfig } from "./rp-config.ts";
 import { verifyAssertion } from "./webauthn-verify.ts";
 
+/** Hash name `approvalChallenge` passes to `createHash`. */
+export const APPROVAL_CHALLENGE_HASH = "sha256";
+
 export function approvalChallenge(input: {
   ref: string;
   requestHash: string;
@@ -33,7 +36,7 @@ export function approvalChallenge(input: {
     requestHash: input.requestHash,
     deferRecordHash: input.deferRecordHash,
   });
-  return createHash("sha256").update(json).digest("base64url");
+  return createHash(APPROVAL_CHALLENGE_HASH).update(json).digest("base64url");
 }
 
 export type ApprovalGate =

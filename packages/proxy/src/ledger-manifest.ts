@@ -1,4 +1,16 @@
-import { existsSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  type BigIntStats,
+  type Stats,
+} from "node:fs";
 import { join, posix, relative, resolve, win32 } from "node:path";
 
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -119,16 +131,104 @@ export function nextPieceId(existingIds: string[], atMs: number): string {
 }
 
 /**
+ * The live `node:fs` bindings. A wrapper that copied `readSync` at load time
+ * would hide a test that mocks the module export.
+ */
+export type ManifestIdentity = { dev: bigint; ino: bigint };
+
+export const ledgerFileRead = {
+  closeSync(fd: number): void {
+    closeSync(fd);
+  },
+  fstatSync(fd: number, options?: { bigint?: boolean }): Stats | BigIntStats {
+    return options?.bigint ? fstatSync(fd, { bigint: true }) : fstatSync(fd);
+  },
+  lstatSync(path: string, options?: { bigint?: boolean }): Stats | BigIntStats {
+    return options?.bigint ? lstatSync(path, { bigint: true }) : lstatSync(path);
+  },
+  openSync(path: string, flags: number): number {
+    return openSync(path, flags);
+  },
+  readSync(fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: number | null): number {
+    return readSync(fd, buffer, offset, length, position);
+  },
+  statSync(path: string, options?: { bigint?: boolean }): Stats | BigIntStats {
+    return options?.bigint ? statSync(path, { bigint: true }) : statSync(path);
+  },
+};
+
+/** Device 0 and inode 0 are not an identity. A safe number stands in for a test double. */
+function manifestIdentity(stat: { dev: number | bigint; ino: number | bigint }): ManifestIdentity | undefined {
+  const dev = typeof stat.dev === "bigint" ? stat.dev : Number.isSafeInteger(stat.dev) && stat.dev >= 0 ? BigInt(stat.dev) : undefined;
+  const ino = typeof stat.ino === "bigint" ? stat.ino : Number.isSafeInteger(stat.ino) && stat.ino >= 0 ? BigInt(stat.ino) : undefined;
+  if (dev === undefined || ino === undefined || dev === 0n || ino === 0n) return undefined;
+  return { dev, ino };
+}
+
+/**
  * Null only when there is no manifest (the flat legacy layout). A manifest
  * that is there but cannot be read or parsed throws: opening as a single
  * legacy piece would chain new rows onto a closed file and hide every piece
  * the manifest named.
+ *
+ * The opened handle is compared with the identity from the check. A caller
+ * that already checked the file passes that identity, and this function does
+ * not lstat again. Otherwise one bigint lstat and one bigint stat are the
+ * check. A mismatch, or a zero device or inode, is refused. The bytes are
+ * read from that handle.
  */
-export function readLedgerManifest(dir: string): LedgerManifest | null {
+function readManifestText(file: string, maxBytes: number | undefined, identity?: ManifestIdentity): string {
+  let expected = identity;
+  if (!expected) {
+    const listed = ledgerFileRead.lstatSync(file, { bigint: true });
+    if (listed.isSymbolicLink() || !listed.isFile()) throw new Error("ledger-manifest-refused");
+    const followed = ledgerFileRead.statSync(file, { bigint: true });
+    const listedId = manifestIdentity(listed);
+    const followedId = manifestIdentity(followed);
+    if (!listedId || !followedId || listedId.dev !== followedId.dev || listedId.ino !== followedId.ino) {
+      throw new Error("ledger-manifest-refused");
+    }
+    expected = followedId;
+  }
+  const fd = ledgerFileRead.openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = ledgerFileRead.fstatSync(fd, { bigint: true });
+    const got = manifestIdentity(opened);
+    if (!got || got.dev !== expected.dev || got.ino !== expected.ino || !opened.isFile()) throw new Error("ledger-manifest-refused");
+    if (maxBytes === undefined) return readManifestAll(fd);
+    const buf = Buffer.alloc(maxBytes + 1);
+    let offset = 0;
+    while (offset <= maxBytes) {
+      const n = ledgerFileRead.readSync(fd, buf, offset, maxBytes + 1 - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset > maxBytes) throw new Error("ledger-manifest-limit");
+    return buf.subarray(0, offset).toString("utf8");
+  } finally {
+    ledgerFileRead.closeSync(fd);
+  }
+}
+
+function readManifestAll(fd: number): string {
+  const chunks: Buffer[] = [];
+  const buf = Buffer.alloc(64 * 1024);
+  let position = 0;
+  for (;;) {
+    const n = ledgerFileRead.readSync(fd, buf, 0, buf.length, position);
+    if (n === 0) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+    position += n;
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export function readLedgerManifest(dir: string, maxManifestBytes?: number, identity?: ManifestIdentity): LedgerManifest | null {
   let text: string;
   try {
-    text = readFileSync(manifestPath(dir), "utf8");
+    text = readManifestText(manifestPath(dir), maxManifestBytes, identity);
   } catch (err) {
+    if (err instanceof Error && (err.message === "ledger-manifest-limit" || err.message === "ledger-manifest-refused")) throw err;
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new Error("ledger-manifest-unreadable: " + (err as Error).message);
   }
@@ -228,8 +328,8 @@ export function requireLedgerPiecePath(dir: string, rel: string): string {
   return resolve(dir, rel);
 }
 
-export function listPieceFiles(dir: string): PieceFiles[] {
-  const manifest = readLedgerManifest(dir);
+export function listPieceFiles(dir: string, maxManifestBytes?: number, identity?: ManifestIdentity): PieceFiles[] {
+  const manifest = readLedgerManifest(dir, maxManifestBytes, identity);
   const pieces = manifest?.pieces ?? [legacyPieceRow()];
   return pieces.map((p) => ({
     id: p.id,

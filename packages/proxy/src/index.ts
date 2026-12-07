@@ -1,7 +1,7 @@
 export { createProxy, LedgerDenyUnrecorded } from "./proxy.ts";
 export { clearProcessHalted, isProcessHalted, markProcessHalted, persistHaltedSwitch } from "./process-halt.ts";
-export { effectDescriptor, sha256Canonical } from "./hash.ts";
-export { samePublicKey, thirdPartyReceiptRejection } from "./third-party.ts";
+export { CANONICAL_HASH, effectDescriptor, sha256Canonical } from "./hash.ts";
+export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } from "./third-party.ts";
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";
 export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
@@ -85,7 +85,7 @@ export type {
   WitnessClass,
 } from "./types.ts";
 
-export { verifyLedger } from "./verify-ledger.ts";
+export { ledgerVerifyAcceptsKeyType, verifyLedger } from "./verify-ledger.ts";
 export type {
   VerifyResult,
   VerifyOptions,
@@ -94,8 +94,16 @@ export type {
   VerifyInputs,
   VerifyAnchors,
 } from "./verify-ledger.ts";
-export { anchorEntryHash, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
+export { anchorEntryHash, anchorsPath, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
 export type { AnchorRoute, AnchorRow, DigestAnchorRow, StatementAnchorRow } from "./anchors.ts";
-export { checkpointStatement, readIssuerChain } from "./signed-statement.ts";
-export { decodeCborItem, readCcfReceipt, verifyCcfReceipt, verifyReceipt } from "./transparency-receipt.ts";
+export { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "./signed-statement.ts";
+export {
+  RECEIPT_ACCEPTANCE,
+  RECEIPT_PROOF_HASH,
+  decodeCborItem,
+  decodeSign1,
+  readCcfReceipt,
+  verifyCcfReceipt,
+  verifyReceipt,
+} from "./transparency-receipt.ts";
 export type { CcfReceiptCheck, CcfReceiptRead, ReceiptCheck, ReceiptStage } from "./transparency-receipt.ts";

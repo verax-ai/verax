@@ -14,6 +14,10 @@ const ALLOWED = new Set([
   // The downstream adapter validates the same dispatch descriptor as the proxy.
   "effectDescriptor",
   "sha256Canonical",
+  // verax crypto reports the hash sha256Canonical applies; the name stays beside that function.
+  "CANONICAL_HASH",
+  // verax crypto reports the key type a third-party receipt is checked under; the gate stays beside the rejection.
+  "thirdPartyAcceptsKeyType",
   "thirdPartyReceiptRejection",
   "samePublicKey",
   "LedgerDenyUnrecorded",
@@ -73,6 +77,18 @@ const ALLOWED = new Set([
   "anchorEntryHash",
   "appendAnchor",
   "readAnchors",
+  // verax crypto samples one receipt from the anchor file this name points at.
+  "anchorsPath",
+  // verax crypto reports the key type verifyLedger accepts; the gate stays beside the verifier.
+  "ledgerVerifyAcceptsKeyType",
+  // verax crypto reports the Signed Statement algorithm checkpointStatement writes.
+  "ALG_EDDSA",
+  // verax crypto reports the payload-hash algorithm checkpointStatement writes.
+  "HASH_SHA256",
+  // verax crypto reports the COSE algorithms verifyCoseSignature accepts, in check order.
+  "RECEIPT_ACCEPTANCE",
+  // verax crypto reports the hash the receipt inclusion proof uses.
+  "RECEIPT_PROOF_HASH",
   "verifyReceipt",
   // The SCRAPI route: the witness signs the Signed Statement and the body
   // sends it, and verifyLedger reads both back, so the shape stays here.
@@ -84,6 +100,8 @@ const ALLOWED = new Set([
   // A service's refusal is concise problem details in CBOR; the body reads
   // the reason with the same bounded reader the receipts go through.
   "decodeCborItem",
+  // verax crypto reads a stored receipt header. The payload may be detached.
+  "decodeSign1",
   "lockState",
   "lockBeatOf",
   // The body files a removed passkey's mark and the proxy reads the marks

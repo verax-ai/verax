@@ -152,8 +152,11 @@ export function allocateIncidentEventId(opts: {
   return lastResortIncidentId(opts, `${process.pid}\0${fallbackAlloc.seq}\0${entropy}`);
 }
 
+/** Algorithm argument of the incident `sign` call. Null selects the record key type. */
+export const INCIDENT_SIGN_ALG: null = null;
+
 export function signIncident(payload: IncidentPayload, privateKeyPem: string): AlarmEnvelope {
-  const sig = sign(null, Buffer.from(canonical(payload), "utf8"), createPrivateKey(privateKeyPem)).toString("base64");
+  const sig = sign(INCIDENT_SIGN_ALG, Buffer.from(canonical(payload), "utf8"), createPrivateKey(privateKeyPem)).toString("base64");
   return { payload, sig };
 }
 

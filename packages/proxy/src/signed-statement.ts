@@ -26,8 +26,8 @@ const HDR_PAYLOAD_HASH_ALG = 258;
 const HDR_PREIMAGE_CONTENT_TYPE = 259;
 const CWT_ISS = 1;
 const CWT_SUB = 2;
-const ALG_EDDSA = -8;
-const HASH_SHA256 = -16;
+export const ALG_EDDSA = -8;
+export const HASH_SHA256 = -16;
 const PREIMAGE_TYPE = "application/cose";
 const HASH = /^[0-9a-f]{64}$/;
 

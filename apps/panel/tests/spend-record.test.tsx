@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Observatory } from "../src/observatory/Observatory.tsx";
+import { localClock } from "../src/records/time.ts";
 import type { PendingApproval, RailAction } from "../src/rail/types.ts";
 import type { ReconcileCardReport } from "../src/ReconcileCard.tsx";
 import { setLang } from "./with-lang.ts";
@@ -122,10 +123,11 @@ describe("10 TRY spend record", () => {
     expect(chain).toMatch(/approval-required/);
     expect(chain).toMatch(/approved-by-operator/);
     const selected = document.querySelector(".timeline-mark.is-selected");
-    // The strip prints the time of day when every record falls on one UTC
-    // day; the whole stamp is still on the mark, one hover away.
-    expect(selected?.textContent).toMatch(/^17:13:11Z$/);
-    expect(selected?.getAttribute("title")).toMatch(/2026-09-06T17:13:11Z/);
+    // The visible text is the local time of day (display). The title and the
+    // datetime attribute stay the UTC value.
+    expect(selected?.textContent?.trim()).toBe(localClock(1788714791356, "tr"));
+    expect(selected?.getAttribute("title")).toBe("2026-09-06T17:13:11.356Z");
+    expect(selected?.querySelector("time")?.getAttribute("datetime")).toBe("2026-09-06T17:13:11.356Z");
     expect(document.body.textContent).not.toMatch(/Conarium|Tugra|Tuğra|Cedulon/);
   });
 });
@@ -204,9 +206,11 @@ describe("a resolved defer on the screen", () => {
     expect(outcome).not.toBe("defer approval-required");
     expect(outcome.endsWith(status)).toBe(true);
     expect((screen.getByTestId("detail-result").textContent ?? "").trim()).toBe(outcome);
-    // The rail stops repeating the list on the records tab, so ask it where it
-    // still speaks: the same sentence has to hold there too.
+    // Status does not repeat the list or the detail. The two that remain,
+    // the row and the detail pane, already agreed above.
     fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
-    expect(screen.getByTestId("rail-records").textContent ?? "").toContain(outcome);
+    expect(screen.queryByTestId("rail-records")).toBeNull();
+    expect(document.querySelector(".detail-pane")).toBeNull();
+    expect(screen.queryByTestId("detail-result")).toBeNull();
   });
 });

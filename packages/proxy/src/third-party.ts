@@ -11,10 +11,15 @@ export function samePublicKey(a: string | null | undefined, b: string | null | u
   } catch { return false; }
 }
 
+/** Key type a third-party effect receipt is checked under. */
+export function thirdPartyAcceptsKeyType(type: string | undefined | null): boolean {
+  return type === "ed25519";
+}
+
 /** External receipts are meaningful only under a reader-supplied pin. */
 export function thirdPartyReceiptCoversRow(receipt: SignedEffectExtract | undefined, row: unknown, key: string): boolean {
   try {
-    return !!receipt && createPublicKey(key).asymmetricKeyType === "ed25519" &&
+    return !!receipt && thirdPartyAcceptsKeyType(createPublicKey(key).asymmetricKeyType) &&
       verifyEffectExtract(receipt, key) && receipt.body.effects.length === 1 &&
       canonical(receipt.body.effects[0]) === canonical(row);
   } catch { return false; }

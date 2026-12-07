@@ -4040,8 +4040,11 @@ function parseInstallArgs(
   return { port, days, force, ...(fromTarballs ? { fromTarballs } : {}), ...(operatorDoor ? { operatorDoor } : {}) };
 }
 
+/** Hash name of each file line in `MANIFEST.sha256`. */
+export const INSTALL_MANIFEST_HASH = "sha256";
+
 function hashFile(file: string): string {
-  return createHash("sha256").update(readFileSync(file)).digest("hex");
+  return createHash(INSTALL_MANIFEST_HASH).update(readFileSync(file)).digest("hex");
 }
 
 function writeManifest(dir: string): void {

@@ -5,6 +5,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.tsx";
+import { localStamp } from "../src/records/time.ts";
 import type { RailDecision } from "../src/rail/types.ts";
 import { rememberToken } from "../src/session.ts";
 import { setLang } from "./with-lang.ts";
@@ -76,9 +77,16 @@ describe("status tab agents", () => {
     const rows = [...table.querySelectorAll<HTMLElement>("tr.agent-row")];
     expect(rows.length).toBe(3);
     const cells = (row: HTMLElement) => within(row).getAllByRole("cell").map((c) => c.textContent?.trim() ?? "");
-    expect(cells(rows[0]!)).toEqual(["Agent A", "This PC", "canlı", "4", "1", "1", "2023-11-14T22:03:20Z"]);
-    expect(cells(rows[1]!)).toEqual(["agent-b", "", "listede yok", "2", "0", "0", "2023-11-14T21:53:20Z"]);
+    // The cell text is the local display. The datetime attribute below is the UTC value.
+    expect(cells(rows[0]!)).toEqual(["Agent A", "This PC", "canlı", "4", "1", "1", localStamp(T - 600_000, "tr")]);
+    expect(cells(rows[1]!)).toEqual(["agent-b", "", "listede yok", "2", "0", "0", localStamp(T - 1_200_000, "tr")]);
     expect(cells(rows[2]!)).toEqual(["Agent C", "", "izlenmiyor", "0", "0", "0", "ölçülemedi"]);
+    // The last-activity stamp may break after its date when the column is narrow;
+    // the cell's text stays the whole stamp.
+    const last = rows[0]!.querySelector("td:last-child");
+    expect(last?.classList.contains("agents-last")).toBe(true);
+    expect(last?.querySelector("time wbr")).toBeTruthy();
+    expect(last?.querySelector("time")?.getAttribute("datetime")).toBe("2023-11-14T22:03:20Z");
     expect(screen.getByText("Ajanlar · son 24 saat · 3 ajan")).toBeTruthy();
   });
 
