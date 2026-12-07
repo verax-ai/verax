@@ -2,7 +2,7 @@
 
 The body an agent asks before it acts.
 
-Listed on: [npm](https://www.npmjs.com/package/@verax-ai/body) · [Glama](https://glama.ai/mcp/servers/verax-ai/verax) · [MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.verax-ai/verax) · [MCP Market](https://mcpmarket.com/server/verax) · [mcp.so](https://mcp.so/servers/verax) · [Docker Hub](https://hub.docker.com/r/veraxai/verax) · [Zenodo](https://doi.org/10.5281/zenodo.22811593)
+Listed on: [npm](https://www.npmjs.com/package/@verax-ai/body) · [Glama](https://glama.ai/mcp/servers/verax-ai/verax) · [MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.verax-ai/verax) · [MCP Market](https://mcpmarket.com/server/verax) · [mcp.so](https://mcp.so/servers/verax) · [Docker Hub](https://hub.docker.com/r/veraxai/verax) · [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-metwydss4u5im) · [Zenodo](https://doi.org/10.5281/zenodo.22811593)
 
 [![agora](https://openforallofus.com/badge/io.github.verax-ai/verax.svg)](https://openforallofus.com/tools/io.github.verax-ai/verax)
 
