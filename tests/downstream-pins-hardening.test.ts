@@ -118,12 +118,19 @@ describe("a definition that cannot be encoded", { timeout: 60_000 }, () => {
     await assert.rejects(() => attach(url, pins, dir), /downstream-definition-unencodable:rea\.a/);
   });
 
-  // canonical() writes a lone surrogate as the escape \ud800 rather than
-  // throwing, so the entry is encodable: it is compared, and refused as changed.
-  it("with a lone surrogate is compared like any other text, and refused as changed", async () => {
+  // canonical() refuses a lone surrogate. Before @cedulon/core 0.19.0 it
+  // missed a high surrogate that is the last code unit, so this entry was
+  // compared and refused as changed; it is now refused as unencodable.
+  it("with a lone high surrogate at the end stops the attach with its own code", async () => {
     const { dir, pins } = pin("rea", [tool("a")]);
     const url = await rawChild('{"tools":[{"name":"a","description":"x\\ud800","inputSchema":{"type":"object"}}]}');
-    await assert.rejects(() => attach(url, pins, dir), /downstream-definition-changed:rea\.a/);
+    await assert.rejects(() => attach(url, pins, dir), /downstream-definition-unencodable:rea\.a/);
+  });
+
+  it("with a lone surrogate inside the text stops the attach with its own code", async () => {
+    const { dir, pins } = pin("rea", [tool("a")]);
+    const url = await rawChild('{"tools":[{"name":"a","description":"x\\ud800y","inputSchema":{"type":"object"}}]}');
+    await assert.rejects(() => attach(url, pins, dir), /downstream-definition-unencodable:rea\.a/);
   });
 });
 

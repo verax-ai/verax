@@ -990,8 +990,8 @@ function acceptedTools<T extends { name: string }>(spec: DownstreamSpec, listed:
       throw new Error(`downstream-name-collision:${published}`);
     }
     seen.add(published);
-    // Canonical JSON refuses a non-finite number. That entry cannot be pinned
-    // or republished. A lone surrogate is left as text and compared as such.
+    // Canonical JSON refuses a non-finite number and a lone surrogate. That
+    // entry cannot be pinned or republished.
     try {
       canonical(tool);
     } catch {
