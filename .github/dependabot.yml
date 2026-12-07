@@ -18,10 +18,13 @@ updates:
       actions:
         patterns: ["*"]
 
-  # One lockfile at the root covers the workspaces. Minor and patch updates
-  # come together; a major version comes alone, so it is read alone.
+  # One lockfile at the root covers the workspaces; the example issuer in
+  # examples/docker-oidc/idp has its own. Minor and patch updates come
+  # together; a major version comes alone, so it is read alone.
   - package-ecosystem: npm
-    directory: /
+    directories:
+      - /
+      - /examples/docker-oidc/idp
     schedule:
       interval: monthly
     cooldown:

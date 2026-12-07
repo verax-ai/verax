@@ -1,0 +1,7 @@
+{
+  "name": "verax-example-idp",
+  "private": true,
+  "dependencies": {
+    "jose": "6.2.11"
+  }
+}
