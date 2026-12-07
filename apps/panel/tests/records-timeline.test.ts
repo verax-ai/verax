@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
+import { localClock, localStamp } from "../src/records/time.ts";
 import { formatStamp, sameUtcDay, timelineGroups, timelineMarks } from "../src/records/timeline.ts";
 import type { RailAction } from "../src/rail/types.ts";
 
@@ -82,9 +83,14 @@ describe("timeline marks", () => {
   it("prints the time of day only while every record shares one UTC day", () => {
     const oneDay = timelineMarks([at("a", 1788714791356), at("b", 1788714792053)]);
     assert.equal(sameUtcDay(oneDay), true);
-    assert.equal(timelineGroups(oneDay, 1000, 88, true)[0]?.label, "17:13:11Z");
+    // The label is the display, in the viewer's zone. The title is the UTC value.
+    const one = timelineGroups(oneDay, 1000, 88, true);
+    assert.equal(one[0]?.label, localClock(1788714791356, "en"));
+    assert.equal(one[0]?.title, "2026-09-06T17:13:11Z");
     const across = timelineMarks([at("a", 1788714791356), at("b", 1788714791356 + 86_400_000)]);
     assert.equal(sameUtcDay(across), false);
-    assert.equal(timelineGroups(across, 1000, 88, false)[0]?.label, "2026-09-06T17:13:11Z");
+    const wide = timelineGroups(across, 1000, 88, false);
+    assert.equal(wide[0]?.label, localStamp(1788714791356, "en"));
+    assert.equal(wide[0]?.title, "2026-09-06T17:13:11Z");
   });
 });

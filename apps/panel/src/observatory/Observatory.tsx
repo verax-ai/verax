@@ -20,13 +20,14 @@ import { approvalForRef } from "../records/approval-state.ts";
 import { approveFailureText, approveOutcomeText } from "../records/approve-outcome.ts";
 import { usePinnedApproval } from "../records/approve-pin.ts";
 import { pairFromLedger } from "../records/pair.ts";
-import { outcomeText, recordLine } from "../records/line.ts";
+import { LocalTime } from "../records/LocalTime.tsx";
+import { OutcomeCode, OutcomeLabel } from "../records/OutcomeLabel.tsx";
+import { rowsFromActions } from "../audit-pack.ts";
 import { LANGS, readLang, writeLang, type Lang } from "../lang.ts";
 import { formatMinor } from "../records/money.ts";
 import { evidenceScope, guaranteeLabel, pinLabel, warningCodes } from "../records/scope.ts";
 import { spendFields } from "../records/spend.ts";
 import { Timeline } from "../records/Timeline.tsx";
-import { formatStamp } from "../records/timeline.ts";
 
 export type Healthz = {
   ok?: boolean;
@@ -145,6 +146,9 @@ export function Observatory({
   onOlder,
   agents = null,
   agentsFailed = false,
+  ledgerDecisions = null,
+  ledgerEffects = null,
+  onLanguage,
 }: {
   actions: RailAction[];
   status: ObservatoryStatus;
@@ -157,6 +161,13 @@ export function Observatory({
   agents?: AgentsAnswer | null;
   /** The list was asked for and could not be read. */
   agentsFailed?: boolean;
+  /**
+   * Rows as /api/ledger gave them. Null means the screen has only the
+   * parsed actions, which the sample uses.
+   */
+  ledgerDecisions?: readonly unknown[] | null;
+  ledgerEffects?: readonly unknown[] | null;
+  onLanguage?: (lang: Lang) => void;
   health?: Healthz;
   reconcile?: ReconcileCardReport | null;
   error?: LedgerError | null;
@@ -281,8 +292,11 @@ export function Observatory({
     return acc;
   }, {});
 
+  const held = rowsFromActions(actions);
+  const packDecisions = ledgerDecisions ?? held.decisions;
+  const packEffects = ledgerEffects ?? held.effects;
   return (
-    <div className={`observatory${tab === "records" ? " no-rail" : ""}${WIDE_TABS.includes(tab) ? " wide-tab" : ""}`}>
+    <div className={`observatory${tab === "records" ? " no-rail" : ""}${tab === "status" ? " no-detail" : ""}${WIDE_TABS.includes(tab) ? " wide-tab" : ""}`}>
       {demo ? <p className="demo-badge">{copy["badge.demo"]}</p> : null}
       <div className="obs-top">
         <div role="tablist" aria-label={copy["aria.observatory"]} onKeyDown={onKeyTabs}>
@@ -312,6 +326,7 @@ export function Observatory({
               onClick={() => {
                 writeLang(code);
                 setLangNonce((n) => n + 1);
+                onLanguage?.(code);
               }}
             >
               {/* The code names itself in every language; only the group
@@ -402,31 +417,6 @@ export function Observatory({
             )}
           </>
         ) : null}
-        <h2>{copy.records}</h2>
-        {actions.length === 0 ? (
-          <p className="muted">{copy["summary.empty"]}</p>
-        ) : (
-          <ul className="rail-records" data-testid="rail-records">
-            {actions.map((a) => {
-              const ref = a.record.claims.ref ?? "unknown";
-              const line = recordLine(copy, a, pending);
-              return (
-                <li key={ref}>
-                  <button
-                    type="button"
-                    className="focusable"
-                    onClick={() => {
-                      setSelected(ref);
-                      setTab("records");
-                    }}
-                  >
-                    {line.label}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
       </aside>
       )}
       <section className="obs-main" id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
@@ -464,6 +454,8 @@ export function Observatory({
             pending={pending}
             decisions={health?.decisions}
             demo={demo}
+            ledgerDecisions={packDecisions}
+            ledgerEffects={packEffects}
             canApprove={canApprove}
             onApprove={onApprove}
             onRefresh={onRefresh}
@@ -474,7 +466,7 @@ export function Observatory({
           />
         ) : null}
       </section>
-      {WIDE_TABS.includes(tab) ? null : (
+      {WIDE_TABS.includes(tab) || tab === "status" ? null : (
       <aside className="obs-detail" aria-label={copy["aria.detail"]}>
         <DetailPane
           action={action}
@@ -621,6 +613,64 @@ function DownstreamList({
   );
 }
 
+type HealthTone = "ok" | "attention" | "unknown";
+
+function lockToneOf(copy: ReturnType<typeof panelCopy>, health: Healthz, lock: string): HealthTone {
+  if (!health || health.lock == null) return "unknown";
+  if (lock === copy["lock.held"]) return "ok";
+  return "attention";
+}
+
+function lockNoteKey(copy: ReturnType<typeof panelCopy>, health: Healthz, lock: string): string {
+  if (!health || health.lock == null) return "status.note.lock.unknown";
+  if (lock === copy["lock.held"]) return "status.note.lock.held";
+  return "status.note.lock.open";
+}
+
+function witnessToneOf(counts: Record<string, number>, unbound: boolean): HealthTone {
+  if (unbound) return "unknown";
+  if ((counts.self ?? 0) > 0) return "attention";
+  const names = Object.keys(counts);
+  if (names.length === 1 && names[0] === "same-org") return "ok";
+  return "unknown";
+}
+
+function pinNoteKey(source: string | null | undefined): string {
+  if (source === "env") return "status.note.pin.env";
+  if (source === "own-key") return "status.note.pin.ownKey";
+  return "status.note.pin.unknown";
+}
+
+function HealthLine({
+  testId,
+  tone,
+  note,
+  children,
+}: {
+  testId: string;
+  tone: HealthTone;
+  note: string | undefined;
+  children: ReactNode;
+}) {
+  return (
+    <p className={`health-line ${tone}`} data-testid={testId}>
+      <span className="health-state">{children}</span>
+      {note ? <span className="health-note">{note}</span> : null}
+    </p>
+  );
+}
+
+function WhenLine({ template, ms, fallback }: { template: string; ms: number | null; fallback: string }) {
+  const [before, after] = template.split("{when}");
+  return (
+    <>
+      {before}
+      {ms === null ? fallback : <LocalTime ms={ms} />}
+      {after ?? ""}
+    </>
+  );
+}
+
 function StatusView({
   actions,
   health,
@@ -655,22 +705,45 @@ function StatusView({
     Object.entries(witnessCounts)
       .map(([k, n]) => `${k} ${n}`)
       .join(" · ") || copy.disconnected;
+  const decisionsKnown = typeof health?.decisions === "number";
+  const effectsKnown = typeof health?.effects === "number";
+  const lockTone = lockToneOf(copy, health, lock);
+  const witnessTone = witnessToneOf(witnessCounts, who === copy.disconnected);
+  const pinTone = pinSource === "env" ? "ok" : pinSource === "own-key" ? "attention" : "unknown";
   return (
     <div className="status-view">
-      <p>{fillCopy(copy["status.decisions"], { n: health?.decisions ?? actions.length })}</p>
-      <p>{fillCopy(copy["status.effects"], { n: health?.effects ?? effects })}</p>
-      <p>
-        {fillCopy(copy["status.lastDecision"], {
-          when: lastMs !== null ? formatStamp(lastMs) : copy.disconnected,
-        })}
-      </p>
-      <p>{fillCopy(copy["status.lock"], { state: lock })}</p>
-      <p>{fillCopy(copy["witness.label"], { who })}</p>
-      <p>
+      <HealthLine
+        testId="health-decisions"
+        tone={decisionsKnown ? "ok" : "unknown"}
+        note={copy[decisionsKnown ? "status.note.decisions" : "status.note.decisions.unknown"]}
+      >
+        {fillCopy(copy["status.decisions"], { n: health?.decisions ?? actions.length })}
+      </HealthLine>
+      <HealthLine
+        testId="health-effects"
+        tone={effectsKnown ? "ok" : "unknown"}
+        note={copy[effectsKnown ? "status.note.effects" : "status.note.effects.unknown"]}
+      >
+        {fillCopy(copy["status.effects"], { n: health?.effects ?? effects })}
+      </HealthLine>
+      <HealthLine
+        testId="health-last"
+        tone={lastMs !== null ? "ok" : "unknown"}
+        note={copy[lastMs !== null ? "status.note.last" : "status.note.last.unknown"]}
+      >
+        <WhenLine template={copy["status.lastDecision"]} ms={lastMs} fallback={copy.disconnected} />
+      </HealthLine>
+      <HealthLine testId="health-lock" tone={lockTone} note={copy[lockNoteKey(copy, health, lock)]}>
+        {fillCopy(copy["status.lock"], { state: lock })}
+      </HealthLine>
+      <HealthLine testId="health-witness" tone={witnessTone} note={copy[`status.note.witness.${witnessTone}`]}>
+        {fillCopy(copy["witness.label"], { who })}
+      </HealthLine>
+      <HealthLine testId="health-pin" tone={pinTone} note={copy[pinNoteKey(pinSource)]}>
         {fillCopy(copy["status.pinSource"], {
           source: pinSource ?? copy["status.pinSource.unaudited"],
         })}
-      </p>
+      </HealthLine>
       <AgentsTable copy={copy} agents={agents} failed={agentsFailed} demo={demo} />
       <DownstreamList copy={copy} children={health?.downstream} />
       <section data-testid="pending-approvals" className="pending-approvals">
@@ -699,16 +772,7 @@ function StatusView({
  * the whole stamp either way: <wbr> only offers the line a place to break.
  */
 function BreakableStamp({ ms }: { ms: number }) {
-  const stamp = formatStamp(ms);
-  const at = stamp.indexOf("T");
-  if (at < 0) return <>{stamp}</>;
-  return (
-    <time dateTime={stamp}>
-      {stamp.slice(0, at)}
-      <wbr />
-      {stamp.slice(at)}
-    </time>
-  );
+  return <LocalTime ms={ms} breakable />;
 }
 
 /**
@@ -871,17 +935,29 @@ function pendingMoney(copy: ReturnType<typeof panelCopy>, row: PendingApproval):
   return parts.length === 0 ? "" : ` · ${parts.join(" · ")}`;
 }
 
-function chainLine(
-  copy: ReturnType<typeof panelCopy>,
-  key: "chain.defer" | "chain.resolve",
-  action: RailAction,
-): string {
-  return copy[key]
-    .replace("{decision}", action.record.claims.decision)
-    .replace("{reason}", action.record.claims.reasonCode)
+function ChainSentence({
+  copy,
+  k,
+  action,
+}: {
+  copy: ReturnType<typeof panelCopy>;
+  k: "chain.defer" | "chain.resolve";
+  action: RailAction;
+}) {
+  const template = copy[k]
     .replace("{ref}", action.record.claims.ref ?? copy.unmeasured)
-    .replace("{when}", formatStamp(action.record.claims.timestampMs))
     .replace("{decider}", action.record.claims.decider);
+  const [before, rest] = template.split("{claim}");
+  const [mid, after] = (rest ?? "").split("{when}");
+  return (
+    <p>
+      {before}
+      <OutcomeCode copy={copy} decision={action.record.claims.decision} reasonCode={action.record.claims.reasonCode} />
+      {mid}
+      <LocalTime ms={action.record.claims.timestampMs} />
+      {after ?? ""}
+    </p>
+  );
 }
 
 function waitingApproval(
@@ -983,7 +1059,9 @@ function DetailPane({
               <p>{spend.statement}</p>
             </section>
           ) : null}
-          <p data-testid="detail-result">{outcomeText(copy, action, pending)}</p>
+          <p data-testid="detail-result">
+            <OutcomeLabel copy={copy} action={action} pending={pending} />
+          </p>
           {canApprove && onApprove && waiting ? (
             <div ref={approveRef} data-testid="record-approve">
               <ApproveControl key={`${waiting.ref}:${waiting.requestHash}`} copy={copy} row={waiting} onApprove={onApprove} />
@@ -991,12 +1069,14 @@ function DetailPane({
           ) : null}
           {ledgerPair.defer && ledgerPair.resolution ? (
             <div data-testid="explain-pair" className="decision-chain">
-              <p>{chainLine(copy, "chain.defer", ledgerPair.defer)}</p>
-              <p>{chainLine(copy, "chain.resolve", ledgerPair.resolution)}</p>
+              <ChainSentence copy={copy} k="chain.defer" action={ledgerPair.defer} />
+              <ChainSentence copy={copy} k="chain.resolve" action={ledgerPair.resolution} />
             </div>
           ) : pair?.defer && pair.resolution ? (
             <p data-testid="explain-pair">
-              {pair.defer.decision} {pair.defer.reasonCode} → {pair.resolution.decision} {pair.resolution.reasonCode}
+              <OutcomeCode copy={copy} decision={pair.defer.decision} reasonCode={pair.defer.reasonCode} />
+              {" → "}
+              <OutcomeCode copy={copy} decision={pair.resolution.decision} reasonCode={pair.resolution.reasonCode} />
             </p>
           ) : null}
           <h3>{copy["question.counterpart"]}</h3>

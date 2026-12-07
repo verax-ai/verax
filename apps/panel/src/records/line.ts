@@ -24,12 +24,17 @@ export function statusWord(copy: Copy, kind: RecordKind): string {
   return copy["status.threw"];
 }
 
+/** "allow allow" is the ledger repeating itself, not two facts. */
+export function claimCode(decision: string, reasonCode: string): string {
+  return reasonCode === decision ? decision : `${decision} ${reasonCode}`;
+}
+
 /**
- * What happened, as the ledger has it now. The record's own claim stays in
- * the sentence: a defer that was later answered reads "defer
- * approval-required -> allowed", never one word in place of the other. The
- * word after the arrow comes from kindOf, the same source as the status
- * column, so the two cannot end up voting differently.
+ * What happened, as the ledger has it now. A known code leads with the plain
+ * label from `outcome.<code>` and keeps the code after it. An unknown code
+ * is the code alone. A defer that was later answered still ends with the
+ * status word, the same source as the status column, so the two cannot end
+ * up voting differently.
  */
 export function outcomeText(
   copy: Copy,
@@ -37,8 +42,9 @@ export function outcomeText(
   approvals: readonly PendingApproval[] = [],
 ): string {
   const { decision, reasonCode } = action.record.claims;
-  // "allow allow" is the ledger repeating itself, not two facts.
-  const claim = reasonCode === decision ? decision : `${decision} ${reasonCode}`;
+  const code = claimCode(decision, reasonCode);
+  const plain = copy[`outcome.${code}`];
+  const claim = plain ? `${plain} ${code}` : code;
   const resolution = resolutionOf(action, approvals);
   if (resolution === "not-deferred" || resolution === "waiting") return claim;
   return `${claim} → ${statusWord(copy, kindOf(action, approvals))}`;

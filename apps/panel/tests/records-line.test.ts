@@ -56,7 +56,7 @@ describe("record line", () => {
     assert.match(line.asked, /^spend .*10\.00.* → meta-ads$/);
     assert.equal(/(^|[^.\d])1000([^.\d]|$)/.test(line.asked), false, line.asked);
     assert.match(line.rule, /Meta ads/);
-    assert.equal(line.outcome, "allow approved-by-operator");
+    assert.equal(line.outcome, "Allowed · approved by an operator allow approved-by-operator");
     assert.equal(line.label.includes("398befdf"), false);
     assert.match(line.label, / → meta-ads/);
   });

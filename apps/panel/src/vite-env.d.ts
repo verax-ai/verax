@@ -2,6 +2,7 @@
 
 interface ImportMetaEnv {
   readonly VITE_VERAX_ISSUER?: string;
+  readonly VITE_VERAX_BUILD?: string;
 }
 
 interface ImportMeta {

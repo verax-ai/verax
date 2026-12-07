@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { panelCopy } from "../copy.ts";
 import type { RailAction } from "../rail/types.ts";
-import { formatStamp, sameUtcDay, timelineGroups, timelineMarks } from "./timeline.ts";
+import { readLang } from "../lang.ts";
+import { LocalTime } from "./LocalTime.tsx";
+import { sameUtcDay, timelineGroups, timelineMarks } from "./timeline.ts";
 
 /** Wide enough for a time of day plus the mark's own padding and border. */
 const MARK_WIDTH_PX = 88;
@@ -38,15 +40,15 @@ export function Timeline({
     return () => window.removeEventListener("resize", measure);
   }, [measure]);
 
+  const lang = readLang();
   const short = sameUtcDay(marks);
-  const groups = timelineGroups(marks, trackWidth, MARK_WIDTH_PX, short);
+  const groups = timelineGroups(marks, trackWidth, MARK_WIDTH_PX, short, lang);
   const times = marks.map((m) => m.timestampMs);
-  const span =
-    marks.length === 0
-      ? ""
-      : copy["timeline.span"]
-          .replace("{from}", formatStamp(Math.min(...times)))
-          .replace("{to}", formatStamp(Math.max(...times)));
+  const spanTemplate = marks.length === 0 ? "" : copy["timeline.span"];
+  const spanFrom = marks.length === 0 ? 0 : Math.min(...times);
+  const spanTo = marks.length === 0 ? 0 : Math.max(...times);
+  const spanParts = spanTemplate.split("{from}");
+  const spanRest = (spanParts[1] ?? "").split("{to}");
 
   return (
     <footer className={`obs-timeline${quiet ? " is-static" : ""}`} aria-label={copy["timeline.label"]}>
@@ -55,7 +57,11 @@ export function Timeline({
       ) : (
         <>
           <p className="timeline-span" data-testid="timeline-span">
-            {span}
+            {spanParts[0]}
+            <LocalTime ms={spanFrom} />
+            {spanRest[0]}
+            <LocalTime ms={spanTo} />
+            {spanRest[1] ?? ""}
           </p>
           <div className="timeline-track" data-testid="timeline-track" ref={trackRef}>
             {groups.map((group) => {
@@ -82,9 +88,13 @@ export function Timeline({
                   onClick={() => onSelect(group.refs[0] as string)}
                 >
                   <span className="timeline-stamp">
-                    {group.count > 1
-                      ? copy["timeline.group"].replace("{n}", String(group.count))
-                      : group.label}
+                    {group.count > 1 ? (
+                      copy["timeline.group"].replace("{n}", String(group.count))
+                    ) : (
+                      <time dateTime={group.title} title={group.title}>
+                        {group.label}
+                      </time>
+                    )}
                   </span>
                 </button>
               );

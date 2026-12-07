@@ -110,6 +110,9 @@ function isLedgerFragment(word: string, ledger: string[]): boolean {
 function englishWordsIn(text: string, ledger: string[], copyPlain: string[]): string[] {
   let rest = text;
   rest = rest.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g, " ");
+  // A readable local stamp replaced that UTC form. The month abbreviation
+  // is part of the clock, so it is removed with the stamp.
+  rest = rest.replace(/\b\d{1,2}\s+\p{L}{2,12}\.?\s+\d{4}(?:,\s*\d{2}:\d{2}:\d{2}|\s+\d{2}:\d{2}:\d{2})/gu, " ");
   rest = rest.replace(/\b[0-9a-f]{8,}\b/gi, " ");
   // A value the screen cut short is not a word. shortHash prints
   // "demo-spe…", and the fragment before the ellipsis has no language.

@@ -1,3 +1,4 @@
+import type { Lang } from "../lang.ts";
 import { parseLedger } from "../rail/parse.ts";
 import type { PolicyStore } from "../rail/parse.ts";
 import type { AgentRow, AgentsAnswer, PendingApproval, RailAction, RailInputs } from "../rail/types.ts";
@@ -30,16 +31,74 @@ const DEMO_ALLOW_MS = 1_788_800_001_100;
  */
 const GOLDEN_START_MS = DEMO_DEFER_MS - 20 * 60_000;
 const GOLDEN_MS_PER_FIXTURE_MS = 6_000;
-/** Sample sums in minor units (cents): an approved one and a larger one waiting. */
+/** English sample sums in minor units (cents): an approved one and a larger one waiting. */
 const DEMO_APPROVED_MINOR = 24_000;
 const DEMO_WAITING_MINOR = 185_000;
 const DEMO_CURRENCY = "USD";
+/**
+ * Turkish sample, same two spends: a transfer of ₺42.500,00 and a held
+ * ₺185.000,00. Minor units are kuruş.
+ */
+const DEMO_APPROVED_MINOR_TR = 4_250_000;
+const DEMO_WAITING_MINOR_TR = 18_500_000;
+const DEMO_CURRENCY_TR = "TRY";
 
-const demoRule = {
-  id: "spend-sample",
-  tool: "spend",
-  text: "Sample spend needs operator approval.",
-} as const;
+const DEMO_RULE_EN = "Sample spend needs operator approval.";
+const DEMO_RULE_TR = "Örnek harcama için operatör onayı gerekir.";
+const DEMO_PAYEE_EN = "example-payee";
+const DEMO_PAYEE_TR = "Örnek Tedarikçi A.Ş.";
+
+function sampleMoney(lang: Lang): { approved: number; waiting: number; currency: string; rule: string; payee: string } {
+  if (lang === "tr") {
+    return {
+      approved: DEMO_APPROVED_MINOR_TR,
+      waiting: DEMO_WAITING_MINOR_TR,
+      currency: DEMO_CURRENCY_TR,
+      rule: DEMO_RULE_TR,
+      payee: DEMO_PAYEE_TR,
+    };
+  }
+  return {
+    approved: DEMO_APPROVED_MINOR,
+    waiting: DEMO_WAITING_MINOR,
+    currency: DEMO_CURRENCY,
+    rule: DEMO_RULE_EN,
+    payee: DEMO_PAYEE_EN,
+  };
+}
+
+/**
+ * The golden fixture carries the default policy's English rule text. The
+ * Turkish sample shows the same rules, by id, in Turkish. The fixture itself
+ * is not changed, and the panel shows a rule's text without hashing it.
+ */
+const GOLDEN_RULE_TEXT_TR: Record<string, string> = {
+  "memory-get": "Belleği okumak için okuma kapsamı gerekir.",
+  "memory-put": "Belleğe yazmak için bellek kapsamı gerekir.",
+  "audit-explain": "Açıklamayı okumak için okuma kapsamı gerekir.",
+  "message-read": "Gelen kutusunu okumak için okuma kapsamı gerekir.",
+};
+
+function goldenPolicies(lang: Lang): PolicyStore {
+  const store = policyStore as PolicyStore;
+  if (lang !== "tr") return store;
+  const out: PolicyStore = {};
+  for (const [hash, doc] of Object.entries(store)) {
+    const rules = (doc as { rules?: unknown }).rules;
+    if (!Array.isArray(rules)) {
+      out[hash] = doc;
+      continue;
+    }
+    out[hash] = {
+      ...doc,
+      rules: rules.map((rule: { id?: unknown; text?: unknown }) => {
+        const text = typeof rule.id === "string" ? GOLDEN_RULE_TEXT_TR[rule.id] : undefined;
+        return text ? { ...rule, text } : rule;
+      }),
+    } as PolicyStore[string];
+  }
+  return out;
+}
 
 function parseInputsJsonl(text: string): Record<string, RailInputs> {
   const out: Record<string, RailInputs> = {};
@@ -52,7 +111,9 @@ function parseInputsJsonl(text: string): Record<string, RailInputs> {
   return out;
 }
 
-function demoDefer(): RailAction {
+function demoDefer(lang: Lang): RailAction {
+  const money = sampleMoney(lang);
+  const demoRule = { id: "spend-sample", tool: "spend", text: money.rule };
   return {
     record: {
       claims: {
@@ -75,7 +136,9 @@ function demoDefer(): RailAction {
   };
 }
 
-function demoAllow(): RailAction {
+function demoAllow(lang: Lang): RailAction {
+  const money = sampleMoney(lang);
+  const demoRule = { id: "spend-sample", tool: "spend", text: money.rule };
   return {
     record: {
       claims: {
@@ -114,7 +177,9 @@ function demoAllow(): RailAction {
   };
 }
 
-function demoWaiting(): RailAction {
+function demoWaiting(lang: Lang): RailAction {
+  const money = sampleMoney(lang);
+  const demoRule = { id: "spend-sample", tool: "spend", text: money.rule };
   return {
     record: {
       claims: {
@@ -137,11 +202,11 @@ function demoWaiting(): RailAction {
   };
 }
 
-export function loadDemoActions(): RailAction[] {
+export function loadDemoActions(lang: Lang = "en"): RailAction[] {
   const golden = parseLedger(
     decisionsText,
     effectsText,
-    policyStore as PolicyStore,
+    goldenPolicies(lang),
     parseInputsJsonl(inputsText),
   ).map(onSampleClock);
   // parseLedger is newest-first. These two are the newest outward records so
@@ -149,7 +214,7 @@ export function loadDemoActions(): RailAction[] {
   // exhibit on golden message.read and the gate would keep measuring a thin pane.
   // The waiting spend sits after the resolved pair so the exhibit stays the
   // allow; the operator still has a pending row to tap on the records tab.
-  return [demoAllow(), demoDefer(), demoWaiting(), ...golden];
+  return [demoAllow(lang), demoDefer(lang), demoWaiting(lang), ...golden];
 }
 
 function onSampleClock(action: RailAction): RailAction {
@@ -161,17 +226,18 @@ function onSampleClock(action: RailAction): RailAction {
   };
 }
 
-export function loadDemoApprovals(): PendingApproval[] {
+export function loadDemoApprovals(lang: Lang = "en"): PendingApproval[] {
+  const money = sampleMoney(lang);
   return [
     {
       ref: DEMO_DEFER_REF,
       requestHash: DEMO_REQUEST_HASH,
       subject: "spend",
-      ruleText: demoRule.text,
+      ruleText: money.rule,
       inputsSummary: { count: 0, ids: [] },
-      amount: DEMO_APPROVED_MINOR,
-      currency: DEMO_CURRENCY,
-      payee: "example-payee",
+      amount: money.approved,
+      currency: money.currency,
+      payee: money.payee,
       expiresAtMs: DEMO_ALLOW_MS + 86_400_000,
       status: "approved",
       brain: "sample-brain",
@@ -181,11 +247,11 @@ export function loadDemoApprovals(): PendingApproval[] {
       ref: DEMO_WAIT_REF,
       requestHash: DEMO_WAIT_HASH,
       subject: "spend",
-      ruleText: demoRule.text,
+      ruleText: money.rule,
       inputsSummary: { count: 0, ids: [] },
-      amount: DEMO_WAITING_MINOR,
-      currency: DEMO_CURRENCY,
-      payee: "example-payee",
+      amount: money.waiting,
+      currency: money.currency,
+      payee: money.payee,
       expiresAtMs: DEMO_ALLOW_MS + 86_400_000,
       status: "pending",
       brain: "sample-brain",
@@ -252,8 +318,8 @@ export function demoAgents(
   return { fromMs: fromMs ?? 0, toMs: toMs ?? 0, agents, unattributed };
 }
 
-export function loadDemoAgents(): AgentsAnswer {
-  return demoAgents(loadDemoActions(), loadDemoApprovals());
+export function loadDemoAgents(lang: Lang = "en"): AgentsAnswer {
+  return demoAgents(loadDemoActions(lang), loadDemoApprovals(lang));
 }
 
 export function loadDemoReconcile(): ReconcileCardReport {

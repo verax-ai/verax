@@ -1,4 +1,6 @@
+import type { Lang } from "../lang.ts";
 import type { RailAction } from "../rail/types.ts";
+import { localClock, localStamp, utcStamp } from "./time.ts";
 
 export type TimelineMark = {
   ref: string;
@@ -7,10 +9,9 @@ export type TimelineMark = {
   stamp: string;
 };
 
+/** The exact UTC stamp. Display uses localStamp; this one is the value. */
 export function formatStamp(ms: number): string {
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return "not measured";
-  return d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  return utcStamp(ms) || "not measured";
 }
 
 /**
@@ -76,8 +77,10 @@ export function timelineGroups(
   trackWidthPx: number,
   markWidthPx: number,
   short: boolean,
+  lang: Lang = "en",
 ): TimelineGroup[] {
-  const stamp = (ms: number) => (short ? shortStamp(ms) : formatStamp(ms));
+  // The label is what a person reads. The title stays the UTC stamp.
+  const stamp = (ms: number) => (short ? localClock(ms, lang) : localStamp(ms, lang));
   const rows = [...marks].sort((a, b) => a.timestampMs - b.timestampMs);
   if (trackWidthPx <= 0 || markWidthPx <= 0) {
     return rows.map((m) => ({

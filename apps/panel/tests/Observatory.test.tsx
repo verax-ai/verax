@@ -178,9 +178,11 @@ describe("observatory", () => {
     render(<Observatory actions={actions} status="ok" demo={false} />);
     expect(screen.queryByTestId("rail-records")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
-    // From the other tabs the rail is the only way back into a record, so it
-    // has to still be there.
-    expect(screen.getByTestId("rail-records").textContent ?? "").toMatch(/memory\.|spend|audit\./);
+    // Status keeps the roster rail. The records list and the decision detail
+    // stay on the records tab, so this tab does not draw either of them.
+    expect(screen.queryByTestId("rail-records")).toBeNull();
+    expect(document.querySelector(".detail-pane")).toBeNull();
+    expect(document.querySelector(".obs-left")).not.toBeNull();
   });
 
   it("gives the records tab no rail, and keeps the facts the rail carried", () => {
@@ -198,9 +200,11 @@ describe("observatory", () => {
     // Dropping the rail must not drop what it said: projects are still not
     // bound, and a screen that stops saying so is claiming more than it has.
     expect(source).toContain(copy["records.source.noProjects"]);
-    // From the status tab the rail is the only way into a record.
+    // Status keeps the roster rail. It is not a second copy of the records.
     fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
     expect(document.querySelector(".obs-left")).not.toBeNull();
+    expect(screen.queryByTestId("rail-records")).toBeNull();
+    expect(document.querySelector(".detail-pane")).toBeNull();
   });
 
   it("names the ledger empty of agents instead of printing an empty line", () => {
@@ -426,9 +430,8 @@ describe("observatory", () => {
     expect(labels.length).toBe(6);
     expect(labels.every((t) => t !== "" && !/^n\d+$/.test(t))).toBe(true);
     fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
-    const rail = screen.getByTestId("rail-records").textContent ?? "";
-    expect(rail).not.toMatch(/^n1$/);
-    expect(rail).toMatch(/memory\.|spend|audit\./);
+    expect(screen.queryByTestId("rail-records")).toBeNull();
+    expect(document.querySelector(".detail-pane")).toBeNull();
   });
 
   it("writes what an empty ledger is, instead of looking broken", () => {
