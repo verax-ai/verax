@@ -3,7 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.tsx";
-import { VERIFY_COMMAND, buildAuditPack, decisionKey, effectKey, mergeRows } from "../src/audit-pack.ts";
+import { VERIFY_COMMAND, buildAuditPack, mergeRows } from "../src/audit-pack.ts";
 import { panelCopy } from "../src/copy.ts";
 import { Observatory } from "../src/observatory/Observatory.tsx";
 import { loadDemoActions, loadDemoApprovals } from "../src/observatory/demo.ts";
@@ -11,7 +11,8 @@ import { OutcomeLabel } from "../src/records/OutcomeLabel.tsx";
 import { LocalTime } from "../src/records/LocalTime.tsx";
 import { outcomeText } from "../src/records/line.ts";
 import { formatMinor } from "../src/records/money.ts";
-import { localStamp, utcStamp } from "../src/records/time.ts";
+import { localDate, localStamp, utcStamp } from "../src/records/time.ts";
+import { sameLocalDay } from "../src/records/timeline.ts";
 import type { PendingApproval, RailAction } from "../src/rail/types.ts";
 import { setLang } from "./with-lang.ts";
 
@@ -99,6 +100,20 @@ describe("local time", () => {
     expect(el?.querySelector("wbr")).toBeTruthy();
     expect(el?.textContent).toBe(localStamp(STAMP_MS, "tr"));
     expect(el?.getAttribute("datetime")).toBe(utcStamp(STAMP_MS));
+  });
+
+  it("keeps milliseconds in the UTC value when the instant has them", () => {
+    expect(utcStamp(Date.UTC(2026, 8, 7, 16, 53, 21, 356))).toBe("2026-09-07T16:53:21.356Z");
+    expect(utcStamp(Date.UTC(2026, 8, 7, 16, 53, 21, 0))).toBe("2026-09-07T16:53:21Z");
+  });
+
+  it("drops the date from strip labels only when every mark falls on one local day", () => {
+    const early = Date.UTC(2026, 8, 7, 0, 30);
+    const late = Date.UTC(2026, 8, 7, 23, 30);
+    const mark = (ms: number, ref: string) => ({ ref, timestampMs: ms, leftPct: 0, stamp: utcStamp(ms) });
+    const marks = [mark(early, "a"), mark(late, "b")];
+    expect(sameLocalDay(marks, "tr")).toBe(localDate(early, "tr") === localDate(late, "tr"));
+    expect(sameLocalDay([mark(early, "a")], "en")).toBe(true);
   });
 });
 
@@ -261,13 +276,16 @@ describe("audit pack", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("keeps the first row for a ref, and omits the sample mark when the ledger is live", () => {
+  it("drops only an exact repeat, keeps two different rows that share a ref, and omits the sample mark when the ledger is live", () => {
     const first = { claims: { ref: "a" }, n: 1 };
-    const rewrite = { claims: { ref: "a" }, n: 2 };
+    const other = { claims: { ref: "a" }, n: 2 };
     const extra = { claims: { ref: "b" }, n: 3 };
-    expect(mergeRows([first], [rewrite, extra], decisionKey)).toEqual([first, extra]);
-    const effect = { row: { ref: "e" }, k: 1 };
-    expect(mergeRows([effect], [{ row: { ref: "e" }, k: 2 }], effectKey)[0]).toBe(effect);
+    expect(mergeRows([first], [{ claims: { ref: "a" }, n: 1 }, other, extra])).toEqual([first, other, extra]);
+    const effect = { row: { ref: "e", kind: "effect" } };
+    const refused = { row: { ref: "e", kind: "duplicate-effect" } };
+    const merged = mergeRows([effect], [{ row: { ref: "e", kind: "effect" } }, refused]);
+    expect(merged).toEqual([effect, refused]);
+    expect(merged[0]).toBe(effect);
     const live = buildAuditPack({
       demo: false,
       decisions: [first],
@@ -336,6 +354,11 @@ describe("Turkish sample", () => {
     expect(document.body.textContent).not.toContain("example-payee");
     expect(document.body.textContent).not.toContain("Sample spend needs operator approval.");
     expect(held).not.toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Kaydı incele" })[0]!);
+    await waitFor(() => {
+      expect(screen.getByTestId("inspect-failed").textContent).toContain("örnek veri");
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "EN" }));
     await waitFor(() => {
       expect(document.body.textContent).toContain(formatMinor(24_000, "USD", "en"));

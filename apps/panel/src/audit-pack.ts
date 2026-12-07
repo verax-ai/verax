@@ -55,36 +55,28 @@ export function downloadAuditPack(pack: AuditPack, at: Date): void {
   URL.revokeObjectURL(url);
 }
 
-export function decisionKey(row: unknown): string | null {
-  if (!row || typeof row !== "object") return null;
-  const ref = (row as { claims?: { ref?: unknown } }).claims?.ref;
-  return typeof ref === "string" && ref !== "" ? ref : null;
-}
-
-export function effectKey(row: unknown): string | null {
-  if (!row || typeof row !== "object") return null;
-  const ref = (row as { row?: { ref?: unknown } }).row?.ref;
-  return typeof ref === "string" && ref !== "" ? ref : null;
-}
-
-/** Keep the first object for a ref. A later copy of the same row is not rewritten. */
-export function mergeRows(
-  held: readonly unknown[],
-  incoming: readonly unknown[],
-  keyOf: (row: unknown) => string | null,
-): unknown[] {
-  const seen = new Set<string>();
-  const out: unknown[] = [];
-  const take = (row: unknown) => {
-    const key = keyOf(row);
-    if (key) {
-      if (seen.has(key)) return;
-      seen.add(key);
+/**
+ * A poll answers with rows the panel may already hold. An incoming row equal
+ * to one held is that row again, and the held object stays. A ref is not a
+ * row's identity: the ledger can hold an effect and its duplicate-effect
+ * refusal under one ref, and the pack keeps both.
+ */
+export function mergeRows(held: readonly unknown[], incoming: readonly unknown[]): unknown[] {
+  const unmatched = new Map<string, number>();
+  for (const row of held) {
+    const key = JSON.stringify(row);
+    unmatched.set(key, (unmatched.get(key) ?? 0) + 1);
+  }
+  const out = [...held];
+  for (const row of incoming) {
+    const key = JSON.stringify(row);
+    const left = unmatched.get(key) ?? 0;
+    if (left > 0) {
+      unmatched.set(key, left - 1);
+      continue;
     }
     out.push(row);
-  };
-  for (const row of held) take(row);
-  for (const row of incoming) take(row);
+  }
   return out;
 }
 

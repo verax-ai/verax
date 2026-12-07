@@ -8,11 +8,15 @@ import type { Lang } from "../lang.ts";
  */
 const LOCALE: Record<Lang, string> = { en: "en-GB", tr: "tr" };
 
-/** Exact UTC stamp, no milliseconds. Empty when the instant cannot be read. */
+/**
+ * Exact UTC stamp. Milliseconds are kept when the instant has them and left
+ * out when they are zero. Empty when the instant cannot be read.
+ */
 export function utcStamp(ms: number): string {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const iso = d.toISOString();
+  return iso.endsWith(".000Z") ? `${iso.slice(0, -5)}Z` : iso;
 }
 
 function parts(ms: number, lang: Lang): Record<string, string> | null {

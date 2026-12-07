@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseInventory, type Inventory } from "@verax-ai/inventory";
 import { Observatory, type Healthz, type LedgerError } from "./observatory/Observatory.tsx";
-import { decisionKey, effectKey, mergeRows, rowsFromActions } from "./audit-pack.ts";
+import { mergeRows, rowsFromActions } from "./audit-pack.ts";
 import { loadDemoActions, loadDemoAgents, loadDemoApprovals, loadDemoReconcile } from "./observatory/demo.ts";
 import { readLang, type Lang } from "./lang.ts";
 import { mergeActions } from "./rail/merge.ts";
@@ -338,8 +338,8 @@ export function App() {
         return;
       }
       setLastReadMs(Date.now());
-      setLedgerDecisions((held) => mergeRows(held, Array.isArray(body.decisions) ? body.decisions : [], decisionKey));
-      setLedgerEffects((held) => mergeRows(held, Array.isArray(body.effects) ? body.effects : [], effectKey));
+      setLedgerDecisions((held) => mergeRows(held, Array.isArray(body.decisions) ? body.decisions : []));
+      setLedgerEffects((held) => mergeRows(held, Array.isArray(body.effects) ? body.effects : []));
       setPending(Array.isArray(body.approvals) ? body.approvals : []);
       const fresh = rowsOf(body);
       if (fresh.length > 0) setActions((held) => mergeActions(held, fresh));
@@ -365,8 +365,8 @@ export function App() {
       const body = await readLedger(`from=0&to=${oldestMs}&limit=${PAGE}`);
       if (!body) return;
       setMore(body.more === true);
-      setLedgerDecisions((held) => mergeRows(held, Array.isArray(body.decisions) ? body.decisions : [], decisionKey));
-      setLedgerEffects((held) => mergeRows(held, Array.isArray(body.effects) ? body.effects : [], effectKey));
+      setLedgerDecisions((held) => mergeRows(held, Array.isArray(body.decisions) ? body.decisions : []));
+      setLedgerEffects((held) => mergeRows(held, Array.isArray(body.effects) ? body.effects : []));
       const older = rowsOf(body);
       if (older.length > 0) setActions((held) => mergeActions(held, older));
     } catch {
@@ -498,6 +498,8 @@ export function App() {
           void restartCodeFlow();
         }}
         onContest={async (ref) => {
+          // The sample has no body to re-audit against, and it never asks the network.
+          if (demo || wantDemo()) return { error: panelCopy(readLang())["inspect.demo"] };
           const res = await authorizedFetch(`/api/contest/${encodeURIComponent(ref)}`, { method: "POST" });
           const body = (await res.json().catch(() => ({}))) as {
             error?: unknown;

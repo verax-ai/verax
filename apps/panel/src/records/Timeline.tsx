@@ -3,7 +3,7 @@ import { panelCopy } from "../copy.ts";
 import type { RailAction } from "../rail/types.ts";
 import { readLang } from "../lang.ts";
 import { LocalTime } from "./LocalTime.tsx";
-import { sameUtcDay, timelineGroups, timelineMarks } from "./timeline.ts";
+import { sameLocalDay, timelineGroups, timelineMarks } from "./timeline.ts";
 
 /** Wide enough for a time of day plus the mark's own padding and border. */
 const MARK_WIDTH_PX = 88;
@@ -41,7 +41,7 @@ export function Timeline({
   }, [measure]);
 
   const lang = readLang();
-  const short = sameUtcDay(marks);
+  const short = sameLocalDay(marks, lang);
   const groups = timelineGroups(marks, trackWidth, MARK_WIDTH_PX, short, lang);
   const times = marks.map((m) => m.timestampMs);
   const spanTemplate = marks.length === 0 ? "" : copy["timeline.span"];
