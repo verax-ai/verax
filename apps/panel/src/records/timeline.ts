@@ -1,6 +1,6 @@
 import type { Lang } from "../lang.ts";
 import type { RailAction } from "../rail/types.ts";
-import { localClock, localDate, localStamp } from "./time.ts";
+import { localClock, localDate, localStamp, utcStamp } from "./time.ts";
 
 export type TimelineMark = {
   ref: string;
@@ -10,7 +10,7 @@ export type TimelineMark = {
 };
 
 /**
- * The strip's UTC stamp to the second, as before local display. Display uses
+ * The strip mark's UTC stamp to the second (mark.stamp). Display uses
  * localStamp; a <time> element carries utcStamp, which keeps milliseconds.
  */
 export function formatStamp(ms: number): string {
@@ -54,6 +54,11 @@ export type TimelineGroup = {
   count: number;
 };
 
+/** The value a strip mark carries in dateTime and title: exact, milliseconds kept. */
+function exactStamp(ms: number): string {
+  return utcStamp(ms) || formatStamp(ms);
+}
+
 export function sameUtcDay(marks: readonly TimelineMark[]): boolean {
   if (marks.length === 0) return true;
   const day = (ms: number) => formatStamp(ms).slice(0, 10);
@@ -96,7 +101,7 @@ export function timelineGroups(
       refs: [m.ref],
       leftPx: -1,
       label: stamp(m.timestampMs),
-      title: formatStamp(m.timestampMs),
+      title: exactStamp(m.timestampMs),
       count: 1,
     }));
   }
@@ -117,7 +122,7 @@ export function timelineGroups(
     refs: g.refs,
     leftPx: g.leftPx,
     label: g.refs.length === 1 ? stamp(g.times[0]!) : String(g.refs.length),
-    title: g.times.map((t) => formatStamp(t)).join(" · "),
+    title: g.times.map((t) => exactStamp(t)).join(" · "),
     count: g.refs.length,
   }));
 }

@@ -86,11 +86,11 @@ describe("timeline marks", () => {
     // The label is the display, in the viewer's zone. The title is the UTC value.
     const one = timelineGroups(oneDay, 1000, 88, true);
     assert.equal(one[0]?.label, localClock(1788714791356, "en"));
-    assert.equal(one[0]?.title, "2026-09-06T17:13:11Z");
+    assert.equal(one[0]?.title, "2026-09-06T17:13:11.356Z");
     const across = timelineMarks([at("a", 1788714791356), at("b", 1788714791356 + 86_400_000)]);
     assert.equal(sameUtcDay(across), false);
     const wide = timelineGroups(across, 1000, 88, false);
     assert.equal(wide[0]?.label, localStamp(1788714791356, "en"));
-    assert.equal(wide[0]?.title, "2026-09-06T17:13:11Z");
+    assert.equal(wide[0]?.title, "2026-09-06T17:13:11.356Z");
   });
 });

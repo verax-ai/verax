@@ -126,8 +126,8 @@ describe("10 TRY spend record", () => {
     // The visible text is the local time of day (display). The title and the
     // datetime attribute stay the UTC value.
     expect(selected?.textContent?.trim()).toBe(localClock(1788714791356, "tr"));
-    expect(selected?.getAttribute("title")).toBe("2026-09-06T17:13:11Z");
-    expect(selected?.querySelector("time")?.getAttribute("datetime")).toBe("2026-09-06T17:13:11Z");
+    expect(selected?.getAttribute("title")).toBe("2026-09-06T17:13:11.356Z");
+    expect(selected?.querySelector("time")?.getAttribute("datetime")).toBe("2026-09-06T17:13:11.356Z");
     expect(document.body.textContent).not.toMatch(/Conarium|Tugra|Tuğra|Cedulon/);
   });
 });

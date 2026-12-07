@@ -11,8 +11,8 @@ import { OutcomeLabel } from "../src/records/OutcomeLabel.tsx";
 import { LocalTime } from "../src/records/LocalTime.tsx";
 import { outcomeText } from "../src/records/line.ts";
 import { formatMinor } from "../src/records/money.ts";
-import { localDate, localStamp, utcStamp } from "../src/records/time.ts";
-import { sameLocalDay } from "../src/records/timeline.ts";
+import { localStamp, utcStamp } from "../src/records/time.ts";
+import { Timeline } from "../src/records/Timeline.tsx";
 import type { PendingApproval, RailAction } from "../src/rail/types.ts";
 import { setLang } from "./with-lang.ts";
 
@@ -108,12 +108,61 @@ describe("local time", () => {
   });
 
   it("drops the date from strip labels only when every mark falls on one local day", () => {
-    const early = Date.UTC(2026, 8, 7, 0, 30);
-    const late = Date.UTC(2026, 8, 7, 23, 30);
-    const mark = (ms: number, ref: string) => ({ ref, timestampMs: ms, leftPct: 0, stamp: utcStamp(ms) });
-    const marks = [mark(early, "a"), mark(late, "b")];
-    expect(sameLocalDay(marks, "tr")).toBe(localDate(early, "tr") === localDate(late, "tr"));
-    expect(sameLocalDay([mark(early, "a")], "en")).toBe(true);
+    // Pinned to Istanbul (UTC+3): 20:30Z and 21:30Z are one UTC day but two
+    // local days, so the old UTC-day rule printed bare clocks here.
+    const before = process.env.TZ;
+    process.env.TZ = "Europe/Istanbul";
+    try {
+      setLang("tr");
+      const action = (ref: string, timestampMs: number) =>
+        ({
+          record: {
+            claims: {
+              subject: "spend",
+              decision: "allow",
+              reasonCode: "allow",
+              timestampMs,
+              decider: "verax-proxy",
+              ref,
+              policyHash: "aa",
+              effectHash: null,
+            },
+          },
+          effect: null,
+          rule: null,
+          finding: null,
+        }) as unknown as RailAction;
+      const labels = () =>
+        [...document.querySelectorAll(".timeline-mark time")].map((el) => ({
+          text: el.textContent,
+          value: el.getAttribute("datetime"),
+        }));
+
+      const across = render(
+        <Timeline
+          actions={[action("a", Date.UTC(2026, 8, 7, 20, 30, 0, 125)), action("b", Date.UTC(2026, 8, 7, 21, 30))]}
+          selected={null}
+          onSelect={() => {}}
+        />,
+      );
+      expect(labels()).toEqual([
+        { text: "7 Eyl 2026 23:30:00", value: "2026-09-07T20:30:00.125Z" },
+        { text: "8 Eyl 2026 00:30:00", value: "2026-09-07T21:30:00Z" },
+      ]);
+      across.unmount();
+
+      render(
+        <Timeline
+          actions={[action("a", Date.UTC(2026, 8, 7, 20, 0)), action("b", Date.UTC(2026, 8, 7, 20, 30))]}
+          selected={null}
+          onSelect={() => {}}
+        />,
+      );
+      expect(labels().map((l) => l.text)).toEqual(["23:00:00", "23:30:00"]);
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
   });
 });
 
