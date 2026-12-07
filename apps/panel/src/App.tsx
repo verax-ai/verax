@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { parseInventory, type Inventory } from "@verax-ai/inventory";
 import { Observatory, type Healthz, type LedgerError } from "./observatory/Observatory.tsx";
+import { mergeRows, rowsFromActions } from "./audit-pack.ts";
 import { loadDemoActions, loadDemoAgents, loadDemoApprovals, loadDemoReconcile } from "./observatory/demo.ts";
+import { readLang, type Lang } from "./lang.ts";
 import { mergeActions } from "./rail/merge.ts";
 import { parseLedgerRows } from "./rail/parse.ts";
 import type {
@@ -94,6 +96,10 @@ export function App() {
   // screen draws it, and says so when it could not be read.
   const [agents, setAgents] = useState<AgentsAnswer | null>(null);
   const [agentsFailed, setAgentsFailed] = useState(false);
+  // The audit pack quotes these as /api/ledger gave them. The sample fills
+  // them from the rows it already holds, and never asks the network.
+  const [ledgerDecisions, setLedgerDecisions] = useState<unknown[]>([]);
+  const [ledgerEffects, setLedgerEffects] = useState<unknown[]>([]);
   // Null until the body answers: an unknown switch is not drawn as "running".
   const [halt, setHalt] = useState<HaltState | null>(null);
   const pollRef = useRef<() => Promise<void>>(async () => undefined);
@@ -206,6 +212,20 @@ export function App() {
     }
   }, [showPasskey]);
 
+  /** The sample for one language. It fills the screen from rows it already holds. */
+  const showSample = useCallback((lang: Lang) => {
+    const sample = loadDemoActions(lang);
+    const held = rowsFromActions(sample);
+    setActions(sample);
+    setPending(loadDemoApprovals(lang));
+    setReconcileReport(loadDemoReconcile());
+    setAgents(loadDemoAgents(lang));
+    setAgentsFailed(false);
+    setLedgerDecisions(held.decisions);
+    setLedgerEffects(held.effects);
+    setDemo(true);
+  }, []);
+
   /** The newest page, replacing whatever the screen held. */
   const load = useCallback(async () => {
     if (wantDemo()) {
@@ -214,17 +234,12 @@ export function App() {
       // early return below; once the session worked, an empty real ledger
       // overwrote the sample and demo=1 showed nothing.
       if (actions.length === 0) {
-        setActions(loadDemoActions());
-        setPending(loadDemoApprovals());
-        setReconcileReport(loadDemoReconcile());
+        showSample(readLang());
         // The agents table is the body's reading of its ledger. The sample has
         // no body to ask, so it is counted off the sample's own rows rather
         // than left out: the published screen used to show less than the
         // product, and a visitor had no way to know why.
-        setAgents(loadDemoAgents());
-        setAgentsFailed(false);
         setHalt({ halted: false });
-        setDemo(true);
         setStatus("ok");
         setLastReadMs(Date.now());
       }
@@ -246,6 +261,8 @@ export function App() {
         return;
       }
       const parsed = rowsOf(body);
+      setLedgerDecisions(Array.isArray(body.decisions) ? body.decisions : []);
+      setLedgerEffects(Array.isArray(body.effects) ? body.effects : []);
       setLastReadMs(Date.now());
       setDemo(false);
       setMore(body.more === true);
@@ -270,7 +287,7 @@ export function App() {
         setError({ code: "network", detail: null });
       }
     }
-  }, [actions.length, loadAgents, loadHalt, loadHealth, loadInventory, readLedger, showPasskey]);
+  }, [actions.length, loadAgents, loadHalt, loadHealth, loadInventory, readLedger, showPasskey, showSample]);
 
   /** One press of the stop or resume button; the screen then reads the body again. */
   const pressSwitch = useCallback(
@@ -321,6 +338,8 @@ export function App() {
         return;
       }
       setLastReadMs(Date.now());
+      setLedgerDecisions((held) => mergeRows(held, Array.isArray(body.decisions) ? body.decisions : []));
+      setLedgerEffects((held) => mergeRows(held, Array.isArray(body.effects) ? body.effects : []));
       setPending(Array.isArray(body.approvals) ? body.approvals : []);
       const fresh = rowsOf(body);
       if (fresh.length > 0) setActions((held) => mergeActions(held, fresh));
@@ -346,6 +365,8 @@ export function App() {
       const body = await readLedger(`from=0&to=${oldestMs}&limit=${PAGE}`);
       if (!body) return;
       setMore(body.more === true);
+      setLedgerDecisions((held) => mergeRows(held, Array.isArray(body.decisions) ? body.decisions : []));
+      setLedgerEffects((held) => mergeRows(held, Array.isArray(body.effects) ? body.effects : []));
       const older = rowsOf(body);
       if (older.length > 0) setActions((held) => mergeActions(held, older));
     } catch {
@@ -463,20 +484,22 @@ export function App() {
         onOlder={() => void loadOlder()}
         agents={agents}
         agentsFailed={agentsFailed}
+        ledgerDecisions={ledgerDecisions}
+        ledgerEffects={ledgerEffects}
+        onLanguage={(lang) => {
+          if (demo || wantDemo()) showSample(lang);
+        }}
         onRefresh={() => void load()}
         onShowDemo={() => {
-          setActions(loadDemoActions());
-          setPending(loadDemoApprovals());
-          setReconcileReport(loadDemoReconcile());
-          setAgents(loadDemoAgents());
-          setAgentsFailed(false);
+          showSample(readLang());
           setHalt({ halted: false });
-          setDemo(true);
         }}
         onSignIn={() => {
           void restartCodeFlow();
         }}
         onContest={async (ref) => {
+          // The sample has no body to re-audit against, and it never asks the network.
+          if (demo || wantDemo()) return { error: panelCopy(readLang())["inspect.demo"] };
           const res = await authorizedFetch(`/api/contest/${encodeURIComponent(ref)}`, { method: "POST" });
           const body = (await res.json().catch(() => ({}))) as {
             error?: unknown;

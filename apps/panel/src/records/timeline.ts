@@ -1,4 +1,6 @@
+import type { Lang } from "../lang.ts";
 import type { RailAction } from "../rail/types.ts";
+import { localClock, localDate, localStamp, utcStamp } from "./time.ts";
 
 export type TimelineMark = {
   ref: string;
@@ -7,6 +9,10 @@ export type TimelineMark = {
   stamp: string;
 };
 
+/**
+ * The strip mark's UTC stamp to the second (mark.stamp). Display uses
+ * localStamp; a <time> element carries utcStamp, which keeps milliseconds.
+ */
 export function formatStamp(ms: number): string {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return "not measured";
@@ -48,11 +54,9 @@ export type TimelineGroup = {
   count: number;
 };
 
-/** Time of day, for a strip whose records all fall on one UTC day. */
-export function shortStamp(ms: number): string {
-  const full = formatStamp(ms);
-  const t = full.indexOf("T");
-  return t === -1 ? full : full.slice(t + 1);
+/** The value a strip mark carries in dateTime and title: exact, milliseconds kept. */
+function exactStamp(ms: number): string {
+  return utcStamp(ms) || formatStamp(ms);
 }
 
 export function sameUtcDay(marks: readonly TimelineMark[]): boolean {
@@ -60,6 +64,16 @@ export function sameUtcDay(marks: readonly TimelineMark[]): boolean {
   const day = (ms: number) => formatStamp(ms).slice(0, 10);
   const first = day(marks[0]!.timestampMs);
   return marks.every((m) => day(m.timestampMs) === first);
+}
+
+/**
+ * The strip prints times in the viewer's zone, so whether a label can drop
+ * its date is decided on the viewer's day, not the UTC day.
+ */
+export function sameLocalDay(marks: readonly TimelineMark[], lang: Lang): boolean {
+  if (marks.length === 0) return true;
+  const first = localDate(marks[0]!.timestampMs, lang);
+  return marks.every((m) => localDate(m.timestampMs, lang) === first);
 }
 
 /**
@@ -76,8 +90,10 @@ export function timelineGroups(
   trackWidthPx: number,
   markWidthPx: number,
   short: boolean,
+  lang: Lang = "en",
 ): TimelineGroup[] {
-  const stamp = (ms: number) => (short ? shortStamp(ms) : formatStamp(ms));
+  // The label is what a person reads. The title stays the UTC stamp.
+  const stamp = (ms: number) => (short ? localClock(ms, lang) : localStamp(ms, lang));
   const rows = [...marks].sort((a, b) => a.timestampMs - b.timestampMs);
   if (trackWidthPx <= 0 || markWidthPx <= 0) {
     return rows.map((m) => ({
@@ -85,7 +101,7 @@ export function timelineGroups(
       refs: [m.ref],
       leftPx: -1,
       label: stamp(m.timestampMs),
-      title: formatStamp(m.timestampMs),
+      title: exactStamp(m.timestampMs),
       count: 1,
     }));
   }
@@ -106,7 +122,7 @@ export function timelineGroups(
     refs: g.refs,
     leftPx: g.leftPx,
     label: g.refs.length === 1 ? stamp(g.times[0]!) : String(g.refs.length),
-    title: g.times.map((t) => formatStamp(t)).join(" · "),
+    title: g.times.map((t) => exactStamp(t)).join(" · "),
     count: g.refs.length,
   }));
 }

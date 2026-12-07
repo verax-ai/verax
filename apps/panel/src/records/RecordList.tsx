@@ -5,6 +5,8 @@ import type { ReconcileCardReport } from "../ReconcileCard.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { filterActions, filterActive, type RecordFilter } from "./filter.ts";
 import { recordLine, statusWord, type RecordKind } from "./line.ts";
+import { LocalTime } from "./LocalTime.tsx";
+import { OutcomeLabel } from "./OutcomeLabel.tsx";
 import { countRecords, summarySentence } from "./summary.ts";
 
 const KINDS: readonly RecordKind[] = ["allow", "deny", "defer", "threw", "halted", "expired"];
@@ -169,8 +171,13 @@ export function RecordList({
                 >
                   <span className={`record-status ${line.kind}`}>{word}</span>
                   <span className="record-asked">{line.asked}</span>
+                  <span className="record-when">
+                    <LocalTime ms={action.record.claims.timestampMs} />
+                  </span>
                   <span className="record-rule">{line.rule}</span>
-                  <span className="record-outcome">{line.outcome}</span>
+                  <span className="record-outcome">
+                    <OutcomeLabel copy={copy} action={action} pending={pending} />
+                  </span>
                 </button>
               </li>
             );

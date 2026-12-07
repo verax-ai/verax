@@ -53,6 +53,14 @@ body {
     "time time";
   grid-template-columns: minmax(0, 1fr) minmax(26rem, 40rem);
 }
+/* The status tab keeps the roster rail and drops the decision pane. */
+.observatory.no-detail {
+  grid-template-areas:
+    "top top"
+    "left main"
+    "time time";
+  grid-template-columns: 15rem minmax(0, 1fr);
+}
 .obs-top {
   grid-area: top;
   display: flex;
@@ -248,7 +256,8 @@ body {
   /* .no-rail is the more specific selector, so a narrow screen has to name it
      too or the two-column rule would follow the phone down and overflow it. */
   .observatory,
-  .observatory.no-rail {
+  .observatory.no-rail,
+  .observatory.no-detail {
     grid-template-areas:
       "top"
       "main"
@@ -477,6 +486,7 @@ aside {
   grid-template-columns: 6.5rem 1fr;
   grid-template-areas:
     "status asked"
+    "status when"
     "status rule"
     "status outcome";
   gap: 0.15rem 1rem;
@@ -520,6 +530,11 @@ aside {
 .record-asked {
   grid-area: asked;
 }
+.record-when {
+  grid-area: when;
+  color: var(--mute);
+  font-size: var(--type-meta);
+}
 .record-rule {
   grid-area: rule;
   color: var(--mute);
@@ -527,6 +542,32 @@ aside {
 }
 .record-outcome {
   grid-area: outcome;
+  font-size: var(--type-meta);
+}
+.outcome-code {
+  color: var(--mute);
+  font-size: 0.85em;
+}
+.health-line {
+  margin: 0.35rem 0 0.85rem;
+}
+.health-line .health-state {
+  display: block;
+}
+.health-line.ok .health-state {
+  color: var(--ok);
+}
+.health-line.attention .health-state {
+  color: var(--accent);
+}
+.health-line.unknown .health-state {
+  color: var(--mute);
+}
+.health-note {
+  display: block;
+  max-width: 62ch;
+  margin-top: 0.15rem;
+  color: var(--mute);
   font-size: var(--type-meta);
 }
 .rail-records button {

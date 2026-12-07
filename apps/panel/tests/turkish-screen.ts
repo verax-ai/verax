@@ -6,6 +6,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const copyDir = join(here, "..", "src", "copy");
 const golden = join(here, "..", "..", "..", "packages", "proxy", "tests", "fixtures", "ledger-golden");
 const defaultPolicy = join(here, "..", "..", "..", "packages", "proxy", "policy", "default.json");
+const demoTr = join(here, "..", "src", "observatory", "demo-tr.json");
 
 function collectStrings(value: unknown, out: Set<string>): void {
   if (typeof value === "string" && value.length > 0) {
@@ -37,6 +38,8 @@ export function demoLedgerValues(): string[] {
   const out = new Set<string>();
   collectStrings(JSON.parse(readFileSync(join(golden, "policy-store.json"), "utf8")), out);
   collectStrings(JSON.parse(readFileSync(defaultPolicy, "utf8")), out);
+  // The Turkish sample's own values: rule texts and the fictional payee.
+  collectStrings(JSON.parse(readFileSync(demoTr, "utf8")), out);
   collectJsonl(join(golden, "decisions.jsonl"), out);
   collectJsonl(join(golden, "effects.jsonl"), out);
   collectJsonl(join(golden, "inputs.jsonl"), out);
@@ -110,6 +113,9 @@ function isLedgerFragment(word: string, ledger: string[]): boolean {
 function englishWordsIn(text: string, ledger: string[], copyPlain: string[]): string[] {
   let rest = text;
   rest = rest.replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g, " ");
+  // A readable local stamp replaced that UTC form. The month abbreviation
+  // is part of the clock, so it is removed with the stamp.
+  rest = rest.replace(/\b\d{1,2}\s+\p{L}{2,12}\.?\s+\d{4}(?:,\s*\d{2}:\d{2}:\d{2}|\s+\d{2}:\d{2}:\d{2})/gu, " ");
   rest = rest.replace(/\b[0-9a-f]{8,}\b/gi, " ");
   // A value the screen cut short is not a word. shortHash prints
   // "demo-spe…", and the fragment before the ellipsis has no language.
