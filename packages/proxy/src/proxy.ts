@@ -17,7 +17,7 @@ import { SerialQueue } from "./serial-queue.ts";
 import { diskProbe } from "./disk.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "./in-flight-log.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
-import { inputsLogFor } from "./inputs.ts";
+import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { modelForDecision } from "./model-record.ts";
 import { controlUnchanged, createControlMemory, syncHaltControl } from "./control-sync.ts";
 import { createOperatorRemovalMemory, operatorRemovalUnchanged, syncOperatorRemovalControl } from "./operator-removal-sync.ts";
@@ -25,6 +25,7 @@ import { createRevokeMemory, revokeUnchanged, syncRevokeControl } from "./revoke
 import {
   countedWork,
   hasPrimaryEffect,
+  indexedHoldAmbiguous,
   lookupDecisionByRef,
   lookupReauthByHash,
   lookupResolvedBy,
@@ -808,6 +809,32 @@ export function createProxy(deps: ProxyDeps) {
     }
   }
 
+  /** True when more than one decision shares this ref and they are not one principal. */
+  async function sharedHoldUnproven(heldRef: string): Promise<boolean> {
+    // The ref index already records each tenant alias. Reading the decision
+    // log here would grow with the ledger on every release.
+    const indexed = indexedHoldAmbiguous(deps.ledger, heldRef);
+    if (indexed !== null) return indexed;
+    const rows = (await deps.ledger.decisions()).filter((d) => d.claims.ref === heldRef);
+    if (rows.length <= 1) return false;
+    const keys = new Set<string>();
+    for (const row of rows) {
+      const hash = typeof row.claims.inputsHash === "string" ? row.claims.inputsHash : undefined;
+      const inputs = hash ? await inputsMatchingHash(inputsLog, heldRef, hash) : null;
+      const recorded = inputs?.principal;
+      if (!recorded || recorded.brain === "") return true;
+      keys.add(
+        tenantKey({
+          brain: recorded.brain,
+          iss: recorded.iss,
+          tenant: recorded.tenant,
+          org: recorded.org,
+        }),
+      );
+    }
+    return keys.size !== 1;
+  }
+
   return {
     approvals,
     inputsLog,
@@ -1068,7 +1095,10 @@ export function createProxy(deps: ProxyDeps) {
           // The approval file and the resolution index use the stored ref:
           // a client `_ref` under an issuer is already that scoped string, and
           // a minted ref is the nonce the operator was shown.
-          const existing = await lookupDecisionByRef(deps.ledger, given, tenantKey(principal));
+          // This proxy's inputs log, not only the one stashed on the ledger.
+          // A caller who passed a separate log would otherwise miss their own
+          // hold and be told ref-reuse.
+          const existing = await lookupDecisionByRef(deps.ledger, given, tenantKey(principal), inputsLog);
           if (existing) {
             const heldRef = existing.ref;
             if (existing.requestHash !== requestHash) {
@@ -1092,8 +1122,16 @@ export function createProxy(deps: ProxyDeps) {
                 if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", boundHit.ref) };
               }
-              const expiresAtMs = snap ? snap.expiresAtMs : existing.timestampMs + deps.policy.approvalTtlMs;
-              if (timestampMs > expiresAtMs) {
+              // The snapshot is the deadline fixed when the hold was written.
+              // The signed defer does not carry a TTL. With the snapshot gone,
+              // a policy hash that is not the hold's must not lend its
+              // approvalTtlMs: a restart with a longer TTL would run a hold
+              // whose time had passed. Same policy, same deadline as before.
+              const samePolicy = deps.policy.hash === existing.policyHash;
+              const expiresAtMs = snap
+                ? snap.expiresAtMs
+                : existing.timestampMs + (samePolicy ? deps.policy.approvalTtlMs : 0);
+              if ((!snap && !samePolicy) || timestampMs > expiresAtMs) {
                 const expireRef = deps.nonce();
                 await writeRecord({
                   decision: "deny",
@@ -1133,9 +1171,40 @@ export function createProxy(deps: ProxyDeps) {
                     ),
                   };
                 }
-                const bound = await inputsLog.get(allow.ref);
+                // The allow's signed inputs, the row its inputsHash names.
+                // The ref's last inputs row is not that record.
+                const bound =
+                  typeof allow.inputsHash === "string"
+                    ? await inputsMatchingHash(inputsLog, allow.ref, allow.inputsHash)
+                    : null;
                 if (bound?.approver?.resolves && bound.approver.resolves !== heldRef) {
                   return { kind: "done", result: deferred(given) };
+                }
+                const heldInputs =
+                  typeof existing.inputsHash === "string"
+                    ? await inputsMatchingHash(inputsLog, heldRef, existing.inputsHash)
+                    : null;
+                // Both principals, or neither release. The allow carries the
+                // principal approvePending signed; the hold is the row its own
+                // inputsHash names. Two unscoped rows under different keys do
+                // not prove which hold that allow resolved. Checked before a
+                // replay, so the other brain does not receive the recorded effect.
+                if (
+                  !sameTenant(principal, heldInputs?.principal) ||
+                  !sameTenant(principal, bound?.principal) ||
+                  (await sharedHoldUnproven(heldRef))
+                ) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "principal-mismatch",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
                 }
                 if (!snap?.allowRef) {
                   await approvals.updateStatus(heldRef, "approved", {
@@ -1321,20 +1390,6 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                const holdInputs = await inputsLog.get(heldRef);
-                if (!sameTenant(principal, holdInputs?.principal)) {
-                  return {
-                    kind: "done",
-                    result: await signedRetryDeny(
-                      "principal-mismatch",
-                      requestHash,
-                      resolved.inputs,
-                      timestampMs,
-                      call.name,
-                      heldRef,
-                    ),
-                  };
-                }
                 const started = launchInner(toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
                 if (!started) {
                   return {

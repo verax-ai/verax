@@ -291,6 +291,31 @@ export type DecisionIndexRow = {
 
 export type ResolutionHit = { ref: string; kind: "allow" | "expired" };
 
+/**
+ * True when two tenant aliases of `ref` point at different decision rows.
+ * A key is an alias only when it is not the row's own ref: a scoped ref
+ * `tenant:shown` is someone else's decision, not an alias of `shown`.
+ */
+function aliasesDisagree(byRef: Map<string, DecisionIndexRow>, ref: string): boolean {
+  let first: DecisionIndexRow | undefined;
+  for (const [key, row] of byRef) {
+    if (row.ref !== ref || key === ref) continue;
+    if (first === undefined) first = row;
+    else if (first.inputsHash !== row.inputsHash || first.timestampMs !== row.timestampMs) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the in-memory ref index shows two principals for this ref.
+ * Null when the ledger has no index; the caller then reads the decision log.
+ */
+export function indexedHoldAmbiguous(ledger: Ledger, ref: string): boolean | null {
+  const extra = ledger as Ledger & LedgerIndex;
+  if (typeof extra.ambiguousHold !== "function") return null;
+  return extra.ambiguousHold(ref);
+}
+
 function indexRowOf(signed: SignedDecisionRecord): DecisionIndexRow | null {
   if (typeof signed.claims.ref !== "string") return null;
   return {
@@ -340,6 +365,10 @@ export class MemoryLedger implements Ledger {
 
   lookupByRef(ref: string): DecisionIndexRow | null {
     return this.byRef.get(ref) ?? null;
+  }
+
+  ambiguousHold(ref: string): boolean {
+    return aliasesDisagree(this.byRef, ref);
   }
 
   noteTenantRef(key: string, ref: string): void {
@@ -1345,6 +1374,10 @@ export class FileLedger implements Ledger {
     return this.byRef.get(ref) ?? null;
   }
 
+  ambiguousHold(ref: string): boolean {
+    return aliasesDisagree(this.byRef, ref);
+  }
+
   noteTenantRef(key: string, ref: string): void {
     const row = this.byRef.get(ref);
     if (row) this.byRef.set(`${key}:${ref}`, row);
@@ -1502,6 +1535,8 @@ function signWindow(
 /** Extra methods on FileLedger / MemoryLedger. The Ledger interface stays closed. */
 type LedgerIndex = {
   lookupByRef?: (ref: string) => DecisionIndexRow | null;
+  /** True when two tenant aliases of this ref name different rows. Index only. */
+  ambiguousHold?: (ref: string) => boolean;
   noteTenantRef?: (key: string, ref: string) => void;
   hasPrimaryEffect?: (ref: string) => boolean;
   lookupResolvedBy?: (deferRef: string) => ResolutionHit | null;
@@ -1524,20 +1559,26 @@ function inputsLogOf(ledger: object): InputsByRef | null {
   return log;
 }
 
-/** Tenant key of the principal recorded for this decision. Null when it cannot be shown. */
-async function recordedTenantKey(ledger: Ledger, signed: SignedDecisionRecord): Promise<string | null> {
+/**
+ * Tenant key of the principal this decision's own inputsHash names.
+ * Null when it cannot be shown. A missing hash has no proof: the ref's last
+ * inputs row can be a later call's. A row that does not hash to the decision
+ * is not proof either, including when getMatching returns that row.
+ */
+async function recordedTenantKey(
+  ledger: Ledger,
+  signed: SignedDecisionRecord,
+  inputsLog?: InputsByRef,
+): Promise<string | null> {
   const ref = signed.claims.ref;
   if (typeof ref !== "string") return null;
-  const log = inputsLogOf(ledger);
+  const log = inputsLog ?? inputsLogOf(ledger);
   if (!log) return null;
-  const hash = typeof signed.claims.inputsHash === "string" ? signed.claims.inputsHash : undefined;
-  let inputs: DecisionInputs | null;
-  if (hash !== undefined && typeof log.getMatching === "function") inputs = await log.getMatching(ref, hash);
-  else {
-    inputs = await log.get(ref);
-    if (hash !== undefined && inputs && sha256Canonical(inputs) !== hash) inputs = null;
-  }
-  const principal = inputs?.principal;
+  if (typeof signed.claims.inputsHash !== "string") return null;
+  const hash = signed.claims.inputsHash;
+  const inputs = typeof log.getMatching === "function" ? await log.getMatching(ref, hash) : await log.get(ref);
+  if (!inputs || sha256Canonical(inputs) !== hash) return null;
+  const principal = inputs.principal;
   if (!principal || typeof principal.brain !== "string" || principal.brain === "") return null;
   return tenantKey({
     brain: principal.brain,
@@ -1551,6 +1592,7 @@ export async function lookupDecisionByRef(
   ledger: Ledger,
   ref: string,
   key?: string,
+  inputsLog?: InputsByRef,
 ): Promise<DecisionIndexRow | null> {
   const extra = ledger as Ledger & LedgerIndex;
   if (typeof extra.lookupByRef === "function") {
@@ -1564,13 +1606,14 @@ export async function lookupDecisionByRef(
   }
   // A row stored as `<tenantKey>:<ref>` is that tenant's. An unscoped ref is
   // returned only when its recorded principal has this key. No proof, no row.
+  // `inputsLog` is the proxy's own log when one was passed in separately.
   for (let i = decisions.length - 1; i >= 0; i -= 1) {
     const signed = decisions[i];
     if (signed && signed.claims.ref === `${key}:${ref}`) return indexRowOf(signed);
   }
   for (const signed of decisions) {
     if (signed.claims.ref !== ref) continue;
-    if ((await recordedTenantKey(ledger, signed)) === key) return indexRowOf(signed);
+    if ((await recordedTenantKey(ledger, signed, inputsLog)) === key) return indexRowOf(signed);
   }
   return null;
 }

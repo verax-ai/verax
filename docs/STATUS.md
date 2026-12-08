@@ -1024,17 +1024,30 @@ approval file, and in `verax approve`. That form is what the S1 rows pin
 a raw `_ref` already stored is `ref-reuse` and does not run the tool.
 
 A lookup that names a tenant, against a ledger with no ref index, returns a
-row only when the row is stored as `<tenantKey>:<ref>` or the inputs
-recorded for an unscoped row name a principal with that tenant key. It does
-not return another tenant's row. The release runs only when the inputs row
-stored for the held ref names a principal with the caller's tenant key. A
-mismatch is `principal-mismatch` and the tool does not run. Two issuer-less
-rows that share one unscoped ref, as a 0.12.0 ledger can, therefore do not
-both run on one approval.
+row only when the row is stored as `<tenantKey>:<ref>` or an unscoped row's
+own `inputsHash` matches an inputs row whose principal has that tenant key.
+A decision with no `inputsHash`, and a decision whose `inputsHash` does not
+match its inputs row, are not returned. The ref's last inputs row is not
+proof of the principal. The lookup reads the inputs log the proxy was given,
+so a log passed separately from the ledger still lets that caller release
+the hold once.
 
-When the approvals snapshot is missing, the hold expires at the held
-decision's timestamp plus `approvalTtlMs`. A retry after that is `expired`
-and the tool does not run. On an approval release the start mark is written
+The release runs only when both of these name the caller's tenant key: the
+inputs row matched by the held decision's own `inputsHash`, and the principal
+on the operator's allow record, read from the inputs row that record's
+`inputsHash` matches. If either differs, or either cannot be shown, the
+decision is `principal-mismatch` and the tool does not run. Two issuer-less
+rows that share one unscoped ref under different tenant keys, as a 0.12.0
+ledger can, do not prove which hold the operator approved. Neither caller's
+retry runs the tool.
+
+When the approvals snapshot is present, the hold expires at that snapshot's
+`expiresAtMs`. When the snapshot is missing and this process's policy hash
+is the hold's, the hold expires at the held decision's timestamp plus
+`approvalTtlMs`. When the snapshot is missing and the policy hash differs,
+the hold is `expired`. The signed defer does not carry a TTL, so a restart
+must not stretch the deadline with a longer one. A retry after expiry does
+not run the tool. On an approval release the start mark is written
 before the tool runs. If it cannot be written the decision is
 `in-flight-unwritable` and the tool does not run. A call that is not an
 approval release still runs when the mark cannot be written.
