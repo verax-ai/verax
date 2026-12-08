@@ -496,6 +496,42 @@ source, not evidence that an installation used that algorithm. A public key
 file is not evidence that the matching private key is present or that a
 service is using it.
 
+## Amount condition on a rule
+
+A rule may carry an `amount` block. It names the argument that holds the
+amount, a currency of three capital letters, and either a `currencyArgument`
+that must equal that currency or no currency argument, in which case the
+currency is fixed. `max` is a decimal string. At or below that maximum the
+rule's mode applies. Above it the call is held when `above` is `approve`
+and refused when `above` is `deny`. A missing or malformed amount is
+`amount-invalid`. A currency that differs is `amount-currency`. When the
+rule names no `currencyArgument`, a call that carries its own `currency`
+with a different value, or a value that is not a string, is
+`amount-currency` as well, and the tool does not run. A call with no own
+`currency` property still matches the fixed currency. The block is refused
+on `spend`, which keeps its own cap. A policy file with no `amount` key is
+unchanged.
+
+## The reference an operator approves
+
+A hold is released for the caller who was shown that ref, when the tool,
+the arguments digest and the policy hash match the held call. Another
+caller presenting that ref does not run the tool. The same ref with
+different arguments is `ref-reuse`.
+
+`verax approve <short-ref>` refuses as `ambiguous-ref` when that short ref
+matches more than one pending row, and approves nothing. It prints the
+full refs. Passing one full ref approves that row only.
+
+A pending approval is voided by a policy edit: the release is
+`policy-changed` and the tool does not run. The caller makes a fresh call.
+A release whose caller is not the tenant on the held inputs and on the
+operator's allow is `principal-mismatch`. A 0.12.0 ledger with two callers
+sharing one unscoped ref no longer releases either of them. If the start
+mark cannot be written, the decision is `in-flight-unwritable` and the
+tool does not run. With no state directory, a release that started and
+never recorded its effect is `outcome-unknown` on the next retry.
+
 ## What the body does beyond the gate
 
 Each line below is a row in the capability matrix in
@@ -506,7 +542,11 @@ true.
 - Approval: a held call is approved with `verax approve` on this
   machine, or through the operator door from another device with a passkey
   and an assertion for that request; the door is off unless an origin is
-  named for it. On Windows the CLI approve runs from a separate
+  named for it. A short ref that matches more than one pending row is
+  `ambiguous-ref` and approves nothing. A policy edit voids a pending
+  approval (`policy-changed`). A release for a caller who is not the tenant
+  on the held inputs and on the operator's allow is `principal-mismatch`.
+  On Windows the CLI approve runs from a separate
   administrator account. The passkey panel behind `verax desktop` is not
   released yet. The approver's operator id is bound into the signed record
   by hash.
