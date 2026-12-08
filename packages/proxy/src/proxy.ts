@@ -297,6 +297,10 @@ export function createProxy(deps: ProxyDeps) {
   const operatorRemovalMemory = createOperatorRemovalMemory();
   const taintMemory = createTaintMemory();
   const signedHashByRef = new Map<string, string>();
+  // Approval releases that started in this process and never recorded an
+  // effect. A ledger with no directory cannot leave a start file, so the
+  // next retry of that ref is refused here instead of running the tool again.
+  const unrecordedRelease = new Set<string>();
   let controlSyncReported = false;
   if (stateDir === null) {
     process.stderr.write("verax-proxy: halt and disk limits are inactive without a ledger directory\n");
@@ -700,10 +704,14 @@ export function createProxy(deps: ProxyDeps) {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts). An approval release does not
-    // run when that mark cannot be written.
+    // run when that mark cannot be written. With no directory the same fact
+    // is kept in this process: the ref is recorded before the tool runs and
+    // dropped only once the effect row lands.
     if (stateDir !== null) {
       const wrote = markStarted(stateDir, flightKey, dispatchedCall.name);
       if (requireMark && !wrote) return null;
+    } else if (requireMark) {
+      unrecordedRelease.add(flightKey);
     }
     const effectRecorded = { ok: false };
     const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
@@ -1149,6 +1157,23 @@ export function createProxy(deps: ProxyDeps) {
                 await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", expireRef) };
               }
+              // The running policy is not a licence for a hold made under
+              // another one. A missing snapshot already expired above, because
+              // the new document must not lend its TTL. With the snapshot
+              // still here the approval is void: the caller makes a fresh call.
+              if (deps.policy.hash !== existing.policyHash) {
+                return {
+                  kind: "done",
+                  result: await signedRetryDeny(
+                    "policy-changed",
+                    requestHash,
+                    resolved.inputs,
+                    timestampMs,
+                    call.name,
+                    heldRef,
+                  ),
+                };
+              }
               const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
               const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
               if (allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator") {
@@ -1234,10 +1259,14 @@ export function createProxy(deps: ProxyDeps) {
                 const flying = inFlight.get(heldRef);
                 if (flying) return { kind: "wait", work: flying, replayRef: allow.ref };
                 // An approved allow means "the operator said yes", not "it ran",
-                // so the first retry after an approval is the first run. Only a
-                // mark left on disk says a run was already started and never
-                // finished — that one cannot be run again.
-                if (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) {
+                // so the first retry after an approval is the first run. A mark
+                // left on disk, or the in-process record kept when there is no
+                // directory, says a run was already started and never finished.
+                // That one cannot be run again.
+                if (
+                  (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) ||
+                  (stateDir === null && unrecordedRelease.has(heldRef))
+                ) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
                     decision: "deny",
@@ -1653,7 +1682,12 @@ export function createProxy(deps: ProxyDeps) {
         // `:threw` could not be written, or the tool returned and its effect
         // row could not be written. A retry then answers outcome-unknown
         // instead of running again. A returned tool is not recorded as `:threw`.
-        if (plan.effectRecorded.ok && stateDir !== null) markEnded(stateDir, plan.key);
+        // With no directory the in-process record is that mark: it is dropped
+        // only after the effect row lands.
+        if (plan.effectRecorded.ok) {
+          if (stateDir !== null) markEnded(stateDir, plan.key);
+          else unrecordedRelease.delete(plan.key);
+        }
       }
     },
   };

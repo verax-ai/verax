@@ -244,7 +244,9 @@ function ownArgument(args: Record<string, unknown>, name: string): unknown {
 /**
  * At or below the maximum the rule mode applies. Above it, the rule's `above`
  * holds or refuses. A bad amount or a currency that does not match never allows.
- * The amount and the currency are read from the call's own properties.
+ * The amount and the currency are read from the call's own properties. When
+ * the rule names no currency argument, an own `currency` property that is not
+ * the rule's currency, or is not a string, does not take the allowing branch.
  */
 function amountDecision(rule: PolicyRule, args: Record<string, unknown>): PolicyDecision {
   const spec = rule.amount!;
@@ -255,6 +257,11 @@ function amountDecision(rule: PolicyRule, args: Record<string, unknown>): Policy
   if (cap === null || got === null) return { decision: "deny", reasonCode: "amount-invalid", rule: rule.id };
   if (spec.currencyArgument !== undefined) {
     const currency = ownArgument(args, spec.currencyArgument);
+    if (typeof currency !== "string" || currency !== spec.currency) {
+      return { decision: "deny", reasonCode: "amount-currency", rule: rule.id };
+    }
+  } else if (Object.hasOwn(args, "currency")) {
+    const currency = args.currency;
     if (typeof currency !== "string" || currency !== spec.currency) {
       return { decision: "deny", reasonCode: "amount-currency", rule: rule.id };
     }

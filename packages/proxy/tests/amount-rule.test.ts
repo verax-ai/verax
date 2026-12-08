@@ -93,6 +93,43 @@ describe("amount condition on an ordinary rule", () => {
     assert.deepEqual(got, { decision: "allow", reasonCode: "amount-within", rule: "refund" });
   });
 
+  it("does not allow the call's own currency when it is not the rule currency and the rule names no currency argument", async () => {
+    const fixed = { argument: "amount", currency: "TRY", max: "500.00", above: "deny" as const };
+    const mismatch = decide(fixed, { amount: "500.00", currency: "BTC" });
+    assert.deepEqual(mismatch, { decision: "deny", reasonCode: "amount-currency", rule: "refund" });
+    const notString = decide(fixed, { amount: "500.00", currency: 1 });
+    assert.deepEqual(notString, { decision: "deny", reasonCode: "amount-currency", rule: "refund" });
+    const same = decide(fixed, { amount: "500.00", currency: "TRY" });
+    assert.deepEqual(same, { decision: "allow", reasonCode: "amount-within", rule: "refund" });
+    let ran = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(refundPolicy(fixed)),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger: new MemoryLedger(),
+      now: () => 1_000,
+      nonce: queuedNonce(["btc", "num"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ran" }], isError: false };
+      },
+    });
+    const btc = await proxy.call(
+      { name: "bank.refund", arguments: { amount: "500.00", currency: "BTC" } },
+      caller,
+    );
+    const btcText = btc.content[0]?.type === "text" ? btc.content[0].text : "";
+    assert.match(btcText, /^denied:amount-currency:/);
+    assert.equal(btc.isError, true);
+    const numeric = await proxy.call(
+      { name: "bank.refund", arguments: { amount: "500.00", currency: 1 } },
+      caller,
+    );
+    const numericText = numeric.content[0]?.type === "text" ? numeric.content[0].text : "";
+    assert.match(numericText, /^denied:amount-currency:/);
+    assert.equal(ran, 0);
+  });
+
   it("refuses an amount block that does not state the currency, the maximum, or the above branch", () => {
     assert.throws(() => loadPolicy(refundPolicy({ argument: "amountTry", max: "500.00", above: "approve" })), /policy-rule-amount/);
     assert.throws(() => loadPolicy(refundPolicy({ ...cap, max: "1e2" })), /policy-rule-amount/);
@@ -197,6 +234,9 @@ describe("amount condition on an ordinary rule", () => {
         return { content: [{ type: "text", text: "ran" }], isError: false };
       },
     });
+    // The proxy leg passes because toolCallOf copies only the call's own
+    // properties, so a prototype amount never reaches the gate. The decide()
+    // leg above is the one that exercises ownArgument.
     const out = await proxy.call({ name: "bank.refund", arguments: inherited }, caller);
     const text = out.content[0]?.type === "text" ? out.content[0].text : "";
     assert.match(text, /^denied:amount-invalid:/);
@@ -265,5 +305,23 @@ describe("a policy with no amount condition", () => {
     assert.equal(rec.claims.ref, "n1");
     assert.equal(rec.claims.policyHash, sha256Canonical(doc));
     assert.equal(rec.claims.effectHash, sha256Canonical({ tool: "memory.get", arguments: { id: "a" } }));
+  });
+
+  it("includes the amount block in the policy hash, and a policy without one hashes as on origin/main", () => {
+    const bare = {
+      version: 1 as const,
+      default: "deny" as const,
+      rules: [{ id: "read", tool: "memory.get", requires: ["verax:read"], text: "Read." }],
+    };
+    // origin/main hashes sha256Canonical of the parsed document. This document
+    // has no amount block, and the parser emits it unchanged, so the hash is
+    // the one that tree produces: ba0fbb2e…c99016.
+    const originMain = "ba0fbb2ef6eb9a618c90b5c785789f8fc769a9e8f1975cb8aee3603ba3c99016";
+    assert.equal(loadPolicy(bare).hash, originMain);
+    assert.equal(loadPolicy(bare).hash, sha256Canonical(bare));
+    const low = loadPolicy(refundPolicy({ argument: "amount", currency: "TRY", max: "500.00", above: "deny" }));
+    const high = loadPolicy(refundPolicy({ argument: "amount", currency: "TRY", max: "501.00", above: "deny" }));
+    assert.notEqual(low.hash, high.hash);
+    assert.notEqual(low.hash, originMain);
   });
 });

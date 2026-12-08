@@ -70,10 +70,11 @@ export function resolveApproveRef(
   | { ok: true; ref: string }
   | { ok: false; reason: "unknown-ref" | "ambiguous-ref"; candidates: string[] } {
   const open = pending.filter((r) => r.status === "pending" || r.status === undefined);
-  const exact = open.find((r) => r.ref === given);
-  if (exact) return { ok: true, ref: exact.ref };
+  // Exact and suffix together. An issuer row is stored as `<key>:pay-1` and
+  // an issuer-less row as `pay-1`. Taking the exact row first would approve
+  // the issuer-less call and leave the other pending.
   const suffix = `:${given}`;
-  const hits = open.filter((r) => r.ref.endsWith(suffix)).map((r) => r.ref);
+  const hits = open.filter((r) => r.ref === given || r.ref.endsWith(suffix)).map((r) => r.ref);
   const unique = [...new Set(hits)].sort();
   if (unique.length === 1) return { ok: true, ref: unique[0]! };
   if (unique.length > 1) return { ok: false, reason: "ambiguous-ref", candidates: unique };
