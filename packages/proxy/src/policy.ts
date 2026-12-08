@@ -236,19 +236,25 @@ function asAmount(raw: unknown, id: string, options: PolicyParseOptions): Policy
   };
 }
 
+/** Own property only. A value inherited from the prototype is not the call's argument. */
+function ownArgument(args: Record<string, unknown>, name: string): unknown {
+  return Object.hasOwn(args, name) ? args[name] : undefined;
+}
+
 /**
  * At or below the maximum the rule mode applies. Above it, the rule's `above`
  * holds or refuses. A bad amount or a currency that does not match never allows.
+ * The amount and the currency are read from the call's own properties.
  */
 function amountDecision(rule: PolicyRule, args: Record<string, unknown>): PolicyDecision {
   const spec = rule.amount!;
   const scale = amountScale(spec.max);
   const cap = minorUnits(spec.max, scale);
-  const raw = args[spec.argument];
+  const raw = ownArgument(args, spec.argument);
   const got = typeof raw === "string" ? minorUnits(raw, scale) : null;
   if (cap === null || got === null) return { decision: "deny", reasonCode: "amount-invalid", rule: rule.id };
   if (spec.currencyArgument !== undefined) {
-    const currency = args[spec.currencyArgument];
+    const currency = ownArgument(args, spec.currencyArgument);
     if (typeof currency !== "string" || currency !== spec.currency) {
       return { decision: "deny", reasonCode: "amount-currency", rule: rule.id };
     }

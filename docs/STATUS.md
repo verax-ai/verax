@@ -994,8 +994,12 @@ block is refused on the `spend` tool, which keeps its own cap. A policy
 file with no `amount` key is unchanged, and its policy hash is the hash of
 that document.
 
-The condition reads the named arguments. A rehearsal of a tool that has one
-does not treat three empty probes as the verdict.
+The condition reads the named arguments from the call's own properties. An
+amount or a currency that sits only on the object's prototype is missing, so
+the decision is `amount-invalid` or `amount-currency` and the tool does not
+run. A call above the maximum with `above` set to `deny` is `amount-above`
+through the proxy, and the tool does not run. A rehearsal of a tool that has
+one does not treat three empty probes as the verdict.
 
 Guards: `amount-rule`.
 
@@ -1013,6 +1017,27 @@ recorded effect and does not run the tool again. A client `_ref` that is
 already another caller's ref is `ref-reuse` and does not replace that row.
 A client `_ref` under an issuer stays stored as `<tenantKey>:<_ref>`, and
 another issuer's same raw `_ref` is a different hold.
+
+An issuer-less client `_ref` stays the raw string on the decision, on the
+approval file, and in `verax approve`. That form is what the S1 rows pin
+(the JWT-less fixture line below). A second issuer-less caller that presents
+a raw `_ref` already stored is `ref-reuse` and does not run the tool.
+
+A lookup that names a tenant, against a ledger with no ref index, returns a
+row only when the row is stored as `<tenantKey>:<ref>` or the inputs
+recorded for an unscoped row name a principal with that tenant key. It does
+not return another tenant's row. The release runs only when the inputs row
+stored for the held ref names a principal with the caller's tenant key. A
+mismatch is `principal-mismatch` and the tool does not run. Two issuer-less
+rows that share one unscoped ref, as a 0.12.0 ledger can, therefore do not
+both run on one approval.
+
+When the approvals snapshot is missing, the hold expires at the held
+decision's timestamp plus `approvalTtlMs`. A retry after that is `expired`
+and the tool does not run. On an approval release the start mark is written
+before the tool runs. If it cannot be written the decision is
+`in-flight-unwritable` and the tool does not run. A call that is not an
+approval release still runs when the mark cannot be written.
 
 Guards: `shown-ref-approval`.
 

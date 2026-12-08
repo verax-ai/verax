@@ -69,6 +69,22 @@ function principalInputs(principal: Principal): DecisionInputs["principal"] {
   };
 }
 
+function sameTenant(
+  caller: Principal,
+  recorded: { brain: string; iss?: string; tenant?: string; org?: string } | undefined,
+): boolean {
+  if (!recorded || recorded.brain === "") return false;
+  return (
+    tenantKey(caller) ===
+    tenantKey({
+      brain: recorded.brain,
+      iss: recorded.iss,
+      tenant: recorded.tenant,
+      org: recorded.org,
+    })
+  );
+}
+
 export class LedgerDenyUnrecorded extends Error {
   readonly reasonCode: string;
   constructor(reasonCode: string, cause?: unknown) {
@@ -678,11 +694,16 @@ export function createProxy(deps: ProxyDeps) {
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
-  ): AdmissionPlan {
+    requireMark = false,
+  ): AdmissionPlan | null {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
-    // ref was already started (in-flight-log.ts).
-    if (stateDir !== null) markStarted(stateDir, flightKey, dispatchedCall.name);
+    // ref was already started (in-flight-log.ts). An approval release does not
+    // run when that mark cannot be written.
+    if (stateDir !== null) {
+      const wrote = markStarted(stateDir, flightKey, dispatchedCall.name);
+      if (requireMark && !wrote) return null;
+    }
     const effectRecorded = { ok: false };
     const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
     inFlight.set(flightKey, work);
@@ -1071,7 +1092,8 @@ export function createProxy(deps: ProxyDeps) {
                 if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", boundHit.ref) };
               }
-              if (snap && timestampMs > snap.expiresAtMs) {
+              const expiresAtMs = snap ? snap.expiresAtMs : existing.timestampMs + deps.policy.approvalTtlMs;
+              if (timestampMs > expiresAtMs) {
                 const expireRef = deps.nonce();
                 await writeRecord({
                   decision: "deny",
@@ -1299,7 +1321,35 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                return launchInner(toRun, principal, allow.ref, heldRef, boundRows, taintMark);
+                const holdInputs = await inputsLog.get(heldRef);
+                if (!sameTenant(principal, holdInputs?.principal)) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "principal-mismatch",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
+                }
+                const started = launchInner(toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
+                if (!started) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "in-flight-unwritable",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
+                }
+                return started;
               }
               return { kind: "done", result: deferred(given) };
             }
@@ -1521,7 +1571,11 @@ export function createProxy(deps: ProxyDeps) {
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        const started = launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        if (!started) {
+          return { kind: "done", result: denied("in-flight-unwritable", ref) };
+        }
+        return started;
       });
 
       if (plan.kind === "done") return plan.result;

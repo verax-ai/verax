@@ -167,6 +167,65 @@ describe("amount condition on an ordinary rule", () => {
     const reasons = (await ledger.decisions()).map((d) => d.claims.reasonCode);
     assert.deepEqual(reasons, ["amount-within", "amount-above", "amount-invalid", "amount-currency"]);
   });
+
+  it("does not treat an amount carried only on the prototype as the call's amount", async () => {
+    const inherited = Object.create({ amountTry: "1.00", currency: "TRY" }) as Record<string, unknown>;
+    let ran = 0;
+    const decision = decide(cap, inherited);
+    if (decision.decision === "allow") ran += 1;
+    assert.equal(decision.reasonCode, "amount-invalid");
+    assert.equal(ran, 0);
+
+    const currencyInherited = Object.create({ currency: "TRY" }) as Record<string, unknown>;
+    currencyInherited.amountTry = "10.00";
+    let currencyRan = 0;
+    const currencyDecision = decide(cap, currencyInherited);
+    if (currencyDecision.decision === "allow") currencyRan += 1;
+    assert.equal(currencyDecision.reasonCode, "amount-currency");
+    assert.equal(currencyRan, 0);
+
+    let proxyRan = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(refundPolicy(cap)),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger: new MemoryLedger(),
+      now: () => 1_000,
+      nonce: queuedNonce(["proto"]),
+      inner: async () => {
+        proxyRan += 1;
+        return { content: [{ type: "text", text: "ran" }], isError: false };
+      },
+    });
+    const out = await proxy.call({ name: "bank.refund", arguments: inherited }, caller);
+    const text = out.content[0]?.type === "text" ? out.content[0].text : "";
+    assert.match(text, /^denied:amount-invalid:/);
+    assert.equal(proxyRan, 0);
+  });
+
+  it("denies a proxy call above the maximum when the rule says deny, and the tool does not run", async () => {
+    let ran = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(refundPolicy({ ...cap, above: "deny" })),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger: new MemoryLedger(),
+      now: () => 1_000,
+      nonce: queuedNonce(["above-deny"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ran" }], isError: false };
+      },
+    });
+    const out = await proxy.call(
+      { name: "bank.refund", arguments: { amountTry: "500.01", currency: "TRY" } },
+      caller,
+    );
+    const text = out.content[0]?.type === "text" ? out.content[0].text : "";
+    assert.match(text, /^denied:amount-above:/);
+    assert.equal(ran, 0);
+    assert.equal(out.isError, true);
+  });
 });
 
 describe("a policy with no amount condition", () => {

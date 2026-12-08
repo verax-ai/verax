@@ -1511,6 +1511,42 @@ type LedgerIndex = {
   countsReadable?: boolean;
 };
 
+const INPUTS_LOG = Symbol.for("verax.inputsLog");
+
+type InputsByRef = {
+  get(ref: string): Promise<DecisionInputs | null>;
+  getMatching?(ref: string, hash: string): Promise<DecisionInputs | null>;
+};
+
+function inputsLogOf(ledger: object): InputsByRef | null {
+  const log = (ledger as { [INPUTS_LOG]?: InputsByRef })[INPUTS_LOG];
+  if (!log || typeof log.get !== "function") return null;
+  return log;
+}
+
+/** Tenant key of the principal recorded for this decision. Null when it cannot be shown. */
+async function recordedTenantKey(ledger: Ledger, signed: SignedDecisionRecord): Promise<string | null> {
+  const ref = signed.claims.ref;
+  if (typeof ref !== "string") return null;
+  const log = inputsLogOf(ledger);
+  if (!log) return null;
+  const hash = typeof signed.claims.inputsHash === "string" ? signed.claims.inputsHash : undefined;
+  let inputs: DecisionInputs | null;
+  if (hash !== undefined && typeof log.getMatching === "function") inputs = await log.getMatching(ref, hash);
+  else {
+    inputs = await log.get(ref);
+    if (hash !== undefined && inputs && sha256Canonical(inputs) !== hash) inputs = null;
+  }
+  const principal = inputs?.principal;
+  if (!principal || typeof principal.brain !== "string" || principal.brain === "") return null;
+  return tenantKey({
+    brain: principal.brain,
+    iss: principal.iss,
+    tenant: principal.tenant,
+    org: principal.org,
+  });
+}
+
 export async function lookupDecisionByRef(
   ledger: Ledger,
   ref: string,
@@ -1521,8 +1557,22 @@ export async function lookupDecisionByRef(
     if (key) return extra.lookupByRef(`${key}:${ref}`);
     return extra.lookupByRef(ref);
   }
-  const found = (await ledger.decisions()).find((d) => d.claims.ref === ref);
-  return found ? indexRowOf(found) : null;
+  const decisions = await ledger.decisions();
+  if (!key) {
+    const found = decisions.find((d) => d.claims.ref === ref);
+    return found ? indexRowOf(found) : null;
+  }
+  // A row stored as `<tenantKey>:<ref>` is that tenant's. An unscoped ref is
+  // returned only when its recorded principal has this key. No proof, no row.
+  for (let i = decisions.length - 1; i >= 0; i -= 1) {
+    const signed = decisions[i];
+    if (signed && signed.claims.ref === `${key}:${ref}`) return indexRowOf(signed);
+  }
+  for (const signed of decisions) {
+    if (signed.claims.ref !== ref) continue;
+    if ((await recordedTenantKey(ledger, signed)) === key) return indexRowOf(signed);
+  }
+  return null;
 }
 
 export function noteTenantRef(ledger: Ledger, key: string, ref: string): void {
