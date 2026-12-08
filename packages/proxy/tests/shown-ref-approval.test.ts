@@ -909,7 +909,8 @@ describe("approval by the ref the operator is shown", () => {
       assert.equal(aliceRetry.isError, true);
       assert.notEqual(textOf(aliceRetry), "allowed:allow-b");
       assert.equal(textOf(aliceRetry).includes("bob-ran"), false);
-      assert.match(textOf(aliceRetry), /^denied:/);
+      // The principal check, not some later refusal: it runs before the replay.
+      assert.match(textOf(aliceRetry), /^denied:principal-mismatch:/);
     } finally {
       ledger.close();
     }
