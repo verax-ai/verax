@@ -1043,11 +1043,13 @@ export function createProxy(deps: ProxyDeps) {
         }
 
         if (typeof given === "string") {
-          // The ledger, the approvals snapshot and the resolution index all key on the
-          // scoped ref. The brain only ever sees and resends the raw `_ref` it chose.
-          const scopedRef = scopedClaimsRef(principal, given);
+          // Lookup is this caller's tenant key plus the ref they were shown.
+          // The approval file and the resolution index use the stored ref:
+          // a client `_ref` under an issuer is already that scoped string, and
+          // a minted ref is the nonce the operator was shown.
           const existing = await lookupDecisionByRef(deps.ledger, given, tenantKey(principal));
           if (existing) {
+            const heldRef = existing.ref;
             if (existing.requestHash !== requestHash) {
               const ref = deps.nonce();
               await writeRecord({
@@ -1063,10 +1065,10 @@ export function createProxy(deps: ProxyDeps) {
               return { kind: "done", result: denied("ref-reuse", ref) };
             }
             if (existing.decision === "defer") {
-              const snap = await approvals.get(scopedRef);
-              const boundHit = lookupResolvedBy(deps.ledger, scopedRef);
+              const snap = await approvals.get(heldRef);
+              const boundHit = lookupResolvedBy(deps.ledger, heldRef);
               if (boundHit?.kind === "expired") {
-                if (snap?.status === "pending") await approvals.updateStatus(scopedRef, "expired");
+                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", boundHit.ref) };
               }
               if (snap && timestampMs > snap.expiresAtMs) {
@@ -1078,24 +1080,43 @@ export function createProxy(deps: ProxyDeps) {
                   requestHash,
                   inputs: {
                     ...resolved.inputs,
-                    approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                    approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                   },
                   effectHash: null,
                   subject: call.name,
                   timestampMs,
                 });
-                await approvals.updateStatus(scopedRef, "expired");
+                await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", expireRef) };
               }
               const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
               const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
               if (allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator") {
+                // The allow has to be this hold: same arguments digest, same
+                // policy hash, same tool. A mismatch does not run the tool.
+                if (
+                  allow.requestHash !== existing.requestHash ||
+                  allow.policyHash !== existing.policyHash ||
+                  allow.subject !== existing.subject
+                ) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "hash-mismatch",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
+                }
                 const bound = await inputsLog.get(allow.ref);
-                if (bound?.approver?.resolves && bound.approver.resolves !== scopedRef) {
+                if (bound?.approver?.resolves && bound.approver.resolves !== heldRef) {
                   return { kind: "done", result: deferred(given) };
                 }
                 if (!snap?.allowRef) {
-                  await approvals.updateStatus(scopedRef, "approved", {
+                  await approvals.updateStatus(heldRef, "approved", {
                     allowRef: allow.ref,
                     approvedAtMs: allow.timestampMs,
                   });
@@ -1116,16 +1137,16 @@ export function createProxy(deps: ProxyDeps) {
                   resolved.inputs,
                   timestampMs,
                   call.name,
-                  scopedRef,
+                  heldRef,
                 );
                 if (policyDeny) return { kind: "done", result: policyDeny };
-                const flying = inFlight.get(scopedRef);
+                const flying = inFlight.get(heldRef);
                 if (flying) return { kind: "wait", work: flying, replayRef: allow.ref };
                 // An approved allow means "the operator said yes", not "it ran",
                 // so the first retry after an approval is the first run. Only a
                 // mark left on disk says a run was already started and never
                 // finished — that one cannot be run again.
-                if (stateDir !== null && startedWithoutEnd(stateDir, scopedRef)) {
+                if (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
                     decision: "deny",
@@ -1134,7 +1155,7 @@ export function createProxy(deps: ProxyDeps) {
                     requestHash,
                     inputs: {
                       ...resolved.inputs,
-                      approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                      approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                     },
                     effectHash: null,
                     subject: call.name,
@@ -1152,7 +1173,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1166,7 +1187,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1184,7 +1205,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1200,7 +1221,7 @@ export function createProxy(deps: ProxyDeps) {
                     requestHash,
                     inputs: {
                       ...resolved.inputs,
-                      approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                      approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                     },
                     effectHash: null,
                     subject: call.name,
@@ -1213,7 +1234,7 @@ export function createProxy(deps: ProxyDeps) {
                   : dispatched;
                 // What is sent is what the signed defer committed to, with or
                 // without an approvals row: a missing row does not send the raw call.
-                const signedDispatch = await signedApprovalDispatch(deps.ledger, inputsLog, scopedRef, existing);
+                const signedDispatch = await signedApprovalDispatch(deps.ledger, inputsLog, heldRef, existing);
                 if (
                   signedDispatch === null ||
                   sha256Canonical({ name: toRun.name, arguments: toRun.arguments }) !== signedDispatch.hash
@@ -1226,7 +1247,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1241,7 +1262,7 @@ export function createProxy(deps: ProxyDeps) {
                         resolved.inputs,
                         timestampMs,
                         call.name,
-                        scopedRef,
+                        heldRef,
                       ),
                     };
                   }
@@ -1258,7 +1279,7 @@ export function createProxy(deps: ProxyDeps) {
                           resolved.inputs,
                           timestampMs,
                           call.name,
-                          scopedRef,
+                          heldRef,
                         ),
                       };
                     }
@@ -1278,7 +1299,7 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                return launchInner(toRun, principal, allow.ref, scopedRef, boundRows, taintMark);
+                return launchInner(toRun, principal, allow.ref, heldRef, boundRows, taintMark);
               }
               return { kind: "done", result: deferred(given) };
             }
@@ -1302,10 +1323,10 @@ export function createProxy(deps: ProxyDeps) {
                 resolved.inputs,
                 timestampMs,
                 call.name,
-                scopedRef,
+                heldRef,
               );
               if (policyDeny) return { kind: "done", result: policyDeny };
-              const flying = inFlight.get(scopedRef);
+              const flying = inFlight.get(heldRef);
               if (flying) return { kind: "wait", work: flying, replayRef: existing.ref };
               const denyRef = deps.nonce();
               await writeRecord({
@@ -1315,7 +1336,7 @@ export function createProxy(deps: ProxyDeps) {
                 requestHash,
                 inputs: {
                   ...resolved.inputs,
-                  approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                  approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                 },
                 effectHash: null,
                 subject: call.name,
@@ -1423,9 +1444,32 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
-        const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
-        // What the brain is told: its own `_ref`, so a retry carries the same key back.
-        const shown = typeof given === "string" ? given : ref;
+        const minted = typeof given !== "string";
+        const ref = minted ? deps.nonce() : scopedClaimsRef(principal, given);
+        if (!minted) {
+          // The string about to be stored is already some decision's ref.
+          // A client `_ref` that collides with another caller's row must not
+          // replace it. Same-caller retries are handled above and do not reach here.
+          const occupied = await lookupDecisionByRef(deps.ledger, ref);
+          if (occupied) {
+            const denyRef = deps.nonce();
+            await writeRecord({
+              decision: "deny",
+              reasonCode: "ref-reuse",
+              ref: denyRef,
+              requestHash,
+              inputs: resolved.inputs,
+              effectHash: null,
+              subject: call.name,
+              timestampMs,
+            });
+            noteTenantRef(deps.ledger, tenantKey(principal), denyRef);
+            return { kind: "done", result: denied("ref-reuse", denyRef) };
+          }
+        }
+        // What the brain is told: its own `_ref`, or the minted nonce, so a
+        // retry carries the same key back.
+        const shown = minted ? ref : given;
         const allow = decision === "allow";
         await writeRecord({
           decision,
@@ -1438,9 +1482,9 @@ export function createProxy(deps: ProxyDeps) {
           timestampMs,
           modelView,
         });
-        if (typeof given === "string") {
-          noteTenantRef(deps.ledger, tenantKey(principal), given);
-        }
+        // Index the stored ref under this caller. A minted nonce is then
+        // found by the tenant lookup above; the alias is this row, not another caller's.
+        noteTenantRef(deps.ledger, tenantKey(principal), ref);
         if (decision === "defer") {
           const rule = deps.policy.rule(verdict.rule);
           const amount = forwarded.name === "spend" ? forwarded.arguments.amountMinor : forwarded.arguments.amount;

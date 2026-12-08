@@ -976,6 +976,46 @@ set.
 
 Guards: `crypto-inventory`, `crypto-cbom`, `crypto-tls`, `crypto-cli`.
 
+## Amount condition on a rule — since 0.13.0
+
+A rule may carry an `amount` block. It names the argument that holds the
+amount, a currency of three capital letters, and either a `currencyArgument`
+that must equal that currency or no currency argument, in which case the
+currency is fixed. `max` is a decimal string. At or below that maximum the
+rule's mode applies: `allow`, or `approve`, which holds the call. Above it
+the call is held when `above` is `approve` and refused when `above` is
+`deny`. The decision's reason is `amount-within` or `amount-above`. A
+missing, non-string or malformed amount, including an exponent, a sign, a
+thousands separator or a fraction longer than `max`, is `amount-invalid`.
+A currency that differs, or a missing currency argument, is
+`amount-currency`. Those two reasons do not take the allowing branch. The
+two decimals are compared as integers in the minor units of `max`. The
+block is refused on the `spend` tool, which keeps its own cap. A policy
+file with no `amount` key is unchanged, and its policy hash is the hash of
+that document.
+
+The condition reads the named arguments. A rehearsal of a tool that has one
+does not treat three empty probes as the verdict.
+
+Guards: `amount-rule`.
+
+## The reference an operator approves — since 0.13.0
+
+A hold with no `_ref` is stored under the nonce the body minted, and that
+nonce is what the caller is shown. The same string is indexed under the
+caller's tenant key, so the retry that sends it back finds the hold and
+the approval that names it. An approval releases that caller's call when
+the tool, the arguments digest and the policy hash match the held call.
+It is single use, and it expires on the same clock as before. Another
+caller presenting that ref does not run the tool. The same ref with
+different arguments is `ref-reuse`. A second identical call replays the
+recorded effect and does not run the tool again. A client `_ref` that is
+already another caller's ref is `ref-reuse` and does not replace that row.
+A client `_ref` under an issuer stays stored as `<tenantKey>:<_ref>`, and
+another issuer's same raw `_ref` is a different hold.
+
+Guards: `shown-ref-approval`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a
