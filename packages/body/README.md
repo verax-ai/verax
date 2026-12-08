@@ -62,7 +62,13 @@ your issuer. The tools the body offers are `memory.get`, `memory.put`,
 `audit.explain`, `message.read`, `message.send` and `spend`. The policy
 decides which of them a token's scopes may call, and a call can be held
 until an operator approves it, on this machine or, with the operator door
-set up, from another device with a passkey.
+set up, from another device with a passkey. `verax approve <short-ref>`
+refuses as `ambiguous-ref` when that short ref matches more than one
+pending row, and approves nothing. A policy edit voids a pending approval
+(`policy-changed`). A release whose caller is not the tenant on the held
+inputs and on the operator's allow is `principal-mismatch`, and the tool
+does not run. A rule may carry an `amount` block; a fixed-currency rule
+refuses a call whose own `currency` differs, as `amount-currency`.
 
 Other commands: `install`, `uninstall`, `approve`, `operator`, `downstream`,
 `reconcile`, `witness`, `halt`, `unlock`, `desktop`, `crypto`. `verax crypto`
