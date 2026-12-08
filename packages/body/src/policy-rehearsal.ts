@@ -51,6 +51,10 @@ const POLICY_REASONS = new Set([
   "spend-daily",
   "egress-host-missing",
   "egress-blocked",
+  "amount-within",
+  "amount-above",
+  "amount-invalid",
+  "amount-currency",
 ]);
 
 const PROBES: Record<string, unknown>[] = [
@@ -160,12 +164,15 @@ function argumentTextMatters(policy: Policy, tool: string): boolean {
 }
 
 /**
- * evaluate() reads arguments only for spend and for an egress host. Two probes
- * that would take those branches differently mean the verdict depends on
- * argument values. Those values are not on the record, so the verdict is not
- * used. When every probe agrees, the verdict does not depend on them.
+ * evaluate() reads arguments for spend, for an egress host, and for an amount
+ * condition. Two probes that would take those branches differently mean the
+ * verdict depends on argument values. Those values are not on the record, so
+ * the verdict is not used. An amount rule can refuse every empty probe the
+ * same way, which would hide that dependence, so a tool with one is not rehearsed.
+ * When every probe agrees, the verdict does not depend on them.
  */
 function probed(policy: Policy, tool: string, principal: Principal): Verdict | "arguments" {
+  if (policy.amountTools?.has(tool)) return "arguments";
   let first: PolicyDecision | undefined;
   for (const args of PROBES) {
     const verdict = policy.evaluate({ name: tool, arguments: args }, principal);

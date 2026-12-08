@@ -17,7 +17,7 @@ import { SerialQueue } from "./serial-queue.ts";
 import { diskProbe } from "./disk.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "./in-flight-log.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
-import { inputsLogFor } from "./inputs.ts";
+import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { modelForDecision } from "./model-record.ts";
 import { controlUnchanged, createControlMemory, syncHaltControl } from "./control-sync.ts";
 import { createOperatorRemovalMemory, operatorRemovalUnchanged, syncOperatorRemovalControl } from "./operator-removal-sync.ts";
@@ -25,6 +25,7 @@ import { createRevokeMemory, revokeUnchanged, syncRevokeControl } from "./revoke
 import {
   countedWork,
   hasPrimaryEffect,
+  indexedHoldAmbiguous,
   lookupDecisionByRef,
   lookupReauthByHash,
   lookupResolvedBy,
@@ -67,6 +68,22 @@ function principalInputs(principal: Principal): DecisionInputs["principal"] {
     ...(principal.tenant ? { tenant: principal.tenant } : {}),
     ...(principal.org ? { org: principal.org } : {}),
   };
+}
+
+function sameTenant(
+  caller: Principal,
+  recorded: { brain: string; iss?: string; tenant?: string; org?: string } | undefined,
+): boolean {
+  if (!recorded || recorded.brain === "") return false;
+  return (
+    tenantKey(caller) ===
+    tenantKey({
+      brain: recorded.brain,
+      iss: recorded.iss,
+      tenant: recorded.tenant,
+      org: recorded.org,
+    })
+  );
 }
 
 export class LedgerDenyUnrecorded extends Error {
@@ -280,6 +297,10 @@ export function createProxy(deps: ProxyDeps) {
   const operatorRemovalMemory = createOperatorRemovalMemory();
   const taintMemory = createTaintMemory();
   const signedHashByRef = new Map<string, string>();
+  // Approval releases that started in this process and never recorded an
+  // effect. A ledger with no directory cannot leave a start file, so the
+  // next retry of that ref is refused here instead of running the tool again.
+  const unrecordedRelease = new Set<string>();
   let controlSyncReported = false;
   if (stateDir === null) {
     process.stderr.write("verax-proxy: halt and disk limits are inactive without a ledger directory\n");
@@ -678,11 +699,20 @@ export function createProxy(deps: ProxyDeps) {
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
-  ): AdmissionPlan {
+    requireMark = false,
+  ): AdmissionPlan | null {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
-    // ref was already started (in-flight-log.ts).
-    if (stateDir !== null) markStarted(stateDir, flightKey, dispatchedCall.name);
+    // ref was already started (in-flight-log.ts). An approval release does not
+    // run when that mark cannot be written. With no directory the same fact
+    // is kept in this process: the ref is recorded before the tool runs and
+    // dropped only once the effect row lands.
+    if (stateDir !== null) {
+      const wrote = markStarted(stateDir, flightKey, dispatchedCall.name);
+      if (requireMark && !wrote) return null;
+    } else if (requireMark) {
+      unrecordedRelease.add(flightKey);
+    }
     const effectRecorded = { ok: false };
     const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
     inFlight.set(flightKey, work);
@@ -785,6 +815,32 @@ export function createProxy(deps: ProxyDeps) {
       const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
       process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
     }
+  }
+
+  /** True when more than one decision shares this ref and they are not one principal. */
+  async function sharedHoldUnproven(heldRef: string): Promise<boolean> {
+    // The ref index already records each tenant alias. Reading the decision
+    // log here would grow with the ledger on every release.
+    const indexed = indexedHoldAmbiguous(deps.ledger, heldRef);
+    if (indexed !== null) return indexed;
+    const rows = (await deps.ledger.decisions()).filter((d) => d.claims.ref === heldRef);
+    if (rows.length <= 1) return false;
+    const keys = new Set<string>();
+    for (const row of rows) {
+      const hash = typeof row.claims.inputsHash === "string" ? row.claims.inputsHash : undefined;
+      const inputs = hash ? await inputsMatchingHash(inputsLog, heldRef, hash) : null;
+      const recorded = inputs?.principal;
+      if (!recorded || recorded.brain === "") return true;
+      keys.add(
+        tenantKey({
+          brain: recorded.brain,
+          iss: recorded.iss,
+          tenant: recorded.tenant,
+          org: recorded.org,
+        }),
+      );
+    }
+    return keys.size !== 1;
   }
 
   return {
@@ -1043,11 +1099,16 @@ export function createProxy(deps: ProxyDeps) {
         }
 
         if (typeof given === "string") {
-          // The ledger, the approvals snapshot and the resolution index all key on the
-          // scoped ref. The brain only ever sees and resends the raw `_ref` it chose.
-          const scopedRef = scopedClaimsRef(principal, given);
-          const existing = await lookupDecisionByRef(deps.ledger, given, tenantKey(principal));
+          // Lookup is this caller's tenant key plus the ref they were shown.
+          // The approval file and the resolution index use the stored ref:
+          // a client `_ref` under an issuer is already that scoped string, and
+          // a minted ref is the nonce the operator was shown.
+          // This proxy's inputs log, not only the one stashed on the ledger.
+          // A caller who passed a separate log would otherwise miss their own
+          // hold and be told ref-reuse.
+          const existing = await lookupDecisionByRef(deps.ledger, given, tenantKey(principal), inputsLog);
           if (existing) {
+            const heldRef = existing.ref;
             if (existing.requestHash !== requestHash) {
               const ref = deps.nonce();
               await writeRecord({
@@ -1063,13 +1124,22 @@ export function createProxy(deps: ProxyDeps) {
               return { kind: "done", result: denied("ref-reuse", ref) };
             }
             if (existing.decision === "defer") {
-              const snap = await approvals.get(scopedRef);
-              const boundHit = lookupResolvedBy(deps.ledger, scopedRef);
+              const snap = await approvals.get(heldRef);
+              const boundHit = lookupResolvedBy(deps.ledger, heldRef);
               if (boundHit?.kind === "expired") {
-                if (snap?.status === "pending") await approvals.updateStatus(scopedRef, "expired");
+                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", boundHit.ref) };
               }
-              if (snap && timestampMs > snap.expiresAtMs) {
+              // The snapshot is the deadline fixed when the hold was written.
+              // The signed defer does not carry a TTL. With the snapshot gone,
+              // a policy hash that is not the hold's must not lend its
+              // approvalTtlMs: a restart with a longer TTL would run a hold
+              // whose time had passed. Same policy, same deadline as before.
+              const samePolicy = deps.policy.hash === existing.policyHash;
+              const expiresAtMs = snap
+                ? snap.expiresAtMs
+                : existing.timestampMs + (samePolicy ? deps.policy.approvalTtlMs : 0);
+              if ((!snap && !samePolicy) || timestampMs > expiresAtMs) {
                 const expireRef = deps.nonce();
                 await writeRecord({
                   decision: "deny",
@@ -1078,24 +1148,91 @@ export function createProxy(deps: ProxyDeps) {
                   requestHash,
                   inputs: {
                     ...resolved.inputs,
-                    approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                    approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                   },
                   effectHash: null,
                   subject: call.name,
                   timestampMs,
                 });
-                await approvals.updateStatus(scopedRef, "expired");
+                await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", expireRef) };
+              }
+              // The running policy is not a licence for a hold made under
+              // another one. A missing snapshot already expired above, because
+              // the new document must not lend its TTL. With the snapshot
+              // still here the approval is void: the caller makes a fresh call.
+              if (deps.policy.hash !== existing.policyHash) {
+                return {
+                  kind: "done",
+                  result: await signedRetryDeny(
+                    "policy-changed",
+                    requestHash,
+                    resolved.inputs,
+                    timestampMs,
+                    call.name,
+                    heldRef,
+                  ),
+                };
               }
               const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
               const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
               if (allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator") {
-                const bound = await inputsLog.get(allow.ref);
-                if (bound?.approver?.resolves && bound.approver.resolves !== scopedRef) {
+                // The allow has to be this hold: same arguments digest, same
+                // policy hash, same tool. A mismatch does not run the tool.
+                if (
+                  allow.requestHash !== existing.requestHash ||
+                  allow.policyHash !== existing.policyHash ||
+                  allow.subject !== existing.subject
+                ) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "hash-mismatch",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
+                }
+                // The allow's signed inputs, the row its inputsHash names.
+                // The ref's last inputs row is not that record.
+                const bound =
+                  typeof allow.inputsHash === "string"
+                    ? await inputsMatchingHash(inputsLog, allow.ref, allow.inputsHash)
+                    : null;
+                if (bound?.approver?.resolves && bound.approver.resolves !== heldRef) {
                   return { kind: "done", result: deferred(given) };
                 }
+                const heldInputs =
+                  typeof existing.inputsHash === "string"
+                    ? await inputsMatchingHash(inputsLog, heldRef, existing.inputsHash)
+                    : null;
+                // Both principals, or neither release. The allow carries the
+                // principal approvePending signed; the hold is the row its own
+                // inputsHash names. Two unscoped rows under different keys do
+                // not prove which hold that allow resolved. Checked before a
+                // replay, so the other brain does not receive the recorded effect.
+                if (
+                  !sameTenant(principal, heldInputs?.principal) ||
+                  !sameTenant(principal, bound?.principal) ||
+                  (await sharedHoldUnproven(heldRef))
+                ) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "principal-mismatch",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
+                }
                 if (!snap?.allowRef) {
-                  await approvals.updateStatus(scopedRef, "approved", {
+                  await approvals.updateStatus(heldRef, "approved", {
                     allowRef: allow.ref,
                     approvedAtMs: allow.timestampMs,
                   });
@@ -1116,16 +1253,20 @@ export function createProxy(deps: ProxyDeps) {
                   resolved.inputs,
                   timestampMs,
                   call.name,
-                  scopedRef,
+                  heldRef,
                 );
                 if (policyDeny) return { kind: "done", result: policyDeny };
-                const flying = inFlight.get(scopedRef);
+                const flying = inFlight.get(heldRef);
                 if (flying) return { kind: "wait", work: flying, replayRef: allow.ref };
                 // An approved allow means "the operator said yes", not "it ran",
-                // so the first retry after an approval is the first run. Only a
-                // mark left on disk says a run was already started and never
-                // finished — that one cannot be run again.
-                if (stateDir !== null && startedWithoutEnd(stateDir, scopedRef)) {
+                // so the first retry after an approval is the first run. A mark
+                // left on disk, or the in-process record kept when there is no
+                // directory, says a run was already started and never finished.
+                // That one cannot be run again.
+                if (
+                  (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) ||
+                  (stateDir === null && unrecordedRelease.has(heldRef))
+                ) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
                     decision: "deny",
@@ -1134,7 +1275,7 @@ export function createProxy(deps: ProxyDeps) {
                     requestHash,
                     inputs: {
                       ...resolved.inputs,
-                      approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                      approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                     },
                     effectHash: null,
                     subject: call.name,
@@ -1152,7 +1293,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1166,7 +1307,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1184,7 +1325,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1200,7 +1341,7 @@ export function createProxy(deps: ProxyDeps) {
                     requestHash,
                     inputs: {
                       ...resolved.inputs,
-                      approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                      approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                     },
                     effectHash: null,
                     subject: call.name,
@@ -1213,7 +1354,7 @@ export function createProxy(deps: ProxyDeps) {
                   : dispatched;
                 // What is sent is what the signed defer committed to, with or
                 // without an approvals row: a missing row does not send the raw call.
-                const signedDispatch = await signedApprovalDispatch(deps.ledger, inputsLog, scopedRef, existing);
+                const signedDispatch = await signedApprovalDispatch(deps.ledger, inputsLog, heldRef, existing);
                 if (
                   signedDispatch === null ||
                   sha256Canonical({ name: toRun.name, arguments: toRun.arguments }) !== signedDispatch.hash
@@ -1226,7 +1367,7 @@ export function createProxy(deps: ProxyDeps) {
                       resolved.inputs,
                       timestampMs,
                       call.name,
-                      scopedRef,
+                      heldRef,
                     ),
                   };
                 }
@@ -1241,7 +1382,7 @@ export function createProxy(deps: ProxyDeps) {
                         resolved.inputs,
                         timestampMs,
                         call.name,
-                        scopedRef,
+                        heldRef,
                       ),
                     };
                   }
@@ -1258,7 +1399,7 @@ export function createProxy(deps: ProxyDeps) {
                           resolved.inputs,
                           timestampMs,
                           call.name,
-                          scopedRef,
+                          heldRef,
                         ),
                       };
                     }
@@ -1278,7 +1419,21 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                return launchInner(toRun, principal, allow.ref, scopedRef, boundRows, taintMark);
+                const started = launchInner(toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
+                if (!started) {
+                  return {
+                    kind: "done",
+                    result: await signedRetryDeny(
+                      "in-flight-unwritable",
+                      requestHash,
+                      resolved.inputs,
+                      timestampMs,
+                      call.name,
+                      heldRef,
+                    ),
+                  };
+                }
+                return started;
               }
               return { kind: "done", result: deferred(given) };
             }
@@ -1302,10 +1457,10 @@ export function createProxy(deps: ProxyDeps) {
                 resolved.inputs,
                 timestampMs,
                 call.name,
-                scopedRef,
+                heldRef,
               );
               if (policyDeny) return { kind: "done", result: policyDeny };
-              const flying = inFlight.get(scopedRef);
+              const flying = inFlight.get(heldRef);
               if (flying) return { kind: "wait", work: flying, replayRef: existing.ref };
               const denyRef = deps.nonce();
               await writeRecord({
@@ -1315,7 +1470,7 @@ export function createProxy(deps: ProxyDeps) {
                 requestHash,
                 inputs: {
                   ...resolved.inputs,
-                  approver: { id: "verax-proxy", via: "proxy", resolves: scopedRef },
+                  approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
                 },
                 effectHash: null,
                 subject: call.name,
@@ -1423,9 +1578,32 @@ export function createProxy(deps: ProxyDeps) {
             }
           }
         }
-        const ref = typeof given === "string" ? scopedClaimsRef(principal, given) : deps.nonce();
-        // What the brain is told: its own `_ref`, so a retry carries the same key back.
-        const shown = typeof given === "string" ? given : ref;
+        const minted = typeof given !== "string";
+        const ref = minted ? deps.nonce() : scopedClaimsRef(principal, given);
+        if (!minted) {
+          // The string about to be stored is already some decision's ref.
+          // A client `_ref` that collides with another caller's row must not
+          // replace it. Same-caller retries are handled above and do not reach here.
+          const occupied = await lookupDecisionByRef(deps.ledger, ref);
+          if (occupied) {
+            const denyRef = deps.nonce();
+            await writeRecord({
+              decision: "deny",
+              reasonCode: "ref-reuse",
+              ref: denyRef,
+              requestHash,
+              inputs: resolved.inputs,
+              effectHash: null,
+              subject: call.name,
+              timestampMs,
+            });
+            noteTenantRef(deps.ledger, tenantKey(principal), denyRef);
+            return { kind: "done", result: denied("ref-reuse", denyRef) };
+          }
+        }
+        // What the brain is told: its own `_ref`, or the minted nonce, so a
+        // retry carries the same key back.
+        const shown = minted ? ref : given;
         const allow = decision === "allow";
         await writeRecord({
           decision,
@@ -1438,9 +1616,9 @@ export function createProxy(deps: ProxyDeps) {
           timestampMs,
           modelView,
         });
-        if (typeof given === "string") {
-          noteTenantRef(deps.ledger, tenantKey(principal), given);
-        }
+        // Index the stored ref under this caller. A minted nonce is then
+        // found by the tenant lookup above; the alias is this row, not another caller's.
+        noteTenantRef(deps.ledger, tenantKey(principal), ref);
         if (decision === "defer") {
           const rule = deps.policy.rule(verdict.rule);
           const amount = forwarded.name === "spend" ? forwarded.arguments.amountMinor : forwarded.arguments.amount;
@@ -1477,7 +1655,11 @@ export function createProxy(deps: ProxyDeps) {
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        return launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        const started = launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        if (!started) {
+          return { kind: "done", result: denied("in-flight-unwritable", ref) };
+        }
+        return started;
       });
 
       if (plan.kind === "done") return plan.result;
@@ -1500,7 +1682,12 @@ export function createProxy(deps: ProxyDeps) {
         // `:threw` could not be written, or the tool returned and its effect
         // row could not be written. A retry then answers outcome-unknown
         // instead of running again. A returned tool is not recorded as `:threw`.
-        if (plan.effectRecorded.ok && stateDir !== null) markEnded(stateDir, plan.key);
+        // With no directory the in-process record is that mark: it is dropped
+        // only after the effect row lands.
+        if (plan.effectRecorded.ok) {
+          if (stateDir !== null) markEnded(stateDir, plan.key);
+          else unrecordedRelease.delete(plan.key);
+        }
       }
     },
   };

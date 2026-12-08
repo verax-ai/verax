@@ -129,6 +129,12 @@ export type Policy = {
   sessionTaint?: "hold" | "deny";
   /** What an unlabelled downstream tool is. Absent in the file means both labels. */
   unlabelledDownstream?: "both" | "neither";
+  /**
+   * Tools whose rule names an amount condition. A rehearsal cannot treat
+   * those verdicts as independent of arguments. Absent when no rule has
+   * one. Not part of the policy hash.
+   */
+  amountTools?: ReadonlySet<string>;
 };
 
 export type WitnessClass = "self" | "same-org" | "third-party" | "regulated";

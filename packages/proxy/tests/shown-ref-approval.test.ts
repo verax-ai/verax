@@ -1,0 +1,1086 @@
+import { strict as assert } from "node:assert";
+import { mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { signDecisionRecord } from "@cedulon/core";
+
+import { approvePending } from "../src/approvals.ts";
+import { effectDescriptor, sha256Canonical } from "../src/hash.ts";
+import { MemoryInputsLog } from "../src/inputs.ts";
+import { FileLedger, MemoryLedger, lookupDecisionByRef, noteTenantRef } from "../src/ledger.ts";
+import { loadPolicy } from "../src/policy.ts";
+import { createProxy } from "../src/proxy.ts";
+import { tenantKey } from "../src/tenant.ts";
+import type { DecisionInputs, Ledger, Principal, ToolResult } from "../src/types.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
+
+const POLICY = {
+  version: 1,
+  default: "deny",
+  approvalTtlMs: 86_400_000,
+  rules: [
+    {
+      id: "memory-put-approve",
+      tool: "memory.put",
+      requires: ["verax:memory"],
+      mode: "approve",
+      text: "Writes need operator approval.",
+    },
+  ],
+} as const;
+
+function textOf(result: ToolResult): string {
+  const part = result.content[0];
+  return part?.type === "text" ? part.text : "";
+}
+
+function operatorRef(rows: { ref: string; status?: string }[], shown: string): string {
+  const open = rows.filter((row) => row.status === "pending" || row.status === undefined);
+  const exact = open.find((row) => row.ref === shown);
+  if (exact) return exact.ref;
+  const hits = [...new Set(open.filter((row) => row.ref.endsWith(`:${shown}`)).map((row) => row.ref))].sort();
+  assert.equal(hits.length, 1, `shown ref ${shown} did not resolve to one pending row`);
+  return hits[0]!;
+}
+
+function proxyOn(ledger: Ledger, nonce: () => string, now: () => number) {
+  let ran = 0;
+  const proxy = createProxy({
+    policy: loadPolicy(POLICY),
+    recordSigner: RECORD_SIGNER,
+    effectSigner: EFFECT_SIGNER,
+    ledger,
+    now,
+    nonce,
+    inner: async () => {
+      ran += 1;
+      return { content: [{ type: "text", text: "ok" }], isError: false };
+    },
+  });
+  return { proxy, ran: () => ran };
+}
+
+describe("approval by the ref the operator is shown", () => {
+  const owner: Principal = {
+    brain: "brain-1",
+    scopes: new Set(["verax:memory"]),
+    iss: "https://issuer.example",
+  };
+  const other: Principal = {
+    brain: "brain-2",
+    scopes: new Set(["verax:memory"]),
+    iss: "https://issuer.example",
+  };
+  const args = { id: "n1", body: "hello" };
+
+  async function releaseShown(ledger: Ledger) {
+    const nonce = queuedNonce(["shown-1", "allow-1", "other-1", "reuse-1"]);
+    const now = tickingNow(1_000, 10);
+    const { proxy, ran } = proxyOn(ledger, nonce, now);
+    const first = await proxy.call({ name: "memory.put", arguments: args }, owner);
+    assert.equal(textOf(first), "deferred:approval-required:shown-1");
+    const pending = await proxy.approvals.listPending();
+    const stored = operatorRef(pending, "shown-1");
+    const defer = (await ledger.decisions()).find((d) => d.claims.decision === "defer")!;
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now,
+      nonce,
+      ref: stored,
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true);
+    const again = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now,
+      nonce,
+      ref: stored,
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(again.ok, false);
+
+    const stranger = await proxy.call({ name: "memory.put", arguments: { ...args, _ref: "shown-1" } }, other);
+    assert.equal(stranger.isError, true);
+    assert.equal(textOf(stranger).startsWith("allowed:"), false);
+    assert.equal(ran(), 0);
+
+    // An issuer principal opens its own hold under a scoped ref. An issuer-less
+    // stranger presenting the minted ref hits the stored row and is refused.
+    const bareStranger: Principal = { brain: "brain-3", scopes: new Set(["verax:memory"]) };
+    const bare = await proxy.call({ name: "memory.put", arguments: { ...args, _ref: "shown-1" } }, bareStranger);
+    assert.match(textOf(bare), /^denied:ref-reuse:/);
+    assert.equal(ran(), 0);
+
+    const retry = await proxy.call({ name: "memory.put", arguments: { ...args, _ref: "shown-1" } }, owner);
+    assert.equal(textOf(retry), "ok");
+    assert.equal(ran(), 1);
+
+    const second = await proxy.call({ name: "memory.put", arguments: { ...args, _ref: "shown-1" } }, owner);
+    assert.equal(textOf(second), "allowed:allow-1");
+    assert.equal(ran(), 1);
+
+    const changed = await proxy.call(
+      { name: "memory.put", arguments: { ...args, body: "swap", _ref: "shown-1" } },
+      owner,
+    );
+    assert.match(textOf(changed), /^denied:ref-reuse:/);
+    assert.equal(ran(), 1);
+
+    const allow = (await ledger.decisions()).find((d) => d.claims.reasonCode === "approved-by-operator")!;
+    assert.equal(allow.claims.policyHash, defer.claims.policyHash);
+    assert.equal(allow.claims.requestHash, defer.claims.requestHash);
+    assert.equal(allow.claims.subject, defer.claims.subject);
+    assert.equal((await ledger.decisions()).filter((d) => d.claims.decision === "allow").length, 1);
+    return { ran: ran() };
+  }
+
+  it("releases a minted ref for the caller who was shown it", async () => {
+    await releaseShown(new MemoryLedger());
+  });
+
+  it("releases a minted ref recorded in the approval file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-shown-ref-"));
+    const ledger = new FileLedger(dir);
+    try {
+      await releaseShown(ledger);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("a client _ref that is already another caller's ref does not release that call", async () => {
+    const alice: Principal = { brain: "alice", scopes: new Set(["verax:memory"]) };
+    const bob: Principal = { brain: "bob", scopes: new Set(["verax:memory"]) };
+    const ledger = new MemoryLedger();
+    const { proxy, ran } = proxyOn(ledger, queuedNonce(["a-deny", "b-deny", "allow-a"]), tickingNow(2_000, 10));
+    const call = { name: "memory.put", arguments: { ...args, _ref: "shared" } };
+    const held = await proxy.call(call, alice);
+    assert.equal(textOf(held), "deferred:approval-required:shared");
+    const stolen = await proxy.call(call, bob);
+    assert.match(textOf(stolen), /^denied:ref-reuse:/);
+    assert.equal(ran(), 0);
+
+    const defer = (await ledger.decisions()).find((d) => d.claims.ref === "shared")!;
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: tickingNow(3_000, 10),
+      nonce: queuedNonce(["allow-a"]),
+      ref: "shared",
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true);
+    const bobRetry = await proxy.call(call, bob);
+    assert.match(textOf(bobRetry), /^denied:ref-reuse:/);
+    assert.equal(ran(), 0);
+    const aliceRetry = await proxy.call(call, alice);
+    assert.equal(textOf(aliceRetry), "ok");
+    assert.equal(ran(), 1);
+    assert.notEqual(tenantKey(alice), tenantKey(bob));
+  });
+
+  it("the same client _ref under another issuer does not release the approval", async () => {
+    const alice: Principal = {
+      brain: "brain-1",
+      scopes: new Set(["verax:memory"]),
+      iss: "https://issuer-a.example",
+    };
+    const bob: Principal = {
+      brain: "brain-1",
+      scopes: new Set(["verax:memory"]),
+      iss: "https://issuer-b.example",
+    };
+    const ledger = new MemoryLedger();
+    const { proxy, ran } = proxyOn(ledger, queuedNonce(["bob-hold", "allow-a"]), tickingNow(4_000, 10));
+    const call = { name: "memory.put", arguments: { ...args, _ref: "shared" } };
+    const held = await proxy.call(call, alice);
+    assert.equal(textOf(held), "deferred:approval-required:shared");
+    const defer = (await ledger.decisions())[0]!;
+    assert.equal(defer.claims.ref, `${tenantKey(alice)}:shared`);
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: tickingNow(5_000, 10),
+      nonce: queuedNonce(["allow-a"]),
+      ref: defer.claims.ref!,
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true);
+    const bobCall = await proxy.call(call, bob);
+    assert.equal(textOf(bobCall), "deferred:approval-required:shared");
+    assert.equal(ran(), 0);
+    const aliceRetry = await proxy.call(call, alice);
+    assert.equal(textOf(aliceRetry), "ok");
+    assert.equal(ran(), 1);
+    assert.equal(sha256Canonical({ name: "memory.put", arguments: args }), defer.claims.requestHash);
+  });
+
+  it("an unindexed ledger does not let another principal release a held ref", async () => {
+    const alice: Principal = { brain: "alice", scopes: new Set(["verax:memory"]) };
+    const bob: Principal = { brain: "bob", scopes: new Set(["verax:memory"]) };
+    const ledger = new UnindexedLedger(new MemoryLedger());
+    const { proxy, ran } = proxyOn(ledger, queuedNonce(["deny-b", "spare-1", "spare-2"]), () => 30_000);
+    const call = { name: "memory.put", arguments: { ...args, _ref: "shared" } };
+    const held = await proxy.call(call, alice);
+    assert.equal(textOf(held), "deferred:approval-required:shared");
+    const defer = (await ledger.decisions()).find((d) => d.claims.decision === "defer")!;
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => 30_000,
+      nonce: queuedNonce(["allow-a"]),
+      ref: "shared",
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true);
+    const bobRetry = await proxy.call(call, bob);
+    assert.notEqual(textOf(bobRetry), "ok");
+    assert.match(textOf(bobRetry), /^denied:/);
+    assert.equal(ran(), 0);
+    const foundForBob = await lookupDecisionByRef(ledger, "shared", tenantKey(bob));
+    assert.equal(foundForBob, null);
+    const aliceRetry = await proxy.call(call, alice);
+    assert.equal(textOf(aliceRetry), "ok");
+    assert.equal(ran(), 1);
+    const second = await proxy.call(call, alice);
+    assert.equal(textOf(second).startsWith("allowed:"), true);
+    assert.equal(ran(), 1);
+  });
+
+  it("a 0.12.0 pair of unscoped refs does not let either brain run the approval", async () => {
+    const alice: Principal = { brain: "alice", scopes: new Set(["verax:memory"]) };
+    const bob: Principal = { brain: "bob", scopes: new Set(["verax:memory"]) };
+    const dir = mkdtempSync(join(tmpdir(), "verax-unscoped-pair-"));
+    const ledger = new FileLedger(dir);
+    const policy = loadPolicy(POLICY);
+    const now = () => 40_000;
+    let ran = 0;
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now,
+      nonce: queuedNonce(["deny-a", "spare-1", "spare-2"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = { name: "memory.put", arguments: { ...args, _ref: "shared" } };
+    try {
+      const held = await proxy.call(call, alice);
+      assert.equal(textOf(held), "deferred:approval-required:shared");
+      const requestHash = sha256Canonical({ name: "memory.put", arguments: args });
+      const bobInputs: DecisionInputs = { principal: { brain: "bob", scopes: ["verax:memory"] }, inputs: [] };
+      await proxy.inputsLog.append("shared", bobInputs);
+      await ledger.appendDecisionChained((prev) =>
+        signDecisionRecord(
+          {
+            decider: "verax-proxy",
+            subject: "memory.put",
+            requestHash,
+            policyHash: policy.hash,
+            inputsHash: sha256Canonical(bobInputs),
+            decision: "defer",
+            reasonCode: "approval-required",
+            ref: "shared",
+            effectHash: null,
+            effectClass: "memory.put",
+            timestampMs: now(),
+            nonce: "shared",
+            prevRecordHash: prev,
+          },
+          RECORD_SIGNER.privateKeyPem,
+          RECORD_SIGNER.publicKeyPem,
+        ),
+      );
+      noteTenantRef(ledger, tenantKey(bob), "shared");
+      await proxy.approvals.append({
+        ref: "shared",
+        requestHash,
+        subject: "memory.put",
+        args,
+        ruleId: "memory-put-approve",
+        ruleText: "Writes need operator approval.",
+        inputsSummary: { count: 0, ids: [] },
+        createdAtMs: now(),
+        expiresAtMs: now() + POLICY.approvalTtlMs,
+        status: "pending",
+        brain: "bob",
+      });
+      const defers = (await ledger.decisions()).filter((d) => d.claims.ref === "shared" && d.claims.decision === "defer");
+      assert.equal(defers.length, 2);
+      const aliceRow = ledger.lookupByRef(`${tenantKey(alice)}:shared`);
+      const bobRow = ledger.lookupByRef(`${tenantKey(bob)}:shared`);
+      assert.ok(aliceRow);
+      assert.ok(bobRow);
+      assert.notEqual(aliceRow.inputsHash, bobRow.inputsHash);
+      const approved = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now,
+        nonce: queuedNonce(["allow-b"]),
+        ref: "shared",
+        approverId: "op",
+        via: "cli",
+        policyHash: policy.hash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      const aliceRetry = await proxy.call(call, alice);
+      assert.match(textOf(aliceRetry), /^denied:principal-mismatch:/);
+      assert.equal(ran, 0);
+      const bobRetry = await proxy.call(call, bob);
+      assert.equal(ran, 0);
+      assert.match(textOf(bobRetry), /^denied:principal-mismatch:/);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("reopens the ledger between the hold and the release, and again after", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-shown-reopen-"));
+    const nonce = queuedNonce(["shown-1", "allow-1", "spare-1", "spare-2"]);
+    const now = tickingNow(8_000, 10);
+    let ran = 0;
+    const open: FileLedger[] = [];
+    const make = (ledger: FileLedger) =>
+      createProxy({
+        policy: loadPolicy(POLICY),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now,
+        nonce,
+        inner: async () => {
+          ran += 1;
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        },
+      });
+    try {
+      const first = new FileLedger(dir);
+      open.push(first);
+      const held = await make(first).call({ name: "memory.put", arguments: args }, owner);
+      assert.equal(textOf(held), "deferred:approval-required:shown-1");
+      first.close();
+
+      const second = new FileLedger(dir);
+      open.push(second);
+      const proxy = make(second);
+      const pending = await proxy.approvals.listPending();
+      const stored = operatorRef(pending, "shown-1");
+      const defer = (await second.decisions()).find((d) => d.claims.decision === "defer")!;
+      const approved = await approvePending({
+        ledger: second,
+        recordSigner: RECORD_SIGNER,
+        now,
+        nonce: queuedNonce(["allow-1"]),
+        ref: stored,
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      const retry = await proxy.call({ name: "memory.put", arguments: { ...args, _ref: "shown-1" } }, owner);
+      assert.equal(textOf(retry), "ok");
+      assert.equal(ran, 1);
+      second.close();
+
+      const third = new FileLedger(dir);
+      open.push(third);
+      const again = await make(third).call({ name: "memory.put", arguments: { ...args, _ref: "shown-1" } }, owner);
+      assert.equal(textOf(again), "allowed:allow-1");
+      assert.equal(ran, 1);
+    } finally {
+      for (const ledger of open) ledger.close();
+    }
+  });
+
+  it("a missing approvals snapshot still expires the hold, and the tool does not run", async () => {
+    const ttl = 1_000;
+    const policy = loadPolicy({ ...POLICY, approvalTtlMs: ttl });
+    let t = 5_000;
+    const now = () => t;
+    const dir = mkdtempSync(join(tmpdir(), "verax-expire-nosnap-"));
+    const open: FileLedger[] = [];
+    let ran = 0;
+    const make = (ledger: FileLedger) =>
+      createProxy({
+        policy,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now,
+        nonce: queuedNonce(["allow-e", "deny-e", "spare-e"]),
+        inner: async () => {
+          ran += 1;
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        },
+      });
+    const caller: Principal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
+    const call = { name: "memory.put", arguments: { ...args, _ref: "exp-1" } };
+    try {
+      const first = new FileLedger(dir);
+      open.push(first);
+      const proxy = make(first);
+      const held = await proxy.call(call, caller);
+      assert.equal(textOf(held), "deferred:approval-required:exp-1");
+      const defer = (await first.decisions()).find((d) => d.claims.decision === "defer")!;
+      t = 5_500;
+      const approved = await approvePending({
+        ledger: first,
+        recordSigner: RECORD_SIGNER,
+        now,
+        nonce: queuedNonce(["allow-e"]),
+        ref: defer.claims.ref!,
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      first.close();
+      unlinkSync(join(dir, "approvals.jsonl"));
+      t = 5_000 + ttl + 1;
+      const second = new FileLedger(dir);
+      open.push(second);
+      const retry = await make(second).call(call, caller);
+      assert.match(textOf(retry), /^denied:expired:/);
+      assert.equal(ran, 0);
+    } finally {
+      for (const ledger of open) ledger.close();
+    }
+  });
+
+  it("an approval release does not run when the start mark cannot be written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-mark-release-"));
+    const ledger = new FileLedger(dir);
+    let ran = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(POLICY),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => 60_000,
+      nonce: queuedNonce(["allow-m", "deny-m", "spare-m"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const caller: Principal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
+    const call = { name: "memory.put", arguments: { ...args, _ref: "mark-1" } };
+    try {
+      const held = await proxy.call(call, caller);
+      assert.equal(textOf(held), "deferred:approval-required:mark-1");
+      const defer = (await ledger.decisions()).find((d) => d.claims.decision === "defer")!;
+      const approved = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now: () => 60_000,
+        nonce: queuedNonce(["allow-m"]),
+        ref: defer.claims.ref!,
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      writeFileSync(join(dir, "in-flight"), "not a directory\n");
+      const retry = await proxy.call(call, caller);
+      assert.match(textOf(retry), /^denied:in-flight-unwritable:/);
+      assert.equal(ran, 0);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("a call that is not an approval release still runs when the start mark cannot be written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-mark-allow-"));
+    const ledger = new FileLedger(dir);
+    let ran = 0;
+    const proxy = createProxy({
+      policy: loadPolicy({
+        version: 1,
+        default: "deny",
+        approvalTtlMs: POLICY.approvalTtlMs,
+        rules: [{ id: "read", tool: "memory.get", requires: ["verax:memory"], text: "Read." }],
+      }),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => 70_000,
+      nonce: queuedNonce(["allow-g"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    try {
+      writeFileSync(join(dir, "in-flight"), "not a directory\n");
+      const out = await proxy.call(
+        { name: "memory.get", arguments: { id: "n1" } },
+        { brain: "brain-1", scopes: new Set(["verax:memory"]) },
+      );
+      assert.equal(textOf(out), "ok");
+      assert.equal(ran, 1);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  async function plantedUnscoped(inputsHash: string | null, ref: string) {
+    const attacker: Principal = { brain: "attacker", scopes: new Set(["verax:memory"]) };
+    const ledger = new UnindexedLedger(new MemoryLedger());
+    const policy = loadPolicy(POLICY);
+    let ran = 0;
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => 50_000,
+      nonce: queuedNonce(["deny-p", "deny-q", "deny-r"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const requestHash = sha256Canonical({ name: "memory.put", arguments: args });
+    const row: DecisionInputs = { principal: { brain: "attacker", scopes: ["verax:memory"] }, inputs: [] };
+    const allowInputs: DecisionInputs = {
+      principal: { brain: "attacker", scopes: ["verax:memory"] },
+      inputs: [],
+      approver: { id: "op", via: "cli", resolves: ref },
+    };
+    await proxy.inputsLog.append(ref, row);
+    await proxy.inputsLog.append("allow-plant", allowInputs);
+    await ledger.appendDecisionChained((prev) =>
+      signDecisionRecord(
+        {
+          decider: "verax-proxy",
+          subject: "memory.put",
+          requestHash,
+          policyHash: policy.hash,
+          inputsHash,
+          decision: "defer",
+          reasonCode: "approval-required",
+          ref,
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: 50_000,
+          nonce: ref,
+          prevRecordHash: prev,
+        },
+        RECORD_SIGNER.privateKeyPem,
+        RECORD_SIGNER.publicKeyPem,
+      ),
+    );
+    await ledger.appendDecisionChained((prev) =>
+      signDecisionRecord(
+        {
+          decider: "verax-operator",
+          subject: "memory.put",
+          requestHash,
+          policyHash: policy.hash,
+          inputsHash: sha256Canonical(allowInputs),
+          decision: "allow",
+          reasonCode: "approved-by-operator",
+          ref: "allow-plant",
+          effectHash: sha256Canonical(effectDescriptor("memory.put", args)),
+          effectClass: "memory.put",
+          timestampMs: 50_000,
+          nonce: "allow-plant",
+          prevRecordHash: prev,
+        },
+        RECORD_SIGNER.privateKeyPem,
+        RECORD_SIGNER.publicKeyPem,
+      ),
+    );
+    await proxy.approvals.append({
+      ref,
+      requestHash,
+      subject: "memory.put",
+      args,
+      ruleId: "memory-put-approve",
+      ruleText: "Writes need operator approval.",
+      inputsSummary: { count: 0, ids: [] },
+      createdAtMs: 50_000,
+      expiresAtMs: 50_000 + POLICY.approvalTtlMs,
+      status: "approved",
+      allowRef: "allow-plant",
+      approvedAtMs: 50_000,
+      brain: "attacker",
+    });
+    const retry = await proxy.call({ name: "memory.put", arguments: { ...args, _ref: ref } }, attacker);
+    return { retry, ran, ledger, attacker };
+  }
+
+  it("an unindexed decision with no inputsHash does not let the last inputs row run the tool", async () => {
+    const { retry, ran, ledger, attacker } = await plantedUnscoped(null, "bare-1");
+    assert.equal(ran, 0);
+    assert.match(textOf(retry), /^denied:/);
+    assert.equal(await lookupDecisionByRef(ledger, "bare-1", tenantKey(attacker)), null);
+  });
+
+  it("an unindexed decision whose inputsHash does not match its inputs row does not run the tool", async () => {
+    const other: DecisionInputs = { principal: { brain: "victim", scopes: ["verax:memory"] }, inputs: [] };
+    const { retry, ran, ledger, attacker } = await plantedUnscoped(sha256Canonical(other), "bare-2");
+    assert.equal(ran, 0);
+    assert.match(textOf(retry), /^denied:/);
+    assert.equal(await lookupDecisionByRef(ledger, "bare-2", tenantKey(attacker)), null);
+  });
+
+  it("a restart with a longer ttl and no snapshot is expired and the tool does not run", async () => {
+    const originalTtl = 1_000;
+    const short = loadPolicy({ ...POLICY, approvalTtlMs: originalTtl });
+    const long = loadPolicy({ ...POLICY, approvalTtlMs: 86_400_000 });
+    assert.notEqual(short.hash, long.hash);
+    let t = 10_000;
+    const now = () => t;
+    const dir = mkdtempSync(join(tmpdir(), "verax-expire-longer-"));
+    const open: FileLedger[] = [];
+    let ran = 0;
+    const caller: Principal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
+    const call = { name: "memory.put", arguments: { ...args, _ref: "exp-long" } };
+    try {
+      const firstLedger = new FileLedger(dir);
+      open.push(firstLedger);
+      const first = createProxy({
+        policy: short,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger: firstLedger,
+        now,
+        nonce: queuedNonce(["allow-long", "spare-long"]),
+        inner: async () => {
+          ran += 1;
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        },
+      });
+      const held = await first.call(call, caller);
+      assert.equal(textOf(held), "deferred:approval-required:exp-long");
+      const defer = (await firstLedger.decisions()).find((d) => d.claims.decision === "defer")!;
+      const approved = await approvePending({
+        ledger: firstLedger,
+        recordSigner: RECORD_SIGNER,
+        now,
+        nonce: queuedNonce(["allow-long"]),
+        ref: defer.claims.ref!,
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: first.approvals,
+        inputsLog: first.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      firstLedger.close();
+      unlinkSync(join(dir, "approvals.jsonl"));
+      t = 10_000 + originalTtl + 1;
+      const secondLedger = new FileLedger(dir);
+      open.push(secondLedger);
+      const retry = await createProxy({
+        policy: long,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger: secondLedger,
+        now,
+        nonce: queuedNonce(["deny-long", "spare-long-2"]),
+        inner: async () => {
+          ran += 1;
+          return { content: [{ type: "text", text: "ok" }], isError: false };
+        },
+      }).call(call, caller);
+      assert.equal(ran, 0);
+      assert.match(textOf(retry), /^denied:expired:/);
+    } finally {
+      for (const ledger of open) ledger.close();
+    }
+  });
+
+  it("a separate inputs log still lets the owner of an unindexed hold release once", async () => {
+    const ownerBrain: Principal = { brain: "owner", scopes: new Set(["verax:memory"]) };
+    const ledger = new UnindexedLedger(new MemoryLedger());
+    const inputsLog = new MemoryInputsLog();
+    let ran = 0;
+    const nonce = queuedNonce(["allow-sep", "spare-sep", "spare-sep-2"]);
+    const now = tickingNow(90_000, 10);
+    const proxy = createProxy({
+      policy: loadPolicy(POLICY),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      inputsLog,
+      now,
+      nonce,
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = { name: "memory.put", arguments: { ...args, _ref: "own-1" } };
+    const held = await proxy.call(call, ownerBrain);
+    assert.equal(textOf(held), "deferred:approval-required:own-1");
+    const defer = (await ledger.decisions()).find((d) => d.claims.decision === "defer")!;
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now,
+      nonce: queuedNonce(["allow-sep"]),
+      ref: defer.claims.ref!,
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true, JSON.stringify(approved));
+    const retry = await proxy.call(call, ownerBrain);
+    assert.equal(textOf(retry), "ok");
+    assert.equal(ran, 1);
+    const again = await proxy.call(call, ownerBrain);
+    assert.equal(again.isError, false);
+    assert.equal(textOf(again).startsWith("allowed:"), true);
+    assert.equal(ran, 1);
+  });
+
+  it("an approval with no state directory does not run a second time when the effect was not recorded", async () => {
+    const caller: Principal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
+    const ledger = new ThrowEffectOnce();
+    let ran = 0;
+    const proxy = createProxy({
+      policy: loadPolicy(POLICY),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => 110_000,
+      nonce: queuedNonce(["allow-h", "deny-h", "spare-h"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = { name: "memory.put", arguments: { ...args, _ref: "h1" } };
+    const held = await proxy.call(call, caller);
+    assert.equal(textOf(held), "deferred:approval-required:h1");
+    const defer = (await ledger.decisions()).find((d) => d.claims.decision === "defer")!;
+    assert.equal(defer.claims.ref, "h1");
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => 110_000,
+      nonce: queuedNonce(["allow-h"]),
+      ref: "h1",
+      approverId: "op",
+      via: "cli",
+      policyHash: defer.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true, JSON.stringify(approved));
+    const first = await proxy.call(call, caller);
+    assert.match(textOf(first), /^effect-unrecorded:/);
+    assert.equal(ran, 1);
+    const second = await proxy.call(call, caller);
+    assert.equal(ran, 1);
+    assert.notEqual(textOf(second), "ok");
+    assert.match(textOf(second), /^denied:outcome-unknown:/);
+    assert.equal(second.isError, true);
+  });
+
+  it("once bob's release has an effect, alice is refused and is not shown that result", async () => {
+    const alice: Principal = { brain: "alice", scopes: new Set(["verax:memory"]) };
+    const bob: Principal = { brain: "bob", scopes: new Set(["verax:memory"]) };
+    const dir = mkdtempSync(join(tmpdir(), "verax-unscoped-shown-"));
+    const ledger = new FileLedger(dir);
+    const policy = loadPolicy(POLICY);
+    const now = () => 120_000;
+    let ran = 0;
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now,
+      nonce: queuedNonce(["deny-a", "spare-1", "spare-2"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "bob-ran" }], isError: false };
+      },
+    });
+    const call = { name: "memory.put", arguments: { ...args, _ref: "shared" } };
+    try {
+      const held = await proxy.call(call, alice);
+      assert.equal(textOf(held), "deferred:approval-required:shared");
+      const requestHash = sha256Canonical({ name: "memory.put", arguments: args });
+      const bobInputs: DecisionInputs = { principal: { brain: "bob", scopes: ["verax:memory"] }, inputs: [] };
+      await proxy.inputsLog.append("shared", bobInputs);
+      await ledger.appendDecisionChained((prev) =>
+        signDecisionRecord(
+          {
+            decider: "verax-proxy",
+            subject: "memory.put",
+            requestHash,
+            policyHash: policy.hash,
+            inputsHash: sha256Canonical(bobInputs),
+            decision: "defer",
+            reasonCode: "approval-required",
+            ref: "shared",
+            effectHash: null,
+            effectClass: "memory.put",
+            timestampMs: now(),
+            nonce: "shared",
+            prevRecordHash: prev,
+          },
+          RECORD_SIGNER.privateKeyPem,
+          RECORD_SIGNER.publicKeyPem,
+        ),
+      );
+      noteTenantRef(ledger, tenantKey(bob), "shared");
+      await proxy.approvals.append({
+        ref: "shared",
+        requestHash,
+        subject: "memory.put",
+        args,
+        ruleId: "memory-put-approve",
+        ruleText: "Writes need operator approval.",
+        inputsSummary: { count: 0, ids: [] },
+        createdAtMs: now(),
+        expiresAtMs: now() + POLICY.approvalTtlMs,
+        status: "pending",
+        brain: "bob",
+      });
+      const approved = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now,
+        nonce: queuedNonce(["allow-b"]),
+        ref: "shared",
+        approverId: "op",
+        via: "cli",
+        policyHash: policy.hash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      assert.equal(approved.ok && approved.allowRef, "allow-b");
+      await ledger.appendEffect(
+        {
+          ref: "allow-b",
+          effectHash: sha256Canonical(effectDescriptor("memory.put", args)),
+          effectClass: "memory.put",
+          timestampMs: now(),
+          actor: "bob",
+        },
+        "self",
+        sha256Canonical({ content: [{ type: "text", text: "bob-ran" }], isError: false }),
+      );
+      const aliceRetry = await proxy.call(call, alice);
+      assert.equal(ran, 0);
+      assert.equal(aliceRetry.isError, true);
+      assert.notEqual(textOf(aliceRetry), "allowed:allow-b");
+      assert.equal(textOf(aliceRetry).includes("bob-ran"), false);
+      // The principal check, not some later refusal: it runs before the replay.
+      assert.match(textOf(aliceRetry), /^denied:principal-mismatch:/);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("a release under a policy that would allow the call is refused when the hold was made under another policy", async () => {
+    const heldPolicy = loadPolicy(POLICY);
+    const allowing = loadPolicy({
+      version: 1,
+      default: "deny",
+      approvalTtlMs: POLICY.approvalTtlMs,
+      rules: [
+        {
+          id: "memory-put-approve",
+          tool: "memory.put",
+          requires: ["verax:memory"],
+          text: "Writes need operator approval.",
+        },
+      ],
+    });
+    assert.notEqual(heldPolicy.hash, allowing.hash);
+    const caller: Principal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
+    assert.equal(
+      allowing.evaluate({ name: "memory.put", arguments: args }, caller).decision,
+      "allow",
+    );
+    const dir = mkdtempSync(join(tmpdir(), "verax-policy-changed-"));
+    const open: FileLedger[] = [];
+    let ran = 0;
+    const inner = async () => {
+      ran += 1;
+      return { content: [{ type: "text" as const, text: "ok" }], isError: false };
+    };
+    const call = { name: "memory.put", arguments: { ...args, _ref: "pol-1" } };
+    try {
+      const firstLedger = new FileLedger(dir);
+      open.push(firstLedger);
+      const first = createProxy({
+        policy: heldPolicy,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger: firstLedger,
+        now: () => 130_000,
+        nonce: queuedNonce(["spare-p1"]),
+        inner,
+      });
+      const held = await first.call(call, caller);
+      assert.equal(textOf(held), "deferred:approval-required:pol-1");
+      const defer = (await firstLedger.decisions()).find((d) => d.claims.decision === "defer")!;
+      const approved = await approvePending({
+        ledger: firstLedger,
+        recordSigner: RECORD_SIGNER,
+        now: () => 130_000,
+        nonce: queuedNonce(["allow-p"]),
+        ref: defer.claims.ref!,
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: first.approvals,
+        inputsLog: first.inputsLog,
+      });
+      assert.equal(approved.ok, true, JSON.stringify(approved));
+      firstLedger.close();
+      const secondLedger = new FileLedger(dir);
+      open.push(secondLedger);
+      const retry = await createProxy({
+        policy: allowing,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger: secondLedger,
+        now: () => 130_000,
+        nonce: queuedNonce(["deny-p", "spare-p2"]),
+        inner,
+      }).call(call, caller);
+      assert.equal(ran, 0);
+      assert.equal(retry.isError, true);
+      assert.match(textOf(retry), /^denied:policy-changed:/);
+    } finally {
+      for (const ledger of open) ledger.close();
+    }
+  });
+
+  it("an allow that shares the hold's ref binding but not its arguments is hash-mismatch and does not run", async () => {
+    const caller: Principal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
+    const ledger = new MemoryLedger();
+    const policy = loadPolicy(POLICY);
+    let ran = 0;
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => 140_000,
+      nonce: queuedNonce(["deny-mis", "spare-mis"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = { name: "memory.put", arguments: { ...args, _ref: "h-mis" } };
+    const held = await proxy.call(call, caller);
+    assert.equal(textOf(held), "deferred:approval-required:h-mis");
+    const defer = (await ledger.decisions()).find((d) => d.claims.decision === "defer")!;
+    const otherArgs = { id: "n1", body: "other" };
+    const otherHash = sha256Canonical({ name: "memory.put", arguments: otherArgs });
+    assert.notEqual(otherHash, defer.claims.requestHash);
+    const allowInputs: DecisionInputs = {
+      principal: { brain: "brain-1", scopes: ["verax:memory"] },
+      inputs: [],
+      approver: { id: "op", via: "cli", resolves: "h-mis" },
+    };
+    await proxy.inputsLog.append("allow-mis", allowInputs);
+    await ledger.appendDecisionChained((prev) =>
+      signDecisionRecord(
+        {
+          decider: "verax-operator",
+          subject: "memory.put",
+          requestHash: otherHash,
+          policyHash: defer.claims.policyHash,
+          inputsHash: sha256Canonical(allowInputs),
+          decision: "allow",
+          reasonCode: "approved-by-operator",
+          ref: "allow-mis",
+          effectHash: sha256Canonical(effectDescriptor("memory.put", otherArgs)),
+          effectClass: "memory.put",
+          timestampMs: 140_000,
+          nonce: "allow-mis",
+          prevRecordHash: prev,
+        },
+        RECORD_SIGNER.privateKeyPem,
+        RECORD_SIGNER.publicKeyPem,
+      ),
+    );
+    await proxy.approvals.updateStatus("h-mis", "approved", { allowRef: "allow-mis", approvedAtMs: 140_000 });
+    const retry = await proxy.call(call, caller);
+    assert.equal(ran, 0);
+    assert.match(textOf(retry), /^denied:hash-mismatch:/);
+    assert.equal(retry.isError, true);
+  });
+});
+
+/** First effect write throws once. Later writes go through. No `dir`, so there is no start file. */
+class ThrowEffectOnce extends MemoryLedger {
+  private left = 1;
+  override async appendEffect(
+    row: Parameters<MemoryLedger["appendEffect"]>[0],
+    witnessClass?: Parameters<MemoryLedger["appendEffect"]>[1],
+    resultHash?: Parameters<MemoryLedger["appendEffect"]>[2],
+    externalReceipt?: Parameters<MemoryLedger["appendEffect"]>[3],
+  ): Promise<void> {
+    if (this.left > 0) {
+      this.left -= 1;
+      throw new Error("effect-disk");
+    }
+    return super.appendEffect(row, witnessClass, resultHash, externalReceipt);
+  }
+}
+
+/** Ledger interface only. No `lookupByRef`, so the proxy uses the decision scan. */
+class UnindexedLedger implements Ledger {
+  private readonly inner: MemoryLedger;
+  constructor(inner: MemoryLedger) {
+    this.inner = inner;
+  }
+  appendDecision: Ledger["appendDecision"] = (signed) => this.inner.appendDecision(signed);
+  appendDecisionChained: Ledger["appendDecisionChained"] = (build) => this.inner.appendDecisionChained(build);
+  appendEffect: Ledger["appendEffect"] = (row, witnessClass, resultHash, externalReceipt) =>
+    this.inner.appendEffect(row, witnessClass, resultHash, externalReceipt);
+  decisions: Ledger["decisions"] = () => this.inner.decisions();
+  effects: Ledger["effects"] = () => this.inner.effects();
+  lastDecisionHash: Ledger["lastDecisionHash"] = () => this.inner.lastDecisionHash();
+  exportExtract: Ledger["exportExtract"] = (window, signer) => this.inner.exportExtract(window, signer);
+}

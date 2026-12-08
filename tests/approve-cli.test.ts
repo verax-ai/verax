@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy } from "@verax-ai/proxy";
-import { runApprove } from "../packages/body/src/approve-cli.ts";
+import { resolveApproveRef, runApprove } from "../packages/body/src/approve-cli.ts";
 import { defaultElevated } from "../packages/body/src/install.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { persistPolicySnapshot } from "../packages/body/src/policy-store.ts";
@@ -179,6 +179,54 @@ describe("verax approve CLI", () => {
     assert.equal(lines[0], "ambiguous-ref");
     assert.equal(lines.length, 3);
     assert.equal(stdout, "");
+  });
+
+  it("refuses pay-1 when an issuer row and an issuer-less row both match, and approves nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-approve-exact-suffix-"));
+    const signers = loadOrCreateSigners(dir);
+    const ledger = new FileLedger(dir);
+    const proxy = createProxy({
+      policy: loadPolicy(POLICY),
+      recordSigner: signers.recordSigner,
+      effectSigner: signers.effectSigner,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => "unused",
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    await proxy.call(
+      { name: "memory.put", arguments: { id: "a1", body: "issuer-hold", _ref: "pay-1" } },
+      { brain: "alice", scopes: new Set(["verax:memory"]), iss: "https://issuer-a.example" },
+    );
+    await proxy.call(
+      { name: "memory.put", arguments: { id: "b1", body: "bare-hold", _ref: "pay-1" } },
+      { brain: "bob", scopes: new Set(["verax:memory"]) },
+    );
+    ledger.close();
+    const pending = loadApprovalsFromDir(dir).filter((row) => row.status === "pending");
+    assert.equal(pending.length, 2);
+    const resolved = resolveApproveRef(pending, "pay-1");
+    assert.equal(resolved.ok, false);
+    if (!resolved.ok) {
+      assert.equal(resolved.reason, "ambiguous-ref");
+      assert.deepEqual([...resolved.candidates].sort(), pending.map((row) => row.ref).sort());
+    }
+    const err: string[] = [];
+    const out: string[] = [];
+    const code = await runApprove(
+      ["approve", "--from-script", dir, "pay-1"],
+      (s) => err.push(s),
+      (s) => out.push(s),
+      undefined,
+      { elevated: () => false },
+    );
+    assert.equal(code, 78, err.join(""));
+    const lines = err.join("").trim().split("\n");
+    assert.equal(lines[0], "ambiguous-ref");
+    assert.deepEqual(lines.slice(1).sort(), pending.map((row) => row.ref).sort());
+    assert.equal(out.join(""), "");
+    const after = loadApprovalsFromDir(dir);
+    assert.equal(after.some((row) => row.status === "approved"), false);
   });
 
   it("approves a held spend of 100 from an injected terminal and refuses a wrong amount", async () => {

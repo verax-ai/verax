@@ -976,6 +976,108 @@ set.
 
 Guards: `crypto-inventory`, `crypto-cbom`, `crypto-tls`, `crypto-cli`.
 
+## Amount condition on a rule — since 0.13.0
+
+A rule may carry an `amount` block. It names the argument that holds the
+amount, a currency of three capital letters, and either a `currencyArgument`
+that must equal that currency or no currency argument, in which case the
+currency is fixed. `max` is a decimal string. At or below that maximum the
+rule's mode applies: `allow`, or `approve`, which holds the call. Above it
+the call is held when `above` is `approve` and refused when `above` is
+`deny`. The decision's reason is `amount-within` or `amount-above`. A
+missing, non-string or malformed amount, including an exponent, a sign, a
+thousands separator or a fraction longer than `max`, is `amount-invalid`.
+A currency that differs, or a missing currency argument, is
+`amount-currency`. When the rule names no `currencyArgument`, the currency
+is fixed only for a call that has no own `currency` property. An own
+`currency` whose value is not the rule's currency, or is not a string, is
+`amount-currency` as well. Those reasons do not take the allowing branch.
+The two decimals are compared as integers in the minor units of `max`. The
+block is refused on the `spend` tool, which keeps its own cap. The block is
+part of the policy hash: changing `max` changes the hash. A policy file
+with no `amount` key is unchanged, and its policy hash is the hash of that
+document, the same hash `origin/main` produces for it.
+
+The condition reads the named arguments from the call's own properties. An
+amount or a currency that sits only on the object's prototype is missing, so
+the decision is `amount-invalid` or `amount-currency` and the tool does not
+run. A call above the maximum with `above` set to `deny` is `amount-above`
+through the proxy, and the tool does not run. A rehearsal of a tool that has
+one does not treat three empty probes as the verdict.
+
+Guards: `amount-rule`.
+
+## The reference an operator approves — since 0.13.0
+
+A hold with no `_ref` is stored under the nonce the body minted, and that
+nonce is what the caller is shown. The same string is indexed under the
+caller's tenant key, so the retry that sends it back finds the hold and
+the approval that names it. An approval releases that caller's call when
+the tool, the arguments digest and the policy hash match the held call.
+It is single use, including when the ledger has no directory, and it
+expires on the same clock as before. Another caller presenting that ref
+does not run the tool. The same ref with different arguments is `ref-reuse`.
+A second identical call replays the recorded effect and does not run the
+tool again. A client `_ref` that is already another caller's ref is
+`ref-reuse` and does not replace that row. A client `_ref` under an issuer
+stays stored as `<tenantKey>:<_ref>`, and another issuer's same raw `_ref`
+is a different hold.
+
+An issuer principal who presents a minted ref opens that separate hold.
+An issuer-less caller who presents the same minted ref is `ref-reuse` and
+does not run the tool. An issuer-less client `_ref` stays the raw string
+on the decision, on the approval file, and in `verax approve`. That form
+is what the S1 rows pin (the JWT-less fixture line below). A second
+issuer-less caller that presents a raw `_ref` already stored is `ref-reuse`
+and does not run the tool.
+
+`verax approve` of a short ref that matches more than one pending row,
+exact or `:<ref>` suffix, prints `ambiguous-ref` and the full refs, and
+approves nothing. An issuer row stored as `<tenantKey>:pay-1` and an
+issuer-less row stored as `pay-1` are that case. Passing one full ref
+approves that row only.
+
+A lookup that names a tenant, against a ledger with no ref index, returns a
+row only when the row is stored as `<tenantKey>:<ref>` or an unscoped row's
+own `inputsHash` matches an inputs row whose principal has that tenant key.
+A decision with no `inputsHash`, and a decision whose `inputsHash` does not
+match its inputs row, are not returned. The ref's last inputs row is not
+proof of the principal. The lookup reads the inputs log the proxy was given,
+so a log passed separately from the ledger still lets that caller release
+the hold once.
+
+The release runs only when both of these name the caller's tenant key: the
+inputs row matched by the held decision's own `inputsHash`, and the principal
+on the operator's allow record, read from the inputs row that record's
+`inputsHash` matches. If either differs, or either cannot be shown, the
+decision is `principal-mismatch` and the tool does not run. Two issuer-less
+rows that share one unscoped ref under different tenant keys, as a 0.12.0
+ledger can, do not prove which hold the operator approved. Neither caller's
+retry runs the tool.
+
+When the approvals snapshot is present, the hold expires at that snapshot's
+`expiresAtMs`. When the snapshot is missing and this process's policy hash
+is the hold's, the hold expires at the held decision's timestamp plus
+`approvalTtlMs`. When the snapshot is missing and the policy hash differs,
+the hold is `expired`. The signed defer does not carry a TTL, so a restart
+must not stretch the deadline with a longer one. A retry after expiry does
+not run the tool. A policy edit voids a pending approval that still has its
+snapshot: if this process's policy hash is not the hold's, the release is
+`policy-changed` and the tool does not run. The caller makes a fresh call.
+That is the same fail-closed rule as the missing-snapshot expiry. The
+running policy is not a licence to run a hold made under another one.
+
+On an approval release the start mark is written before the tool runs.
+With a state directory the mark is a file, removed once the effect row is
+written. If it cannot be written the decision is `in-flight-unwritable`
+and the tool does not run. With no state directory the same fact is kept
+in the process: a release that started and never recorded its effect is
+`outcome-unknown` on the next retry, and the tool does not run a second
+time. A call that is not an approval release still runs when the mark
+cannot be written.
+
+Guards: `shown-ref-approval`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

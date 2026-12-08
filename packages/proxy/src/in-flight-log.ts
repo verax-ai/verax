@@ -29,13 +29,18 @@ function markPath(stateDir: string, ref: string): string {
 }
 
 /**
- * Called before `inner` runs. A failure here must not block the call.
+ * Called before `inner` runs. False when the mark cannot be written.
+ *
+ * A general call keeps going: a missing mark degrades to today's behaviour.
+ * The approval release treats false as a refusal and does not run the tool.
+ * A crash after the effect and before the effect row must not be able to run
+ * the same approval twice, so that path cannot proceed without the mark.
  *
  * The stamp is wall-clock time and not the proxy's injected `now`: a mark is
  * not a ledger row, and taking a tick from a deterministic clock would shift
  * every timestamp recorded after it — the golden ledger caught exactly that.
  */
-export function markStarted(stateDir: string, ref: string, subject: string): void {
+export function markStarted(stateDir: string, ref: string, subject: string): boolean {
   try {
     mkdirSync(join(stateDir, KLASOR), { recursive: true, mode: 0o700 });
     // The body is for a human reading the directory after a crash; nothing parses it.
@@ -43,8 +48,9 @@ export function markStarted(stateDir: string, ref: string, subject: string): voi
       encoding: "utf8",
       mode: 0o600,
     });
+    return true;
   } catch {
-    // A missing mark degrades to today's behaviour, it does not deny the call.
+    return false;
   }
 }
 

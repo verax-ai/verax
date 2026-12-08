@@ -31,6 +31,16 @@ export type PolicySpend = {
   descriptors?: readonly string[];
 };
 
+/** Decimal cap on one named argument. Compared in minor units, never as a float. */
+export type PolicyAmount = {
+  argument: string;
+  currency: string;
+  currencyArgument?: string;
+  /** Decimal string. Its fractional length is the scale. */
+  max: string;
+  above: "approve" | "deny";
+};
+
 export type PolicyRule = {
   id: string;
   tool: string;
@@ -39,6 +49,7 @@ export type PolicyRule = {
   mode?: "allow" | "approve";
   spend?: PolicySpend;
   egress?: true;
+  amount?: PolicyAmount;
   dataClasses?: Readonly<Record<string, DataClassChoice>>;
   resultClasses?: Readonly<Record<string, ResultClassChoice>>;
 };
@@ -142,12 +153,20 @@ const DOCUMENT_KEYS_V2 = new Set([
   "fileTypes",
   "scanCharCap",
 ]);
-const RULE_KEYS = new Set(["id", "tool", "requires", "text", "mode", "spend", "egress"]);
+const RULE_KEYS = new Set(["id", "tool", "requires", "text", "mode", "spend", "egress", "amount"]);
 const RULE_KEYS_V2 = new Set([...RULE_KEYS, "dataClasses", "resultClasses"]);
 const DEFAULT_TRANSCRIBER_TIMEOUT_MS = 60_000;
 const MAX_TRANSCRIBER_TIMEOUT_MS = 600_000;
 const SPEND_KEYS = new Set(["maxAmountMinor", "currency", "payees", "dailyMaxMinor", "dayOffsetMinutes", "descriptors"]);
+const AMOUNT_KEYS = new Set(["argument", "currency", "currencyArgument", "max", "above"]);
 const LIMIT_KEYS = new Set(["ratePerMinute", "dailyMax", "diskFreeBytes"]);
+const AMOUNT_ARGUMENT = /^[A-Za-z][A-Za-z0-9_]*$/;
+const AMOUNT_ARGUMENT_RESERVED = new Set(["constructor", "prototype", "__proto__", "_ref", "_inputs"]);
+const AMOUNT_CURRENCY = /^[A-Z]{3}$/;
+/** Whole part without a leading zero, optional fraction. No sign, exponent, or separator. */
+const AMOUNT_DECIMAL = /^(0|[1-9]\d*)(?:\.(\d+))?$/;
+const AMOUNT_MAX_CHARS = 40;
+const AMOUNT_MAX_SCALE = 8;
 
 export type PolicyParseOptions = {
   /**
@@ -169,6 +188,92 @@ function rejectUnknownKeys(
   for (const key of Object.keys(rec)) {
     if (!known.has(key)) throw new Error(`${code}:${key}`);
   }
+}
+
+function amountArgumentName(value: unknown): value is string {
+  return typeof value === "string" && AMOUNT_ARGUMENT.test(value) && !AMOUNT_ARGUMENT_RESERVED.has(value);
+}
+
+/** Integer minor units at `scale`. A longer fraction is invalid: nothing is rounded. */
+function minorUnits(raw: string, scale: number): bigint | null {
+  if (raw.length === 0 || raw.length > AMOUNT_MAX_CHARS || scale < 0 || scale > AMOUNT_MAX_SCALE) return null;
+  const match = AMOUNT_DECIMAL.exec(raw);
+  if (!match) return null;
+  const frac = match[2] ?? "";
+  if (frac.length > scale) return null;
+  return BigInt(`${match[1]}${frac.padEnd(scale, "0")}`);
+}
+
+function amountScale(max: string): number {
+  const dot = max.indexOf(".");
+  return dot < 0 ? 0 : max.length - dot - 1;
+}
+
+function asAmount(raw: unknown, id: string, options: PolicyParseOptions): PolicyAmount {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`policy-rule-amount:${id}`);
+  }
+  const rec = raw as Record<string, unknown>;
+  rejectUnknownKeys(rec, AMOUNT_KEYS, `policy-rule-amount-unknown-key:${id}`, options);
+  if (!amountArgumentName(rec.argument)) throw new Error(`policy-rule-amount:${id}`);
+  if (typeof rec.currency !== "string" || !AMOUNT_CURRENCY.test(rec.currency)) {
+    throw new Error(`policy-rule-amount:${id}`);
+  }
+  if (rec.currencyArgument !== undefined && !amountArgumentName(rec.currencyArgument)) {
+    throw new Error(`policy-rule-amount:${id}`);
+  }
+  if (typeof rec.max !== "string") throw new Error(`policy-rule-amount:${id}`);
+  const scale = amountScale(rec.max);
+  const cap = minorUnits(rec.max, scale);
+  if (cap === null || cap <= 0n) throw new Error(`policy-rule-amount:${id}`);
+  if (rec.above !== "approve" && rec.above !== "deny") throw new Error(`policy-rule-amount:${id}`);
+  return {
+    argument: rec.argument,
+    currency: rec.currency,
+    ...(rec.currencyArgument !== undefined ? { currencyArgument: rec.currencyArgument } : {}),
+    max: rec.max,
+    above: rec.above,
+  };
+}
+
+/** Own property only. A value inherited from the prototype is not the call's argument. */
+function ownArgument(args: Record<string, unknown>, name: string): unknown {
+  return Object.hasOwn(args, name) ? args[name] : undefined;
+}
+
+/**
+ * At or below the maximum the rule mode applies. Above it, the rule's `above`
+ * holds or refuses. A bad amount or a currency that does not match never allows.
+ * The amount and the currency are read from the call's own properties. When
+ * the rule names no currency argument, an own `currency` property that is not
+ * the rule's currency, or is not a string, does not take the allowing branch.
+ */
+function amountDecision(rule: PolicyRule, args: Record<string, unknown>): PolicyDecision {
+  const spec = rule.amount!;
+  const scale = amountScale(spec.max);
+  const cap = minorUnits(spec.max, scale);
+  const raw = ownArgument(args, spec.argument);
+  const got = typeof raw === "string" ? minorUnits(raw, scale) : null;
+  if (cap === null || got === null) return { decision: "deny", reasonCode: "amount-invalid", rule: rule.id };
+  if (spec.currencyArgument !== undefined) {
+    const currency = ownArgument(args, spec.currencyArgument);
+    if (typeof currency !== "string" || currency !== spec.currency) {
+      return { decision: "deny", reasonCode: "amount-currency", rule: rule.id };
+    }
+  } else if (Object.hasOwn(args, "currency")) {
+    const currency = args.currency;
+    if (typeof currency !== "string" || currency !== spec.currency) {
+      return { decision: "deny", reasonCode: "amount-currency", rule: rule.id };
+    }
+  }
+  if (got > cap) {
+    return spec.above === "approve"
+      ? { decision: "defer", reasonCode: "amount-above", rule: rule.id }
+      : { decision: "deny", reasonCode: "amount-above", rule: rule.id };
+  }
+  return rule.mode === "approve"
+    ? { decision: "defer", reasonCode: "amount-within", rule: rule.id }
+    : { decision: "allow", reasonCode: "amount-within", rule: rule.id };
 }
 
 function asRule(raw: unknown, index: number, options: PolicyParseOptions, version: 1 | 2): PolicyRule {
@@ -228,6 +333,12 @@ function asRule(raw: unknown, index: number, options: PolicyParseOptions, versio
     // The gate reads this tool's host, and only under the mark. Without it
     // the call would reach any host, so the rule does not load.
     throw new Error(`policy-rule-egress-unmarked:${rec.id}`);
+  }
+  if (rec.amount !== undefined) {
+    // spend already decides by its own integer cap. An amount block there
+    // would be a second maximum the spend path never reads.
+    if (rec.tool === "spend") throw new Error(`policy-rule-amount-on-spend:${rec.id}`);
+    rule.amount = asAmount(rec.amount, rec.id, options);
   }
   if (version === 2 && rec.dataClasses !== undefined) {
     rule.dataClasses = parseDataClassMap(rec.dataClasses);
@@ -644,6 +755,9 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     ...(document.limits?.ratePerMinute !== undefined ? { ratePerMinute: document.limits.ratePerMinute } : {}),
     ...(document.limits?.dailyMax !== undefined ? { dailyMax: document.limits.dailyMax } : {}),
   };
+  const amountTools = new Set(
+    document.rules.filter((rule) => rule.amount !== undefined).map((rule) => rule.tool),
+  );
   const spendRule = document.rules.find((rule) => rule.tool === "spend");
   // Only a spend rule carries a parsed spend block, so these are the descriptors the hash covers.
   const descriptorsByPayee: Record<string, readonly string[]> = {};
@@ -665,6 +779,7 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     toolLabels: document.toolLabels ?? {},
     sessionTaint: document.sessionTaint ?? "hold",
     unlabelledDownstream: document.unlabelledDownstream ?? "both",
+    ...(amountTools.size > 0 ? { amountTools } : {}),
     ...(document.version === 2
       ? {
           ...(document.dataClasses !== undefined ||
@@ -775,6 +890,8 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
           return { decision: "deny", reasonCode: "egress-blocked", rule: rule.id };
         }
       }
+      // After egress, so a hold cannot send a call the host list already refused.
+      if (rule.amount) return amountDecision(rule, call.arguments);
       if (rule.mode === "approve") {
         return { decision: "defer", reasonCode: "approval-required", rule: rule.id };
       }
