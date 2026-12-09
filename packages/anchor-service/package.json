@@ -1,6 +1,6 @@
 {
   "name": "@verax-ai/anchor-service",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -24,7 +24,7 @@
     "LICENSE"
   ],
   "dependencies": {
-    "@verax-ai/proxy": "^0.13.0"
+    "@verax-ai/proxy": "^0.13.1"
   },
   "description": "A small Transparency Service that registers checkpoint hashes for callers that present a token.",
   "homepage": "https://verax-ai.com",

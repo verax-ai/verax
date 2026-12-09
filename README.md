@@ -15,15 +15,16 @@ this machine or, with the operator door set up, from another device with a
 passkey. The ledger stays on the machine the body runs on, and the body
 opens only when its authorization is configured: there is no default token.
 
-**Upgrade to 0.13.0.** Versions 0.12.0 and earlier have three faults in the
+**Upgrade to 0.13.1.** Versions 0.12.0 and earlier have three faults in the
 approval path. Two overlapping retries of an approved hold could run the tool
 twice. After a missing or short ledger index was rebuilt, a retry could run
 an approved call again. A retry of an approved spend after its approval TTL
 dropped that spend from the daily total, so a later spend over the cap was
-held for approval instead of refused. 0.13.0 fixes all three. An index that
-an earlier version already rebuilt can still miss an effect, so after
-upgrading, stop Verax, delete `index.jsonl` from the ledger directory once,
-and start it again. What changes on upgrade is in
+held for approval instead of refused. 0.13.0 fixes all three, but it keeps
+an index that an earlier version already rebuilt, and that index can still
+miss an effect. 0.13.1 repairs such an index on its first open. On 0.13.0,
+stop Verax, delete `index.jsonl` from the ledger directory once, and start
+it again. What changes on upgrade is in
 [`docs/STATUS.md`](docs/STATUS.md#upgrading-from-0120).
 
 **Break it, and we pay.** USD 100 for each valid report of a way for the
