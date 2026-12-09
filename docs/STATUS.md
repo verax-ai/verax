@@ -1215,9 +1215,17 @@ again.
 
 When an effect row in the active piece is on disk and the index does not
 mark it, every open writes that index line. The effect is then still found
-after the piece closes. Before an index line is appended, an index that
-ends without a newline gets one, so the new line stays separate from a torn
-last line.
+after the piece closes.
+
+A crash during an append can leave part of a line after the last newline of
+`index.jsonl`. When the open did not rebuild the index, 0.13.0 wrote the next
+line straight after those bytes, and `verax verify` then reported the joined
+line as not JSON. In 0.13.1 the open handles those bytes before it reads the
+index: bytes that parse as a JSON object get their missing newline, and
+anything else is cut back to the last newline. A line that ends with a
+newline is never cut. If the cut part was a decision line, the index is short
+and the open rebuilds it; if it was an effect line, the effect repair writes
+it again.
 
 A closed piece whose effects the open reads, and whose effects file cannot
 be read or parsed, or is missing while the ledger manifest counts effects
