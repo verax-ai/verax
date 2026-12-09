@@ -20,6 +20,17 @@ export const DEFAULT_PIECE_MAX_ROWS = 50_000;
 export const DEFAULT_PIECE_MAX_BYTES = 200 * 1024 * 1024;
 export const MANIFEST_NAME = "ledger-manifest.json";
 export const INDEX_NAME = "index.jsonl";
+export const INDEX_FORMAT_NAME = "index-format.json";
+
+/**
+ * The rebuild rule stamped beside the index. No earlier open wrote the
+ * stamp. Those indexes were kept whenever the decision count
+ * matched, including an allow marked hasEffect false whose effect sits in a
+ * later piece. 2 means effects were gathered from every piece. A missing
+ * stamp, or a smaller number, is rebuilt once. The number is not a line of
+ * index.jsonl: verify and older readers parse every line of that file as a row.
+ */
+export const INDEX_FORMAT = 2;
 
 export type LedgerPieceRow = {
   id: string;
@@ -77,6 +88,35 @@ export function manifestPath(dir: string): string {
 
 export function indexPath(dir: string): string {
   return join(dir, INDEX_NAME);
+}
+
+export function indexFormatPath(dir: string): string {
+  return join(dir, INDEX_FORMAT_NAME);
+}
+
+/**
+ * Null when the stamp is missing, unreadable, or not a whole number.
+ * Unreadable includes a directory left at the stamp's path: the open treats
+ * that as "not this rule" and rebuilds, instead of failing the ledger.
+ */
+export function readIndexFormat(dir: string): number | null {
+  let text: string;
+  try {
+    text = readFileSync(indexFormatPath(dir), "utf8");
+  } catch {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(text) as { format?: unknown };
+    if (typeof parsed.format !== "number" || !Number.isInteger(parsed.format)) return null;
+    return parsed.format;
+  } catch {
+    return null;
+  }
+}
+
+export function writeIndexFormat(dir: string): void {
+  writeFileAtomic(indexFormatPath(dir), `${JSON.stringify({ format: INDEX_FORMAT })}\n`);
 }
 
 export function legacyPieceRow(): LedgerPieceRow {

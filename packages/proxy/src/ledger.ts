@@ -32,15 +32,18 @@ import {
   decisionIndexCount,
   DEFAULT_PIECE_MAX_BYTES,
   DEFAULT_PIECE_MAX_ROWS,
+  INDEX_FORMAT,
   indexPath,
   LEGACY_PIECE_ID,
   legacyPieceRow,
   newPieceRow,
   nextPieceId,
   pieceOverlaps,
+  readIndexFormat,
   readLedgerIndex,
   readLedgerManifest,
   requireLedgerPiecePath,
+  writeIndexFormat,
   writeLedgerManifest,
   type LedgerIndexLine,
   type LedgerManifest,
@@ -735,8 +738,26 @@ export class FileLedger implements Ledger {
     }
     const closedN = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.n, 0);
     let indexLines = readLedgerIndex(this.dir);
-    if (decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
+    // A full count is not enough. An index rebuilt before this rule can name
+    // every decision and still say hasEffect false for an allow whose effect
+    // is in a later piece. The stamp says this rule already ran. Missing, or
+    // an older number, rebuilds once. A short index still rebuilds when the
+    // stamp is already current.
+    const storedFormat = readIndexFormat(this.dir);
+    const formatStale = storedFormat === null || storedFormat < INDEX_FORMAT;
+    if (formatStale || decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
       indexLines = this.rebuildIndex(activeDecisions);
+    }
+    if (formatStale) {
+      try {
+        writeIndexFormat(this.dir);
+      } catch {
+        // The lines just rebuilt are already the index this open serves,
+        // and index.jsonl already holds them. The stamp is only how the
+        // next open skips the scan. A stamp that cannot be written is
+        // tried again then; throwing here would fail an open that has
+        // the rebuilt index.
+      }
     }
     for (const line of indexLines) this.applyIndexLine(line);
     for (const line of indexLines) {

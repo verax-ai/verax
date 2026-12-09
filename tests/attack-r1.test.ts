@@ -602,6 +602,7 @@ describe("attack R1", () => {
           rel === "metrics.json" ||
           rel === "witness-status.jsonl" ||
           rel === "index.jsonl" ||
+          rel === "index-format.json" ||
           rel === "ledger-manifest.json" ||
           rel === "ledger.lock";
         assert.equal(allowedNew, true, rel);
