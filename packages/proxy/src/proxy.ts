@@ -6,6 +6,7 @@ import type { EffectRow } from "@cedulon/effect-extract";
 import {
   approvalDispatchArgs,
   approvalDispatchHash,
+  approvalHasAllow,
   approvePending,
   approvalsLogFor,
   createApprovalBudgetGuard,
@@ -281,6 +282,8 @@ export function createProxy(deps: ProxyDeps) {
   const admission = new SerialQueue();
   const controlQueue = new SerialQueue();
   const inFlight = new Map<string, Promise<ToolResult>>();
+  /** Holds whose ledger was already searched for a signed expired the resolution map did not name. */
+  const expiredSearched = new Set<string>();
   const budgetGuard = createApprovalBudgetGuard({
     policy: deps.policy,
     approvals,
@@ -1132,47 +1135,92 @@ export function createProxy(deps: ProxyDeps) {
               // approvalTtlMs: a restart with a longer TTL would run a hold
               // whose time had passed. Same policy, same deadline as before.
               const samePolicy = deps.policy.hash === existing.policyHash;
-              const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
+              const allowRef =
+                (approvalHasAllow(snap) ? snap!.allowRef : undefined) ??
+                (boundHit?.kind === "allow" ? boundHit.ref : undefined);
               const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
               const recordedAllow = Boolean(
                 allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator",
               );
-              const rowApproved = snap?.status === "approved" || typeof snap?.allowRef === "string";
-              // The TTL is how long the operator has to answer. Once this
-              // snapshot shows an approval, or an allow, the clock does not
-              // un-approve it. Expiring that row dropped the spend from the
-              // daily budget and wrote "expired" over a hold that already had
-              // an effect. A retry then replays that effect, or follows the
-              // release rules when the effect was never written (a spend with
-              // no effect is spend-reauth-required, so the tool still does not
-              // run twice). A missing snapshot keeps the old expiry: there is
-              // no row left to protect, and a different policy must not lend
-              // its TTL. Only a pending row is marked expired.
+              const rowApproved = snap?.status === "approved" || approvalHasAllow(snap);
+              // Before the deadline, an approval or an allow still follows the
+              // release rules, and a signed expired already bound to a hold
+              // that was never approved is the answer. After the deadline
+              // nothing runs. A recorded effect is replayed and the approvals
+              // row is left as it is, so an approved spend keeps its day. An
+              // allow with no effect, a still-pending hold, or a signed expired
+              // already bound to this hold is denied:expired. The tool does
+              // not run. A second expired record is written only when none is
+              // already bound. Only a pending row with no allow is marked
+              // expired; an approved row stays approved and keeps counting.
               const protectedApproval = Boolean(snap) && (rowApproved || recordedAllow);
-              if (!protectedApproval && boundHit?.kind === "expired") {
-                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
-                return { kind: "done", result: denied("expired", boundHit.ref) };
-              }
               const expiresAtMs = snap
                 ? snap.expiresAtMs
                 : existing.timestampMs + (samePolicy ? deps.policy.approvalTtlMs : 0);
-              if (!protectedApproval && ((!snap && !samePolicy) || timestampMs > expiresAtMs)) {
-                const expireRef = deps.nonce();
-                await writeRecord({
-                  decision: "deny",
-                  reasonCode: "expired",
-                  ref: expireRef,
-                  requestHash,
-                  inputs: {
-                    ...resolved.inputs,
-                    approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
-                  },
-                  effectHash: null,
-                  subject: call.name,
-                  timestampMs,
-                });
-                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
-                return { kind: "done", result: denied("expired", expireRef) };
+              const pastTtl = (!snap && !samePolicy) || timestampMs > expiresAtMs;
+              if (!pastTtl && !protectedApproval && boundHit?.kind === "expired") {
+                if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                  await approvals.updateStatus(heldRef, "expired");
+                }
+                return { kind: "done", result: denied("expired", boundHit.ref) };
+              }
+              if (pastTtl) {
+                // The resolution map names an allow when the expired decision
+                // was appended without going through this proxy's writer. The
+                // signed row is still binding: its inputs name this hold.
+                // The shape this search exists for is the one 0.12.0 and the
+                // operator's late approval leave: the row marked expired next to
+                // a signed expired. Only such a row is searched, once per hold,
+                // and the hit is noted: a retry, a replay included, must not
+                // read every decision. Any other miss costs at most a second
+                // expired record. It never runs the tool.
+                let expiredRef = boundHit?.kind === "expired" ? boundHit.ref : undefined;
+                if (expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
+                  expiredSearched.add(heldRef);
+                  const prior = await deps.ledger.decisions();
+                  for (let i = prior.length - 1; i >= 0; i -= 1) {
+                    const signed = prior[i];
+                    if (!signed || signed.claims.reasonCode !== "expired") continue;
+                    const ref = signed.claims.ref;
+                    const hash = signed.claims.inputsHash;
+                    if (typeof ref !== "string" || typeof hash !== "string") continue;
+                    const row = await inputsMatchingHash(inputsLog, ref, hash);
+                    if (row?.approver?.resolves === heldRef) {
+                      expiredRef = ref;
+                      noteResolution(deps.ledger, heldRef, { ref, kind: "expired" });
+                      break;
+                    }
+                  }
+                }
+                if (expiredRef !== undefined) {
+                  if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                    await approvals.updateStatus(heldRef, "expired");
+                  }
+                  return { kind: "done", result: denied("expired", expiredRef) };
+                }
+                const replay = Boolean(
+                  recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
+                );
+                if (!replay) {
+                  const expireRef = deps.nonce();
+                  await writeRecord({
+                    decision: "deny",
+                    reasonCode: "expired",
+                    ref: expireRef,
+                    requestHash,
+                    inputs: {
+                      ...resolved.inputs,
+                      approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
+                    },
+                    effectHash: null,
+                    subject: call.name,
+                    timestampMs,
+                  });
+                  if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                    await approvals.updateStatus(heldRef, "expired");
+                  }
+                  return { kind: "done", result: denied("expired", expireRef) };
+                }
               }
               // The running policy is not a licence for a hold made under
               // another one. A missing snapshot already expired above, because
@@ -1250,7 +1298,7 @@ export function createProxy(deps: ProxyDeps) {
                     ),
                   };
                 }
-                if (!snap?.allowRef) {
+                if (!approvalHasAllow(snap)) {
                   await approvals.updateStatus(heldRef, "approved", {
                     allowRef: allow.ref,
                     approvedAtMs: allow.timestampMs,

@@ -485,9 +485,11 @@ describe("spend policy and authorize-once", () => {
     assert.equal((await proxy.approvals.get("s1"))?.status, "approved");
     t = 12_000;
     const late = await proxy.call(spendOf("s1", "first"), spender);
-    assert.match(late.content[0]?.text ?? "", /denied:spend-reauth-required:/);
+    // After the TTL an allow with no effect does not run and is not a reauth.
+    // The refusal is expired. The approvals row stays approved, so the spend
+    // still counts and the next one is still over the daily cap.
+    assert.match(late.content[0]?.text ?? "", /denied:expired:/);
     assert.equal((await proxy.approvals.get("s1"))?.status, "approved");
-    assert.equal((await ledger.decisions()).some((d) => d.claims.reasonCode === "expired"), false);
     const third = await proxy.call(spendOf("s3", "third"), spender);
     assert.match(third.content[0]?.text ?? "", /denied:spend-daily:/);
     assert.equal(ran, 0);
