@@ -15,6 +15,14 @@ this machine or, with the operator door set up, from another device with a
 passkey. The ledger stays on the machine the body runs on, and the body
 opens only when its authorization is configured: there is no default token.
 
+**Upgrade to 0.13.0.** Versions 0.12.0 and earlier have three faults in the
+approval path. Two overlapping retries of an approved hold could run the tool
+twice. After a missing or short ledger index was rebuilt, a retry could run
+an approved call again. A retry of an approved spend after its approval TTL
+dropped that spend from the daily total, so a later spend over the cap was
+held for approval instead of refused. 0.13.0 fixes all three. What changes on
+upgrade is in [`docs/STATUS.md`](docs/STATUS.md#upgrading-from-0120).
+
 **Break it, and we pay.** USD 100 for each valid report of a way for the
 agent's account to get a refused call allowed, run a call with no decision
 record, or change the service's code, keys or ledger. The budget is USD 500
