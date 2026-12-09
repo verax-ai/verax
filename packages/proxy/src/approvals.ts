@@ -120,6 +120,13 @@ export type ApprovalsLog = {
   ): Promise<void>;
 };
 
+/** Only a pending row with no allow can expire. An approval already given keeps counting. */
+function expireAllowed(cur: ApprovalRow, status: "approved" | "expired"): boolean {
+  if (status !== "expired") return true;
+  if (cur.status !== "pending") return false;
+  return typeof cur.allowRef !== "string" || cur.allowRef === "";
+}
+
 function withStatus(
   cur: ApprovalRow,
   status: "approved" | "expired",
@@ -175,7 +182,7 @@ export class MemoryApprovalsLog implements ApprovalsLog {
     extra?: { allowRef?: string; approvedAtMs?: number },
   ): Promise<void> {
     const cur = this.byRef.get(ref);
-    if (!cur) return;
+    if (!cur || !expireAllowed(cur, status)) return;
     await this.append(withStatus(cur, status, extra));
   }
 }
@@ -212,7 +219,7 @@ export class FileApprovalsLog implements ApprovalsLog {
     extra?: { allowRef?: string; approvedAtMs?: number },
   ): Promise<void> {
     const cur = this.byRef.get(ref);
-    if (!cur) return;
+    if (!cur || !expireAllowed(cur, status)) return;
     await this.append(withStatus(cur, status, extra));
   }
 
@@ -256,12 +263,21 @@ function approvalLockFor(ledger: object): SerialQueue {
   return bag[APPROVAL_LOCK];
 }
 
+function spendWasApproved(row: { status: string; approvedAtMs?: number; allowRef?: string }): boolean {
+  return (
+    row.status === "approved" ||
+    typeof row.approvedAtMs === "number" ||
+    (typeof row.allowRef === "string" && row.allowRef !== "")
+  );
+}
+
 export function spentTodayMinorOf(
   rows: Array<{
     subject: string;
     status: string;
     createdAtMs?: number;
     approvedAtMs?: number;
+    allowRef?: string;
     expiresAtMs: number;
     args: Record<string, unknown>;
   }>,
@@ -277,9 +293,10 @@ export function spentTodayMinorOf(
   let sum = 0;
   for (const row of rows) {
     if (row.subject !== "spend") continue;
-    if (row.status === "approved") {
+    if (spendWasApproved(row)) {
       // Bucket by approval time. A row written before this field existed has
-      // no approvedAtMs and counts toward the day being checked.
+      // no approvedAtMs and counts toward the day being checked. A later
+      // status does not take an approved spend back out of that day.
       if (typeof row.approvedAtMs === "number" && (row.approvedAtMs < start || row.approvedAtMs >= end)) {
         continue;
       }
@@ -325,7 +342,7 @@ export function createApprovalBudgetGuard(opts: {
     const others = [];
     for (const row of listed) {
       if (row.ref === snap.ref) continue;
-      if (row.status === "approved") {
+      if (spendWasApproved(row)) {
         others.push(row);
         continue;
       }

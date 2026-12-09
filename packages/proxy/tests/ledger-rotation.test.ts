@@ -601,8 +601,16 @@ describe("ledger rotation", () => {
       // proxy does. Reading the inputs file back per append made the write
       // path grow with the piece.
       for (let i = 0; i < 200; i += 1) {
-        await inputs.append("r-" + i, { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] });
-        await ledger.appendDecisionChained((prev) => record(i, prev));
+        // The alias is this row only when the decision names its hash. That
+        // match is what lets the append use the in-memory row and stay off
+        // the inputs file. A different hash is not this call, so it is not
+        // an alias.
+        const row = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
+        await inputs.append("r-" + i, row);
+        await ledger.appendDecisionChained((prev) => {
+          const signed = record(i, prev);
+          return { ...signed, claims: { ...signed.claims, inputsHash: sha256Canonical(row) } };
+        });
       }
       assert.equal(inputsBytes, 0, "inputs.jsonl read back during appends: " + inputsBytes + " bytes");
       assert.equal(ledger.lookupByRef(tenantKey({ brain: "brain-1" }) + ":r-199")?.ref, "r-199", "tenant key still indexed");

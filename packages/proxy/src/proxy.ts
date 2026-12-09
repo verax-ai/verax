@@ -1126,20 +1126,37 @@ export function createProxy(deps: ProxyDeps) {
             if (existing.decision === "defer") {
               const snap = await approvals.get(heldRef);
               const boundHit = lookupResolvedBy(deps.ledger, heldRef);
-              if (boundHit?.kind === "expired") {
-                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
-                return { kind: "done", result: denied("expired", boundHit.ref) };
-              }
               // The snapshot is the deadline fixed when the hold was written.
               // The signed defer does not carry a TTL. With the snapshot gone,
               // a policy hash that is not the hold's must not lend its
               // approvalTtlMs: a restart with a longer TTL would run a hold
               // whose time had passed. Same policy, same deadline as before.
               const samePolicy = deps.policy.hash === existing.policyHash;
+              const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
+              const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
+              const recordedAllow = Boolean(
+                allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator",
+              );
+              const rowApproved = snap?.status === "approved" || typeof snap?.allowRef === "string";
+              // The TTL is how long the operator has to answer. Once this
+              // snapshot shows an approval, or an allow, the clock does not
+              // un-approve it. Expiring that row dropped the spend from the
+              // daily budget and wrote "expired" over a hold that already had
+              // an effect. A retry then replays that effect, or follows the
+              // release rules when the effect was never written (a spend with
+              // no effect is spend-reauth-required, so the tool still does not
+              // run twice). A missing snapshot keeps the old expiry: there is
+              // no row left to protect, and a different policy must not lend
+              // its TTL. Only a pending row is marked expired.
+              const protectedApproval = Boolean(snap) && (rowApproved || recordedAllow);
+              if (!protectedApproval && boundHit?.kind === "expired") {
+                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
+                return { kind: "done", result: denied("expired", boundHit.ref) };
+              }
               const expiresAtMs = snap
                 ? snap.expiresAtMs
                 : existing.timestampMs + (samePolicy ? deps.policy.approvalTtlMs : 0);
-              if ((!snap && !samePolicy) || timestampMs > expiresAtMs) {
+              if (!protectedApproval && ((!snap && !samePolicy) || timestampMs > expiresAtMs)) {
                 const expireRef = deps.nonce();
                 await writeRecord({
                   decision: "deny",
@@ -1154,7 +1171,7 @@ export function createProxy(deps: ProxyDeps) {
                   subject: call.name,
                   timestampMs,
                 });
-                await approvals.updateStatus(heldRef, "expired");
+                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
                 return { kind: "done", result: denied("expired", expireRef) };
               }
               // The running policy is not a licence for a hold made under
@@ -1174,8 +1191,6 @@ export function createProxy(deps: ProxyDeps) {
                   ),
                 };
               }
-              const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
-              const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
               if (allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator") {
                 // The allow has to be this hold: same arguments digest, same
                 // policy hash, same tool. A mismatch does not run the tool.
@@ -1205,6 +1220,10 @@ export function createProxy(deps: ProxyDeps) {
                 if (bound?.approver?.resolves && bound.approver.resolves !== heldRef) {
                   return { kind: "done", result: deferred(given) };
                 }
+                // An index row written before 0.8.0 has no inputsHash. Nothing
+                // names the hold's principal, so this stays null and every retry
+                // is principal-mismatch. Fail closed: the ref's last inputs row
+                // is not proof of who held the call.
                 const heldInputs =
                   typeof existing.inputsHash === "string"
                     ? await inputsMatchingHash(inputsLog, heldRef, existing.inputsHash)

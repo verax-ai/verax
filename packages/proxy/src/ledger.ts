@@ -652,6 +652,10 @@ export class FileLedger implements Ledger {
   private tailHash: string | null = null;
   private readonly effectRefs = new Set<string>();
   private readonly byRef = new Map<string, DecisionIndexRow>();
+  /** Decision lines seen for a ref. An effect marker is not one of these. */
+  private readonly decisionLinesByRef = new Map<string, number>();
+  /** A decision line whose index alias was empty, so its principal was not shown. */
+  private readonly emptyTenantRefs = new Set<string>();
   private readonly resolvedBy = new Map<string, ResolutionHit>();
   private readonly reauthByHash = new Map<string, string>();
   private readonly countedAt: number[] = [];
@@ -712,6 +716,8 @@ export class FileLedger implements Ledger {
   private loadCaches(): void {
     this.effectRefs.clear();
     this.byRef.clear();
+    this.decisionLinesByRef.clear();
+    this.emptyTenantRefs.clear();
     this.resolvedBy.clear();
     this.reauthByHash.clear();
     this.countedAt.length = 0;
@@ -812,6 +818,9 @@ export class FileLedger implements Ledger {
     };
     this.byRef.set(line.ref, row);
     if (line.tenantRef !== "") this.byRef.set(`${line.tenantRef}:${line.ref}`, row);
+    const seen = (this.decisionLinesByRef.get(line.ref) ?? 0) + 1;
+    this.decisionLinesByRef.set(line.ref, seen);
+    if (line.tenantRef === "") this.emptyTenantRefs.add(line.ref);
     noteReauth(this.reauthByHash, row);
     if (line.resolves) {
       const kind = resolutionKindOf(row);
@@ -841,13 +850,10 @@ export class FileLedger implements Ledger {
         piece.id === this.activeId ? activeDecisions : readJsonlSync<SignedDecisionRecord>(path);
       const inputLists = inputsByRef(this.pieceFile(piece.inputs));
       const effectSet = primaryEffectRefs(this.pieceFile(piece.effects));
-      const seen = new Map<string, number>();
       for (const rec of recs) {
         const row = indexRowOf(rec);
         if (!row) continue;
-        const idx = seen.get(row.ref) ?? 0;
-        seen.set(row.ref, idx + 1);
-        const inputs = inputLists.get(row.ref)?.[idx];
+        const inputs = inputsNamedByHash(inputLists.get(row.ref), row.inputsHash);
         const principal = inputs?.principal;
         const tenantRef =
           principal && typeof principal.brain === "string"
@@ -882,13 +888,22 @@ export class FileLedger implements Ledger {
   private async writeIndexForDecision(signed: SignedDecisionRecord): Promise<void> {
     const row = indexRowOf(signed);
     if (!row) return;
-    // The inputs row was handed over in memory when it was appended (the
-    // proxy writes it just before the decision). The tail read is for a row
-    // this instance did not write, and it is bounded: an append never reads
-    // a piece back.
-    let inputs = this.recentInputs.get(row.ref) ?? null;
-    if (inputs) this.recentInputs.delete(row.ref);
-    else inputs = await peekInputsTail(this.inputsPath, row.ref);
+    // The alias is the principal on the row this decision's inputsHash names.
+    // The ref's newest inputs row, or the Nth row beside the Nth decision, can
+    // be a different call. No matching row means no alias.
+    let inputs: DecisionInputs | null = null;
+    if (typeof row.inputsHash === "string") {
+      const recent = this.recentInputs.get(row.ref) ?? null;
+      if (recent && sha256Canonical(recent) === row.inputsHash) {
+        inputs = recent;
+        this.recentInputs.delete(row.ref);
+      } else {
+        for (const path of this.inputsPaths().all) {
+          const named = inputsNamedByHash(inputsByRef(path).get(row.ref), row.inputsHash);
+          if (named) inputs = named;
+        }
+      }
+    }
     const principal = inputs?.principal;
     const tenantRef =
       principal && typeof principal.brain === "string"
@@ -1375,7 +1390,12 @@ export class FileLedger implements Ledger {
   }
 
   ambiguousHold(ref: string): boolean {
-    return aliasesDisagree(this.byRef, ref);
+    if (aliasesDisagree(this.byRef, ref)) return true;
+    // The index-less read treats a second decision with no principal as
+    // unproven. An index line with an empty tenantRef is that decision: it
+    // never became an alias, so comparing aliases alone would miss it.
+    const lines = this.decisionLinesByRef.get(ref) ?? 0;
+    return lines > 1 && this.emptyTenantRefs.has(ref);
   }
 
   noteTenantRef(key: string, ref: string): void {
@@ -1459,35 +1479,23 @@ export class FileLedger implements Ledger {
 }
 
 const RECENT_INPUTS_MAX = 4096;
-const PEEK_INPUTS_ROWS = 256;
 
-/** The newest rows of inputs.jsonl, from the end, for a ref this instance did not append. */
-async function peekInputsTail(path: string, ref: string): Promise<DecisionInputs | null> {
-  let visited = 0;
-  let found = false;
-  let rows: { ref?: unknown; inputs?: DecisionInputs }[];
-  try {
-    rows = await readLedgerTail<{ ref?: unknown; inputs?: DecisionInputs }>(path, (row) => {
-      if (found) return "stop";
-      visited += 1;
-      if (row.ref === ref) {
-        found = true;
-        return "take";
-      }
-      return visited >= PEEK_INPUTS_ROWS ? "stop" : "skip";
-    });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
+/** Last inputs row for `ref` whose canonical hash is `hash`. No hash, no row. */
+function inputsNamedByHash(rows: readonly DecisionInputs[] | undefined, hash: string | undefined): DecisionInputs | null {
+  if (!rows || typeof hash !== "string") return null;
+  let found: DecisionInputs | null = null;
+  for (const inputs of rows) {
+    if (sha256Canonical(inputs) === hash) found = inputs;
   }
-  return rows[0]?.inputs ?? null;
+  return found;
 }
 
 function inputsByRef(path: string): Map<string, DecisionInputs[]> {
   const out = new Map<string, DecisionInputs[]>();
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    // Same seam as the other ledger reads, so a test can see a full-file scan.
+    text = ledgerFs.readFileSync(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return out;
     throw err;

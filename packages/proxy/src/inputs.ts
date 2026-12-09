@@ -127,15 +127,14 @@ export async function readInputsIndex(log: InputsLog): Promise<Map<string, Decis
   return reader.readIndex();
 }
 
-/** The inputs row `hash` names. Last-row `get` is not this. */
+/** The inputs row `hash` names. Last-row `get` is not this. A `getMatching` that returns some other row is not this either. */
 export async function inputsMatchingHash(
   log: InputsLog,
   ref: string,
   hash: string,
 ): Promise<DecisionInputs | null> {
   const matching = log as InputsLog & { getMatching?: (ref: string, hash: string) => Promise<DecisionInputs | null> };
-  if (typeof matching.getMatching === "function") return matching.getMatching(ref, hash);
-  const row = await log.get(ref);
+  const row = typeof matching.getMatching === "function" ? await matching.getMatching(ref, hash) : await log.get(ref);
   if (!row) return null;
   return sha256Canonical(row) === hash ? row : null;
 }
