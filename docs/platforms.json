@@ -1,53 +1,25 @@
 {
-  "sha": "fc0ca0596b57de676fbd4543c4c953c634b56baf",
-  "date": "2026-12-05",
-  "statement": "This table is generated from CI for commit fc0ca0596b57de676fbd4543c4c953c634b56baf on 2026-12-05, and only these platforms are claimed.",
+  "sha": "ba8afae4e1928ba4cebf0d7c603c21a86741d968",
+  "date": "2026-12-09",
+  "statement": "This table is generated from CI for commit ba8afae4e1928ba4cebf0d7c603c21a86741d968 on 2026-12-09, and only these platforms are claimed.",
   "osNote": "Where the jobs API did not include a step summary, the platform and architecture come from the job name and runner label.",
   "rows": [
     {
-      "platform": "Linux (ubuntu-22.04)",
+      "platform": "Windows (windows-latest)",
       "architecture": "x64",
       "checked": [
         "installs as a separate service account and starts the service",
         "a non-admin user cannot read the signing key",
         "a non-admin user cannot write the approval queue",
         "a non-admin user cannot change the installed code",
-        "the agent token works through the service"
+        "the agent token works through the service",
+        "a directory planted by a non-admin user is refused",
+        "a non-admin user racing the install cannot plant inside the Verax root"
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722111",
-      "job": "linux (ubuntu-22.04)"
-    },
-    {
-      "platform": "macOS (macos-15)",
-      "architecture": "arm64",
-      "checked": [
-        "installs as a separate service account and starts the service",
-        "a non-admin user cannot read the signing key",
-        "a non-admin user cannot write the approval queue",
-        "a non-admin user cannot change the installed code",
-        "the agent token works through the service"
-      ],
-      "result": "success",
-      "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722119",
-      "job": "macos (macos-15)"
-    },
-    {
-      "platform": "macOS (macos-15-intel)",
-      "architecture": "x64",
-      "checked": [
-        "installs as a separate service account and starts the service",
-        "a non-admin user cannot read the signing key",
-        "a non-admin user cannot write the approval queue",
-        "a non-admin user cannot change the installed code",
-        "the agent token works through the service"
-      ],
-      "result": "success",
-      "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722196",
-      "job": "macos (macos-15-intel)"
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205237365",
+      "job": "windows (localized)"
     },
     {
       "platform": "Linux (ubuntu-24.04)",
@@ -61,7 +33,7 @@
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722281",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205237782",
       "job": "linux (ubuntu-24.04)"
     },
     {
@@ -78,25 +50,53 @@
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722357",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205237794",
       "job": "windows (default)"
     },
     {
-      "platform": "Windows (windows-latest)",
+      "platform": "macOS (macos-15-intel)",
       "architecture": "x64",
       "checked": [
         "installs as a separate service account and starts the service",
         "a non-admin user cannot read the signing key",
         "a non-admin user cannot write the approval queue",
         "a non-admin user cannot change the installed code",
-        "the agent token works through the service",
-        "a directory planted by a non-admin user is refused",
-        "a non-admin user racing the install cannot plant inside the Verax root"
+        "the agent token works through the service"
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722416",
-      "job": "windows (localized)"
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205237811",
+      "job": "macos (macos-15-intel)"
+    },
+    {
+      "platform": "Linux (ubuntu-22.04)",
+      "architecture": "x64",
+      "checked": [
+        "installs as a separate service account and starts the service",
+        "a non-admin user cannot read the signing key",
+        "a non-admin user cannot write the approval queue",
+        "a non-admin user cannot change the installed code",
+        "the agent token works through the service"
+      ],
+      "result": "success",
+      "conclusion": "success",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205237822",
+      "job": "linux (ubuntu-22.04)"
+    },
+    {
+      "platform": "macOS (macos-15)",
+      "architecture": "arm64",
+      "checked": [
+        "installs as a separate service account and starts the service",
+        "a non-admin user cannot read the signing key",
+        "a non-admin user cannot write the approval queue",
+        "a non-admin user cannot change the installed code",
+        "the agent token works through the service"
+      ],
+      "result": "success",
+      "conclusion": "success",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205237927",
+      "job": "macos (macos-15)"
     },
     {
       "platform": "Linux (ubuntu-24.04-arm)",
@@ -110,7 +110,7 @@
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831311/job/145716722929",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836915/job/148205238060",
       "job": "linux (ubuntu-24.04-arm)"
     },
     {
@@ -121,7 +121,7 @@
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831282/job/145716722048",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836812/job/148205237171",
       "job": "installed (windows-latest)"
     },
     {
@@ -132,7 +132,7 @@
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831282/job/145716722524",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836812/job/148205237750",
       "job": "installed (macos-latest)"
     },
     {
@@ -143,7 +143,7 @@
       ],
       "result": "success",
       "conclusion": "success",
-      "runUrl": "https://github.com/verax-ai/verax/actions/runs/47533831282/job/145716723126",
+      "runUrl": "https://github.com/verax-ai/verax/actions/runs/48275836812/job/148205237805",
       "job": "installed (ubuntu-latest)"
     }
   ]
