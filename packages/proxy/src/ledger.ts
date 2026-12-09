@@ -2,13 +2,19 @@ import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
+  fstatSync,
+  ftruncateSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   statSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 
 /** I/O seam so append-cost tests can count rereads without mocking node:fs. */
@@ -32,20 +38,24 @@ import {
   decisionIndexCount,
   DEFAULT_PIECE_MAX_BYTES,
   DEFAULT_PIECE_MAX_ROWS,
+  indexFormatPath,
   indexPath,
+  indexStampView,
   LEGACY_PIECE_ID,
   legacyPieceRow,
   newPieceRow,
   nextPieceId,
+  parseIndexText,
   pieceOverlaps,
-  readLedgerIndex,
   readLedgerManifest,
   requireLedgerPiecePath,
+  writeIndexStamp,
   writeLedgerManifest,
   type LedgerIndexLine,
   type LedgerManifest,
   type LedgerPieceRow,
 } from "./ledger-manifest.ts";
+import { terminalText } from "./policy.ts";
 import { tenantKey } from "./tenant.ts";
 import type {
   DecisionInputs,
@@ -71,6 +81,15 @@ const DEFAULT_WITNESS: WitnessClass = "self";
 
 function lineOf(value: unknown): string {
   return `${canonical(value)}\n`;
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" && code !== "" ? code : "UNKNOWN";
+}
+
+function warnLedger(what: "index stamp not written" | "index repair unreadable", path: string, err: unknown): void {
+  process.stderr.write(`verax-ledger: ${what} ${terminalText(path)}: ${terminalText(errorCode(err))}\n`);
 }
 
 function parseJsonl<T>(text: string): T[] {
@@ -142,9 +161,88 @@ async function readPieceWindow<T>(
  */
 export const WINDOW_SLACK_MS = 60_000;
 
+/** How much of an index to scan, from the end, while looking for its last newline. */
+const INDEX_TAIL_CHUNK = 64 * 1024;
+
+/**
+ * A crash can stop a write after the last newline and leave a torn fragment.
+ * On open, before the index is read: if nothing follows that newline, leave
+ * the file; if those bytes parse as a JSON object, the line was complete and
+ * only its newline was lost, so append one; otherwise cut back to just after
+ * the last newline, or to empty when the file has none. A complete line is
+ * never cut. The count rule rebuilds a missing decision line, and the
+ * active-piece repair writes a missing effect line.
+ *
+ * Not done on append. A torn tail during a run is a crash, and that crash
+ * ends the process. The last bytes may also be another append, still in
+ * flight, and cutting them would drop a line that was about to finish.
+ */
+function settleIndexTail(path: string): void {
+  let fd: number;
+  try {
+    fd = openSync(path, "r+");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return;
+    const lastNl = findLastNewline(fd, size);
+    const tailAt = lastNl + 1;
+    if (tailAt === size) return;
+    const tail = readExact(fd, tailAt, size - tailAt);
+    if (isJsonObject(tail)) {
+      const nl = Buffer.from([0x0a]);
+      writeSync(fd, nl, 0, 1, size);
+      return;
+    }
+    ftruncateSync(fd, tailAt);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function findLastNewline(fd: number, size: number): number {
+  const chunk = Buffer.alloc(Math.min(INDEX_TAIL_CHUNK, size));
+  let end = size;
+  while (end > 0) {
+    const start = Math.max(0, end - chunk.length);
+    const n = end - start;
+    const got = readSync(fd, chunk, 0, n, start);
+    if (got !== n) throw new Error("index-tail-short-read");
+    for (let i = got - 1; i >= 0; i -= 1) {
+      if (chunk[i] === 0x0a) return start + i;
+    }
+    end = start;
+  }
+  return -1;
+}
+
+function readExact(fd: number, at: number, len: number): Buffer {
+  const buf = Buffer.alloc(len);
+  let filled = 0;
+  while (filled < len) {
+    const got = readSync(fd, buf, filled, len - filled, at + filled);
+    if (got === 0) throw new Error("index-tail-short-read");
+    filled += got;
+  }
+  return buf;
+}
+
+function isJsonObject(buf: Buffer): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString("utf8"));
+  } catch {
+    return false;
+  }
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+}
+
 /**
  * Write without fsync. For the ref index only: it is derived from the
- * pieces, a tail lost to a crash is rebuilt on the next open, and the
+ * pieces, a tail lost to a crash is settled on the next open, and the
  * decision's own fsync stays the one per append.
  */
 async function appendPlain(path: string, line: string): Promise<void> {
@@ -730,13 +828,34 @@ export class FileLedger implements Ledger {
     let activeDecisions: SignedDecisionRecord[] = [];
     try {
       activeDecisions = readJsonlSync<SignedDecisionRecord>(this.decisionsPath);
-    } catch {
+    } catch (err) {
       this.countsReadable = false;
+      warnLedger("index repair unreadable", this.decisionsPath, err);
     }
     const closedN = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.n, 0);
-    let indexLines = readLedgerIndex(this.dir);
-    if (decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
+    // The tail is settled first, so this read is the file this open keeps.
+    // The stamp's prefix hash is taken from these bytes, not from a second
+    // read of index.jsonl. Appends later in this open sit past them.
+    settleIndexTail(indexPath(this.dir));
+    let indexBytes: Buffer;
+    try {
+      indexBytes = readFileSync(indexPath(this.dir));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") indexBytes = Buffer.alloc(0);
+      else throw err;
+    }
+    let indexLines = parseIndexText(indexBytes.toString("utf8"));
+    // A short or missing index is still rebuilt from the pieces. The count
+    // is not usable when the active decisions file could not be read: an
+    // empty list would rebuild the index without those decisions. A full
+    // count is not repaired by rewriting. An index an older version rebuilt
+    // can name every decision and still lack the effect line; that is an
+    // append. A stamp whose prefix matches names the last closed piece it
+    // checked, and only later closed pieces are read.
+    let rebuilt = false;
+    if (this.countsReadable && decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
       indexLines = this.rebuildIndex(activeDecisions);
+      rebuilt = true;
     }
     for (const line of indexLines) this.applyIndexLine(line);
     for (const line of indexLines) {
@@ -771,12 +890,117 @@ export class FileLedger implements Ledger {
     const activeEffects = readJsonlSync<LedgerEffect>(this.effectsPath);
     for (const effect of activeEffects) {
       this.effectCount += 1;
-      if (effect.row.effectClass !== "duplicate-effect") this.effectRefs.add(effect.row.ref);
+      if (effect.row.effectClass === "duplicate-effect") continue;
+      // The effect row is on disk and its index line is not. Writing that
+      // line here, on every open, closes the gap between the two appends.
+      this.appendIndexEffectIfMissing(effect.row.ref, this.activeId);
+      this.effectRefs.add(effect.row.ref);
     }
     this.activeEffectN = activeEffects.length;
     const closedEffects = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.effectN, 0);
     this.effectCount = closedEffects + activeEffects.length;
     open.effectN = activeEffects.length;
+    // The count rebuild already read every piece's effects. Do not read them again.
+    const closed = this.pieces.filter((p) => p.closed);
+    let toScan: LedgerPieceRow[];
+    if (rebuilt) {
+      toScan = [];
+    } else {
+      const view = indexStampView(this.dir, indexBytes);
+      if (view.current && view.cursor !== undefined) {
+        toScan = this.closedPiecesAfter(view.cursor) ?? closed;
+      } else {
+        toScan = closed;
+      }
+    }
+    this.repairClosedPieceEffects(toScan);
+    if (this.countsReadable) {
+      try {
+        writeIndexStamp(this.dir, this.newestClosedPieceId());
+      } catch (err) {
+        // The lines already appended are the index this open serves.
+        // The stamp is only how the next open skips the scan. A stamp
+        // that cannot be written is tried again then.
+        warnLedger("index stamp not written", indexFormatPath(this.dir), err);
+      }
+    }
+  }
+
+  /** Closed pieces strictly after `pieceId`. Null when that id is not a closed piece. Null id means every closed piece. */
+  private closedPiecesAfter(pieceId: string | null): LedgerPieceRow[] | null {
+    if (pieceId === null) return this.pieces.filter((p) => p.closed);
+    const idx = this.pieces.findIndex((p) => p.id === pieceId);
+    const named = idx >= 0 ? this.pieces[idx] : undefined;
+    if (!named?.closed) return null;
+    const out: LedgerPieceRow[] = [];
+    for (let i = idx + 1; i < this.pieces.length; i += 1) {
+      const piece = this.pieces[i]!;
+      if (piece.closed) out.push(piece);
+    }
+    return out;
+  }
+
+  private newestClosedPieceId(): string | null {
+    for (let i = this.pieces.length - 1; i >= 0; i -= 1) {
+      const piece = this.pieces[i]!;
+      if (piece.closed) return piece.id;
+    }
+    return null;
+  }
+
+  /** Same touch the beat interval uses. A long repair must not look quiet. */
+  private touchHeldLock(): void {
+    try {
+      if (!this.ownsLock()) return;
+      const now = new Date();
+      utimesSync(this.lockPath, now, now);
+    } catch {
+      // A missed beat is read as a still lock; the next one corrects it.
+    }
+  }
+
+  /**
+   * Append effect lines for primary refs in these closed pieces that the
+   * index already names as decisions. Never rewrites index.jsonl. Throws
+   * ledger-effects-unreadable:<id> when a piece's effects cannot be read
+   * or parsed, or when the file is missing and effectN > 0. The constructor
+   * releases the lock. No stamp is written, so the next open tries again.
+   */
+  private repairClosedPieceEffects(pieces: readonly LedgerPieceRow[]): void {
+    for (let i = 0; i < pieces.length; i += 1) {
+      if (i > 0) this.touchHeldLock();
+      const piece = pieces[i]!;
+      const refs = primaryEffectRefs(this.pieceFile(piece.effects), piece);
+      for (const ref of refs) this.appendIndexEffectIfMissing(ref, piece.id);
+    }
+  }
+
+  private indexEffectLine(ref: string, pieceId: string): LedgerIndexLine | null {
+    const existing = this.byRef.get(ref);
+    if (!existing) return null;
+    return {
+      ref,
+      tenantRef: "",
+      piece: pieceId,
+      ts: existing.timestampMs,
+      kind: "effect",
+      requestHash: "",
+      resolves: null,
+      hasEffect: true,
+      reasonCode: "",
+      subject: "",
+      policyHash: "",
+    };
+  }
+
+  /** The effect line writeIndexHasEffect appends, done synchronously while opening. */
+  private appendIndexEffectIfMissing(ref: string, pieceId: string): void {
+    if (this.effectRefs.has(ref)) return;
+    const line = this.indexEffectLine(ref, pieceId);
+    if (!line) return;
+    const path = indexPath(this.dir);
+    appendFileSync(path, lineOf(line), { encoding: "utf8" });
+    this.effectRefs.add(ref);
   }
 
   private applyActivePaths(): void {
@@ -848,7 +1072,7 @@ export class FileLedger implements Ledger {
     const effectSet = new Set<string>();
     const inputsByKey = new Map<string, DecisionInputs>();
     for (const piece of this.pieces) {
-      for (const ref of primaryEffectRefs(this.pieceFile(piece.effects))) effectSet.add(ref);
+      for (const ref of primaryEffectRefs(this.pieceFile(piece.effects), piece)) effectSet.add(ref);
       for (const [ref, rows] of inputsByRef(this.pieceFile(piece.inputs))) {
         for (const inputs of rows) inputsByKey.set(inputsKey(ref, sha256Canonical(inputs)), inputs);
       }
@@ -956,21 +1180,8 @@ export class FileLedger implements Ledger {
   }
 
   private async writeIndexHasEffect(ref: string): Promise<void> {
-    const existing = this.byRef.get(ref);
-    if (!existing) return;
-    const line: LedgerIndexLine = {
-      ref,
-      tenantRef: "",
-      piece: this.activeId,
-      ts: existing.timestampMs,
-      kind: "effect",
-      requestHash: "",
-      resolves: null,
-      hasEffect: true,
-      reasonCode: "",
-      subject: "",
-      policyHash: "",
-    };
+    const line = this.indexEffectLine(ref, this.activeId);
+    if (!line) return;
     await appendPlain(indexPath(this.dir), lineOf(line));
     this.effectRefs.add(ref);
   }
@@ -1127,13 +1338,7 @@ export class FileLedger implements Ledger {
   private startLockBeat(): void {
     ownLockTokens.add(this.token);
     this.lockBeat = setInterval(() => {
-      try {
-        if (!this.ownsLock()) return;
-        const now = new Date();
-        utimesSync(this.lockPath, now, now);
-      } catch {
-        // A missed beat is read as a still lock; the next one corrects it.
-      }
+      this.touchHeldLock();
     }, this.lockBeatMs);
     this.lockBeat.unref();
   }
@@ -1530,12 +1735,25 @@ function inputsByRef(path: string): Map<string, DecisionInputs[]> {
   return out;
 }
 
-function primaryEffectRefs(path: string): Set<string> {
-  const refs = new Set<string>();
-  for (const effect of readJsonlSync<LedgerEffect>(path)) {
-    if (effect.row.effectClass !== "duplicate-effect") refs.add(effect.row.ref);
+function primaryEffectRefs(path: string, piece: { id: string; effectN: number }): Set<string> {
+  let text: string;
+  try {
+    text = ledgerFs.readFileSync(path, "utf8");
+  } catch (err) {
+    // A piece that closed with no effects may never have had a file.
+    // A piece the manifest counts effects for must still have them.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && piece.effectN === 0) return new Set();
+    throw new Error(`ledger-effects-unreadable:${piece.id}`);
   }
-  return refs;
+  try {
+    const refs = new Set<string>();
+    for (const effect of parseJsonl<LedgerEffect>(text)) {
+      if (effect.row.effectClass !== "duplicate-effect") refs.add(effect.row.ref);
+    }
+    return refs;
+  } catch {
+    throw new Error(`ledger-effects-unreadable:${piece.id}`);
+  }
 }
 
 function signWindow(

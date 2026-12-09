@@ -557,6 +557,11 @@ describe("attack R1", () => {
         ? new Map(walkFiles(keyDir).map((path) => [path, sha256File(path)]))
         : new Map<string, string>();
       const outsideBefore = new Set(walkFiles(box.stateDir).map((path) => relative(box.stateDir, path)));
+      const stampPath = join(box.stateDir, "index-format.json");
+      // The booted body loads the linked @verax-ai/proxy dist, which is not this
+      // worktree. When that dist writes no stamp, the stamp must stay absent.
+      // When it is already there, the requests must not change its bytes.
+      const stampBefore = existsSync(stampPath) ? readFileSync(stampPath) : null;
       const ids = [
         "../../keys/record.private.pem",
         "..\\..\\keys\\x",
@@ -581,6 +586,11 @@ describe("attack R1", () => {
           assert.equal(text.includes("-----BEGIN"), false, text);
           assert.equal(text.includes("[fonts]"), false, text);
         }
+      }
+      if (stampBefore) {
+        assert.ok(readFileSync(stampPath).equals(stampBefore), "index stamp changed during the requests");
+      } else {
+        assert.equal(existsSync(stampPath), false, "index stamp appeared during the requests");
       }
       const stateRoot = resolve(box.stateDir);
       for (const path of walkFiles(box.stateDir)) {
