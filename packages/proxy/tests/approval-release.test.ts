@@ -143,7 +143,7 @@ function pieceWith(dir: string, kind: "decisions" | "effects", needle: string) {
   return null;
 }
 
-describe("round 6 ledger rebuild", () => {
+describe("approval release: ledger rebuild", () => {
   it("an effect in a later closed piece still replays after the index is rebuilt", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-effect-"));
     let ran = 0;
@@ -262,7 +262,7 @@ describe("round 6 ledger rebuild", () => {
   });
 });
 
-describe("round 6 ttl", () => {
+describe("approval release: ttl", () => {
   it("an approved call that never ran is expired after the ttl and does not run", async () => {
     const ledger = new MemoryLedger();
     let t = 10_000;
@@ -371,7 +371,7 @@ describe("round 6 ttl", () => {
   });
 });
 
-describe("round 6 ttl cost", () => {
+describe("approval release: ttl cost", () => {
   function countDecisionReads(ledger: MemoryLedger): { during: <T>(fn: () => Promise<T>) => Promise<T>; reads: () => number } {
     const original = ledger.decisions.bind(ledger);
     let reads = 0;
@@ -503,7 +503,7 @@ describe("round 6 ttl cost", () => {
   });
 });
 
-describe("round 6 one approval, one run", () => {
+describe("approval release: one approval, one run", () => {
   it("a retry that read no effect while the first run finished does not run the tool again", async () => {
     const ledger = new MemoryLedger();
     let ran = 0;
@@ -571,7 +571,7 @@ describe("round 6 one approval, one run", () => {
   });
 });
 
-describe("round 6 ttl and a run in flight", () => {
+describe("approval release: ttl and a run in flight", () => {
   it("a retry past the ttl while the approved run is still going waits for it and replays", async () => {
     const ledger = new MemoryLedger();
     let t = 10_000;
@@ -700,7 +700,7 @@ describe("round 6 ttl and a run in flight", () => {
   });
 });
 
-describe("round 6 approval instant", () => {
+describe("approval release: approval instant", () => {
   it("a budget guard that crosses the ttl refuses the approval with no allow and no effect", async () => {
     const ledger = new MemoryLedger();
     const ttl = 60_000;
@@ -881,7 +881,7 @@ describe("round 6 approval instant", () => {
   });
 });
 
-describe("round 6 index alias reads", () => {
+describe("approval release: index alias reads", () => {
   function watchInputs(paths: string[]) {
     const origRead = ledgerFs.readFile.bind(ledgerFs);
     const origReadSync = ledgerFs.readFileSync.bind(ledgerFs);
@@ -1075,7 +1075,7 @@ describe("round 6 index alias reads", () => {
   });
 });
 
-describe("round 6 hash reads and empty allow", () => {
+describe("approval release: hash reads and empty allow", () => {
   it("a later hold inputs row does not replace the row the decision hashed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-hold-hash-"));
     const ledger = new FileLedger(dir);
