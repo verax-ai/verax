@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { approvePending } from "../src/approvals.ts";
+import { approvePending, spentTodayMinorOf } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
@@ -336,5 +336,189 @@ describe("spend policy and authorize-once", () => {
         if ("close" in ledger && typeof ledger.close === "function") ledger.close();
       }
     }
+  });
+
+  const spender = { brain: "brain-1", scopes: new Set(["verax:spend"]) };
+
+  function capPolicy() {
+    return loadPolicy({
+      version: 1,
+      default: "deny",
+      approvalTtlMs: 1_000,
+      rules: [
+        {
+          id: "spend-rule",
+          tool: "spend",
+          requires: ["verax:spend"],
+          mode: "approve",
+          text: "Spend needs approval.",
+          spend: { currency: "USD", maxAmountMinor: 1000, payees: ["acme"], dailyMaxMinor: 1000 },
+        },
+      ],
+    });
+  }
+
+  function spendOf(ref: string, reference: string) {
+    return {
+      name: "spend",
+      arguments: { amountMinor: 600, currency: "USD", payee: "acme", reference, _ref: ref },
+    };
+  }
+
+  it("spentTodayMinorOf counts an approved spend whose row later says expired", () => {
+    const now = Date.UTC(2026, 0, 15, 12);
+    const yesterday = Date.UTC(2026, 0, 14, 12);
+    const sum = spentTodayMinorOf(
+      [
+        {
+          subject: "spend",
+          status: "expired",
+          approvedAtMs: now - 1_000,
+          expiresAtMs: now,
+          allowRef: "a",
+          args: { amountMinor: 600, currency: "USD" },
+        },
+        {
+          subject: "spend",
+          status: "expired",
+          approvedAtMs: yesterday,
+          expiresAtMs: yesterday,
+          allowRef: "b",
+          args: { amountMinor: 600, currency: "USD" },
+        },
+        {
+          subject: "spend",
+          status: "expired",
+          expiresAtMs: now,
+          args: { amountMinor: 600, currency: "USD" },
+        },
+      ],
+      now,
+      "USD",
+      1_000,
+    );
+    assert.equal(sum, 600);
+  });
+
+  it("an approved spend keeps its daily count after the ttl", async () => {
+    const ledger = new MemoryLedger();
+    let t = 10_000;
+    let ran = 0;
+    const proxy = createProxy({
+      policy: capPolicy(),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => t,
+      nonce: queuedNonce(["allow-s1", "late-1", "late-2"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const first = await proxy.call(spendOf("s1", "first"), spender);
+    assert.match(first.content[0]?.text ?? "", /deferred:approval-required:s1/);
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => t,
+      nonce: queuedNonce(["allow-s1"]),
+      ref: "s1",
+      approverId: "op",
+      via: "cli",
+      policyHash: (await ledger.decisions()).find((d) => d.claims.ref === "s1")!.claims.policyHash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true, JSON.stringify(approved));
+    t = 10_500;
+    const second = await proxy.call(spendOf("s2", "second"), spender);
+    assert.match(second.content[0]?.text ?? "", /denied:spend-daily:/);
+    t = 12_000;
+    const late = await proxy.call(spendOf("s1", "first"), spender);
+    assert.match(late.content[0]?.text ?? "", /^allowed:allow-s1/);
+    assert.equal((await proxy.approvals.get("s1"))?.status, "approved");
+    assert.equal((await ledger.decisions()).some((d) => d.claims.reasonCode === "expired"), false);
+    const third = await proxy.call(spendOf("s3", "third"), spender);
+    assert.match(third.content[0]?.text ?? "", /denied:spend-daily:/);
+    assert.equal(ran, 0);
+  });
+
+  it("an approved spend with no effect stays in the budget after the ttl", async () => {
+    const ledger = new MemoryLedger();
+    let t = 10_000;
+    let ran = 0;
+    const orig = ledger.appendEffect.bind(ledger);
+    ledger.appendEffect = async (...args: Parameters<typeof orig>) => {
+      throw new Error("crash before effect");
+    };
+    const proxy = createProxy({
+      policy: capPolicy(),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => t,
+      nonce: queuedNonce(["reauth-late", "spare-late"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    await proxy.call(spendOf("s1", "first"), spender);
+    const policyHash = (await ledger.decisions()).find((d) => d.claims.ref === "s1")!.claims.policyHash;
+    await assert.rejects(
+      () =>
+        approvePending({
+          ledger,
+          recordSigner: RECORD_SIGNER,
+          now: () => t,
+          nonce: queuedNonce(["allow-s1"]),
+          ref: "s1",
+          approverId: "op",
+          via: "cli",
+          policyHash,
+          approvals: proxy.approvals,
+          inputsLog: proxy.inputsLog,
+        }),
+      /crash before effect/,
+    );
+    assert.equal((await proxy.approvals.get("s1"))?.status, "approved");
+    t = 12_000;
+    const late = await proxy.call(spendOf("s1", "first"), spender);
+    // After the TTL an allow with no effect does not run and is not a reauth.
+    // The refusal is expired. The approvals row stays approved, so the spend
+    // still counts and the next one is still over the daily cap.
+    assert.match(late.content[0]?.text ?? "", /denied:expired:/);
+    assert.equal((await proxy.approvals.get("s1"))?.status, "approved");
+    const third = await proxy.call(spendOf("s3", "third"), spender);
+    assert.match(third.content[0]?.text ?? "", /denied:spend-daily:/);
+    assert.equal(ran, 0);
+  });
+
+  it("a pending spend past the ttl expires and stops counting", async () => {
+    const ledger = new MemoryLedger();
+    let t = 10_000;
+    let ran = 0;
+    const proxy = createProxy({
+      policy: capPolicy(),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => t,
+      nonce: queuedNonce(["exp-s1", "spare-exp"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const held = await proxy.call(spendOf("s1", "first"), spender);
+    assert.match(held.content[0]?.text ?? "", /deferred:approval-required:s1/);
+    t = 12_000;
+    const late = await proxy.call(spendOf("s1", "first"), spender);
+    assert.match(late.content[0]?.text ?? "", /denied:expired:/);
+    assert.equal((await proxy.approvals.get("s1"))?.status, "expired");
+    const next = await proxy.call(spendOf("s2", "second"), spender);
+    assert.match(next.content[0]?.text ?? "", /deferred:approval-required:s2/);
+    assert.equal(ran, 0);
   });
 });

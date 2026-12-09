@@ -652,6 +652,10 @@ export class FileLedger implements Ledger {
   private tailHash: string | null = null;
   private readonly effectRefs = new Set<string>();
   private readonly byRef = new Map<string, DecisionIndexRow>();
+  /** Decision lines seen for a ref. An effect marker is not one of these. */
+  private readonly decisionLinesByRef = new Map<string, number>();
+  /** A decision line whose index alias was empty, so its principal was not shown. */
+  private readonly emptyTenantRefs = new Set<string>();
   private readonly resolvedBy = new Map<string, ResolutionHit>();
   private readonly reauthByHash = new Map<string, string>();
   private readonly countedAt: number[] = [];
@@ -694,7 +698,7 @@ export class FileLedger implements Ledger {
   }
 
   noteInputs(ref: string, inputs: DecisionInputs): void {
-    this.recentInputs.set(ref, inputs);
+    this.recentInputs.set(inputsKey(ref, sha256Canonical(inputs)), inputs);
     if (this.recentInputs.size > RECENT_INPUTS_MAX) {
       const oldest = this.recentInputs.keys().next().value;
       if (oldest !== undefined) this.recentInputs.delete(oldest);
@@ -712,6 +716,8 @@ export class FileLedger implements Ledger {
   private loadCaches(): void {
     this.effectRefs.clear();
     this.byRef.clear();
+    this.decisionLinesByRef.clear();
+    this.emptyTenantRefs.clear();
     this.resolvedBy.clear();
     this.reauthByHash.clear();
     this.countedAt.length = 0;
@@ -812,6 +818,9 @@ export class FileLedger implements Ledger {
     };
     this.byRef.set(line.ref, row);
     if (line.tenantRef !== "") this.byRef.set(`${line.tenantRef}:${line.ref}`, row);
+    const seen = (this.decisionLinesByRef.get(line.ref) ?? 0) + 1;
+    this.decisionLinesByRef.set(line.ref, seen);
+    if (line.tenantRef === "") this.emptyTenantRefs.add(line.ref);
     noteReauth(this.reauthByHash, row);
     if (line.resolves) {
       const kind = resolutionKindOf(row);
@@ -834,20 +843,26 @@ export class FileLedger implements Ledger {
   }
 
   private rebuildIndex(activeDecisions: SignedDecisionRecord[]): LedgerIndexLine[] {
+    // Recovery reads every piece once. An effect or an inputs row can sit in
+    // a later piece than the decision that names it.
+    const effectSet = new Set<string>();
+    const inputsByKey = new Map<string, DecisionInputs>();
+    for (const piece of this.pieces) {
+      for (const ref of primaryEffectRefs(this.pieceFile(piece.effects))) effectSet.add(ref);
+      for (const [ref, rows] of inputsByRef(this.pieceFile(piece.inputs))) {
+        for (const inputs of rows) inputsByKey.set(inputsKey(ref, sha256Canonical(inputs)), inputs);
+      }
+    }
     const lines: LedgerIndexLine[] = [];
     for (const piece of this.pieces) {
       const path = this.pieceFile(piece.decisions);
       const recs =
         piece.id === this.activeId ? activeDecisions : readJsonlSync<SignedDecisionRecord>(path);
-      const inputLists = inputsByRef(this.pieceFile(piece.inputs));
-      const effectSet = primaryEffectRefs(this.pieceFile(piece.effects));
-      const seen = new Map<string, number>();
       for (const rec of recs) {
         const row = indexRowOf(rec);
         if (!row) continue;
-        const idx = seen.get(row.ref) ?? 0;
-        seen.set(row.ref, idx + 1);
-        const inputs = inputLists.get(row.ref)?.[idx];
+        const inputs =
+          typeof row.inputsHash === "string" ? (inputsByKey.get(inputsKey(row.ref, row.inputsHash)) ?? null) : null;
         const principal = inputs?.principal;
         const tenantRef =
           principal && typeof principal.brain === "string"
@@ -879,16 +894,39 @@ export class FileLedger implements Ledger {
     return lines;
   }
 
+  /** Last matching row in the active piece's inputs tail. Closed pieces are not read. */
+  private async inputsFromActiveTail(ref: string, hash: string): Promise<DecisionInputs | null> {
+    let seen = 0;
+    let found: DecisionInputs | null = null;
+    await readLedgerTail<{ ref?: unknown; inputs?: DecisionInputs }>(this.inputsPath, (row) => {
+      if (seen >= INPUTS_TAIL_MAX) return "stop";
+      seen += 1;
+      if (typeof row.ref === "string" && row.ref === ref && row.inputs && sha256Canonical(row.inputs) === hash) {
+        found = row.inputs;
+        return "stop";
+      }
+      return "skip";
+    });
+    return found;
+  }
+
   private async writeIndexForDecision(signed: SignedDecisionRecord): Promise<void> {
     const row = indexRowOf(signed);
     if (!row) return;
-    // The inputs row was handed over in memory when it was appended (the
-    // proxy writes it just before the decision). The tail read is for a row
-    // this instance did not write, and it is bounded: an append never reads
-    // a piece back.
-    let inputs = this.recentInputs.get(row.ref) ?? null;
-    if (inputs) this.recentInputs.delete(row.ref);
-    else inputs = await peekInputsTail(this.inputsPath, row.ref);
+    // The alias is the principal on the row this decision's inputsHash names.
+    // The ref's newest inputs row, or the Nth row beside the Nth decision, can
+    // be a different call. No matching row means no alias.
+    let inputs: DecisionInputs | null = null;
+    if (typeof row.inputsHash === "string") {
+      const key = inputsKey(row.ref, row.inputsHash);
+      const recent = this.recentInputs.get(key) ?? null;
+      if (recent && sha256Canonical(recent) === row.inputsHash) {
+        inputs = recent;
+        this.recentInputs.delete(key);
+      } else {
+        inputs = await this.inputsFromActiveTail(row.ref, row.inputsHash);
+      }
+    }
     const principal = inputs?.principal;
     const tenantRef =
       principal && typeof principal.brain === "string"
@@ -1375,7 +1413,12 @@ export class FileLedger implements Ledger {
   }
 
   ambiguousHold(ref: string): boolean {
-    return aliasesDisagree(this.byRef, ref);
+    if (aliasesDisagree(this.byRef, ref)) return true;
+    // The index-less read treats a second decision with no principal as
+    // unproven. An index line with an empty tenantRef is that decision: it
+    // never became an alias, so comparing aliases alone would miss it.
+    const lines = this.decisionLinesByRef.get(ref) ?? 0;
+    return lines > 1 && this.emptyTenantRefs.has(ref);
   }
 
   noteTenantRef(key: string, ref: string): void {
@@ -1459,35 +1502,19 @@ export class FileLedger implements Ledger {
 }
 
 const RECENT_INPUTS_MAX = 4096;
-const PEEK_INPUTS_ROWS = 256;
+/** Rows of the active inputs file the index may scan when memory has no match. */
+const INPUTS_TAIL_MAX = 256;
 
-/** The newest rows of inputs.jsonl, from the end, for a ref this instance did not append. */
-async function peekInputsTail(path: string, ref: string): Promise<DecisionInputs | null> {
-  let visited = 0;
-  let found = false;
-  let rows: { ref?: unknown; inputs?: DecisionInputs }[];
-  try {
-    rows = await readLedgerTail<{ ref?: unknown; inputs?: DecisionInputs }>(path, (row) => {
-      if (found) return "stop";
-      visited += 1;
-      if (row.ref === ref) {
-        found = true;
-        return "take";
-      }
-      return visited >= PEEK_INPUTS_ROWS ? "stop" : "skip";
-    });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw err;
-  }
-  return rows[0]?.inputs ?? null;
+function inputsKey(ref: string, hash: string): string {
+  return `${ref}\0${hash}`;
 }
 
 function inputsByRef(path: string): Map<string, DecisionInputs[]> {
   const out = new Map<string, DecisionInputs[]>();
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    // Same seam as the other ledger reads, so a test can see a full-file scan.
+    text = ledgerFs.readFileSync(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return out;
     throw err;

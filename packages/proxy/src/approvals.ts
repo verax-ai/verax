@@ -120,6 +120,24 @@ export type ApprovalsLog = {
   ): Promise<void>;
 };
 
+/** A recorded allow. Empty is not an allow. */
+export function approvalHasAllow<T extends { allowRef?: string }>(
+  row: T | null | undefined,
+): row is T & { allowRef: string } {
+  return typeof row?.allowRef === "string" && row.allowRef !== "";
+}
+
+function approvalAllowRef(row: { allowRef?: string } | null | undefined): string | undefined {
+  return approvalHasAllow(row) ? row!.allowRef : undefined;
+}
+
+/** Only a pending row with no allow can expire. An approval already given keeps counting. */
+function expireAllowed(cur: ApprovalRow, status: "approved" | "expired"): boolean {
+  if (status !== "expired") return true;
+  if (cur.status !== "pending") return false;
+  return !approvalHasAllow(cur);
+}
+
 function withStatus(
   cur: ApprovalRow,
   status: "approved" | "expired",
@@ -175,7 +193,7 @@ export class MemoryApprovalsLog implements ApprovalsLog {
     extra?: { allowRef?: string; approvedAtMs?: number },
   ): Promise<void> {
     const cur = this.byRef.get(ref);
-    if (!cur) return;
+    if (!cur || !expireAllowed(cur, status)) return;
     await this.append(withStatus(cur, status, extra));
   }
 }
@@ -212,7 +230,7 @@ export class FileApprovalsLog implements ApprovalsLog {
     extra?: { allowRef?: string; approvedAtMs?: number },
   ): Promise<void> {
     const cur = this.byRef.get(ref);
-    if (!cur) return;
+    if (!cur || !expireAllowed(cur, status)) return;
     await this.append(withStatus(cur, status, extra));
   }
 
@@ -256,12 +274,17 @@ function approvalLockFor(ledger: object): SerialQueue {
   return bag[APPROVAL_LOCK];
 }
 
+function spendWasApproved(row: { status: string; approvedAtMs?: number; allowRef?: string }): boolean {
+  return row.status === "approved" || typeof row.approvedAtMs === "number" || approvalHasAllow(row);
+}
+
 export function spentTodayMinorOf(
   rows: Array<{
     subject: string;
     status: string;
     createdAtMs?: number;
     approvedAtMs?: number;
+    allowRef?: string;
     expiresAtMs: number;
     args: Record<string, unknown>;
   }>,
@@ -277,9 +300,10 @@ export function spentTodayMinorOf(
   let sum = 0;
   for (const row of rows) {
     if (row.subject !== "spend") continue;
-    if (row.status === "approved") {
+    if (spendWasApproved(row)) {
       // Bucket by approval time. A row written before this field existed has
-      // no approvedAtMs and counts toward the day being checked.
+      // no approvedAtMs and counts toward the day being checked. A later
+      // status does not take an approved spend back out of that day.
       if (typeof row.approvedAtMs === "number" && (row.approvedAtMs < start || row.approvedAtMs >= end)) {
         continue;
       }
@@ -302,8 +326,11 @@ export function createApprovalBudgetGuard(opts: {
   approvals: ApprovalsLog;
   now: () => number;
   ledger: Ledger;
-}): (snap: ApprovalRow) => Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }> {
-  return async (snap) => {
+}): (
+  snap: ApprovalRow,
+  approvedAtMs?: number,
+) => Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }> {
+  return async (snap, approvedAtMs) => {
     if (snap.subject !== "spend") return { ok: true };
     const rule = opts.policy.rule(snap.ruleId);
     // A missing rule is not an uncapped rule. A rule that exists and names no
@@ -325,7 +352,7 @@ export function createApprovalBudgetGuard(opts: {
     const others = [];
     for (const row of listed) {
       if (row.ref === snap.ref) continue;
-      if (row.status === "approved") {
+      if (spendWasApproved(row)) {
         others.push(row);
         continue;
       }
@@ -340,7 +367,8 @@ export function createApprovalBudgetGuard(opts: {
       });
     }
     const offset = opts.policy.rule(snap.ruleId)?.spend?.dayOffsetMinutes ?? opts.policy.dayOffsetMinutes ?? 0;
-    const spent = spentTodayMinorOf(others, opts.now(), currency, opts.policy.approvalTtlMs, offset);
+    const at = typeof approvedAtMs === "number" ? approvedAtMs : opts.now();
+    const spent = spentTodayMinorOf(others, at, currency, opts.policy.approvalTtlMs, offset);
     if (spent + amount > dailyMax) return { ok: false, reason: "budget-exceeded" };
     return { ok: true };
   };
@@ -379,6 +407,7 @@ export async function approvePending(opts: {
   signature?: ApprovalSignature;
   budgetGuard?: (
     snap: ApprovalRow,
+    approvedAtMs?: number,
   ) =>
     | { ok: true }
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
@@ -428,6 +457,7 @@ async function approvePendingUnlocked(opts: {
   signature?: ApprovalSignature;
   budgetGuard?: (
     snap: ApprovalRow,
+    approvedAtMs?: number,
   ) =>
     | { ok: true }
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
@@ -441,7 +471,7 @@ async function approvePendingUnlocked(opts: {
   const snap = await opts.approvals.get(opts.ref);
   if (snap && snap.status !== "pending") {
     const hit = lookupResolvedBy(opts.ledger, opts.ref);
-    return alreadyResolved(snap.allowRef ?? (hit?.kind === "allow" ? hit.ref : undefined));
+    return alreadyResolved(approvalAllowRef(snap) ?? (hit?.kind === "allow" ? hit.ref : undefined));
   }
   const resolved = lookupResolvedBy(opts.ledger, opts.ref);
   if (resolved || (await hasResolves(inputsLog, opts.ledger, opts.ref))) {
@@ -454,7 +484,7 @@ async function approvePendingUnlocked(opts: {
         await opts.approvals.updateStatus(opts.ref, "expired");
       }
     }
-    return alreadyResolved(hit?.kind === "allow" ? hit.ref : snap?.allowRef);
+    return alreadyResolved(hit?.kind === "allow" ? hit.ref : approvalAllowRef(snap));
   }
   if (!snap) return { ok: false, reason: "snapshot-missing" };
   const dispatchHash = approvalDispatchHash(snap);
@@ -462,16 +492,23 @@ async function approvePendingUnlocked(opts: {
   if (signed === null || dispatchHash !== signed.hash || snap.requestHash !== defer.requestHash) {
     return { ok: false, reason: "hash-mismatch" };
   }
-  if (opts.now() > snap.expiresAtMs) {
+  // One instant for the TTL, the budget day, the allow, and the spend effect.
+  // The guard and the model check are async, so the deadline is read again
+  // after they return: a clock that crosses it while they run does not sign.
+  // Copied out so the nested refusal can see the values the checks just proved.
+  const heldSnap = snap;
+  const heldDefer = defer;
+  const heldSigned = signed;
+  async function expireHeld(atMs: number): Promise<void> {
     const expireRef = opts.nonce();
     // The gate is not asked. The model is the signed defer's, never the
     // ref's last inputs line, and it is not signed as measured.
-    const prior = signed.inputs;
+    const prior = heldSigned.inputs;
     const carried: DecisionModel | undefined = prior?.model
       ? { id: prior.model.id, digest: null, source: "declared" }
       : undefined;
     const inputs: DecisionInputs = {
-      principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
+      principal: prior?.principal ?? { brain: heldSnap.brain, scopes: [] },
       inputs: prior?.inputs ?? [],
       approver: approverInputs(opts),
       ...(carried ? { model: carried } : {}),
@@ -482,8 +519,8 @@ async function approvePendingUnlocked(opts: {
       signDecisionRecord(
         {
           decider: "verax-operator",
-          subject: defer.subject,
-          requestHash: defer.requestHash,
+          subject: heldDefer.subject,
+          requestHash: heldDefer.requestHash,
           policyHash: opts.policyHash,
           inputsHash,
           decision: "deny",
@@ -492,8 +529,8 @@ async function approvePendingUnlocked(opts: {
           effectHash: null,
           // A refusal names what it refused, in the same word the effect row
           // would have carried had the operator approved in time.
-          effectClass: defer.subject,
-          timestampMs: opts.now(),
+          effectClass: heldDefer.subject,
+          timestampMs: atMs,
           nonce: expireRef,
           prevRecordHash,
         },
@@ -503,10 +540,14 @@ async function approvePendingUnlocked(opts: {
     );
     noteResolution(opts.ledger, opts.ref, { ref: expireRef, kind: "expired" });
     await opts.approvals.updateStatus(opts.ref, "expired");
+  }
+  const approvedAtMs = opts.now();
+  if (approvedAtMs > snap.expiresAtMs) {
+    await expireHeld(approvedAtMs);
     return { ok: false, reason: "expired" };
   }
   if (opts.budgetGuard) {
-    const guarded = await opts.budgetGuard(snap);
+    const guarded = await opts.budgetGuard(snap, approvedAtMs);
     if (!guarded.ok) return guarded;
   }
   // The class counts the allow signs come from the signed defer, not from the
@@ -557,6 +598,11 @@ async function approvePendingUnlocked(opts: {
     );
     return { ok: false, reason: refusal };
   }
+  const afterAsyncMs = opts.now();
+  if (afterAsyncMs > snap.expiresAtMs) {
+    await expireHeld(afterAsyncMs);
+    return { ok: false, reason: "expired" };
+  }
   const carried: DecisionModel | undefined = view
     ? modelForDecision(view)
     : prior?.model
@@ -591,7 +637,7 @@ async function approvePendingUnlocked(opts: {
         // Same word the effect row below carries, so the audit can hold the
         // two to each other.
         effectClass: defer.subject,
-        timestampMs: opts.now(),
+        timestampMs: approvedAtMs,
         nonce: allowRef,
         prevRecordHash,
       },
@@ -602,7 +648,7 @@ async function approvePendingUnlocked(opts: {
   noteResolution(opts.ledger, opts.ref, { ref: allowRef, kind: "allow" });
   // The allow is on the ledger. Mark the snapshot approved before the effect
   // row, so a stop during appendEffect still counts this spend.
-  await opts.approvals.updateStatus(opts.ref, "approved", { allowRef, approvedAtMs: opts.now() });
+  await opts.approvals.updateStatus(opts.ref, "approved", { allowRef, approvedAtMs });
   if (snap.subject === "spend") {
     const resultHash = sha256Canonical({
       authorized: true,
@@ -617,7 +663,7 @@ async function approvePendingUnlocked(opts: {
         ref: allowRef,
         effectHash,
         effectClass: "spend",
-        timestampMs: opts.now(),
+        timestampMs: approvedAtMs,
         actor: opts.approverId,
       },
       "self",

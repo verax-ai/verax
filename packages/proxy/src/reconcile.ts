@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import type { EffectRow } from "@cedulon/effect-extract";
 
-import { approvalArgsBound, approvalDispatchArgs, type ApprovalRow } from "./approvals.ts";
+import { approvalArgsBound, approvalDispatchArgs, approvalHasAllow, type ApprovalRow } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
 import type { DecisionInputs } from "./types.ts";
 import { readLedgerManifest, requireLedgerPiecePath } from "./ledger-manifest.ts";
@@ -419,7 +419,7 @@ function asGhost(row: ChannelRow, effects: readonly LedgerEffect[], reason?: str
 
 function approvalForEffect(approvals: readonly ApprovalRow[] | undefined, effectRef: string): ApprovalRow | undefined {
   if (!approvals) return undefined;
-  return approvals.find((r) => r.allowRef === effectRef || r.ref === effectRef);
+  return approvals.find((r) => (approvalHasAllow(r) && r.allowRef === effectRef) || r.ref === effectRef);
 }
 
 /** The row may lend amount, currency and payee only when it still hashes to the signed request. */
@@ -561,7 +561,8 @@ export function reconcile(
             !used.has(i) &&
             decided(e) &&
             !isNotRunEffectClass(e.row.effectClass) &&
-            (e.row.ref === ref || opts?.approvals?.some((a) => a.ref === ref && a.allowRef === e.row.ref)),
+            (e.row.ref === ref ||
+              opts?.approvals?.some((a) => a.ref === ref && approvalHasAllow(a) && a.allowRef === e.row.ref)),
         );
       let idx = findFor(row.ref);
       if (idx === -1) {

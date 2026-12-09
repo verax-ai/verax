@@ -6,6 +6,7 @@ import type { EffectRow } from "@cedulon/effect-extract";
 import {
   approvalDispatchArgs,
   approvalDispatchHash,
+  approvalHasAllow,
   approvePending,
   approvalsLogFor,
   createApprovalBudgetGuard,
@@ -281,6 +282,8 @@ export function createProxy(deps: ProxyDeps) {
   const admission = new SerialQueue();
   const controlQueue = new SerialQueue();
   const inFlight = new Map<string, Promise<ToolResult>>();
+  /** Holds whose ledger was already searched for a signed expired the resolution map did not name. */
+  const expiredSearched = new Set<string>();
   const budgetGuard = createApprovalBudgetGuard({
     policy: deps.policy,
     approvals,
@@ -1126,20 +1129,42 @@ export function createProxy(deps: ProxyDeps) {
             if (existing.decision === "defer") {
               const snap = await approvals.get(heldRef);
               const boundHit = lookupResolvedBy(deps.ledger, heldRef);
-              if (boundHit?.kind === "expired") {
-                if (snap?.status === "pending") await approvals.updateStatus(heldRef, "expired");
-                return { kind: "done", result: denied("expired", boundHit.ref) };
-              }
               // The snapshot is the deadline fixed when the hold was written.
               // The signed defer does not carry a TTL. With the snapshot gone,
               // a policy hash that is not the hold's must not lend its
               // approvalTtlMs: a restart with a longer TTL would run a hold
               // whose time had passed. Same policy, same deadline as before.
               const samePolicy = deps.policy.hash === existing.policyHash;
+              const allowRef =
+                (approvalHasAllow(snap) ? snap!.allowRef : undefined) ??
+                (boundHit?.kind === "allow" ? boundHit.ref : undefined);
+              const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
+              const recordedAllow = Boolean(
+                allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator",
+              );
+              const rowApproved = snap?.status === "approved" || approvalHasAllow(snap);
+              // Before the deadline, an approval or an allow still follows the
+              // release rules, and a signed expired already bound to a hold
+              // that was never approved is the answer. After the deadline
+              // nothing runs. A recorded effect is replayed and the approvals
+              // row is left as it is, so an approved spend keeps its day. An
+              // allow with no effect, a still-pending hold, or a signed expired
+              // already bound to this hold is denied:expired. The tool does
+              // not run. A second expired record is written only when none is
+              // already bound. Only a pending row with no allow is marked
+              // expired; an approved row stays approved and keeps counting.
+              const protectedApproval = Boolean(snap) && (rowApproved || recordedAllow);
               const expiresAtMs = snap
                 ? snap.expiresAtMs
                 : existing.timestampMs + (samePolicy ? deps.policy.approvalTtlMs : 0);
-              if ((!snap && !samePolicy) || timestampMs > expiresAtMs) {
+              const pastTtl = (!snap && !samePolicy) || timestampMs > expiresAtMs;
+              if (!pastTtl && !protectedApproval && boundHit?.kind === "expired") {
+                if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                  await approvals.updateStatus(heldRef, "expired");
+                }
+                return { kind: "done", result: denied("expired", boundHit.ref) };
+              }
+              const expireHeld = async (): Promise<AdmissionPlan> => {
                 const expireRef = deps.nonce();
                 await writeRecord({
                   decision: "deny",
@@ -1154,8 +1179,65 @@ export function createProxy(deps: ProxyDeps) {
                   subject: call.name,
                   timestampMs,
                 });
-                await approvals.updateStatus(heldRef, "expired");
+                if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                  await approvals.updateStatus(heldRef, "expired");
+                }
                 return { kind: "done", result: denied("expired", expireRef) };
+              };
+              if (pastTtl) {
+                // A recorded effect is what happened: it replays, whatever
+                // expired record another writer bound to the hold. A run that
+                // started in time and is still going is not expired by a retry
+                // that arrives while it runs. Both fall through: the release
+                // path below checks the caller, the arguments, the policy and
+                // the tool, then replays, or hands back a wait plan so this
+                // caller waits outside the admission queue. Nothing past the
+                // deadline reaches the launch: see the check after the
+                // start-mark below.
+                // The in-flight map is read before the effect: a run that ends
+                // during the effect read is still seen as running, falls
+                // through, and its effect is found on the release path.
+                const flyingAtArrival = inFlight.has(heldRef);
+                const replay = Boolean(
+                  recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
+                );
+                const flying = !replay && recordedAllow && Boolean(allow?.ref) && flyingAtArrival;
+                const settle = replay || flying;
+                // The resolution map names an allow when the expired decision
+                // was appended without going through this proxy's writer. The
+                // signed row is still binding: its inputs name this hold.
+                // The shape this search exists for is the one 0.12.0 and the
+                // operator's late approval leave: the row marked expired next to
+                // a signed expired. Only such a row is searched, once per hold
+                // once the search has finished, and the hit is noted: a retry,
+                // a replay included, must not read every decision. Any other
+                // miss costs at most a second expired record. It never runs
+                // the tool.
+                let expiredRef = boundHit?.kind === "expired" ? boundHit.ref : undefined;
+                if (!settle && expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
+                  const prior = await deps.ledger.decisions();
+                  for (let i = prior.length - 1; i >= 0; i -= 1) {
+                    const signed = prior[i];
+                    if (!signed || signed.claims.reasonCode !== "expired") continue;
+                    const ref = signed.claims.ref;
+                    const hash = signed.claims.inputsHash;
+                    if (typeof ref !== "string" || typeof hash !== "string") continue;
+                    const row = await inputsMatchingHash(inputsLog, ref, hash);
+                    if (row?.approver?.resolves === heldRef) {
+                      expiredRef = ref;
+                      noteResolution(deps.ledger, heldRef, { ref, kind: "expired" });
+                      break;
+                    }
+                  }
+                  expiredSearched.add(heldRef);
+                }
+                if (!settle && expiredRef !== undefined) {
+                  if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                    await approvals.updateStatus(heldRef, "expired");
+                  }
+                  return { kind: "done", result: denied("expired", expiredRef) };
+                }
+                if (!settle) return await expireHeld();
               }
               // The running policy is not a licence for a hold made under
               // another one. A missing snapshot already expired above, because
@@ -1174,8 +1256,6 @@ export function createProxy(deps: ProxyDeps) {
                   ),
                 };
               }
-              const allowRef = snap?.allowRef ?? (boundHit?.kind === "allow" ? boundHit.ref : undefined);
-              const allow = allowRef ? await lookupDecisionByRef(deps.ledger, allowRef) : null;
               if (allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator") {
                 // The allow has to be this hold: same arguments digest, same
                 // policy hash, same tool. A mismatch does not run the tool.
@@ -1205,6 +1285,10 @@ export function createProxy(deps: ProxyDeps) {
                 if (bound?.approver?.resolves && bound.approver.resolves !== heldRef) {
                   return { kind: "done", result: deferred(given) };
                 }
+                // An index row written before 0.8.0 has no inputsHash. Nothing
+                // names the hold's principal, so this stays null and every retry
+                // is principal-mismatch. Fail closed: the ref's last inputs row
+                // is not proof of who held the call.
                 const heldInputs =
                   typeof existing.inputsHash === "string"
                     ? await inputsMatchingHash(inputsLog, heldRef, existing.inputsHash)
@@ -1231,7 +1315,7 @@ export function createProxy(deps: ProxyDeps) {
                     ),
                   };
                 }
-                if (!snap?.allowRef) {
+                if (!approvalHasAllow(snap)) {
                   await approvals.updateStatus(heldRef, "approved", {
                     allowRef: allow.ref,
                     approvedAtMs: allow.timestampMs,
@@ -1283,6 +1367,18 @@ export function createProxy(deps: ProxyDeps) {
                   });
                   return { kind: "done", result: denied("outcome-unknown", unknownRef) };
                 }
+                // One approval, one run. The effect check above can read "no
+                // effect" while a run is still going; that run can land its
+                // effect and leave the in-flight map before the check for a
+                // run in flight. Its start mark is gone by then too. Look at
+                // the effect again here, after both: a run that finished is
+                // replayed, not run a second time.
+                if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
+                  return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
+                }
+                // A retry that arrived after the deadline never launches the
+                // tool.
+                if (pastTtl) return await expireHeld();
                 const declared = declaredInputs(call.arguments);
                 if (declared === "invalid") {
                   return {

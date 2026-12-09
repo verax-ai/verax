@@ -1,7 +1,7 @@
 import { audit, DECISION_PROFILE, type Finding, type IssuerTrustPin } from "@cedulon/audit";
 import { findDecisionRecordChainBreak } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
-import { approvalsLogFor, type ApprovalsLog } from "./approvals.ts";
+import { approvalHasAllow, approvalsLogFor, type ApprovalsLog } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { taintOnInputs } from "./session-taint.ts";
@@ -23,7 +23,7 @@ async function pairFor(
   if (!ref) return { defer: null, resolution: null };
   if (record.claims.decision === "defer") {
     const snap = await approvals.get(ref);
-    if (snap?.allowRef) {
+    if (approvalHasAllow(snap)) {
       const resolution = decisions.find((d) => d.claims.ref === snap.allowRef) ?? null;
       return { defer: record, resolution };
     }
