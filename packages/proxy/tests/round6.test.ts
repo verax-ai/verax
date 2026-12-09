@@ -503,6 +503,74 @@ describe("round 6 ttl cost", () => {
   });
 });
 
+describe("round 6 one approval, one run", () => {
+  it("a retry that read no effect while the first run finished does not run the tool again", async () => {
+    const ledger = new MemoryLedger();
+    let ran = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // The retry reads "no effect" before the first run lands it, and the first
+    // run then finishes (effect recorded, in-flight entry gone) before the
+    // retry looks for a run in flight. That is the window this pins.
+    const original = ledger.hasPrimaryEffect.bind(ledger);
+    let armed: (() => Promise<void>) | null = null;
+    (ledger as unknown as { hasPrimaryEffect: (ref: string) => boolean | Promise<boolean> }).hasPrimaryEffect = (
+      ref: string,
+    ) => {
+      const seen = original(ref);
+      if (armed && ref === "allow-once" && !seen) {
+        const finish = armed;
+        armed = null;
+        return finish().then(() => seen);
+      }
+      return seen;
+    };
+    const policy = loadPolicy(MEMORY_POLICY);
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => 10_000,
+      nonce: queuedNonce(["spare-o1", "spare-o2", "spare-o3", "spare-o4"]),
+      inner: async () => {
+        ran += 1;
+        await gate;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = memoryCall("once-hold");
+    const held = await proxy.call(call, owner);
+    assert.match(textOf(held), /deferred:approval-required:once-hold/);
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => 10_000,
+      nonce: queuedNonce(["allow-once"]),
+      ref: "once-hold",
+      approverId: "op",
+      via: "cli",
+      policyHash: policy.hash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true, JSON.stringify(approved));
+    const first = proxy.call(call, owner);
+    for (let i = 0; i < 50 && ran === 0; i += 1) await new Promise((r) => setTimeout(r, 1));
+    assert.equal(ran, 1, "the first retry did not start the tool");
+    armed = async () => {
+      release();
+      await first;
+    };
+    const second = await proxy.call(call, owner);
+    assert.equal(textOf(await first), "ok");
+    assert.equal(ran, 1, "one approval ran the tool twice");
+    assert.match(textOf(second), /^allowed:allow-once/);
+  });
+});
+
 describe("round 6 ttl and a run in flight", () => {
   it("a retry past the ttl while the approved run is still going waits for it and replays", async () => {
     const ledger = new MemoryLedger();
@@ -557,6 +625,11 @@ describe("round 6 ttl and a run in flight", () => {
       new Promise<string>((r) => setTimeout(() => r("blocked"), 500)),
     ]);
     assert.match(answered, /deferred:approval-required:other-hold/, "the admission queue waited for the run");
+    const lateState = await Promise.race([
+      late.then(() => "settled"),
+      new Promise<string>((r) => setTimeout(() => r("pending"), 50)),
+    ]);
+    assert.equal(lateState, "pending", "the late retry answered before the run ended");
     release();
     assert.equal(textOf(await first), "ok");
     assert.match(textOf(await late), /^allowed:allow-flying/);

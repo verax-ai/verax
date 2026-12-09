@@ -1194,10 +1194,14 @@ export function createProxy(deps: ProxyDeps) {
                 // caller waits outside the admission queue. Nothing past the
                 // deadline reaches the launch: see the check after the
                 // start-mark below.
+                // The in-flight map is read before the effect: a run that ends
+                // during the effect read is still seen as running, falls
+                // through, and its effect is found on the release path.
+                const flyingAtArrival = inFlight.has(heldRef);
                 const replay = Boolean(
                   recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
                 );
-                const flying = !replay && recordedAllow && Boolean(allow?.ref) && inFlight.has(heldRef);
+                const flying = !replay && recordedAllow && Boolean(allow?.ref) && flyingAtArrival;
                 const settle = replay || flying;
                 // The resolution map names an allow when the expired decision
                 // was appended without going through this proxy's writer. The
@@ -1363,16 +1367,18 @@ export function createProxy(deps: ProxyDeps) {
                   });
                   return { kind: "done", result: denied("outcome-unknown", unknownRef) };
                 }
-                // A retry that arrived after the deadline never launches the
-                // tool. It reaches this line only when a run was in flight as
-                // it arrived and ended before the wait above was planned:
-                // replay that run's effect, or expire.
-                if (pastTtl) {
-                  if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
-                    return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
-                  }
-                  return await expireHeld();
+                // One approval, one run. The effect check above can read "no
+                // effect" while a run is still going; that run can land its
+                // effect and leave the in-flight map before the check for a
+                // run in flight. Its start mark is gone by then too. Look at
+                // the effect again here, after both: a run that finished is
+                // replayed, not run a second time.
+                if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
+                  return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
                 }
+                // A retry that arrived after the deadline never launches the
+                // tool.
+                if (pastTtl) return await expireHeld();
                 const declared = declaredInputs(call.arguments);
                 if (declared === "invalid") {
                   return {
