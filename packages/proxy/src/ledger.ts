@@ -5,6 +5,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -13,6 +14,7 @@ import {
   unlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 
 /** I/O seam so append-cost tests can count rereads without mocking node:fs. */
@@ -159,15 +161,26 @@ async function readPieceWindow<T>(
  */
 export const WINDOW_SLACK_MS = 60_000;
 
+/** How much of an index to scan, from the end, while looking for its last newline. */
+const INDEX_TAIL_CHUNK = 64 * 1024;
+
 /**
- * A crash can leave the last index line without its newline. The next append
- * would glue onto that torn text and the parser would skip both. Put the
- * boundary back first. A missing or empty file has nothing to separate.
+ * A crash can stop a write after the last newline and leave a torn fragment.
+ * On open, before the index is read: if nothing follows that newline, leave
+ * the file; if those bytes parse as a JSON object, the line was complete and
+ * only its newline was lost, so append one; otherwise cut back to just after
+ * the last newline, or to empty when the file has none. A complete line is
+ * never cut. The count rule rebuilds a missing decision line, and the
+ * active-piece repair writes a missing effect line.
+ *
+ * Not done on append. A torn tail during a run is a crash, and that crash
+ * ends the process. The last bytes may also be another append, still in
+ * flight, and cutting them would drop a line that was about to finish.
  */
-function ensureIndexTrailingNewline(path: string): void {
+function settleIndexTail(path: string): void {
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = openSync(path, "r+");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw err;
@@ -175,21 +188,64 @@ function ensureIndexTrailingNewline(path: string): void {
   try {
     const size = fstatSync(fd).size;
     if (size === 0) return;
-    const buf = Buffer.alloc(1);
-    const n = readSync(fd, buf, 0, 1, size - 1);
-    if (n === 1 && buf[0] !== 0x0a) appendFileSync(path, "\n", { encoding: "utf8" });
+    const lastNl = findLastNewline(fd, size);
+    const tailAt = lastNl + 1;
+    if (tailAt === size) return;
+    const tail = readExact(fd, tailAt, size - tailAt);
+    if (isJsonObject(tail)) {
+      const nl = Buffer.from([0x0a]);
+      writeSync(fd, nl, 0, 1, size);
+      return;
+    }
+    ftruncateSync(fd, tailAt);
   } finally {
     closeSync(fd);
   }
 }
 
+function findLastNewline(fd: number, size: number): number {
+  const chunk = Buffer.alloc(Math.min(INDEX_TAIL_CHUNK, size));
+  let end = size;
+  while (end > 0) {
+    const start = Math.max(0, end - chunk.length);
+    const n = end - start;
+    const got = readSync(fd, chunk, 0, n, start);
+    if (got !== n) throw new Error("index-tail-short-read");
+    for (let i = got - 1; i >= 0; i -= 1) {
+      if (chunk[i] === 0x0a) return start + i;
+    }
+    end = start;
+  }
+  return -1;
+}
+
+function readExact(fd: number, at: number, len: number): Buffer {
+  const buf = Buffer.alloc(len);
+  let filled = 0;
+  while (filled < len) {
+    const got = readSync(fd, buf, filled, len - filled, at + filled);
+    if (got === 0) throw new Error("index-tail-short-read");
+    filled += got;
+  }
+  return buf;
+}
+
+function isJsonObject(buf: Buffer): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString("utf8"));
+  } catch {
+    return false;
+  }
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+}
+
 /**
  * Write without fsync. For the ref index only: it is derived from the
- * pieces, a tail lost to a crash is rebuilt on the next open, and the
+ * pieces, a tail lost to a crash is settled on the next open, and the
  * decision's own fsync stays the one per append.
  */
 async function appendPlain(path: string, line: string): Promise<void> {
-  ensureIndexTrailingNewline(path);
   const fh = await ledgerFs.open(path, "a");
   try {
     await fh.write(line);
@@ -777,8 +833,10 @@ export class FileLedger implements Ledger {
       warnLedger("index repair unreadable", this.decisionsPath, err);
     }
     const closedN = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.n, 0);
-    // One read. The stamp's prefix hash is taken from these bytes, not from
-    // a second read of index.jsonl. Appends later in this open sit past them.
+    // The tail is settled first, so this read is the file this open keeps.
+    // The stamp's prefix hash is taken from these bytes, not from a second
+    // read of index.jsonl. Appends later in this open sit past them.
+    settleIndexTail(indexPath(this.dir));
     let indexBytes: Buffer;
     try {
       indexBytes = readFileSync(indexPath(this.dir));
@@ -941,7 +999,6 @@ export class FileLedger implements Ledger {
     const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
     const path = indexPath(this.dir);
-    ensureIndexTrailingNewline(path);
     appendFileSync(path, lineOf(line), { encoding: "utf8" });
     this.effectRefs.add(ref);
   }

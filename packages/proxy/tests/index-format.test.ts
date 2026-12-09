@@ -24,6 +24,7 @@ import { decisionIndexCount, listPieceFiles, readLedgerIndex, readLedgerManifest
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import type { ToolResult } from "../src/types.ts";
+import { verifyLedger } from "../src/verify-ledger.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "./helpers.ts";
 
 /**
@@ -36,6 +37,10 @@ import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "./helpers.ts";
  * The repair reads closed pieces' effects files. A stamp whose prefix matches
  * names the newest closed piece it checked, and the next open reads only
  * closed pieces after that one. When the stamp names the newest, it reads none.
+ *
+ * A crash can leave bytes after the last newline of index.jsonl. On the next
+ * open those bytes are cut when they are not a JSON object, and a JSON object
+ * that only lost its newline is kept. The cut happens before the file is read.
  */
 
 const STAMP = "index-format.json";
@@ -364,6 +369,75 @@ function writeStampText(dir: string, text: string): void {
   writeFileSync(join(dir, STAMP), text, "utf8");
 }
 
+const TORN_FRAGMENT = '{"ref":"r3","tenantRef":"","pie';
+
+const READ_POLICY = {
+  version: 1,
+  default: "deny",
+  rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
+} as const;
+
+function clockFrom(start: number): () => number {
+  let n = start;
+  return () => {
+    const v = n;
+    n += 10;
+    return v;
+  };
+}
+
+/** One open, the calls, then close. A get must run. A put is refused and still recorded. */
+async function runCalls(
+  dir: string,
+  calls: readonly { tool: "memory.get" | "memory.put"; ref: string }[],
+  now: () => number,
+): Promise<void> {
+  const ledger = new FileLedger(dir);
+  try {
+    const proxy = createProxy({
+      policy: loadPolicy(READ_POLICY),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now,
+      nonce: queuedNonce(calls.map((call) => call.ref)),
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    const caller = { brain: "owner", scopes: new Set(["verax:read"]) };
+    for (const call of calls) {
+      const result = await proxy.call({ name: call.tool, arguments: { id: call.ref, _ref: call.ref } }, caller);
+      if (call.tool === "memory.get") assert.equal(textOf(result), "ok", call.ref);
+    }
+  } finally {
+    ledger.close();
+  }
+}
+
+function indexFile(dir: string): string {
+  return join(dir, "index.jsonl");
+}
+
+function assertJsonLines(dir: string): void {
+  const lines = readFileSync(indexFile(dir), "utf8").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i] === "") continue;
+    try {
+      JSON.parse(lines[i]!);
+    } catch {
+      assert.fail(`index line ${i + 1} is not JSON`);
+    }
+  }
+}
+
+/** The piece no longer holds this effect, so an open cannot write its index line again. */
+function removeEffectRow(dir: string, ref: string): void {
+  const path = join(dir, "effects.jsonl");
+  const lines = readFileSync(path, "utf8").split("\n").filter((line) => line !== "");
+  const kept = lines.filter((line) => (JSON.parse(line) as { row?: { ref?: string } }).row?.ref !== ref);
+  assert.equal(kept.length, lines.length - 1, `one effect row for ${ref}`);
+  writeFileSync(path, kept.map((line) => `${line}\n`).join(""), "utf8");
+}
+
 describe("index format: append-only repair", { concurrency: 1 }, () => {
   it("repairs a 0.12.0 index by appending, and the retry replays", async () => {
     const built = await closedStaleCrossPiece();
@@ -665,19 +739,23 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     }
   });
 
-  it("keeps a torn index line apart from the repaired effect line", async () => {
+  it("drops a torn index fragment on open and repairs the effect line", async () => {
     const built = await closedStaleCrossPiece();
     const torn = '{"torn"';
-    appendFileSync(join(built.dir, "index.jsonl"), torn, "utf8");
+    const index = join(built.dir, "index.jsonl");
+    const before = readFileSync(index);
+    appendFileSync(index, torn, "utf8");
     const repaired = new FileLedger(built.dir, { pieceMaxRows: 1 });
     repaired.close();
+    const kept = readFileSync(index);
+    assert.ok(kept.subarray(0, before.length).equals(before), "bytes before the fragment were not kept");
+    assert.equal(kept.includes(torn), false, "torn fragment was kept");
     const second = openCountingClosedEffects(built.dir, 1);
     try {
       assert.equal(second.reads, 0, `reopen read closed effects (reads ${second.reads})`);
       assert.equal(second.ledger.hasPrimaryEffect(ALLOW), true);
       assertStampBound(built.dir);
-      const lines = readFileSync(join(built.dir, "index.jsonl"), "utf8").split("\n");
-      assert.ok(lines.includes(torn), "torn line was not kept apart");
+      const lines = readFileSync(index, "utf8").split("\n");
       const effect = lines.find((line) => {
         try {
           const row = JSON.parse(line) as { ref?: string; kind?: string };
@@ -692,13 +770,10 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     }
     const runtime = new FileLedger(built.dir, { pieceMaxRows: 1 });
     try {
-      const index = join(built.dir, "index.jsonl");
-      const buf = readFileSync(index);
-      assert.equal(buf[buf.length - 1], 0x0a, "index does not end with a newline before the runtime append");
-      writeFileSync(index, buf.subarray(0, buf.length - 1));
       await runtime.appendDecisionChained((prev) => signedDeny(prev, 77));
-      const lines = readFileSync(index, "utf8").split("\n");
-      assert.ok(lines.includes(torn), "runtime append glued the torn line");
+      const text = readFileSync(index, "utf8");
+      assert.equal(text.includes(torn), false, "torn fragment came back");
+      const lines = text.split("\n");
       const effect = lines.find((line) => {
         try {
           const row = JSON.parse(line) as { ref?: string; kind?: string };
@@ -715,11 +790,123 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
           return false;
         }
       });
-      assert.ok(effect, "runtime append glued the repaired effect line");
+      assert.ok(effect, "repaired effect line does not parse on its own");
       assert.ok(deny, "runtime append did not write its own line");
     } finally {
       runtime.close();
     }
+  });
+
+  it("cuts a torn index fragment on open so the next call still verifies", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-idx-torn-"));
+    const now = clockFrom(1_700_000_000_000);
+    await runCalls(
+      dir,
+      [
+        { tool: "memory.get", ref: "r1" },
+        { tool: "memory.get", ref: "r2" },
+      ],
+      now,
+    );
+    const clean = await verifyLedger(dir);
+    assert.equal(clean.ok, true, JSON.stringify(clean.problems));
+    appendFileSync(indexFile(dir), TORN_FRAGMENT, "utf8");
+    await runCalls(dir, [{ tool: "memory.get", ref: "r3" }], now);
+    const verified = await verifyLedger(dir);
+    assert.equal(verified.ok, true, JSON.stringify(verified.problems));
+    assert.equal(
+      verified.problems.some((problem) => problem.includes("not JSON")),
+      false,
+      JSON.stringify(verified.problems),
+    );
+    assertJsonLines(dir);
+    assert.equal(readFileSync(indexFile(dir), "utf8").includes(TORN_FRAGMENT), false, "torn fragment was kept");
+  });
+
+  it("keeps a complete effect line that is only missing its newline", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-idx-nl-"));
+    await runCalls(dir, [{ tool: "memory.get", ref: "eff" }], clockFrom(1_700_000_000_000));
+    // The piece no longer holds the effect, so the open cannot write this line again.
+    // hasPrimaryEffect is then true only because the index line itself was kept.
+    removeEffectRow(dir, "eff");
+    const index = indexFile(dir);
+    const original = readFileSync(index);
+    assert.equal(original[original.length - 1], 0x0a, "index does not end with a newline");
+    const lastNl = original.lastIndexOf(0x0a, original.length - 2);
+    const last = original.subarray(lastNl + 1, original.length - 1).toString("utf8");
+    const row = JSON.parse(last) as { ref?: string; kind?: string };
+    assert.equal(row.kind, "effect");
+    assert.equal(row.ref, "eff");
+    writeFileSync(index, original.subarray(0, original.length - 1));
+    const opened = new FileLedger(dir);
+    try {
+      assert.equal(opened.hasPrimaryEffect("eff"), true, "hasPrimaryEffect did not come from the index line");
+      const after = readFileSync(index);
+      assert.equal(after[after.length - 1], 0x0a, "the newline was not put back");
+      assert.ok(after.equals(original), "the effect line was not kept");
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("truncates an unparseable index with no newline and rebuilds it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-idx-garbage-"));
+    await runCalls(
+      dir,
+      [
+        { tool: "memory.get", ref: "g1" },
+        { tool: "memory.get", ref: "g2" },
+      ],
+      clockFrom(1_700_000_000_000),
+    );
+    const before = await verifyLedger(dir);
+    assert.equal(before.ok, true, JSON.stringify(before.problems));
+    const garbage = Buffer.from("not json at all");
+    assert.equal(garbage.includes(0x0a), false, "the fixture has a newline");
+    writeFileSync(indexFile(dir), garbage);
+    const opened = new FileLedger(dir);
+    opened.close();
+    const rebuilt = readFileSync(indexFile(dir));
+    assert.equal(rebuilt.includes(garbage), false, "unparseable bytes were kept");
+    assertJsonLines(dir);
+    const lines = readLedgerIndex(dir);
+    assert.equal(decisionIndexCount(lines), 2);
+    assert.equal(
+      lines.some((line) => line.ref === "g1" && line.kind === "allow"),
+      true,
+    );
+    assert.equal(
+      lines.some((line) => line.ref === "g2" && line.kind === "allow"),
+      true,
+    );
+    const verified = await verifyLedger(dir);
+    assert.equal(verified.ok, true, JSON.stringify(verified.problems));
+  });
+
+  it("drops only the torn fragment and keeps the bytes before it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-idx-prefix-"));
+    const now = clockFrom(1_700_000_000_000);
+    await runCalls(
+      dir,
+      [
+        { tool: "memory.get", ref: "r1" },
+        { tool: "memory.get", ref: "r2" },
+        { tool: "memory.put", ref: "nope" },
+      ],
+      now,
+    );
+    const index = indexFile(dir);
+    const good = readFileSync(index);
+    const lastNl = good.lastIndexOf(0x0a, good.length - 2);
+    const last = JSON.parse(good.subarray(lastNl + 1, good.length - 1).toString("utf8")) as { kind?: string; ref?: string };
+    assert.equal(last.kind, "deny", "the line before the fragment is not a decision");
+    assert.equal(last.ref, "nope");
+    appendFileSync(index, TORN_FRAGMENT, "utf8");
+    const opened = new FileLedger(dir);
+    opened.close();
+    const after = readFileSync(index);
+    assert.ok(after.subarray(0, good.length).equals(good), "bytes before the torn fragment are not a prefix");
+    assert.equal(after.includes(TORN_FRAGMENT), false, "torn fragment was kept");
   });
 
   it("names the closed piece on a repaired effect line", async () => {
