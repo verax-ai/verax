@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   closeSync,
   constants,
@@ -23,11 +24,14 @@ export const INDEX_NAME = "index.jsonl";
 export const INDEX_FORMAT_NAME = "index-format.json";
 
 /**
- * The rebuild rule stamped beside the index. No earlier open wrote the
- * stamp. Those indexes were kept whenever the decision count
- * matched, including an allow marked hasEffect false whose effect sits in a
- * later piece. 2 means effects were gathered from every piece. A missing
- * stamp, or a smaller number, is rebuilt once. The number is not a line of
+ * The repair rule stamped beside the index. No earlier open wrote one.
+ * `{ "format": 2, "bytes": N, "sha256": "<hex>" }` is current only when
+ * format is 2, index.jsonl is at least N bytes, and the SHA-256 of those
+ * first N bytes is the stamp's hash. Appends past N keep that prefix, so
+ * they do not make the stamp stale. A rewrite changes it.
+ * N = 0 matches only an empty or absent index: the empty prefix of a
+ * longer file is not a description of that file. Any other stamp is not
+ * current, including format 1 and format 3. The number is not a line of
  * index.jsonl: verify and older readers parse every line of that file as a row.
  */
 export const INDEX_FORMAT = 2;
@@ -94,29 +98,82 @@ export function indexFormatPath(dir: string): string {
   return join(dir, INDEX_FORMAT_NAME);
 }
 
-/**
- * Null when the stamp is missing, unreadable, or not a whole number.
- * Unreadable includes a directory left at the stamp's path: the open treats
- * that as "not this rule" and rebuilds, instead of failing the ledger.
- */
-export function readIndexFormat(dir: string): number | null {
+function sha256Hex(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+type IndexStamp = { format: number; bytes: number; sha256: string };
+
+/** Null unless format, bytes and sha256 are all present and well typed. */
+function readIndexStamp(dir: string): IndexStamp | null {
   let text: string;
   try {
     text = readFileSync(indexFormatPath(dir), "utf8");
   } catch {
     return null;
   }
+  let parsed: { format?: unknown; bytes?: unknown; sha256?: unknown };
   try {
-    const parsed = JSON.parse(text) as { format?: unknown };
-    if (typeof parsed.format !== "number" || !Number.isInteger(parsed.format)) return null;
-    return parsed.format;
+    parsed = JSON.parse(text) as { format?: unknown; bytes?: unknown; sha256?: unknown };
   } catch {
     return null;
   }
+  if (typeof parsed.format !== "number" || !Number.isInteger(parsed.format)) return null;
+  if (typeof parsed.bytes !== "number" || !Number.isInteger(parsed.bytes) || parsed.bytes < 0) return null;
+  if (typeof parsed.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(parsed.sha256)) return null;
+  return { format: parsed.format, bytes: parsed.bytes, sha256: parsed.sha256 };
 }
 
-export function writeIndexFormat(dir: string): void {
-  writeFileAtomic(indexFormatPath(dir), `${JSON.stringify({ format: INDEX_FORMAT })}\n`);
+function readIndexPrefix(file: string, n: number): Buffer {
+  if (n === 0) return Buffer.alloc(0);
+  const buf = Buffer.alloc(n);
+  const fd = openSync(file, constants.O_RDONLY);
+  try {
+    let off = 0;
+    while (off < n) {
+      const got = readSync(fd, buf, off, n - off, off);
+      if (got === 0) throw new Error("index-stamp-short");
+      off += got;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return buf;
+}
+
+/**
+ * True only when the stamp is format 2 and names the hash of a prefix the
+ * index file still has. A missing stamp, a directory, bad JSON, format
+ * other than 2, or a hash that does not match is not current.
+ */
+export function indexStampCurrent(dir: string): boolean {
+  const stamp = readIndexStamp(dir);
+  if (!stamp || stamp.format !== INDEX_FORMAT) return false;
+  const file = indexPath(dir);
+  let prefix: Buffer;
+  try {
+    const st = statSync(file);
+    if (!st.isFile() || st.size < stamp.bytes) return false;
+    if (stamp.bytes === 0 && st.size > 0) return false;
+    prefix = readIndexPrefix(file, stamp.bytes);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && stamp.bytes === 0) prefix = Buffer.alloc(0);
+    else return false;
+  }
+  return sha256Hex(prefix) === stamp.sha256;
+}
+
+/** Bind format 2 to the index bytes on disk right now. A missing index is an empty prefix. */
+export function writeIndexStamp(dir: string): void {
+  let buf: Buffer;
+  try {
+    buf = readFileSync(indexPath(dir));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") buf = Buffer.alloc(0);
+    else throw err;
+  }
+  const body = { format: INDEX_FORMAT, bytes: buf.length, sha256: sha256Hex(buf) };
+  writeFileAtomic(indexFormatPath(dir), `${JSON.stringify(body)}\n`);
 }
 
 export function legacyPieceRow(): LedgerPieceRow {

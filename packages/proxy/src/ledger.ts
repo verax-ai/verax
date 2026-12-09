@@ -32,23 +32,24 @@ import {
   decisionIndexCount,
   DEFAULT_PIECE_MAX_BYTES,
   DEFAULT_PIECE_MAX_ROWS,
-  INDEX_FORMAT,
+  indexFormatPath,
   indexPath,
+  indexStampCurrent,
   LEGACY_PIECE_ID,
   legacyPieceRow,
   newPieceRow,
   nextPieceId,
   pieceOverlaps,
-  readIndexFormat,
   readLedgerIndex,
   readLedgerManifest,
   requireLedgerPiecePath,
-  writeIndexFormat,
+  writeIndexStamp,
   writeLedgerManifest,
   type LedgerIndexLine,
   type LedgerManifest,
   type LedgerPieceRow,
 } from "./ledger-manifest.ts";
+import { terminalText } from "./policy.ts";
 import { tenantKey } from "./tenant.ts";
 import type {
   DecisionInputs,
@@ -74,6 +75,15 @@ const DEFAULT_WITNESS: WitnessClass = "self";
 
 function lineOf(value: unknown): string {
   return `${canonical(value)}\n`;
+}
+
+function errorCode(err: unknown): string {
+  const code = (err as { code?: unknown }).code;
+  return typeof code === "string" && code !== "" ? code : "UNKNOWN";
+}
+
+function warnLedger(what: "index stamp not written" | "index repair unreadable", path: string, err: unknown): void {
+  process.stderr.write(`verax-ledger: ${what} ${terminalText(path)}: ${terminalText(errorCode(err))}\n`);
 }
 
 function parseJsonl<T>(text: string): T[] {
@@ -733,31 +743,22 @@ export class FileLedger implements Ledger {
     let activeDecisions: SignedDecisionRecord[] = [];
     try {
       activeDecisions = readJsonlSync<SignedDecisionRecord>(this.decisionsPath);
-    } catch {
+    } catch (err) {
       this.countsReadable = false;
+      warnLedger("index repair unreadable", this.decisionsPath, err);
     }
     const closedN = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.n, 0);
     let indexLines = readLedgerIndex(this.dir);
-    // A full count is not enough. An index rebuilt before this rule can name
-    // every decision and still say hasEffect false for an allow whose effect
-    // is in a later piece. The stamp says this rule already ran. Missing, or
-    // an older number, rebuilds once. A short index still rebuilds when the
-    // stamp is already current.
-    const storedFormat = readIndexFormat(this.dir);
-    const formatStale = storedFormat === null || storedFormat < INDEX_FORMAT;
-    if (formatStale || decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
+    // A short or missing index is still rebuilt from the pieces. The count
+    // is not usable when the active decisions file could not be read: an
+    // empty list would rebuild the index without those decisions. A full
+    // count is not repaired by rewriting. An index an older version rebuilt
+    // can name every decision and still lack the effect line; that is an
+    // append, and only when the stamp does not match this file.
+    let rebuilt = false;
+    if (this.countsReadable && decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
       indexLines = this.rebuildIndex(activeDecisions);
-    }
-    if (formatStale) {
-      try {
-        writeIndexFormat(this.dir);
-      } catch {
-        // The lines just rebuilt are already the index this open serves,
-        // and index.jsonl already holds them. The stamp is only how the
-        // next open skips the scan. A stamp that cannot be written is
-        // tried again then; throwing here would fail an open that has
-        // the rebuilt index.
-      }
+      rebuilt = true;
     }
     for (const line of indexLines) this.applyIndexLine(line);
     for (const line of indexLines) {
@@ -792,12 +793,93 @@ export class FileLedger implements Ledger {
     const activeEffects = readJsonlSync<LedgerEffect>(this.effectsPath);
     for (const effect of activeEffects) {
       this.effectCount += 1;
-      if (effect.row.effectClass !== "duplicate-effect") this.effectRefs.add(effect.row.ref);
+      if (effect.row.effectClass === "duplicate-effect") continue;
+      // The effect row is on disk and its index line is not. Writing that
+      // line here, on every open, closes the gap between the two appends.
+      this.appendIndexEffectIfMissing(effect.row.ref);
+      this.effectRefs.add(effect.row.ref);
     }
     this.activeEffectN = activeEffects.length;
     const closedEffects = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.effectN, 0);
     this.effectCount = closedEffects + activeEffects.length;
     open.effectN = activeEffects.length;
+    const current = !rebuilt && indexStampCurrent(this.dir);
+    let repairReadable = true;
+    if (!current) repairReadable = this.repairClosedPieceEffects();
+    if ((rebuilt || !current) && this.countsReadable && repairReadable) {
+      try {
+        writeIndexStamp(this.dir);
+      } catch (err) {
+        // The lines already appended are the index this open serves.
+        // The stamp is only how the next open skips the scan. A stamp
+        // that cannot be written is tried again then.
+        warnLedger("index stamp not written", indexFormatPath(this.dir), err);
+      }
+    }
+  }
+
+  /** Same touch the beat interval uses. A long repair must not look quiet. */
+  private touchHeldLock(): void {
+    try {
+      if (!this.ownsLock()) return;
+      const now = new Date();
+      utimesSync(this.lockPath, now, now);
+    } catch {
+      // A missed beat is read as a still lock; the next one corrects it.
+    }
+  }
+
+  /**
+   * Append effect lines for primary refs in closed pieces that the index
+   * already names as decisions. Never rewrites index.jsonl. False when a
+   * closed effects file could not be read or parsed; the caller then leaves
+   * the stamp alone so the next open tries again.
+   */
+  private repairClosedPieceEffects(): boolean {
+    let readable = true;
+    for (let i = 0; i < this.pieces.length; i += 1) {
+      if (i > 0) this.touchHeldLock();
+      const piece = this.pieces[i]!;
+      if (!piece.closed) continue;
+      const path = this.pieceFile(piece.effects);
+      let refs: Set<string>;
+      try {
+        refs = primaryEffectRefs(path);
+      } catch (err) {
+        readable = false;
+        warnLedger("index repair unreadable", path, err);
+        continue;
+      }
+      for (const ref of refs) this.appendIndexEffectIfMissing(ref);
+    }
+    return readable;
+  }
+
+  private indexEffectLine(ref: string): LedgerIndexLine | null {
+    const existing = this.byRef.get(ref);
+    if (!existing) return null;
+    return {
+      ref,
+      tenantRef: "",
+      piece: this.activeId,
+      ts: existing.timestampMs,
+      kind: "effect",
+      requestHash: "",
+      resolves: null,
+      hasEffect: true,
+      reasonCode: "",
+      subject: "",
+      policyHash: "",
+    };
+  }
+
+  /** The effect line writeIndexHasEffect appends, done synchronously while opening. */
+  private appendIndexEffectIfMissing(ref: string): void {
+    if (this.effectRefs.has(ref)) return;
+    const line = this.indexEffectLine(ref);
+    if (!line) return;
+    appendFileSync(indexPath(this.dir), lineOf(line), { encoding: "utf8" });
+    this.effectRefs.add(ref);
   }
 
   private applyActivePaths(): void {
@@ -977,21 +1059,8 @@ export class FileLedger implements Ledger {
   }
 
   private async writeIndexHasEffect(ref: string): Promise<void> {
-    const existing = this.byRef.get(ref);
-    if (!existing) return;
-    const line: LedgerIndexLine = {
-      ref,
-      tenantRef: "",
-      piece: this.activeId,
-      ts: existing.timestampMs,
-      kind: "effect",
-      requestHash: "",
-      resolves: null,
-      hasEffect: true,
-      reasonCode: "",
-      subject: "",
-      policyHash: "",
-    };
+    const line = this.indexEffectLine(ref);
+    if (!line) return;
     await appendPlain(indexPath(this.dir), lineOf(line));
     this.effectRefs.add(ref);
   }
@@ -1148,13 +1217,7 @@ export class FileLedger implements Ledger {
   private startLockBeat(): void {
     ownLockTokens.add(this.token);
     this.lockBeat = setInterval(() => {
-      try {
-        if (!this.ownsLock()) return;
-        const now = new Date();
-        utimesSync(this.lockPath, now, now);
-      } catch {
-        // A missed beat is read as a still lock; the next one corrects it.
-      }
+      this.touchHeldLock();
     }, this.lockBeatMs);
     this.lockBeat.unref();
   }
