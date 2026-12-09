@@ -549,6 +549,14 @@ describe("round 6 ttl and a run in flight", () => {
     t = 12_000;
     const late = proxy.call(call, owner);
     await new Promise((r) => setTimeout(r, 5));
+    // The late retry waits for the run outside the admission queue: another
+    // caller is answered while the run is still going.
+    const other = proxy.call(memoryCall("other-hold"), owner);
+    const answered = await Promise.race([
+      other.then((r) => textOf(r)),
+      new Promise<string>((r) => setTimeout(() => r("blocked"), 500)),
+    ]);
+    assert.match(answered, /deferred:approval-required:other-hold/, "the admission queue waited for the run");
     release();
     assert.equal(textOf(await first), "ok");
     assert.match(textOf(await late), /^allowed:allow-flying/);

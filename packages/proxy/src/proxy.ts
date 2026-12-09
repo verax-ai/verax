@@ -1164,21 +1164,41 @@ export function createProxy(deps: ProxyDeps) {
                 }
                 return { kind: "done", result: denied("expired", boundHit.ref) };
               }
+              const expireHeld = async (): Promise<AdmissionPlan> => {
+                const expireRef = deps.nonce();
+                await writeRecord({
+                  decision: "deny",
+                  reasonCode: "expired",
+                  ref: expireRef,
+                  requestHash,
+                  inputs: {
+                    ...resolved.inputs,
+                    approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
+                  },
+                  effectHash: null,
+                  subject: call.name,
+                  timestampMs,
+                });
+                if (snap?.status === "pending" && !approvalHasAllow(snap)) {
+                  await approvals.updateStatus(heldRef, "expired");
+                }
+                return { kind: "done", result: denied("expired", expireRef) };
+              };
               if (pastTtl) {
                 // A recorded effect is what happened: it replays, whatever
                 // expired record another writer bound to the hold. A run that
                 // started in time and is still going is not expired by a retry
-                // that arrives while it runs: wait for it, then look again.
-                // The release path below still checks the caller, the
-                // arguments, the policy and the tool before it replays.
-                let replay = Boolean(
+                // that arrives while it runs. Both fall through: the release
+                // path below checks the caller, the arguments, the policy and
+                // the tool, then replays, or hands back a wait plan so this
+                // caller waits outside the admission queue. Nothing past the
+                // deadline reaches the launch: see the check after the
+                // start-mark below.
+                const replay = Boolean(
                   recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
                 );
-                const flying = !replay && recordedAllow && allow?.ref ? inFlight.get(heldRef) : undefined;
-                if (flying) {
-                  await flying.catch(() => undefined);
-                  replay = Boolean(allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)));
-                }
+                const flying = !replay && recordedAllow && Boolean(allow?.ref) && inFlight.has(heldRef);
+                const settle = replay || flying;
                 // The resolution map names an allow when the expired decision
                 // was appended without going through this proxy's writer. The
                 // signed row is still binding: its inputs name this hold.
@@ -1190,7 +1210,7 @@ export function createProxy(deps: ProxyDeps) {
                 // miss costs at most a second expired record. It never runs
                 // the tool.
                 let expiredRef = boundHit?.kind === "expired" ? boundHit.ref : undefined;
-                if (!replay && expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
+                if (!settle && expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
                   const prior = await deps.ledger.decisions();
                   for (let i = prior.length - 1; i >= 0; i -= 1) {
                     const signed = prior[i];
@@ -1207,32 +1227,13 @@ export function createProxy(deps: ProxyDeps) {
                   }
                   expiredSearched.add(heldRef);
                 }
-                if (!replay && expiredRef !== undefined) {
+                if (!settle && expiredRef !== undefined) {
                   if (snap?.status === "pending" && !approvalHasAllow(snap)) {
                     await approvals.updateStatus(heldRef, "expired");
                   }
                   return { kind: "done", result: denied("expired", expiredRef) };
                 }
-                if (!replay) {
-                  const expireRef = deps.nonce();
-                  await writeRecord({
-                    decision: "deny",
-                    reasonCode: "expired",
-                    ref: expireRef,
-                    requestHash,
-                    inputs: {
-                      ...resolved.inputs,
-                      approver: { id: "verax-proxy", via: "proxy", resolves: heldRef },
-                    },
-                    effectHash: null,
-                    subject: call.name,
-                    timestampMs,
-                  });
-                  if (snap?.status === "pending" && !approvalHasAllow(snap)) {
-                    await approvals.updateStatus(heldRef, "expired");
-                  }
-                  return { kind: "done", result: denied("expired", expireRef) };
-                }
+                if (!settle) return await expireHeld();
               }
               // The running policy is not a licence for a hold made under
               // another one. A missing snapshot already expired above, because
@@ -1361,6 +1362,16 @@ export function createProxy(deps: ProxyDeps) {
                     timestampMs,
                   });
                   return { kind: "done", result: denied("outcome-unknown", unknownRef) };
+                }
+                // A retry that arrived after the deadline never launches the
+                // tool. It reaches this line only when a run was in flight as
+                // it arrived and ended before the wait above was planned:
+                // replay that run's effect, or expire.
+                if (pastTtl) {
+                  if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
+                    return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
+                  }
+                  return await expireHeld();
                 }
                 const declared = declaredInputs(call.arguments);
                 if (declared === "invalid") {
