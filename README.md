@@ -20,8 +20,11 @@ approval path. Two overlapping retries of an approved hold could run the tool
 twice. After a missing or short ledger index was rebuilt, a retry could run
 an approved call again. A retry of an approved spend after its approval TTL
 dropped that spend from the daily total, so a later spend over the cap was
-held for approval instead of refused. 0.13.0 fixes all three. What changes on
-upgrade is in [`docs/STATUS.md`](docs/STATUS.md#upgrading-from-0120).
+held for approval instead of refused. 0.13.0 fixes all three. An index that
+an earlier version already rebuilt can still miss an effect, so after
+upgrading, stop Verax, delete `index.jsonl` from the ledger directory once,
+and start it again. What changes on upgrade is in
+[`docs/STATUS.md`](docs/STATUS.md#upgrading-from-0120).
 
 **Break it, and we pay.** USD 100 for each valid report of a way for the
 agent's account to get a refused call allowed, run a call with no decision
