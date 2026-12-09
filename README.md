@@ -24,8 +24,9 @@ held for approval instead of refused. 0.13.0 fixes all three, but it keeps
 an index that an earlier version already rebuilt, and that index can still
 miss an effect. 0.13.1 repairs such an index on its first open. On 0.13.0,
 stop Verax, delete `index.jsonl` from the ledger directory once, and start
-it again. What changes on upgrade is in
-[`docs/STATUS.md`](docs/STATUS.md#upgrading-from-0120).
+it again. What changes on upgrade is in `docs/STATUS.md`, for
+[0.12.0](docs/STATUS.md#upgrading-from-0120) and for
+[0.13.0](docs/STATUS.md#upgrading-from-0130).
 
 **Break it, and we pay.** USD 100 for each valid report of a way for the
 agent's account to get a refused call allowed, run a call with no decision
