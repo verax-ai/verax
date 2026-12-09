@@ -1194,24 +1194,25 @@ never recorded its effect. In each of those the tool does not run.
 
 ### Upgrading from 0.13.0
 
-0.13.1 changes how the ledger index is opened and appended to, and nothing
-else.
+Apart from the version numbers, 0.13.1 changes only how the ledger index is
+opened and appended to.
 
 The first open reads the effects of every closed piece once. For each
 primary effect whose decision the index holds but does not mark as having an
 effect, it appends an effect line to `index.jsonl`. That repair never
-rewrites or removes a line, so `verax verify` reads the same index lines as
-before, plus the appended ones. A missing or short index is still rebuilt
-from the pieces, as in 0.13.0. When the decision count is readable, the open
-then writes `index-format.json` beside the index, with the index length, the
-SHA-256 of those bytes and the newest closed piece it read. While the index
-still starts with those bytes, a later open reads the effects of only the
-pieces closed since then. If a rewrite changes or shortens those bytes, the
-next open reads every closed piece's effects again. Versions before 0.13.1
-ignore that file. The step 0.13.0 needed, deleting `index.jsonl` once after
-the upgrade, is not needed. If the file cannot be written, the open goes on
-and says `index stamp not written`, and the next open reads those pieces
-again.
+rewrites or removes a line, so `verax verify` reads the same complete index
+lines as before, plus the appended ones. A missing or short index is still
+rebuilt from the pieces, as in 0.13.0. When the decision count is readable,
+the open then writes `index-format.json` beside the index, with the index
+length, the SHA-256 of those bytes and the newest closed piece. While the
+index still starts with those bytes, a later open reads the effects of only
+the pieces closed after that one. If a rewrite changes or shortens those
+bytes, the next open reads every closed piece's effects again. Versions
+before 0.13.1 ignore that file. The 0.13.0 step for an index that an earlier
+version rebuilt, deleting `index.jsonl` once after the upgrade, is not
+needed. If the file cannot be written, the open goes on and says
+`index stamp not written`, and while the old stamp stays, the next open reads
+those pieces again.
 
 When an effect row in the active piece is on disk and the index does not
 mark it, every open writes that index line. The effect is then still found
@@ -1219,13 +1220,13 @@ after the piece closes.
 
 A crash during an append can leave part of a line after the last newline of
 `index.jsonl`. When the open did not rebuild the index, 0.13.0 wrote the next
-line straight after those bytes, and `verax verify` then reported the joined
-line as not JSON. In 0.13.1 the open handles those bytes before it reads the
-index: bytes that parse as a JSON object get their missing newline, and
-anything else is cut back to the last newline. A line that ends with a
-newline is never cut. If the cut part was a decision line, the index is short
-and the open rebuilds it; if it was an effect line, the effect repair writes
-it again.
+line straight after those bytes; once a later line followed, `verax verify`
+reported the joined line as not JSON. In 0.13.1 the open handles those bytes
+before it reads the index: bytes that parse as a JSON object get their
+missing newline, and anything else is cut back to the last newline. A line
+that ends with a newline is never cut. If the cut part was a decision line,
+the index is short and the open rebuilds it. If it was an effect line, the
+repairs above, or that rebuild, mark the effect again.
 
 A closed piece whose effects the open reads, and whose effects file cannot
 be read or parsed, or is missing while the ledger manifest counts effects
