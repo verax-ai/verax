@@ -25,14 +25,17 @@ export const INDEX_FORMAT_NAME = "index-format.json";
 
 /**
  * The repair rule stamped beside the index. No earlier open wrote one.
- * `{ "format": 2, "bytes": N, "sha256": "<hex>" }` is current only when
- * format is 2, index.jsonl is at least N bytes, and the SHA-256 of those
- * first N bytes is the stamp's hash. Appends past N keep that prefix, so
- * they do not make the stamp stale. A rewrite changes it.
- * N = 0 matches only an empty or absent index: the empty prefix of a
- * longer file is not a description of that file. Any other stamp is not
- * current, including format 1 and format 3. The number is not a line of
- * index.jsonl: verify and older readers parse every line of that file as a row.
+ * `{ "format": 2, "bytes": N, "sha256": "<hex>", "piece": "<id>" | null }`
+ * is current only when format is 2, index.jsonl is at least N bytes, and
+ * the SHA-256 of those first N bytes is the stamp's hash. `piece` is the
+ * newest closed piece whose effects that open read, or null when there was
+ * none. A current stamp that names one scans only closed pieces after it.
+ * Appends past N keep that prefix, so they do not make the stamp stale. A
+ * rewrite changes it. N = 0 matches only an empty or absent index: the empty
+ * prefix of a longer file is not a description of that file. Any other stamp
+ * is not current, including format 1 and format 3, and JSON that is not a
+ * plain object. The stamp is not a line of index.jsonl: verify and older
+ * readers parse every line of that file as a row.
  */
 export const INDEX_FORMAT = 2;
 
@@ -102,9 +105,19 @@ function sha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-type IndexStamp = { format: number; bytes: number; sha256: string };
+type IndexStamp = {
+  format: number;
+  bytes: number;
+  sha256: string;
+  /** True when `piece` was null or a string. A number, array, or missing field is not a cursor. */
+  hasPiece: boolean;
+  piece: string | null;
+};
 
-/** Null unless format, bytes and sha256 are all present and well typed. */
+/**
+ * Null unless format, bytes and sha256 are all present and well typed.
+ * JSON that is not a plain object is not a stamp, and it does not throw.
+ */
 function readIndexStamp(dir: string): IndexStamp | null {
   let text: string;
   try {
@@ -112,59 +125,71 @@ function readIndexStamp(dir: string): IndexStamp | null {
   } catch {
     return null;
   }
-  let parsed: { format?: unknown; bytes?: unknown; sha256?: unknown };
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(text) as { format?: unknown; bytes?: unknown; sha256?: unknown };
+    parsed = JSON.parse(text);
   } catch {
     return null;
   }
-  if (typeof parsed.format !== "number" || !Number.isInteger(parsed.format)) return null;
-  if (typeof parsed.bytes !== "number" || !Number.isInteger(parsed.bytes) || parsed.bytes < 0) return null;
-  if (typeof parsed.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(parsed.sha256)) return null;
-  return { format: parsed.format, bytes: parsed.bytes, sha256: parsed.sha256 };
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as { format?: unknown; bytes?: unknown; sha256?: unknown; piece?: unknown };
+  if (typeof rec.format !== "number" || !Number.isInteger(rec.format)) return null;
+  if (typeof rec.bytes !== "number" || !Number.isInteger(rec.bytes) || rec.bytes < 0) return null;
+  if (typeof rec.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(rec.sha256)) return null;
+  const hasPiece =
+    Object.prototype.hasOwnProperty.call(parsed, "piece") && (rec.piece === null || typeof rec.piece === "string");
+  return {
+    format: rec.format,
+    bytes: rec.bytes,
+    sha256: rec.sha256,
+    hasPiece,
+    piece: hasPiece ? (rec.piece as string | null) : null,
+  };
 }
 
-function readIndexPrefix(file: string, n: number): Buffer {
-  if (n === 0) return Buffer.alloc(0);
-  const buf = Buffer.alloc(n);
-  const fd = openSync(file, constants.O_RDONLY);
-  try {
-    let off = 0;
-    while (off < n) {
-      const got = readSync(fd, buf, off, n - off, off);
-      if (got === 0) throw new Error("index-stamp-short");
-      off += got;
-    }
-  } finally {
-    closeSync(fd);
-  }
-  return buf;
+function prefixMatches(stamp: IndexStamp, indexBytes: Buffer): boolean {
+  if (stamp.format !== INDEX_FORMAT) return false;
+  if (stamp.bytes === 0) return indexBytes.length === 0;
+  if (indexBytes.length < stamp.bytes) return false;
+  return sha256Hex(indexBytes.subarray(0, stamp.bytes)) === stamp.sha256;
+}
+
+/**
+ * The stamp beside this index, judged against bytes already read.
+ * `current` is format 2 and a matching prefix. `cursor` is set only then,
+ * and only when the stamp's `piece` is null or a string: null means no
+ * closed piece had been read, a string names that piece. No cursor means
+ * the caller reads every closed piece.
+ */
+export function indexStampView(dir: string, indexBytes: Buffer): { current: boolean; cursor?: string | null } {
+  const stamp = readIndexStamp(dir);
+  if (!stamp || !prefixMatches(stamp, indexBytes)) return { current: false };
+  if (!stamp.hasPiece) return { current: true };
+  return { current: true, cursor: stamp.piece };
 }
 
 /**
  * True only when the stamp is format 2 and names the hash of a prefix the
- * index file still has. A missing stamp, a directory, bad JSON, format
- * other than 2, or a hash that does not match is not current.
+ * index file still has. A missing stamp, a directory, bad JSON, a non-object,
+ * format other than 2, or a hash that does not match is not current.
  */
 export function indexStampCurrent(dir: string): boolean {
-  const stamp = readIndexStamp(dir);
-  if (!stamp || stamp.format !== INDEX_FORMAT) return false;
-  const file = indexPath(dir);
-  let prefix: Buffer;
+  let indexBytes: Buffer;
   try {
-    const st = statSync(file);
-    if (!st.isFile() || st.size < stamp.bytes) return false;
-    if (stamp.bytes === 0 && st.size > 0) return false;
-    prefix = readIndexPrefix(file, stamp.bytes);
+    indexBytes = readFileSync(indexPath(dir));
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT" && stamp.bytes === 0) prefix = Buffer.alloc(0);
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") indexBytes = Buffer.alloc(0);
     else return false;
   }
-  return sha256Hex(prefix) === stamp.sha256;
+  return indexStampView(dir, indexBytes).current;
 }
 
-/** Bind format 2 to the index bytes on disk right now. A missing index is an empty prefix. */
-export function writeIndexStamp(dir: string): void {
+/**
+ * Bind format 2 to the index bytes on disk right now. `piece` is the newest
+ * closed piece whose effects were read, or null when there was none.
+ * A missing index is an empty prefix.
+ */
+export function writeIndexStamp(dir: string, piece: string | null): void {
   let buf: Buffer;
   try {
     buf = readFileSync(indexPath(dir));
@@ -172,7 +197,7 @@ export function writeIndexStamp(dir: string): void {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") buf = Buffer.alloc(0);
     else throw err;
   }
-  const body = { format: INDEX_FORMAT, bytes: buf.length, sha256: sha256Hex(buf) };
+  const body = { format: INDEX_FORMAT, bytes: buf.length, sha256: sha256Hex(buf), piece };
   writeFileAtomic(indexFormatPath(dir), `${JSON.stringify(body)}\n`);
 }
 

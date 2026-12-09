@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,8 +33,9 @@ import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "./helpers.ts";
  * It must not rewrite index.jsonl: a line that names a record the ledger
  * no longer holds is evidence, and a rebuild would delete it.
  *
- * The repair reads each closed piece's effects file. The second open of a
- * ledger whose stamp matches the index reads none of those files.
+ * The repair reads closed pieces' effects files. A stamp whose prefix matches
+ * names the newest closed piece it checked, and the next open reads only
+ * closed pieces after that one. When the stamp names the newest, it reads none.
  */
 
 const STAMP = "index-format.json";
@@ -234,11 +236,26 @@ function closedEffectPaths(dir: string): string[] {
 
 function openCountingClosedEffects(dir: string, pieceMaxRows: number): { ledger: FileLedger; reads: number } {
   const closed = closedEffectPaths(dir);
-  const orig = ledgerFs.readFileSync.bind(ledgerFs);
+  const counted = openCountingPaths(dir, pieceMaxRows, closed);
   let reads = 0;
+  for (const n of counted.reads.values()) reads += n;
+  return { ledger: counted.ledger, reads };
+}
+
+/** Counts `readFileSync` calls on these paths during the open. The map keys are the paths passed in. */
+function openCountingPaths(
+  dir: string,
+  pieceMaxRows: number,
+  paths: readonly string[],
+): { ledger: FileLedger; reads: Map<string, number> } {
+  const orig = ledgerFs.readFileSync.bind(ledgerFs);
+  const reads = new Map<string, number>();
   ledgerFs.readFileSync = ((path: Parameters<typeof orig>[0], ...rest: unknown[]) => {
     const name = String(path);
-    if (closed.some((effectPath) => samePath(effectPath, name))) reads += 1;
+    for (const effectPath of paths) {
+      if (!samePath(effectPath, name)) continue;
+      reads.set(effectPath, (reads.get(effectPath) ?? 0) + 1);
+    }
     return orig(path, ...(rest as []));
   }) as typeof ledgerFs.readFileSync;
   try {
@@ -310,12 +327,21 @@ function assertStampBound(dir: string): void {
 
 /** A stamp that describes the index file as it stands, the way an open would have left it. */
 function writeBoundStamp(dir: string): void {
+  writePrefixStamp(dir, 2);
+}
+
+/**
+ * Format, byte length and hash describe `index.jsonl` as it stands.
+ * `piece` is omitted unless the caller passes one, including null.
+ */
+function writePrefixStamp(dir: string, format: number, piece?: string | null): void {
   const buf = indexBytes(dir);
-  const body = {
-    format: 2,
+  const body: { format: number; bytes: number; sha256: string; piece?: string | null } = {
+    format,
     bytes: buf.length,
     sha256: createHash("sha256").update(buf).digest("hex"),
   };
+  if (piece !== undefined) body.piece = piece;
   writeFileSync(join(dir, STAMP), `${JSON.stringify(body)}\n`, "utf8");
 }
 
@@ -411,19 +437,16 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     await expectReplay(built);
   });
 
-  it("repairs a format 1 stamp and binds format 2 to the index", async () => {
+  it("repairs a format 1 stamp whose prefix matches the index", async () => {
     const built = await closedStaleCrossPiece();
-    writeStampText(built.dir, `${JSON.stringify({ format: 1 })}\n`);
+    writePrefixStamp(built.dir, 1);
     await expectReplay(built);
     assertStampBound(built.dir);
   });
 
-  it("repairs a format 3 stamp and binds format 2 to the index", async () => {
+  it("repairs a format 3 stamp whose prefix matches the index", async () => {
     const built = await closedStaleCrossPiece();
-    writeStampText(
-      built.dir,
-      `${JSON.stringify({ format: 3, bytes: 1, sha256: "ab".repeat(32) })}\n`,
-    );
+    writePrefixStamp(built.dir, 3);
     await expectReplay(built);
     assertStampBound(built.dir);
   });
@@ -492,11 +515,10 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     await expectReplay(built);
   });
 
-  it("does not stamp or throw when a closed effects file cannot be read", async () => {
+  it("throws when a closed effects file cannot be read, and releases the lock", async () => {
     const built = await closedStaleCrossPiece();
     const closed = closedEffectPaths(built.dir);
     assert.ok(closed.length > 0, "no closed effects file");
-    const before = indexBytes(built.dir);
     const orig = ledgerFs.readFileSync.bind(ledgerFs);
     ledgerFs.readFileSync = ((path: Parameters<typeof orig>[0], ...rest: unknown[]) => {
       const name = String(path);
@@ -510,22 +532,86 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     let stderr = "";
     try {
       stderr = captureStderr(() => {
-        assert.doesNotThrow(() => {
-          const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
-          ledger.close();
-        });
+        assert.throws(
+          () => {
+            const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
+            ledger.close();
+          },
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.match(err.message, /^ledger-effects-unreadable:/);
+            return true;
+          },
+        );
       });
     } finally {
       ledgerFs.readFileSync = orig;
     }
     assert.equal(existsSync(join(built.dir, STAMP)), false, "stamp was written after an unreadable effects file");
-    assert.match(stderr, /verax-ledger: index repair unreadable /, `stderr=${JSON.stringify(stderr)}`);
-    assert.ok(stderr.includes("EIO"), `stderr=${JSON.stringify(stderr)}`);
-    assert.ok(
-      closed.some((effectPath) => stderr.includes(effectPath)),
-      `stderr=${JSON.stringify(stderr)}`,
+    assert.equal(stderr.includes("index repair unreadable"), false, `stderr=${JSON.stringify(stderr)}`);
+    const again = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    again.close();
+  });
+
+  it("throws when a closed piece with effects is missing its file", async () => {
+    const built = await closedStaleCrossPiece();
+    const missing = listPieceFiles(built.dir).find((piece) => piece.closed && piece.effectN > 0);
+    assert.ok(missing, "no closed piece with effects");
+    unlinkSync(missing!.effects);
+    assert.throws(
+      () => {
+        const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
+        ledger.close();
+      },
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.message, `ledger-effects-unreadable:${missing!.id}`);
+        return true;
+      },
     );
-    assert.ok(indexBytes(built.dir).subarray(0, before.length).equals(before), "repair rewrote the index");
+  });
+
+  it("opens when a closed piece has no effects and no file", async () => {
+    const built = await buildAllow(1, true);
+    const quiet = listPieceFiles(built.dir).filter((piece) => piece.closed && piece.effectN === 0);
+    assert.ok(quiet.length > 0, "no closed piece with effectN 0");
+    for (const piece of quiet) {
+      if (existsSync(piece.effects)) unlinkSync(piece.effects);
+    }
+    const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    ledger.close();
+  });
+
+  it("repairs an effect closed after the stamp's piece and does not read earlier pieces", async () => {
+    const built = await closedStaleCrossPiece();
+    const pieces = listPieceFiles(built.dir);
+    const effectIdx = pieces.findIndex((piece) => piece.closed && piece.effectN > 0);
+    assert.ok(effectIdx > 0, "effect piece is not after another closed piece");
+    const named = pieces[effectIdx - 1]!;
+    assert.equal(named.closed, true, "piece named by the stamp is not closed");
+    writePrefixStamp(built.dir, 2, named.id);
+    const earlier = pieces.filter((piece, i) => piece.closed && i <= effectIdx - 1).map((piece) => piece.effects);
+    const later = pieces.filter((piece, i) => piece.closed && i > effectIdx - 1).map((piece) => piece.effects);
+    assert.ok(later.length > 0, "no closed piece after the stamp");
+    const scan = openCountingPaths(built.dir, 1, [...earlier, ...later]);
+    try {
+      for (const path of earlier) {
+        assert.equal(scan.reads.get(path) ?? 0, 0, `read a piece up to the stamp: ${path}`);
+      }
+      for (const path of later) {
+        assert.ok((scan.reads.get(path) ?? 0) > 0, `did not read a closed piece after the stamp: ${path}`);
+      }
+      assert.equal(
+        readLedgerIndex(built.dir).some((line) => line.ref === ALLOW && line.kind === "effect"),
+        true,
+        "repair did not append an effect line",
+      );
+      const text = await retry(built, scan.ledger);
+      assert.equal(built.ran.n, 1, "retry ran the tool a second time");
+      assert.match(text, /^allowed:allow-cross/);
+    } finally {
+      scan.ledger.close();
+    }
   });
 
   it("gives verax verify exit 0 and the same verdict line", async () => {
@@ -539,17 +625,116 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     assert.equal(after.verdict, before.verdict);
   });
 
-  it("writes a bound stamp on a fresh ledger, and the second open reads no closed effects", () => {
+  it("scans only the pieces closed since the last open, then none", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-idx-fresh-"));
-    const first = new FileLedger(dir);
-    first.close();
-    assertStampBound(dir);
-    const second = openCountingClosedEffects(dir, 50_000);
+    const opened = new FileLedger(dir, { pieceMaxRows: 1 });
+    opened.close();
+    const grew = new FileLedger(dir, { pieceMaxRows: 1 });
+    await grew.appendDecisionChained((prev) => signedDeny(prev, 1));
+    grew.close();
+    const caughtUp = new FileLedger(dir, { pieceMaxRows: 1 });
+    caughtUp.close();
+    const grewAgain = new FileLedger(dir, { pieceMaxRows: 1 });
+    await grewAgain.appendDecisionChained((prev) => signedDeny(prev, 2));
+    grewAgain.close();
+    const closed = listPieceFiles(dir).filter((piece) => piece.closed);
+    assert.equal(closed.length, 2, `closed pieces: ${closed.map((piece) => piece.id).join(",")}`);
+    const earlier = closed[0]!.effects;
+    const later = closed[1]!.effects;
+    const first = openCountingPaths(dir, 1, [earlier, later]);
     try {
-      assert.equal(second.reads, 0, `second open scanned closed effects (reads ${second.reads})`);
+      assert.equal(first.reads.get(earlier) ?? 0, 0, `read the piece the stamp already named: ${earlier}`);
+      assert.ok((first.reads.get(later) ?? 0) > 0, `did not read the piece closed since the stamp: ${later}`);
+    } finally {
+      first.ledger.close();
+    }
+    const second = openCountingClosedEffects(dir, 1);
+    try {
+      assert.equal(second.reads, 0, `next open scanned closed effects (reads ${second.reads})`);
     } finally {
       second.ledger.close();
     }
+  });
+
+  it("repairs a stamp that is null, an array, a number, or a string", async () => {
+    for (const text of ["null", "[]", "7", '"x"']) {
+      const built = await closedStaleCrossPiece();
+      writeStampText(built.dir, text);
+      await expectReplay(built);
+      assertStampBound(built.dir);
+    }
+  });
+
+  it("keeps a torn index line apart from the repaired effect line", async () => {
+    const built = await closedStaleCrossPiece();
+    const torn = '{"torn"';
+    appendFileSync(join(built.dir, "index.jsonl"), torn, "utf8");
+    const repaired = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    repaired.close();
+    const second = openCountingClosedEffects(built.dir, 1);
+    try {
+      assert.equal(second.reads, 0, `reopen read closed effects (reads ${second.reads})`);
+      assert.equal(second.ledger.hasPrimaryEffect(ALLOW), true);
+      assertStampBound(built.dir);
+      const lines = readFileSync(join(built.dir, "index.jsonl"), "utf8").split("\n");
+      assert.ok(lines.includes(torn), "torn line was not kept apart");
+      const effect = lines.find((line) => {
+        try {
+          const row = JSON.parse(line) as { ref?: string; kind?: string };
+          return row.ref === ALLOW && row.kind === "effect";
+        } catch {
+          return false;
+        }
+      });
+      assert.ok(effect, "repaired effect line does not parse on its own");
+    } finally {
+      second.ledger.close();
+    }
+    const runtime = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    try {
+      const index = join(built.dir, "index.jsonl");
+      const buf = readFileSync(index);
+      assert.equal(buf[buf.length - 1], 0x0a, "index does not end with a newline before the runtime append");
+      writeFileSync(index, buf.subarray(0, buf.length - 1));
+      await runtime.appendDecisionChained((prev) => signedDeny(prev, 77));
+      const lines = readFileSync(index, "utf8").split("\n");
+      assert.ok(lines.includes(torn), "runtime append glued the torn line");
+      const effect = lines.find((line) => {
+        try {
+          const row = JSON.parse(line) as { ref?: string; kind?: string };
+          return row.ref === ALLOW && row.kind === "effect";
+        } catch {
+          return false;
+        }
+      });
+      const deny = lines.find((line) => {
+        try {
+          const row = JSON.parse(line) as { ref?: string };
+          return row.ref === "rotate-77";
+        } catch {
+          return false;
+        }
+      });
+      assert.ok(effect, "runtime append glued the repaired effect line");
+      assert.ok(deny, "runtime append did not write its own line");
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it("names the closed piece on a repaired effect line", async () => {
+    const built = await closedStaleCrossPiece();
+    const effect = pieceWith(built.dir, "effects", ALLOW);
+    assert.ok(effect, "effect piece missing");
+    assert.equal(effect!.closed, true, "effect piece was not closed");
+    const opened = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    opened.close();
+    const line = readLedgerIndex(built.dir).find((row) => row.ref === ALLOW && row.kind === "effect");
+    assert.ok(line, "repair did not append an effect line");
+    assert.equal(line!.piece, effect!.id);
+    const active = listPieceFiles(built.dir).find((piece) => !piece.closed);
+    assert.ok(active, "no active piece");
+    assert.notEqual(effect!.id, active!.id, "effect piece is the active piece");
   });
 
   it("touches the held lock between closed pieces", async () => {

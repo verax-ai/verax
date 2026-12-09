@@ -2,9 +2,13 @@ import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -34,13 +38,13 @@ import {
   DEFAULT_PIECE_MAX_ROWS,
   indexFormatPath,
   indexPath,
-  indexStampCurrent,
+  indexStampView,
   LEGACY_PIECE_ID,
   legacyPieceRow,
   newPieceRow,
   nextPieceId,
+  parseIndexText,
   pieceOverlaps,
-  readLedgerIndex,
   readLedgerManifest,
   requireLedgerPiecePath,
   writeIndexStamp,
@@ -156,11 +160,36 @@ async function readPieceWindow<T>(
 export const WINDOW_SLACK_MS = 60_000;
 
 /**
+ * A crash can leave the last index line without its newline. The next append
+ * would glue onto that torn text and the parser would skip both. Put the
+ * boundary back first. A missing or empty file has nothing to separate.
+ */
+function ensureIndexTrailingNewline(path: string): void {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return;
+    const buf = Buffer.alloc(1);
+    const n = readSync(fd, buf, 0, 1, size - 1);
+    if (n === 1 && buf[0] !== 0x0a) appendFileSync(path, "\n", { encoding: "utf8" });
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
  * Write without fsync. For the ref index only: it is derived from the
  * pieces, a tail lost to a crash is rebuilt on the next open, and the
  * decision's own fsync stays the one per append.
  */
 async function appendPlain(path: string, line: string): Promise<void> {
+  ensureIndexTrailingNewline(path);
   const fh = await ledgerFs.open(path, "a");
   try {
     await fh.write(line);
@@ -748,13 +777,23 @@ export class FileLedger implements Ledger {
       warnLedger("index repair unreadable", this.decisionsPath, err);
     }
     const closedN = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.n, 0);
-    let indexLines = readLedgerIndex(this.dir);
+    // One read. The stamp's prefix hash is taken from these bytes, not from
+    // a second read of index.jsonl. Appends later in this open sit past them.
+    let indexBytes: Buffer;
+    try {
+      indexBytes = readFileSync(indexPath(this.dir));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") indexBytes = Buffer.alloc(0);
+      else throw err;
+    }
+    let indexLines = parseIndexText(indexBytes.toString("utf8"));
     // A short or missing index is still rebuilt from the pieces. The count
     // is not usable when the active decisions file could not be read: an
     // empty list would rebuild the index without those decisions. A full
     // count is not repaired by rewriting. An index an older version rebuilt
     // can name every decision and still lack the effect line; that is an
-    // append, and only when the stamp does not match this file.
+    // append. A stamp whose prefix matches names the last closed piece it
+    // checked, and only later closed pieces are read.
     let rebuilt = false;
     if (this.countsReadable && decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
       indexLines = this.rebuildIndex(activeDecisions);
@@ -796,19 +835,30 @@ export class FileLedger implements Ledger {
       if (effect.row.effectClass === "duplicate-effect") continue;
       // The effect row is on disk and its index line is not. Writing that
       // line here, on every open, closes the gap between the two appends.
-      this.appendIndexEffectIfMissing(effect.row.ref);
+      this.appendIndexEffectIfMissing(effect.row.ref, this.activeId);
       this.effectRefs.add(effect.row.ref);
     }
     this.activeEffectN = activeEffects.length;
     const closedEffects = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.effectN, 0);
     this.effectCount = closedEffects + activeEffects.length;
     open.effectN = activeEffects.length;
-    const current = !rebuilt && indexStampCurrent(this.dir);
-    let repairReadable = true;
-    if (!current) repairReadable = this.repairClosedPieceEffects();
-    if ((rebuilt || !current) && this.countsReadable && repairReadable) {
+    // The count rebuild already read every piece's effects. Do not read them again.
+    const closed = this.pieces.filter((p) => p.closed);
+    let toScan: LedgerPieceRow[];
+    if (rebuilt) {
+      toScan = [];
+    } else {
+      const view = indexStampView(this.dir, indexBytes);
+      if (view.current && view.cursor !== undefined) {
+        toScan = this.closedPiecesAfter(view.cursor) ?? closed;
+      } else {
+        toScan = closed;
+      }
+    }
+    this.repairClosedPieceEffects(toScan);
+    if (this.countsReadable) {
       try {
-        writeIndexStamp(this.dir);
+        writeIndexStamp(this.dir, this.newestClosedPieceId());
       } catch (err) {
         // The lines already appended are the index this open serves.
         // The stamp is only how the next open skips the scan. A stamp
@@ -816,6 +866,28 @@ export class FileLedger implements Ledger {
         warnLedger("index stamp not written", indexFormatPath(this.dir), err);
       }
     }
+  }
+
+  /** Closed pieces strictly after `pieceId`. Null when that id is not a closed piece. Null id means every closed piece. */
+  private closedPiecesAfter(pieceId: string | null): LedgerPieceRow[] | null {
+    if (pieceId === null) return this.pieces.filter((p) => p.closed);
+    const idx = this.pieces.findIndex((p) => p.id === pieceId);
+    const named = idx >= 0 ? this.pieces[idx] : undefined;
+    if (!named?.closed) return null;
+    const out: LedgerPieceRow[] = [];
+    for (let i = idx + 1; i < this.pieces.length; i += 1) {
+      const piece = this.pieces[i]!;
+      if (piece.closed) out.push(piece);
+    }
+    return out;
+  }
+
+  private newestClosedPieceId(): string | null {
+    for (let i = this.pieces.length - 1; i >= 0; i -= 1) {
+      const piece = this.pieces[i]!;
+      if (piece.closed) return piece.id;
+    }
+    return null;
   }
 
   /** Same touch the beat interval uses. A long repair must not look quiet. */
@@ -830,38 +902,28 @@ export class FileLedger implements Ledger {
   }
 
   /**
-   * Append effect lines for primary refs in closed pieces that the index
-   * already names as decisions. Never rewrites index.jsonl. False when a
-   * closed effects file could not be read or parsed; the caller then leaves
-   * the stamp alone so the next open tries again.
+   * Append effect lines for primary refs in these closed pieces that the
+   * index already names as decisions. Never rewrites index.jsonl. Throws
+   * ledger-effects-unreadable:<id> when a piece's effects cannot be read
+   * or parsed, or when the file is missing and effectN > 0. The constructor
+   * releases the lock. No stamp is written, so the next open tries again.
    */
-  private repairClosedPieceEffects(): boolean {
-    let readable = true;
-    for (let i = 0; i < this.pieces.length; i += 1) {
+  private repairClosedPieceEffects(pieces: readonly LedgerPieceRow[]): void {
+    for (let i = 0; i < pieces.length; i += 1) {
       if (i > 0) this.touchHeldLock();
-      const piece = this.pieces[i]!;
-      if (!piece.closed) continue;
-      const path = this.pieceFile(piece.effects);
-      let refs: Set<string>;
-      try {
-        refs = primaryEffectRefs(path);
-      } catch (err) {
-        readable = false;
-        warnLedger("index repair unreadable", path, err);
-        continue;
-      }
-      for (const ref of refs) this.appendIndexEffectIfMissing(ref);
+      const piece = pieces[i]!;
+      const refs = primaryEffectRefs(this.pieceFile(piece.effects), piece);
+      for (const ref of refs) this.appendIndexEffectIfMissing(ref, piece.id);
     }
-    return readable;
   }
 
-  private indexEffectLine(ref: string): LedgerIndexLine | null {
+  private indexEffectLine(ref: string, pieceId: string): LedgerIndexLine | null {
     const existing = this.byRef.get(ref);
     if (!existing) return null;
     return {
       ref,
       tenantRef: "",
-      piece: this.activeId,
+      piece: pieceId,
       ts: existing.timestampMs,
       kind: "effect",
       requestHash: "",
@@ -874,11 +936,13 @@ export class FileLedger implements Ledger {
   }
 
   /** The effect line writeIndexHasEffect appends, done synchronously while opening. */
-  private appendIndexEffectIfMissing(ref: string): void {
+  private appendIndexEffectIfMissing(ref: string, pieceId: string): void {
     if (this.effectRefs.has(ref)) return;
-    const line = this.indexEffectLine(ref);
+    const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
-    appendFileSync(indexPath(this.dir), lineOf(line), { encoding: "utf8" });
+    const path = indexPath(this.dir);
+    ensureIndexTrailingNewline(path);
+    appendFileSync(path, lineOf(line), { encoding: "utf8" });
     this.effectRefs.add(ref);
   }
 
@@ -951,7 +1015,7 @@ export class FileLedger implements Ledger {
     const effectSet = new Set<string>();
     const inputsByKey = new Map<string, DecisionInputs>();
     for (const piece of this.pieces) {
-      for (const ref of primaryEffectRefs(this.pieceFile(piece.effects))) effectSet.add(ref);
+      for (const ref of primaryEffectRefs(this.pieceFile(piece.effects), piece)) effectSet.add(ref);
       for (const [ref, rows] of inputsByRef(this.pieceFile(piece.inputs))) {
         for (const inputs of rows) inputsByKey.set(inputsKey(ref, sha256Canonical(inputs)), inputs);
       }
@@ -1059,7 +1123,7 @@ export class FileLedger implements Ledger {
   }
 
   private async writeIndexHasEffect(ref: string): Promise<void> {
-    const line = this.indexEffectLine(ref);
+    const line = this.indexEffectLine(ref, this.activeId);
     if (!line) return;
     await appendPlain(indexPath(this.dir), lineOf(line));
     this.effectRefs.add(ref);
@@ -1614,12 +1678,25 @@ function inputsByRef(path: string): Map<string, DecisionInputs[]> {
   return out;
 }
 
-function primaryEffectRefs(path: string): Set<string> {
-  const refs = new Set<string>();
-  for (const effect of readJsonlSync<LedgerEffect>(path)) {
-    if (effect.row.effectClass !== "duplicate-effect") refs.add(effect.row.ref);
+function primaryEffectRefs(path: string, piece: { id: string; effectN: number }): Set<string> {
+  let text: string;
+  try {
+    text = ledgerFs.readFileSync(path, "utf8");
+  } catch (err) {
+    // A piece that closed with no effects may never have had a file.
+    // A piece the manifest counts effects for must still have them.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" && piece.effectN === 0) return new Set();
+    throw new Error(`ledger-effects-unreadable:${piece.id}`);
   }
-  return refs;
+  try {
+    const refs = new Set<string>();
+    for (const effect of parseJsonl<LedgerEffect>(text)) {
+      if (effect.row.effectClass !== "duplicate-effect") refs.add(effect.row.ref);
+    }
+    return refs;
+  } catch {
+    throw new Error(`ledger-effects-unreadable:${piece.id}`);
+  }
 }
 
 function signWindow(
