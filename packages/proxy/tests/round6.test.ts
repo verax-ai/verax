@@ -503,6 +503,122 @@ describe("round 6 ttl cost", () => {
   });
 });
 
+describe("round 6 ttl and a run in flight", () => {
+  it("a retry past the ttl while the approved run is still going waits for it and replays", async () => {
+    const ledger = new MemoryLedger();
+    let t = 10_000;
+    let ran = 0;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => t,
+      nonce: queuedNonce(["spare-f1", "spare-f2", "spare-f3", "spare-f4"]),
+      inner: async () => {
+        ran += 1;
+        await gate;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = memoryCall("flying-hold");
+    const held = await proxy.call(call, owner);
+    assert.match(textOf(held), /deferred:approval-required:flying-hold/);
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => t,
+      nonce: queuedNonce(["allow-flying"]),
+      ref: "flying-hold",
+      approverId: "op",
+      via: "cli",
+      policyHash: policy.hash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true, JSON.stringify(approved));
+    t = 10_500;
+    const first = proxy.call(call, owner);
+    for (let i = 0; i < 50 && ran === 0; i += 1) await new Promise((r) => setTimeout(r, 1));
+    assert.equal(ran, 1, "the first retry did not start the tool");
+    t = 12_000;
+    const late = proxy.call(call, owner);
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    assert.equal(textOf(await first), "ok");
+    assert.match(textOf(await late), /^allowed:allow-flying/);
+    const after = await proxy.call(call, owner);
+    assert.match(textOf(after), /^allowed:allow-flying/);
+    assert.equal(ran, 1);
+    const expired = (await ledger.decisions()).filter((d) => d.claims.reasonCode === "expired");
+    assert.equal(expired.length, 0, "an expired record was written over a run that started in time");
+  });
+
+  it("a recorded effect replays even when another writer bound a signed expired to the hold", async () => {
+    const ledger = new MemoryLedger();
+    let t = 10_000;
+    let ran = 0;
+    const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
+    const proxy = createProxy({
+      policy,
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => t,
+      nonce: queuedNonce(["spare-x1", "spare-x2", "spare-x3"]),
+      inner: async () => {
+        ran += 1;
+        return { content: [{ type: "text", text: "ok" }], isError: false };
+      },
+    });
+    const call = memoryCall("cross-hold");
+    await proxy.call(call, owner);
+    const approved = await approvePending({
+      ledger,
+      recordSigner: RECORD_SIGNER,
+      now: () => t,
+      nonce: queuedNonce(["allow-crossx"]),
+      ref: "cross-hold",
+      approverId: "op",
+      via: "cli",
+      policyHash: policy.hash,
+      approvals: proxy.approvals,
+      inputsLog: proxy.inputsLog,
+    });
+    assert.equal(approved.ok, true, JSON.stringify(approved));
+    t = 10_500;
+    assert.equal(textOf(await proxy.call(call, owner)), "ok");
+    const expiredInputs: DecisionInputs = {
+      principal: { brain: "owner", scopes: ["verax:memory"] },
+      inputs: [],
+      approver: { id: "verax-proxy", via: "proxy", resolves: "cross-hold" },
+    };
+    await proxy.inputsLog.append("expired-cross", expiredInputs);
+    await appendSigned(ledger, {
+      subject: "memory.put",
+      requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "n1", body: "hello" } }),
+      policyHash: policy.hash,
+      inputsHash: sha256Canonical(expiredInputs),
+      decision: "deny",
+      reasonCode: "expired",
+      ref: "expired-cross",
+      effectClass: "memory.put",
+      timestampMs: 12_000,
+      nonce: "expired-cross",
+    });
+    const snap = await proxy.approvals.get("cross-hold");
+    await proxy.approvals.append({ ...snap!, status: "expired" });
+    t = 12_500;
+    assert.match(textOf(await proxy.call(call, owner)), /^allowed:allow-crossx/);
+    assert.equal(ran, 1);
+  });
+});
+
 describe("round 6 approval instant", () => {
   it("a budget guard that crosses the ttl refuses the approval with no allow and no effect", async () => {
     const ledger = new MemoryLedger();

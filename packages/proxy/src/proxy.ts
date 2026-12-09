@@ -1165,18 +1165,32 @@ export function createProxy(deps: ProxyDeps) {
                 return { kind: "done", result: denied("expired", boundHit.ref) };
               }
               if (pastTtl) {
+                // A recorded effect is what happened: it replays, whatever
+                // expired record another writer bound to the hold. A run that
+                // started in time and is still going is not expired by a retry
+                // that arrives while it runs: wait for it, then look again.
+                // The release path below still checks the caller, the
+                // arguments, the policy and the tool before it replays.
+                let replay = Boolean(
+                  recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
+                );
+                const flying = !replay && recordedAllow && allow?.ref ? inFlight.get(heldRef) : undefined;
+                if (flying) {
+                  await flying.catch(() => undefined);
+                  replay = Boolean(allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)));
+                }
                 // The resolution map names an allow when the expired decision
                 // was appended without going through this proxy's writer. The
                 // signed row is still binding: its inputs name this hold.
                 // The shape this search exists for is the one 0.12.0 and the
                 // operator's late approval leave: the row marked expired next to
-                // a signed expired. Only such a row is searched, once per hold,
-                // and the hit is noted: a retry, a replay included, must not
-                // read every decision. Any other miss costs at most a second
-                // expired record. It never runs the tool.
+                // a signed expired. Only such a row is searched, once per hold
+                // once the search has finished, and the hit is noted: a retry,
+                // a replay included, must not read every decision. Any other
+                // miss costs at most a second expired record. It never runs
+                // the tool.
                 let expiredRef = boundHit?.kind === "expired" ? boundHit.ref : undefined;
-                if (expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
-                  expiredSearched.add(heldRef);
+                if (!replay && expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
                   const prior = await deps.ledger.decisions();
                   for (let i = prior.length - 1; i >= 0; i -= 1) {
                     const signed = prior[i];
@@ -1191,16 +1205,14 @@ export function createProxy(deps: ProxyDeps) {
                       break;
                     }
                   }
+                  expiredSearched.add(heldRef);
                 }
-                if (expiredRef !== undefined) {
+                if (!replay && expiredRef !== undefined) {
                   if (snap?.status === "pending" && !approvalHasAllow(snap)) {
                     await approvals.updateStatus(heldRef, "expired");
                   }
                   return { kind: "done", result: denied("expired", expiredRef) };
                 }
-                const replay = Boolean(
-                  recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
-                );
                 if (!replay) {
                   const expireRef = deps.nonce();
                   await writeRecord({
