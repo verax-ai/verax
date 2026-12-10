@@ -338,8 +338,36 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
   }
 
   checks.push(...jwksFileChecks(env, stateDir));
+  checks.push(...policyVersionChecks(env));
 
   return checks;
+}
+
+/**
+ * A loaded version 1 policy does not scan argument text or a tool result.
+ * The warning points at the section that says how to move to version 2.
+ * It is not a failed check: an existing install keeps the file it has.
+ */
+function policyVersionChecks(env: NodeJS.ProcessEnv): DoctorCheck[] {
+  const policyPath = env.VERAX_POLICY_FILE?.trim() ?? "";
+  if (policyPath === "" || !existsSync(policyPath)) return [];
+  let version: unknown;
+  try {
+    const raw = JSON.parse(readFileSync(policyPath, "utf8")) as { version?: unknown };
+    loadPolicy(raw);
+    version = raw.version;
+  } catch {
+    return [];
+  }
+  if (version !== 1) return [];
+  return [
+    {
+      id: "policy-version",
+      level: "warn",
+      detail:
+        "policy version 1 masks nothing: it does not scan argument text or a tool result. To move to version 2, see docs/STATUS.md (Data classes on arguments and results) and docs/UPGRADING.md. init and install do not rewrite a policy file that is already there.",
+    },
+  ];
 }
 
 /**

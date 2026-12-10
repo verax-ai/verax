@@ -12,7 +12,7 @@ import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers
 
 const here = dirname(fileURLToPath(import.meta.url));
 const defaultJson = JSON.parse(readFileSync(join(here, "..", "policy", "default.json"), "utf8")) as {
-  version: 1;
+  version: number;
   default: "deny";
   rules: unknown[];
 };
@@ -20,7 +20,7 @@ const defaultJson = JSON.parse(readFileSync(join(here, "..", "policy", "default.
 const RULES = defaultJson.rules;
 
 function policyWith(extra: Record<string, unknown>) {
-  return loadPolicy({ version: 1, default: "deny", rules: RULES, ...extra });
+  return loadPolicy({ version: 2, default: "deny", rules: RULES, ...extra });
 }
 
 const SCOPED = { brain: "brain-1", scopes: new Set(["verax:read"]) };
