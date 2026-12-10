@@ -25,22 +25,22 @@
     "release:check": "node --experimental-strip-types scripts/release-check.ts"
   },
   "dependencies": {
-    "@cedulon/audit": "0.19.0",
-    "@cedulon/checkpoint": "0.19.0",
-    "@cedulon/core": "0.19.0",
-    "@cedulon/cose": "0.19.0",
-    "@cedulon/effect-extract": "0.19.0",
-    "@cedulon/x402-adapter": "0.19.0",
+    "@cedulon/audit": "0.21.0",
+    "@cedulon/checkpoint": "0.21.0",
+    "@cedulon/core": "0.21.0",
+    "@cedulon/cose": "0.21.0",
+    "@cedulon/effect-extract": "0.21.0",
+    "@cedulon/x402-adapter": "0.21.0",
     "@simplewebauthn/browser": "^14.0.0",
     "@simplewebauthn/server": "^14.1.0"
   },
   "overrides": {
-    "@cedulon/audit": "0.19.0",
-    "@cedulon/checkpoint": "0.19.0",
-    "@cedulon/core": "0.19.0",
-    "@cedulon/cose": "0.19.0",
-    "@cedulon/effect-extract": "0.19.0",
-    "@cedulon/x402-adapter": "0.19.0"
+    "@cedulon/audit": "0.21.0",
+    "@cedulon/checkpoint": "0.21.0",
+    "@cedulon/core": "0.21.0",
+    "@cedulon/cose": "0.21.0",
+    "@cedulon/effect-extract": "0.21.0",
+    "@cedulon/x402-adapter": "0.21.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",
