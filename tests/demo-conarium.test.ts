@@ -163,7 +163,8 @@ describe("verax demo --with-conarium", { concurrency: 1 }, () => {
     const io = ioFor();
     const code = await runOwnedDemo(["demo"], {}, io);
     assert.equal(code, 0, io.err());
-    assert.match(io.out(), /data masking arrives with a downstream server such as Conarium/);
+    assert.match(io.out(), /masked \[MASKED_PII\]/);
+    assert.match(io.out(), /Not shown here: statement reconciliation needs a real statement \(verax reconcile\)\./);
     assert.equal(io.out().includes("conarium.query"), false, io.out());
     assert.equal(io.out().includes("--with-conarium"), false, io.out());
   });
