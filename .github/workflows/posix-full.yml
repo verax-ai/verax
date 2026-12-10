@@ -58,3 +58,35 @@ jobs:
       # What the suite proves about the repository, this proves about the
       # tarballs: a clean install elsewhere, and the installed bin answering.
       - run: npm run pack:smoke
+
+  # The same suite on Node 24, where node:crypto signs with ML-DSA-87
+  # (Node 22 does not). The job has its own name so the required checks
+  # of the suite job above do not change. VERAX_REQUIRE_MLDSA=1 tells
+  # tests that need ML-DSA to fail rather than skip when it is missing.
+  suite-node24:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERAX_REQUIRE_MLDSA: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+      - name: refuse root
+        run: |
+          test "$(id -u)" != "0"
+          echo "uid=$(id -u) user=$(id -un)"
+      - name: ml-dsa-87 sign and verify
+        run: |
+          node -e 'const c=require("node:crypto");const {privateKey,publicKey}=c.generateKeyPairSync("ml-dsa-87");const m=Buffer.from("probe");const s=c.sign(null,m,privateKey);if(!c.verify(null,m,publicKey,s))process.exit(1);console.log("ml-dsa-87 signature",s.length,"bytes on",process.version)'
+      - run: npm ci --ignore-scripts
+      - run: npx playwright install --with-deps chromium
+        timeout-minutes: 10
+      - run: npm test
+        timeout-minutes: 8
