@@ -1,37 +1,35 @@
 # Verax
 
-The body an agent asks before it acts.
+When an AI agent pays, writes or deletes something through a tool, who decided it could, and can you prove it afterwards without trusting the agent's own log?
+
+Verax is an MCP server that sits between an agent and its tools. It runs a tool only after a signed allow is on the local ledger. The policy can also deny a request or hold it for an operator, and a request with an invalid token is turned away before the policy sees it. The ledger stays on the machine Verax runs on.
+
+```sh
+npx @verax-ai/body demo
+```
+
+![verax demo in a terminal: an allowed memory write, a signed refuse, and a payment authorization held until the operator answers y and types the amount](docs/demo.svg)
+
+- **Signed decisions.** Verax signs the allow, deny and defer decisions it writes to the ledger; a refusal is kept the same way as an approval.
+- **A person can approve a deferred call,** at this machine or, with the operator door set up, from another device with a passkey.
+- **Spend authorization.** With a spend rule configured, a spend request that passes the policy checks (scope, payee, currency, amount, and a daily cap if set) still waits for an operator; one that fails them is refused. Verax records the authorization; it does not move money.
+- **Check it without us.** `verax verify <stateDir>` reads the ledger back offline, with no Verax service involved; `--key` checks decision-record signatures against a public key you already hold.
+- **Install the npm packages offline** on a host that cannot reach the registry: [docs/OFFLINE_INSTALL.md](docs/OFFLINE_INSTALL.md).
+
+What it does not do: it decides only for calls that go through it, and it does not make a model safe. No independent audit has been done; the bounty below is open.
+
+```sh
+npm install -g @verax-ai/body
+verax doctor
+```
+
+**Break it, and we pay.** USD 100 for each valid report of a way for the agent's account to get a refused call allowed, run a call with no decision record, or change the service's code, keys or ledger (USD 500 in total). Terms: [SECURITY.md](SECURITY.md#break-it-and-we-pay).
+
+> On 0.13.0 or earlier, upgrade to 0.13.1. What changes: [from 0.12.0](docs/STATUS.md#upgrading-from-0120) · [from 0.13.0](docs/STATUS.md#upgrading-from-0130).
 
 Listed on: [npm](https://www.npmjs.com/package/@verax-ai/body) · [Glama](https://glama.ai/mcp/servers/verax-ai/verax) · [MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.verax-ai/verax) · [MCP Market](https://mcpmarket.com/server/verax) · [mcp.so](https://mcp.so/servers/verax) · [Docker Hub](https://hub.docker.com/r/veraxai/verax) · [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-metwydss4u5im) · [Zenodo](https://doi.org/10.5281/zenodo.22811593)
 
 [![agora](https://openforallofus.com/badge/io.github.verax-ai/verax.svg)](https://openforallofus.com/tools/io.github.verax-ai/verax)
-
-Verax is an MCP server that sits between an agent and its tools. Every tool
-call passes a policy gate and leaves a signed decision record before anything
-runs; every call that ran leaves an effect row that is reconciled against its
-record afterwards. A refusal is recorded the same way as an approval. A call
-the policy will not decide alone is held until an operator approves it, at
-this machine or, with the operator door set up, from another device with a
-passkey. The ledger stays on the machine the body runs on, and the body
-opens only when its authorization is configured: there is no default token.
-
-**Upgrade to 0.13.1.** Versions 0.12.0 and earlier have three faults in the
-approval path. Two overlapping retries of an approved hold could run the tool
-twice. After a missing or short ledger index was rebuilt, a retry could run
-an approved call again. A retry of an approved spend after its approval TTL
-dropped that spend from the daily total, so a later spend over the cap was
-held for approval instead of refused. 0.13.0 fixes all three, but it keeps
-an index that an earlier version already rebuilt, and that index can still
-miss an effect. 0.13.1 repairs such an index on its first open. On 0.13.0,
-stop Verax, delete `index.jsonl` from the ledger directory once, and start
-it again. What changes on upgrade is in `docs/STATUS.md`, for
-[0.12.0](docs/STATUS.md#upgrading-from-0120) and for
-[0.13.0](docs/STATUS.md#upgrading-from-0130).
-
-**Break it, and we pay.** USD 100 for each valid report of a way for the
-agent's account to get a refused call allowed, run a call with no decision
-record, or change the service's code, keys or ledger. The budget is USD 500
-in total. Terms: [SECURITY.md](SECURITY.md#break-it-and-we-pay).
 
 By [VERAX Teknoloji](https://verax-ai.com). Sister projects:
 [Conarium](https://github.com/dogrucanemek-alt/conarium) ·
@@ -46,13 +44,7 @@ source for every cell, and the page says where Verax falls short:
 
 ## See it run
 
-```sh
-npx @verax-ai/body demo
-```
-
-![verax demo in a terminal: an allowed memory write, a signed refuse, and a payment held until the operator answers y and types the amount](docs/demo.svg)
-
-The recording is the output of one run in a terminal where the approval
+The recording at the top is the output of one run in a terminal where the approval
 question was answered `y` and the amount was typed. That run took about a
 second; it is played back slowly here so it can be read.
 
