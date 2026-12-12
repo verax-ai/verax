@@ -36,6 +36,16 @@ export { tenantKey } from "./tenant.ts";
 // instance the proxy uses. Deep imports are not in the exports map.
 export { diskProbe } from "./disk.ts";
 export { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
+export {
+  legacyCheckpointFile,
+  nextCheckpointsPath,
+  readCheckpointTransition,
+  readNextCheckpointFile,
+  signCheckpointTransition,
+  transitionMatches,
+  transitionPath,
+} from "./checkpoint-transition.ts";
+export type { CheckpointTransition, CheckpointTransitionClaims } from "./checkpoint-transition.ts";
 export { signEffectAttestation } from "./ledger.ts";
 export { spokenReason } from "./spoken-reason.ts";
 export {

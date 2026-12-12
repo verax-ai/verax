@@ -41,7 +41,13 @@ export function spawnVerify(bin: string): Verify {
   return async (args) => {
     const flags = bin.endsWith(".ts") ? ["--experimental-strip-types", "--no-warnings"] : ["--no-warnings"];
     const run = spawnSync(process.execPath, [...flags, bin, "verify", ...args], { encoding: "utf8", windowsHide: true });
-    return { status: run.status, stdout: run.stdout, stderr: run.stderr };
+    const stdout = typeof run.stdout === "string" ? run.stdout : "";
+    const stderr = typeof run.stderr === "string" ? run.stderr : "";
+    if (run.error) {
+      const message = run.error instanceof Error ? run.error.message : String(run.error);
+      return { status: run.status, stdout: "", stderr: stderr === "" ? message : `${message}\n${stderr}` };
+    }
+    return { status: run.status, stdout, stderr };
   };
 }
 
@@ -65,11 +71,16 @@ export async function runVectors(verify: Verify): Promise<Outcome[]> {
       ...(existsSync(join(pins, "anchor-key.pem")) ? ["--anchor-key", join(pins, "anchor-key.pem")] : []),
       "--json",
     ]);
-    let report: { ok?: boolean; problems?: string[] } = {};
+    const stderr = typeof run.stderr === "string" ? run.stderr : "";
+    let report: { ok?: boolean; problems?: string[] } | null = null;
     try {
-      report = JSON.parse(run.stdout) as typeof report;
+      const parsed = JSON.parse(run.stdout) as { ok?: boolean; problems?: string[] } | null;
+      if (parsed && typeof parsed === "object") report = parsed;
     } catch {
-      report = { ok: false, problems: [`verifier output was not JSON (exit ${run.status}): ${run.stderr.trim()}`] };
+      report = null;
+    }
+    if (!report) {
+      report = { ok: false, problems: [`verifier output was not JSON (exit ${run.status}): ${stderr.trim()}`] };
     }
     const problems = report.problems ?? [];
     const got = report.ok === true && run.status === 0 ? "VALID" : "INVALID";

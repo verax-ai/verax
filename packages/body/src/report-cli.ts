@@ -132,6 +132,11 @@ export type PeriodReport = {
     /** Class only, when anchors could not be read although the ledger verified. */
     anchorUnavailableReason: string | null;
   };
+  /**
+   * Set when the directory has a v0.13 checkpoint prefix. Absent otherwise,
+   * so a report of a directory this version wrote keeps the same bytes.
+   */
+  legacyCheckpoints?: string;
   whatThisReportDoesNotShow: string;
 };
 
@@ -230,6 +235,14 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "checkpoint chain breaks at checkpoint",
   "checkpoint chain could not be checked",
   "checkpoint covers",
+  "checkpoint coverage gap",
+  "checkpoint coverage overlap",
+  "checkpoint epoch skips",
+  "checkpoint late record",
+  "checkpoint windows gap",
+  "checkpoint windows overlap",
+  "checkpoint transition does not verify",
+  "checkpoint transition does not match the checkpoint file",
   "checkpoint file could not be read",
   "checkpoint has no window",
   "checkpoint line",
@@ -806,6 +819,7 @@ export async function buildPeriodReport(
       ...report,
       verification,
       unsignedApprovalsNote,
+      ...(result.legacyCheckpoints ? { legacyCheckpoints: result.legacyCheckpoints.line } : {}),
     };
   }
 
@@ -928,6 +942,7 @@ export async function buildPeriodReport(
     decisions: { total, byTool, withoutSubject },
     approvals,
     checkpoints,
+    ...(result.legacyCheckpoints ? { legacyCheckpoints: result.legacyCheckpoints.line } : {}),
     whatThisReportDoesNotShow: WHAT_NOT_SHOWN,
   };
 }
@@ -973,6 +988,9 @@ export function serializePeriodReport(report: PeriodReport): string {
       `"decisions":{"total":${jsonCounts(report.decisions.total)},"byTool":${byToolJson},"withoutSubject":${withoutSubjectJson}}`,
       `"approvals":{"approved":${jsonNum(a.approved)},"withOperatorSignatureFieldPresent":${jsonNum(a.withOperatorSignatureFieldPresent)},"withoutOperatorSignatureField":${jsonNum(a.withoutOperatorSignatureField)},"closedWithoutAllow":${jsonNum(a.closedWithoutAllow)},"stillHeld":${jsonNum(a.stillHeld)},"unmatched":${jsonNum(a.unmatched)},"terminalsWithoutBoundInputs":${jsonNum(a.terminalsWithoutBoundInputs)},"heldWithoutBoundAnswer":${jsonNum(a.heldWithoutBoundAnswer)},"heldPossiblyAnsweredByUnbound":${jsonNum(a.heldPossiblyAnsweredByUnbound)},"unavailableReason":${JSON.stringify(a.unavailableReason)}}`,
       `"checkpoints":{"count":${jsonNum(c.count)},"withAnchorVerified":${jsonNum(c.withAnchorVerified)},"anchorRowsPresentNotChecked":${jsonNum(c.anchorRowsPresentNotChecked)},"anchorUnavailableReason":${JSON.stringify(c.anchorUnavailableReason)}}`,
+      ...(typeof report.legacyCheckpoints === "string"
+        ? [`"legacyCheckpoints":${JSON.stringify(report.legacyCheckpoints)}`]
+        : []),
       `"whatThisReportDoesNotShow":${JSON.stringify(report.whatThisReportDoesNotShow)}`,
     ].join(",") +
     "}";
@@ -1070,6 +1088,7 @@ export function renderReportHtml(report: PeriodReport, digest: string): string {
     ...approvalsNote,
     "<h2>Checkpoints</h2>",
     `<p>Checkpoints in the window: ${shown(c.count)}. Anchor receipts verified: ${shown(c.withAnchorVerified)}. Anchor rows present, not checked (no anchor key): ${shown(c.anchorRowsPresentNotChecked)}.${anchorReason}</p>`,
+    ...(typeof report.legacyCheckpoints === "string" ? [`<p>${esc(report.legacyCheckpoints)}.</p>`] : []),
     "<h2>Verification</h2>",
     problemsBlock,
     "<h2>What this report does not show</h2>",
@@ -1116,6 +1135,7 @@ export function renderReportText(report: PeriodReport, digest: string): string {
     `checkpoints   ${shown(c.count)} in window, anchor receipts verified ${shown(c.withAnchorVerified)}, anchor rows present not checked ${shown(c.anchorRowsPresentNotChecked)}`,
   );
   if (c.anchorUnavailableReason !== null) lines.push(`anchors       not available: ${c.anchorUnavailableReason}`);
+  if (typeof report.legacyCheckpoints === "string") lines.push(report.legacyCheckpoints);
   if (report.verification.problems.length > 0) {
     lines.push(`problems      ${report.verification.problems.length} class(es); run verax verify on the machine for the detail`);
     for (const p of report.verification.problems.slice(0, 50)) lines.push(`  - ${p}`);

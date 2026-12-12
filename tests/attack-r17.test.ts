@@ -394,6 +394,32 @@ describe("attack R17", () => {
         if (Date.now() > deadline) throw new Error(`listen-timeout ${stderr.slice(0, 300)}`);
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
+      const ledger = new FileLedger(dir);
+      try {
+        const ts = Date.now() - 30_000;
+        await ledger.appendDecisionChained((prev) => ({
+          claims: {
+            decider: "verax-proxy",
+            subject: "memory.get",
+            requestHash: "11".repeat(32),
+            policyHash: "22".repeat(32),
+            inputsHash: "33".repeat(32),
+            decision: "allow",
+            reasonCode: "allow",
+            ref: "r17-cp",
+            effectHash: "44".repeat(32),
+            effectClass: "memory.get",
+            timestampMs: ts,
+            nonce: "r17-cp",
+            prevRecordHash: prev,
+          },
+          publicKeyPem: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----\n",
+          encoding: "cose",
+          coseHex: "cd".repeat(64),
+        }));
+      } finally {
+        ledger.close();
+      }
       const signed = await requestWitnessCheckpoint(dir, { epoch: 0, startMs: 1, endMs: 2 });
       assert.ok(signed);
       const file = join(dir, "checkpoints.jsonl");

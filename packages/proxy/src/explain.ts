@@ -6,7 +6,7 @@ import { sha256Canonical } from "./hash.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { taintOnInputs } from "./session-taint.ts";
 import { lookupResolvedBy } from "./ledger.ts";
-import { loadCheckpoints } from "./checkpoints.ts";
+import { loadCheckpointStream } from "./checkpoints.ts";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
 import type { ExplainOpts, ExplainPair, ExplainResult, ExplainWarning, InputsLog, Ledger, LedgerEffect } from "./types.ts";
 import { decisionModelFrom } from "./model-record.ts";
@@ -203,7 +203,9 @@ export function guaranteeWithConditions(
  * are Cedulon's; this wrapper does not invent names. With no durable
  * checkpoint on disk, window-coverage is listed as notApplicable and
  * dropped from the finding set before balanced is computed. When
- * `checkpoints.jsonl` has at least one signed row, that finding is kept.
+ * `checkpoints.jsonl` or the post-upgrade `checkpoints-next.jsonl` has at
+ * least one signed row, that finding is kept. The two files are the stream
+ * verify reads.
  * General issuer/extract warnings and the audit guarantee are kept. A
  * self witness and each general Cedulon warning are named in the
  * condition list; "balanced" is never written alone, and "conditional"
@@ -251,7 +253,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const sameParty = thirdPartyTrust !== undefined && [record.publicKeyPem, ...issuerKeys]
     .some(key => samePublicKey(thirdPartyTrust.publicKeyPem, key));
   const dir = (ledger as { dir?: unknown }).dir;
-  const checkpoints = typeof dir === "string" ? loadCheckpoints(dir) : [];
+  const checkpoints = typeof dir === "string" ? loadCheckpointStream(dir) : [];
   const report = audit({
     receipts: decisions,
     checkpoints,

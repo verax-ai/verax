@@ -557,6 +557,23 @@ true.
   by hash.
 - Witness: `verax witness` signs effect rows from a second process and writes
   durable checkpoints; without it the witness class stays `self`.
+
+  The witness attempts a checkpoint when it starts, on each
+  `VERAX_CHECKPOINT_INTERVAL_MS` timer (default one hour), and when a piece
+  closes. An attempt writes nothing when no new decision is in the window.
+  Decisions from the last two seconds wait for the next attempt. Epochs count from 0.
+  Windows do not overlap for one witness on one state directory.
+  A checkpoint file written by v0.13.1, every line epoch 0, is checked with
+  the v0.13 rules. On the first start after an upgrade the witness verifies
+  that file, leaves its bytes as they are, and signs a transition that starts
+  the next checkpoint file where the old coverage ended. A line after that
+  transition is checked with the rules above. A line an older witness
+  appends to the old file after the transition, as after a downgrade, stops
+  checkpoints with the refusal `checkpoint file has N row(s) past the signed
+  transition` until an operator resolves it. A status file that cannot be
+  read, or that holds a line that is not a status row, stops them the same
+  way until that line is repaired. `verax doctor` names either as
+  `witness-checkpoint`.
 - Halt and revoke: `verax halt` turns every further call into a signed deny;
   a revoked token id is refused before any record is written.
 - Reconcile: `verax reconcile` matches recorded spends against a card

@@ -75,11 +75,14 @@
  * unsigned one. A row with no record is the crash case and is not named.
  *
  * Checkpoint counts are checked too. For every checkpoint that verified, its
- * head must be a record the ledger holds, the verified records in its window
- * up to that head must be its `receiptCount` ending at the head, and their
- * allow, deny and defer counts must be its totals; a record appended later
- * with a time in the window is not counted. Null totals (redacted) are not
- * compared; the count still is.
+ * head must be a record the ledger holds, and every verified record whose
+ * time falls in the window is what it counted: the count, the totals, and
+ * the last of those records in chain order must match the signed claims. A
+ * record appended after the signed head with a time inside the window is a
+ * late record. Epochs run 0, 1, 2 with no gap, and each window starts where
+ * the previous ended. Records after the last closed window are an open tail.
+ * A record in no window, a record in two windows, and a late record each
+ * fail coverage. Null totals (redacted) are not compared; the count still is.
  *
  * Anchors are the last statement. `checkpoint-anchors.jsonl` holds COSE
  * Receipts from a Transparency Service for checkpoints `verax anchor`
@@ -129,6 +132,14 @@ import { verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-e
 
 import { anchorEntryHash, readAnchors } from "./anchors.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
+import {
+  legacyCheckpointFile,
+  nextCheckpointsPath,
+  readCheckpointTransition,
+  readNextCheckpointFile,
+  transitionMatches,
+  transitionPath,
+} from "./checkpoint-transition.ts";
 import { sha256Canonical } from "./hash.ts";
 import { readCheckpointStatement } from "./signed-statement.ts";
 import { verifyCcfReceipt, verifyReceipt } from "./transparency-receipt.ts";
@@ -205,6 +216,11 @@ export type VerifyResult = {
    * Empty when none verified. Same additive contract as attestedDecisions.
    */
   attestedCheckpoints: SignedCheckpoint[];
+  /**
+   * Present only when this directory has a v0.13 checkpoint prefix. Absent
+   * otherwise, so a directory this version wrote keeps the same result shape.
+   */
+  legacyCheckpoints?: { count: number; line: string };
 };
 
 export type VerifyAnchors = {
@@ -233,6 +249,17 @@ export type VerifyIndex = {
 
 export type VerifyTail = {
   line: string;
+  /**
+   * Records after the last closed window, in chain order, not yet in a window.
+   * Present when a checkpoint verified. Absent when the file has none.
+   */
+  openTail?: number;
+  /** Verified records whose time sits in no window and before the last closed end. */
+  gaps?: number;
+  /** Verified records whose time sits in more than one window. */
+  overlaps?: number;
+  /** Verified records after a signed head whose time sits in that closed window. */
+  late?: number;
   /** Newest signed checkpoint, or null when the file has none. */
   checkpoint: {
     receiptCount: number | null;
@@ -902,18 +929,356 @@ function subjectMatchesNamedCall(subject: unknown, effectClass: string | undefin
   return subject === effectClass || `${subject}:threw` === effectClass;
 }
 
-function tailStatement(
-  dir: string,
-  records: readonly SignedDecisionRecord[],
-  checkpointPublicKeyPem: string,
-  attested: readonly SignedDecisionRecord[] = records,
-): {
+type TailStatement = {
   tail: VerifyTail;
   checkpointTrust: VerifyTrust;
   problems: string[];
   verified: VerifiedCheckpoint[];
   attestedRows: SignedCheckpoint[];
-} {
+  /** Set when a v0.13 prefix was checked under those rules. Null when there is none. */
+  legacy: { count: number; line: string } | null;
+};
+
+function legacyNote(count: number): TailStatement["legacy"] {
+  if (count <= 0) return null;
+  return { count, line: `legacy checkpoints: ${count}, checked with the v0.13 rules` };
+}
+
+/**
+ * What v0.13.1 counted. The head fixes the count: later records in the window
+ * are not counted, and the message says so. This version's own checkpoints
+ * use `checkpointCountProblems` instead.
+ */
+function legacyCheckpointCountProblems(
+  row: SignedCheckpoint,
+  records: readonly SignedDecisionRecord[],
+  attested: readonly SignedDecisionRecord[],
+): string[] {
+  const claims = row.claims;
+  const { startMs, endMs, receiptCount } = claims;
+  if (typeof startMs !== "number" || typeof endMs !== "number") return ["checkpoint has no window"];
+  const inWindow = (r: SignedDecisionRecord) => r.claims.timestampMs >= startMs && r.claims.timestampMs < endMs;
+  let counted: SignedDecisionRecord[] = [];
+  let headRecord: SignedDecisionRecord | null = null;
+  if (typeof claims.chainHeadHash === "string") {
+    const at = records.findIndex((r) => {
+      try {
+        return decisionRecordHash(r) === claims.chainHeadHash;
+      } catch {
+        return false;
+      }
+    });
+    if (at < 0) return ["checkpoint names a head the ledger does not hold"];
+    headRecord = records[at]!;
+    const upTo = new Set(records.slice(0, at + 1));
+    counted = attested.filter((r) => upTo.has(r) && inWindow(r));
+  }
+  const problems: string[] = [];
+  const endsAtHead = headRecord === null ? counted.length === 0 : counted[counted.length - 1] === headRecord;
+  if (typeof receiptCount !== "number" || receiptCount !== counted.length || !endsAtHead) {
+    problems.push(
+      `checkpoint covers ${String(receiptCount)} record(s) in its window; the ledger holds ${counted.length} there up to its head`,
+    );
+  }
+  if (claims.totals !== null && claims.totals !== undefined) {
+    let same = false;
+    try {
+      same = canonical(totalsFromDecisionRecords(counted)) === canonical(claims.totals);
+    } catch {
+      // A totals value that does not canonicalise is not the map the profile defines.
+    }
+    if (!same) problems.push("checkpoint totals do not match the records in its window");
+  }
+  return problems;
+}
+
+function pushVerifiedCheckpoint(
+  row: SignedCheckpoint,
+  key: string | null,
+  verified: VerifiedCheckpoint[],
+): void {
+  try {
+    const count = row.claims.receiptCount;
+    const endMs = row.claims.endMs;
+    const epoch = row.claims.epoch;
+    verified.push({
+      hash: checkpointHash(row),
+      receiptCount: typeof count === "number" ? count : null,
+      endMs: typeof endMs === "number" ? endMs : null,
+      epoch: typeof epoch === "number" ? epoch : null,
+      keyPem: key ?? "",
+    });
+  } catch {
+    // A row that verified but cannot be hashed cannot be anchored either.
+  }
+}
+
+function chainBreakProblems(rows: readonly SignedCheckpoint[], key: string | null, problems: string[]): number | null {
+  let brk: { index: number; reason: string } | null = null;
+  try {
+    brk = findCheckpointChainBreak([...rows], key ?? undefined);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    problems.push(`checkpoint chain could not be checked: ${message}`);
+    return rows.length > 0 ? 0 : null;
+  }
+  if (brk && brk.reason !== "bad-signature") {
+    problems.push(
+      `checkpoint chain breaks at checkpoint ${brk.index} (${brk.reason}): prevCheckpointHash does not match`,
+    );
+  }
+  return brk ? brk.index : null;
+}
+
+/**
+ * v0.13 prefixes, and any `checkpoints-next.jsonl`, are not the single file
+ * the current rules were written for. Returns null when this directory is
+ * only that file, so the caller keeps the current path unchanged.
+ */
+function legacyOrNextStatement(
+  dir: string,
+  records: readonly SignedDecisionRecord[],
+  attested: readonly SignedDecisionRecord[],
+  key: string | null,
+  rows: readonly SignedCheckpoint[],
+  checkpointTrust: VerifyTrust,
+  fileProblems: readonly string[],
+): TailStatement | null {
+  const transitionLink = symbolicLinkProblem(transitionPath(dir));
+  const nextLink = symbolicLinkProblem(nextCheckpointsPath(dir));
+  const nextLoaded = nextLink === null ? readNextCheckpointFile(dir) : { rows: [] as SignedCheckpoint[], problems: [] as string[] };
+  const transition = transitionLink === null ? readCheckpointTransition(dir, key ?? "") : { status: "invalid" as const };
+  const exemptByShape = transition.status === "absent" && legacyCheckpointFile(rows);
+  const exemptByTransition = transition.status === "ok" && transitionMatches(transition.record, rows);
+  const hasNext = nextLoaded.rows.length > 0 || nextLoaded.problems.length > 0 || nextLink !== null;
+  const transitionProblem = transition.status === "invalid" || transitionLink !== null;
+  // A signature that verifies still has to name this prefix. An empty new
+  // stream is not a reason to ignore that mismatch and read the file alone.
+  if (
+    !exemptByShape &&
+    !exemptByTransition &&
+    !hasNext &&
+    !transitionProblem &&
+    transition.status !== "ok"
+  ) {
+    return null;
+  }
+
+  const problems = [...fileProblems];
+  if (transitionLink !== null) problems.push(transitionLink);
+  if (nextLink !== null) problems.push(nextLink);
+  noteEd25519(key, problems);
+
+  let legacyCount = 0;
+  let legacyEnd: number | null = null;
+  let legacyDecisionHash: string | null = null;
+  let legacyIndexes: number[] = [];
+  let continuedIndexes: number[] = [];
+  if (exemptByTransition && transition.status === "ok") {
+    legacyCount = transition.record.claims.legacyCount;
+    legacyEnd = transition.record.claims.legacyEndMs;
+    legacyDecisionHash = transition.record.claims.legacyDecisionHash;
+    legacyIndexes = Array.from({ length: legacyCount }, (_, i) => i);
+    continuedIndexes = Array.from({ length: rows.length - legacyCount }, (_, i) => i + legacyCount);
+  } else if (exemptByShape) {
+    legacyCount = rows.length;
+    const end = rows[rows.length - 1]?.claims.endMs;
+    const head = rows[rows.length - 1]?.claims.chainHeadHash;
+    legacyEnd = typeof end === "number" ? end : null;
+    legacyDecisionHash = typeof head === "string" ? head : null;
+    legacyIndexes = rows.map((_, i) => i);
+  } else {
+    continuedIndexes = rows.map((_, i) => i);
+  }
+  if (transition.status === "invalid" || transitionLink !== null) {
+    problems.push("checkpoint transition does not verify");
+  } else if (transition.status === "ok" && !exemptByTransition) {
+    problems.push("checkpoint transition does not match the checkpoint file");
+  } else if (transition.status === "absent" && nextLoaded.rows.length > 0) {
+    problems.push("checkpoint transition does not verify");
+  }
+
+  const verified: VerifiedCheckpoint[] = [];
+  const attestedRows: SignedCheckpoint[] = [];
+  const groups: { indexes: number[]; source: readonly SignedCheckpoint[]; legacy: boolean }[] = [
+    { indexes: legacyIndexes, source: rows, legacy: true },
+    { indexes: continuedIndexes, source: rows, legacy: false },
+    { indexes: nextLoaded.rows.map((_, i) => i), source: nextLoaded.rows, legacy: false },
+  ];
+  const modernVerified: SignedCheckpoint[] = [];
+  const continuedVerifiedAt: number[] = [];
+  const nextVerifiedAt: number[] = [];
+  for (const group of groups) {
+    for (const i of group.indexes) {
+      const row = group.source[i]!;
+      if (!checkpointRowVerifies(row, key)) {
+        problems.push(`checkpoint signature does not verify: checkpoint ${i}`);
+        continue;
+      }
+      attestedRows.push(row);
+      if (!group.legacy) {
+        modernVerified.push(row);
+        if (group.source === rows) continuedVerifiedAt.push(i);
+        else nextVerifiedAt.push(i);
+      }
+      pushVerifiedCheckpoint(row, key, verified);
+      const counts = group.legacy
+        ? legacyCheckpointCountProblems(row, records, attested)
+        : checkpointCountProblems(row, records, attested);
+      for (const problem of counts) problems.push(`${problem}: checkpoint ${i}`);
+    }
+  }
+  problems.push(...nextLoaded.problems);
+  chainBreakProblems(rows, key, problems);
+  if (nextLoaded.rows.length > 0) chainBreakProblems(nextLoaded.rows, key, problems);
+  if (continuedVerifiedAt.length > 0) {
+    problems.push(
+      ...checkpointSequenceProblems(rows, continuedVerifiedAt, {
+        expected: 0,
+        prevEnd: exemptByShape || exemptByTransition ? legacyEnd : null,
+      }),
+    );
+  }
+  if (nextVerifiedAt.length > 0) {
+    problems.push(
+      ...checkpointSequenceProblems(nextLoaded.rows, nextVerifiedAt, {
+        expected: 0,
+        prevEnd: exemptByShape || exemptByTransition ? legacyEnd : null,
+      }),
+    );
+  }
+
+  const modernRows = nextLoaded.rows.length > 0 ? nextLoaded.rows : rows.filter((_, i) => continuedIndexes.includes(i));
+  const newest = modernRows.length > 0 ? modernRows[modernRows.length - 1]! : rows.length > 0 ? rows[rows.length - 1]! : null;
+  const legacy = legacyNote(exemptByShape || exemptByTransition ? legacyCount : 0);
+  if (!newest) {
+    return {
+      tail: { line: TAIL_NONE, checkpoint: null },
+      checkpointTrust,
+      problems,
+      verified,
+      attestedRows,
+      legacy,
+    };
+  }
+  const claims = newest.claims;
+  const receiptCount = typeof claims.receiptCount === "number" ? claims.receiptCount : null;
+  const chainHeadHash = typeof claims.chainHeadHash === "string" ? claims.chainHeadHash : null;
+  let ledgerHoldsRecord: boolean | null = null;
+  if (chainHeadHash) {
+    ledgerHoldsRecord = records.some((rec) => {
+      try {
+        return decisionRecordHash(rec) === chainHeadHash;
+      } catch {
+        return false;
+      }
+    });
+  }
+  if (receiptCount !== null && records.length < receiptCount) {
+    problems.push(`checkpoint covers ${receiptCount} record(s); the ledger holds ${records.length}`);
+  }
+  if (ledgerHoldsRecord === false) problems.push("newest checkpoint names a record the ledger no longer holds");
+
+  const modernOnly = modernRows.length > 0 && (nextLoaded.rows.length > 0 || continuedIndexes.length > 0) && legacyCount !== rows.length;
+  // A directory that is only the v0.13 file uses that version's tail. The
+  // current coverage counts would call the gap between its epoch-0 windows
+  // a failure, and would set openTail, which changes the verdict line.
+  // A signed transition with no new checkpoint yet is not that directory: a
+  // record appended after the signed head, with a time before legacyEnd, can
+  // never fall in a later window. The v0.13 tail would only raise the count.
+  if (!modernOnly && legacy !== null && nextLoaded.rows.length === 0 && continuedIndexes.length === 0) {
+    if (exemptByTransition) {
+      const outside = recordsOutsideLegacyRule(records, attested, legacyDecisionHash, legacyEnd);
+      const stranded = outside.filter((record) => {
+        const ts = record.claims.timestampMs;
+        return typeof ts === "number" && legacyEnd !== null && ts < legacyEnd;
+      });
+      const counted = countStrandedAfterTransition(stranded, records, attestedRows);
+      if (counted.gaps > 0 || counted.late > 0 || counted.overlaps > 0) {
+        if (counted.gaps > 0) {
+          problems.push(`checkpoint coverage gap: ${counted.gaps} record(s) inside no window`);
+        }
+        if (counted.overlaps > 0) {
+          problems.push(`checkpoint coverage overlap: ${counted.overlaps} record(s) in more than one window`);
+        }
+        if (counted.late > 0) {
+          problems.push(
+            `checkpoint late record: ${counted.late} record(s) after a signed head with a time inside its window`,
+          );
+        }
+        const pending = outside.length - stranded.length;
+        return {
+          tail: {
+            line: `tail: openTail ${pending}; gaps ${counted.gaps}; overlaps ${counted.overlaps}; late ${counted.late}`,
+            openTail: pending,
+            gaps: counted.gaps,
+            overlaps: counted.overlaps,
+            late: counted.late,
+            checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord },
+          },
+          checkpointTrust,
+          problems,
+          verified,
+          attestedRows,
+          legacy,
+        };
+      }
+    }
+    const after = receiptCount === null ? null : records.length - receiptCount;
+    const line =
+      after === null
+        ? "tail: newest checkpoint carries no record count to compare"
+        : `tail: ${after < 0 ? 0 : after} record(s) after the newest checkpoint are not covered`;
+    return {
+      tail: { line, checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord } },
+      checkpointTrust,
+      problems,
+      verified,
+      attestedRows,
+      legacy,
+    };
+  }
+
+  const coveredRecords = recordsOutsideLegacyRule(records, attested, legacyDecisionHash, legacyEnd);
+  const coverage = coverageCounts(coveredRecords, modernVerified.length > 0 ? modernVerified : attestedRows);
+  if (coverage.gaps > 0) problems.push(`checkpoint coverage gap: ${coverage.gaps} record(s) inside no window`);
+  if (coverage.overlaps > 0) {
+    problems.push(`checkpoint coverage overlap: ${coverage.overlaps} record(s) in more than one window`);
+  }
+  if (coverage.late > 0) {
+    problems.push(
+      `checkpoint late record: ${coverage.late} record(s) after a signed head with a time inside its window`,
+    );
+  }
+  const dirty = coverage.gaps > 0 || coverage.overlaps > 0 || coverage.late > 0;
+  const line = dirty
+    ? `tail: openTail ${coverage.openTail}; gaps ${coverage.gaps}; overlaps ${coverage.overlaps}; late ${coverage.late}`
+    : receiptCount === null
+      ? "tail: newest checkpoint carries no record count to compare"
+      : `tail: ${coverage.openTail} record(s) after the newest checkpoint are not covered`;
+  return {
+    tail: {
+      line,
+      openTail: coverage.openTail,
+      gaps: coverage.gaps,
+      overlaps: coverage.overlaps,
+      late: coverage.late,
+      checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord },
+    },
+    checkpointTrust,
+    problems,
+    verified,
+    attestedRows,
+    legacy,
+  };
+}
+
+function tailStatement(
+  dir: string,
+  records: readonly SignedDecisionRecord[],
+  checkpointPublicKeyPem: string,
+  attested: readonly SignedDecisionRecord[] = records,
+): TailStatement {
   const checkpointFile = checkpointsPath(dir);
   const checkpointLink = symbolicLinkProblem(checkpointFile);
   if (checkpointLink !== null) {
@@ -924,6 +1289,7 @@ function tailStatement(
       problems: [checkpointLink],
       verified: [],
       attestedRows: [],
+      legacy: null,
     };
   }
   const loaded = readCheckpointFile(dir);
@@ -932,9 +1298,12 @@ function tailStatement(
   const taken = firstCheckpointKey(rows);
   const key = pinned !== "" ? pinned : taken;
   const checkpointTrust = checkpointTrustOf(pinned, taken, rows.length);
+  const branched = legacyOrNextStatement(dir, records, attested, key, rows, checkpointTrust, loaded.problems);
+  if (branched) return branched;
   const problems: string[] = [...loaded.problems];
   const verified: VerifiedCheckpoint[] = [];
   const attestedRows: SignedCheckpoint[] = [];
+  const verifiedAt: number[] = [];
   noteEd25519(key, problems);
   for (let i = 0; i < rows.length; i += 1) {
     if (!checkpointRowVerifies(rows[i]!, key)) {
@@ -942,13 +1311,16 @@ function tailStatement(
       continue;
     }
     attestedRows.push(rows[i]!);
+    verifiedAt.push(i);
     try {
       const count = rows[i]!.claims.receiptCount;
       const endMs = rows[i]!.claims.endMs;
+      const epoch = rows[i]!.claims.epoch;
       verified.push({
         hash: checkpointHash(rows[i]!),
         receiptCount: typeof count === "number" ? count : null,
         endMs: typeof endMs === "number" ? endMs : null,
+        epoch: typeof epoch === "number" ? epoch : null,
         keyPem: key ?? "",
       });
     } catch {
@@ -971,10 +1343,11 @@ function tailStatement(
       `checkpoint chain breaks at checkpoint ${brk.index} (${brk.reason}): prevCheckpointHash does not match`,
     );
   }
+  problems.push(...checkpointSequenceProblems(rows, verifiedAt));
   const covered = brk ? rows.slice(0, brk.index) : rows;
   const newest = covered.length > 0 ? covered[covered.length - 1]! : null;
   if (!newest) {
-    return { tail: { line: TAIL_NONE, checkpoint: null }, checkpointTrust, problems, verified, attestedRows };
+    return { tail: { line: TAIL_NONE, checkpoint: null }, checkpointTrust, problems, verified, attestedRows, legacy: null };
   }
   const claims = newest.claims;
   const receiptCount = typeof claims.receiptCount === "number" ? claims.receiptCount : null;
@@ -997,22 +1370,214 @@ function tailStatement(
   if (ledgerHoldsRecord === false) {
     problems.push("newest checkpoint names a record the ledger no longer holds");
   }
-  const after = receiptCount === null ? null : records.length - receiptCount;
-  const line =
-    after === null
+  const coverage = coverageCounts(attested, attestedRows);
+  if (coverage.gaps > 0) {
+    problems.push(`checkpoint coverage gap: ${coverage.gaps} record(s) inside no window`);
+  }
+  if (coverage.overlaps > 0) {
+    problems.push(`checkpoint coverage overlap: ${coverage.overlaps} record(s) in more than one window`);
+  }
+  if (coverage.late > 0) {
+    problems.push(
+      `checkpoint late record: ${coverage.late} record(s) after a signed head with a time inside its window`,
+    );
+  }
+  const dirty = coverage.gaps > 0 || coverage.overlaps > 0 || coverage.late > 0;
+  const line = dirty
+    ? `tail: openTail ${coverage.openTail}; gaps ${coverage.gaps}; overlaps ${coverage.overlaps}; late ${coverage.late}`
+    : receiptCount === null
       ? "tail: newest checkpoint carries no record count to compare"
-      : `tail: ${after < 0 ? 0 : after} record(s) after the newest checkpoint are not covered`;
+      : `tail: ${coverage.openTail} record(s) after the newest checkpoint are not covered`;
   return {
-    tail: { line, checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord } },
+    tail: {
+      line,
+      openTail: coverage.openTail,
+      gaps: coverage.gaps,
+      overlaps: coverage.overlaps,
+      late: coverage.late,
+      checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord },
+    },
     checkpointTrust,
     problems,
     verified,
     attestedRows,
+    legacy: null,
   };
 }
 
 /** `keyPem` is the key the checkpoint verified under, which also signs its Signed Statement. */
-type VerifiedCheckpoint = { hash: string; receiptCount: number | null; endMs: number | null; keyPem: string };
+type VerifiedCheckpoint = {
+  hash: string;
+  receiptCount: number | null;
+  endMs: number | null;
+  epoch: number | null;
+  keyPem: string;
+};
+
+function decisionHash(record: SignedDecisionRecord): string | null {
+  try {
+    return decisionRecordHash(record);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Records past the signed head whose time still sits before `legacyEnd`.
+ * Indexes are into the full ledger, so a later append is late inside the
+ * window that already named its head. The epoch-0 gaps of the prefix are
+ * not walked: only these records are.
+ */
+function countStrandedAfterTransition(
+  stranded: readonly SignedDecisionRecord[],
+  records: readonly SignedDecisionRecord[],
+  windows: readonly SignedCheckpoint[],
+): { gaps: number; overlaps: number; late: number } {
+  const hashes = records.map((record) => decisionHash(record));
+  const closed: { start: number; end: number; headIndex: number | null }[] = [];
+  for (const row of windows) {
+    const { startMs, endMs, chainHeadHash } = row.claims;
+    if (typeof startMs !== "number" || typeof endMs !== "number") continue;
+    let headIndex: number | null = -1;
+    if (typeof chainHeadHash === "string") {
+      const at = hashes.indexOf(chainHeadHash);
+      headIndex = at < 0 ? null : at;
+    }
+    closed.push({ start: startMs, end: endMs, headIndex });
+  }
+  let gaps = 0;
+  let overlaps = 0;
+  let late = 0;
+  for (const record of stranded) {
+    const ts = record.claims.timestampMs;
+    const time = typeof ts === "number" ? ts : Number.NaN;
+    const index = records.indexOf(record);
+    let cover = 0;
+    let isLate = false;
+    for (const window of closed) {
+      if (!(time >= window.start && time < window.end)) continue;
+      cover += 1;
+      if (window.headIndex !== null && index > window.headIndex) isLate = true;
+    }
+    if (isLate) late += 1;
+    if (cover > 1) overlaps += 1;
+    if (isLate || cover > 0) continue;
+    gaps += 1;
+  }
+  return { gaps, overlaps, late };
+}
+
+/**
+ * The legacy rule accounts for a record only when it is at or before the
+ * signed decision head and its time is before `legacyEnd`. A record appended
+ * after that head stays here even when the timestamp is earlier. Selecting
+ * by timestamp alone dropped that record from both sets.
+ */
+function recordsOutsideLegacyRule(
+  records: readonly SignedDecisionRecord[],
+  attested: readonly SignedDecisionRecord[],
+  legacyDecisionHash: string | null,
+  legacyEnd: number | null,
+): SignedDecisionRecord[] {
+  if (legacyEnd === null) return [...attested];
+  let headAt = -1;
+  if (legacyDecisionHash !== null) {
+    headAt = records.findIndex((record) => decisionHash(record) === legacyDecisionHash);
+    if (headAt < 0) return [...attested];
+  }
+  const underHead = headAt < 0 ? null : new Set(records.slice(0, headAt + 1));
+  return attested.filter((record) => {
+    const ts = record.claims.timestampMs;
+    if (typeof ts !== "number" || ts >= legacyEnd) return true;
+    if (underHead === null) return true;
+    return !underHead.has(record);
+  });
+}
+
+/**
+ * Coverage of the verified records by the signature-verified windows.
+ * A null head covers nothing that was signed: every record in that window is late.
+ * A head the ledger does not hold does not mark late records; the missing head is named on its own.
+ * The frontier is the end of the verified window with the greatest epoch.
+ */
+function coverageCounts(
+  attested: readonly SignedDecisionRecord[],
+  windows: readonly SignedCheckpoint[],
+): { openTail: number; gaps: number; overlaps: number; late: number } {
+  const hashes = attested.map((record) => decisionHash(record));
+  const closed: { start: number; end: number; headIndex: number | null; epoch: number }[] = [];
+  for (const row of windows) {
+    const { startMs, endMs, epoch, chainHeadHash } = row.claims;
+    if (typeof startMs !== "number" || typeof endMs !== "number") continue;
+    let headIndex: number | null = -1;
+    if (typeof chainHeadHash === "string") {
+      const at = hashes.indexOf(chainHeadHash);
+      headIndex = at < 0 ? null : at;
+    }
+    closed.push({
+      start: startMs,
+      end: endMs,
+      headIndex,
+      epoch: typeof epoch === "number" ? epoch : Number.NEGATIVE_INFINITY,
+    });
+  }
+  let frontier = Number.NEGATIVE_INFINITY;
+  let bestEpoch = Number.NEGATIVE_INFINITY;
+  for (const window of closed) {
+    if (window.epoch > bestEpoch) {
+      bestEpoch = window.epoch;
+      frontier = window.end;
+    }
+  }
+  let openTail = 0;
+  let gaps = 0;
+  let overlaps = 0;
+  let late = 0;
+  for (let i = 0; i < attested.length; i += 1) {
+    const ts = attested[i]!.claims.timestampMs;
+    const time = typeof ts === "number" ? ts : Number.NaN;
+    let cover = 0;
+    let isLate = false;
+    for (const window of closed) {
+      if (!(time >= window.start && time < window.end)) continue;
+      cover += 1;
+      if (window.headIndex !== null && i > window.headIndex) isLate = true;
+    }
+    if (isLate) late += 1;
+    if (cover > 1) overlaps += 1;
+    if (isLate || cover > 0) continue;
+    if (time >= frontier) openTail += 1;
+    else gaps += 1;
+  }
+  return { openTail, gaps, overlaps, late };
+}
+
+/** Epochs run 0, 1, 2 and each window starts where the previous one ended. */
+function checkpointSequenceProblems(
+  rows: readonly SignedCheckpoint[],
+  verifiedAt: readonly number[],
+  from: { expected: number; prevEnd: number | null } = { expected: 0, prevEnd: null },
+): string[] {
+  const problems: string[] = [];
+  let expected = from.expected;
+  let prevEnd: number | null = from.prevEnd;
+  for (const i of verifiedAt) {
+    const claims = rows[i]!.claims;
+    const epoch = claims.epoch;
+    if (epoch !== expected) {
+      problems.push(`checkpoint epoch skips at checkpoint ${i}: epoch ${String(epoch)}, expected ${expected}`);
+    }
+    expected = typeof epoch === "number" ? epoch + 1 : expected;
+    const start = claims.startMs;
+    const end = claims.endMs;
+    if (prevEnd !== null && typeof start === "number") {
+      if (start < prevEnd) problems.push(`checkpoint windows overlap at checkpoint ${i}`);
+      else if (start > prevEnd) problems.push(`checkpoint windows gap at checkpoint ${i}`);
+    }
+    if (typeof end === "number") prevEnd = end;
+  }
+  return problems;
+}
 
 /**
  * How long after its window ends a checkpoint may be unanchored. The witness
@@ -1083,7 +1648,7 @@ function anchorStatement(
   const byHash = new Map(checkpoints.map((c) => [c.hash, c]));
   const anchoredHashes = new Set<string>();
   let verified = 0;
-  let newestCount: number | null = null;
+  let newestAnchored: VerifiedCheckpoint | null = null;
   for (const row of read.rows) {
     const short = row.checkpointHash.slice(0, 12);
     const checkpoint = byHash.get(row.checkpointHash);
@@ -1131,11 +1696,12 @@ function anchorStatement(
     }
     verified += 1;
     anchoredHashes.add(row.checkpointHash);
-    if (checkpoint.receiptCount !== null && (newestCount === null || checkpoint.receiptCount > newestCount)) {
-      newestCount = checkpoint.receiptCount;
-    }
+    const epoch = checkpoint.epoch ?? Number.NEGATIVE_INFINITY;
+    const held = newestAnchored === null ? Number.NEGATIVE_INFINITY : (newestAnchored.epoch ?? Number.NEGATIVE_INFINITY);
+    if (newestAnchored === null || epoch > held) newestAnchored = checkpoint;
   }
   problems.push(...requireAnchoredProblems(checkpoints, anchoredHashes, required));
+  const newestCount = newestAnchored?.receiptCount ?? null;
   const covers = newestCount === null ? "" : `; the newest anchored checkpoint covers ${newestCount} record(s)`;
   return {
     line:
@@ -1249,15 +1815,12 @@ function modelsFromInputs(
 }
 
 /**
- * What a checkpoint counted is fixed by its head. The witness counts the
- * records whose time falls in `[startMs, endMs)` and names the last of them
- * as the head, so the attested records in that window up to and including
- * the head must be `receiptCount` records ending at the head, and their
- * allow, deny and defer counts must be the signed totals (decision profile
- * 4.4). A record appended later with a time inside the window was never seen
- * by the witness and is not counted. A head the ledger does not hold is named
- * for every checkpoint, not only the newest. A null head means the witness
- * counted nothing. Null totals were redacted; the count is still checked.
+ * A window is every verified record whose time falls in `[startMs, endMs)`,
+ * not only the prefix up to the head. The count, the totals, and the last
+ * of those records in chain order must match the signed claims. A null head
+ * is an empty window: count 0 and no member. A head the ledger does not hold
+ * is named and the count is not compared. Null totals were redacted; the
+ * count is still checked.
  */
 function checkpointCountProblems(
   row: SignedCheckpoint,
@@ -1267,27 +1830,22 @@ function checkpointCountProblems(
   const claims = row.claims;
   const { startMs, endMs, receiptCount } = claims;
   if (typeof startMs !== "number" || typeof endMs !== "number") return ["checkpoint has no window"];
-  const inWindow = (r: SignedDecisionRecord) => r.claims.timestampMs >= startMs && r.claims.timestampMs < endMs;
-  let counted: SignedDecisionRecord[] = [];
-  let headRecord: SignedDecisionRecord | null = null;
   if (typeof claims.chainHeadHash === "string") {
-    const at = records.findIndex((r) => {
-      try {
-        return decisionRecordHash(r) === claims.chainHeadHash;
-      } catch {
-        return false;
-      }
-    });
-    if (at < 0) return ["checkpoint names a head the ledger does not hold"];
-    headRecord = records[at]!;
-    const upTo = new Set(records.slice(0, at + 1));
-    counted = attested.filter((r) => upTo.has(r) && inWindow(r));
+    const held = records.some((r) => decisionHash(r) === claims.chainHeadHash);
+    if (!held) return ["checkpoint names a head the ledger does not hold"];
   }
+  const counted = attested.filter(
+    (r) => r.claims.timestampMs >= startMs && r.claims.timestampMs < endMs,
+  );
+  const last = counted.length === 0 ? null : counted[counted.length - 1]!;
+  const headOk =
+    typeof claims.chainHeadHash === "string"
+      ? last !== null && decisionHash(last) === claims.chainHeadHash
+      : counted.length === 0;
   const problems: string[] = [];
-  const endsAtHead = headRecord === null ? counted.length === 0 : counted[counted.length - 1] === headRecord;
-  if (typeof receiptCount !== "number" || receiptCount !== counted.length || !endsAtHead) {
+  if (typeof receiptCount !== "number" || receiptCount !== counted.length || !headOk) {
     problems.push(
-      `checkpoint covers ${String(receiptCount)} record(s) in its window; the ledger holds ${counted.length} there up to its head`,
+      `checkpoint covers ${String(receiptCount)} record(s) in its window; the ledger holds ${counted.length} there`,
     );
   }
   if (claims.totals !== null && claims.totals !== undefined) {
@@ -1465,6 +2023,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       problems,
       attestedDecisions: [],
       attestedCheckpoints: [],
+      ...(emptyTail.legacy ? { legacyCheckpoints: emptyTail.legacy } : {}),
     };
   }
 
@@ -1801,6 +2360,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     problems,
     attestedDecisions: attested,
     attestedCheckpoints: tailed.attestedRows,
+    ...(tailed.legacy ? { legacyCheckpoints: tailed.legacy } : {}),
     ...(models.length > 0 ? { models } : {}),
   };
 }

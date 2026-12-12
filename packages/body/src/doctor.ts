@@ -160,6 +160,7 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
     checks.push(...evidenceChecks(stateDir, env));
     checks.push(...modelIncidentChecks(stateDir, env.VERAX_KEYS_DIR));
     checks.push(...anchorChecks(stateDir, env));
+    checks.push(...witnessCheckpointChecks(stateDir));
     const custody = keyCustodyCheck(
       stateDir,
       env,
@@ -718,6 +719,57 @@ function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[] {
     ];
   }
   return [{ id: "anchor", level: "ok", detail: `the witness anchors each checkpoint at ${service}` }];
+}
+
+/**
+ * The witness names a checkpoint it refuses in its status file and keeps
+ * running; nothing else says that checkpoints have stopped. A status line that
+ * is not a JSON object stops every checkpoint until it is repaired, so that
+ * line is named too. Nothing is reported while the last checkpoint row is a
+ * signed one.
+ */
+function witnessCheckpointChecks(stateDir: string): DoctorCheck[] {
+  let text: string;
+  try {
+    text = readFileSync(join(stateDir, "witness-status.jsonl"), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    return [
+      {
+        id: "witness-checkpoint",
+        level: "fail",
+        detail: "witness-status.jsonl cannot be read; the witness signs no checkpoint until it can",
+      },
+    ];
+  }
+  const lines = text.split("\n");
+  let last: { result?: unknown; reason?: unknown; detail?: unknown } | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.trim() === "") continue;
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      row = undefined;
+    }
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      return [
+        {
+          id: "witness-checkpoint",
+          level: "fail",
+          detail: `witness-status.jsonl line ${i + 1} is not a status row; the witness signs no checkpoint until that line is repaired by hand (keep any complete row on it, on a line of its own)`,
+        },
+      ];
+    }
+    const r = row as { result?: unknown; reason?: unknown; detail?: unknown };
+    if (r.result === "checkpoint" || r.result === "checkpoint-transition" || r.result === "checkpoint-refused") last = r;
+  }
+  if (last === null || last.result !== "checkpoint-refused") return [];
+  const named = typeof last.detail === "string" ? last.detail : typeof last.reason === "string" ? last.reason : "";
+  // The file is written by the witness and can be edited by anyone who can write the directory.
+  const why = /^[\x20-\x7e]{1,200}$/.test(named) ? named : "reason not printable";
+  return [{ id: "witness-checkpoint", level: "fail", detail: `the witness refused its last checkpoint: ${why}` }];
 }
 
 function lastAnchorFailure(stateDir: string): string {

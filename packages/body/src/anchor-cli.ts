@@ -25,6 +25,7 @@ import {
   readAnchors,
   readCcfReceipt,
   readCheckpointFile,
+  readNextCheckpointFile,
   readIssuerChain,
   verifyCcfReceipt,
   verifyReceipt,
@@ -333,10 +334,13 @@ export async function registerStatement(
 export function pendingAnchors(dir: string, serviceName: string): { pending: string[]; problems: string[] } {
   const loaded = readCheckpointFile(dir);
   if (loaded.problems.length > 0) return { pending: [], problems: loaded.problems };
+  const next = readNextCheckpointFile(dir);
+  if (next.problems.length > 0) return { pending: [], problems: next.problems };
   const existing = readAnchors(dir);
   if (existing.problems.length > 0) return { pending: [], problems: existing.problems };
   const done = new Set(existing.rows.filter((r) => r.service === serviceName).map((r) => r.checkpointHash));
-  return { pending: loaded.rows.map((row) => checkpointHash(row)).filter((hash) => !done.has(hash)), problems: [] };
+  const rows = [...loaded.rows, ...next.rows];
+  return { pending: rows.map((row) => checkpointHash(row)).filter((hash) => !done.has(hash)), problems: [] };
 }
 
 export type StatementIssuer = { chain: Uint8Array[]; keys: { privateKeyPem: string; publicKeyPem: string } };
