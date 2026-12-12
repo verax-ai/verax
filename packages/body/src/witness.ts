@@ -1,11 +1,12 @@
 import { createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import {
   buildCheckpointClaims,
   checkpointHash,
+  findCheckpointChainBreak,
   signCheckpoint,
   totalsFromDecisionRecords,
   verifyCheckpoint,
@@ -16,12 +17,22 @@ import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedul
 import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { verifyEffectExtract } from "@cedulon/effect-extract";
 import {
-  appendAnchor,
+  anchorsPath,
   checkpointStatement,
   checkpointsPath,
+  legacyCheckpointFile,
   listPieceFiles,
+  nextCheckpointsPath,
+  readAnchors,
+  readCheckpointFile,
+  readCheckpointTransition,
   readIssuerChain,
+  readNextCheckpointFile,
+  signCheckpointTransition,
   signEffectAttestation,
+  transitionMatches,
+  transitionPath,
+  type CheckpointTransitionClaims,
   type LedgerEffect,
 } from "@verax-ai/proxy";
 import {
@@ -39,6 +50,34 @@ import { lockHolderAlive } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
 const WITNESS_CLASS = "same-org" as const;
+const DEFAULT_CHECKPOINT_INTERVAL_MS = 3_600_000;
+const MIN_CHECKPOINT_INTERVAL_MS = 1_000;
+/** Node stores a timer delay in a 32-bit signed integer. One past this becomes 1 ms. */
+const MAX_CHECKPOINT_INTERVAL_MS = 2_147_483_647;
+const CHECKPOINT_GRACE_MS = 2_000;
+
+/**
+ * Blank means the default. Anything else must be an integer from 1000 through
+ * 2147483647. A fraction, a word, or a number outside that range refuses the start.
+ */
+function checkpointIntervalMs(env: NodeJS.ProcessEnv): number | null {
+  const raw = env.VERAX_CHECKPOINT_INTERVAL_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_CHECKPOINT_INTERVAL_MS;
+  const text = raw.trim();
+  if (!/^[0-9]+$/.test(text)) return null;
+  const n = Number(text);
+  if (!Number.isSafeInteger(n) || n < MIN_CHECKPOINT_INTERVAL_MS || n > MAX_CHECKPOINT_INTERVAL_MS) return null;
+  return n;
+}
+
+class CheckpointUnreadable extends Error {
+  readonly detail: string;
+  constructor(detail: string) {
+    super("checkpoint-unreadable");
+    this.name = "CheckpointUnreadable";
+    this.detail = detail;
+  }
+}
 
 export type WitnessListen = {
   pid: number;
@@ -192,14 +231,17 @@ export async function anchorPendingCheckpoints(
       });
       continue;
     }
-    appendAnchor(stateDir, got.row);
-    appendStatus(stateDir, {
-      atMs: Date.now(),
-      result: "anchored",
-      service: anchor.serviceName,
-      checkpointHash: hash,
-      receipt: got.checked ? "verified" : "unchecked",
-    });
+    appendDurableLine(anchorsPath(stateDir), `${JSON.stringify(got.row)}\n`);
+    appendDurableLine(
+      statusPath(stateDir),
+      statusRowText(stateDir, {
+        atMs: Date.now(),
+        result: "anchored",
+        service: anchor.serviceName,
+        checkpointHash: hash,
+        receipt: got.checked ? "verified" : "unchecked",
+      }),
+    );
   }
 }
 
@@ -274,8 +316,49 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
   }
 }
 
+/**
+ * False only when the status file is missing, empty, or known to end with a
+ * newline. When its last byte cannot be read, the answer is true: an extra
+ * newline is a blank line the readers skip, while a throw here would lose the
+ * status row of a checkpoint that is already on disk, and a missed newline
+ * would join two rows. The append itself still names a write error.
+ */
+function statusEndsMidLine(path: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+  try {
+    const size = fstatSync(fd).size;
+    if (size === 0) return false;
+    const last = Buffer.alloc(1);
+    return readSync(fd, last, 0, 1, size - 1) !== 1 || last[0] !== 0x0a;
+  } catch {
+    return true;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // The answer above does not depend on the close.
+    }
+  }
+}
+
+/**
+ * One status row as appended text. After a cut-short write the row starts on
+ * a line of its own, so a complete row that lost its newline is not joined to
+ * this one, and a torn row stays the only damaged line.
+ */
+function statusRowText(stateDir: string, row: Record<string, unknown>): string {
+  return `${statusEndsMidLine(statusPath(stateDir)) ? "\n" : ""}${JSON.stringify(row)}\n`;
+}
+
+export const statusRowTextForTest = statusRowText;
+
 function appendStatus(stateDir: string, row: Record<string, unknown>): void {
-  appendFileSync(statusPath(stateDir), `${JSON.stringify(row)}\n`, { encoding: "utf8" });
+  appendFileSync(statusPath(stateDir), statusRowText(stateDir, row), { encoding: "utf8" });
 }
 
 function asRow(raw: unknown): EffectRowWire | null {
@@ -322,16 +405,24 @@ function send(res: ServerResponse, status: number, body: unknown): void {
 }
 
 export type CheckpointWindow = {
-  epoch: number;
+  /** Older bodies send it. The witness assigns the epoch itself. */
+  epoch?: number;
   startMs: number;
   endMs: number;
 };
+
+/** A line is complete only once its newline is on disk. The tail without one is still being written. */
+function completeJsonl(text: string): string {
+  if (text.endsWith("\n")) return text;
+  const cut = text.lastIndexOf("\n");
+  return cut === -1 ? "" : text.slice(0, cut + 1);
+}
 
 function loadDecisions(stateDir: string): SignedDecisionRecord[] {
   const out: SignedDecisionRecord[] = [];
   for (const piece of listPieceFiles(stateDir)) {
     try {
-      const text = readFileSync(piece.decisions, "utf8");
+      const text = completeJsonl(readFileSync(piece.decisions, "utf8"));
       for (const line of text.split("\n")) {
         if (line === "") continue;
         out.push(JSON.parse(line) as SignedDecisionRecord);
@@ -344,83 +435,446 @@ function loadDecisions(stateDir: string): SignedDecisionRecord[] {
   return out;
 }
 
-/** Last checkpoint hash this process recorded. A truncated file is compared with it. */
-function recordedCheckpointHash(stateDir: string): string | null {
-  let text: string;
+/**
+ * The status file. Missing (`ENOENT`) is no file. Any other read error is a
+ * named refusal: a new chain must not treat "could not read" as "no checkpoint".
+ */
+function readStatusText(stateDir: string): string | null {
   try {
-    text = readFileSync(statusPath(stateDir), "utf8");
-  } catch {
-    return null;
+    return readFileSync(statusPath(stateDir), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new CheckpointUnreadable("status file could not be read");
   }
-  let found: string | null = null;
-  for (const line of text.split("\n")) {
-    if (line === "") continue;
+}
+
+/**
+ * Every non-empty line is a status row. A line that is not JSON, or not an
+ * object, is a named refusal. Skipping it would hide a checkpoint whose only
+ * record was the damaged line and let epoch 0 be signed. The operator removes
+ * the named line after checking it; the witness does not guess what it said.
+ */
+function parseStatusRows(text: string): { result?: unknown; checkpointHash?: unknown }[] {
+  const rows: { result?: unknown; checkpointHash?: unknown }[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line.trim() === "") continue;
+    let parsed: unknown;
     try {
-      const row = JSON.parse(line) as { checkpointHash?: unknown };
-      if (typeof row.checkpointHash === "string" && row.checkpointHash !== "") found = row.checkpointHash;
+      parsed = JSON.parse(line);
     } catch {
-      // A torn status line is not a hash.
+      throw new CheckpointUnreadable(`status line ${i + 1} is not JSON`);
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new CheckpointUnreadable(`status line ${i + 1} is not a status row`);
+    }
+    rows.push(parsed as { result?: unknown; checkpointHash?: unknown });
+  }
+  return rows;
+}
+
+/**
+ * Last checkpoint hash this process recorded. An anchor line is not a head:
+ * a retry can name an older checkpoint after the head line, and that must
+ * not move the chain. A missing file is no hash. An unreadable or malformed
+ * file is a refusal from `readStatusText` / `parseStatusRows`, not "no hash".
+ */
+function recordedCheckpointHash(stateDir: string): string | null {
+  const text = readStatusText(stateDir);
+  if (text === null) return null;
+  let found: string | null = null;
+  for (const row of parseStatusRows(text)) {
+    if (row.result !== "checkpoint" && row.result !== "checkpoint-transition") continue;
+    if (typeof row.checkpointHash === "string" && row.checkpointHash !== "") found = row.checkpointHash;
   }
   return found;
 }
 
-function lastCheckpointHash(stateDir: string): string | null {
-  const path = checkpointsPath(stateDir);
+const CHECKPOINT_HASH = /^[0-9a-f]{64}$/;
+
+/**
+ * Something on disk still says a checkpoint was written here, other than the
+ * head lines `recordedCheckpointHash` reads. Those lines choose which hash is
+ * the head. This only answers whether starting epoch 0 would hide that a
+ * chain already existed. `ignoreHashes` are the verified legacy prefix only
+ * (the first `legacyCount` lines). A checkpoint past that signed boundary is
+ * still evidence, including when the head lines of this file are gone.
+ */
+function earlierCheckpointEvidence(stateDir: string, ignoreHashes: ReadonlySet<string>): boolean {
+  const text = readStatusText(stateDir);
+  if (text !== null) {
+    for (const row of parseStatusRows(text)) {
+      const hash = row.checkpointHash;
+      if (typeof hash !== "string" || !CHECKPOINT_HASH.test(hash)) continue;
+      if (ignoreHashes.has(hash)) continue;
+      if (row.result === "anchored" || row.result === "anchor-failed") return true;
+    }
+  }
+  try {
+    const anchors = readAnchors(stateDir);
+    if (anchors.rows.some((row) => !ignoreHashes.has(row.checkpointHash))) return true;
+  } catch {
+    return true;
+  }
+  try {
+    if (readNextCheckpointFile(stateDir).rows.length > 0) return true;
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * A reader that returns problems did not say the file was absent. Starting
+ * epoch 0 from that answer would treat a read error as "no earlier evidence".
+ * The detail is the reader's own text.
+ */
+function readerProblem(stateDir: string): string | null {
+  const next = readNextCheckpointFile(stateDir);
+  if (next.problems.length > 0) return next.problems[0] ?? "checkpoint file could not be read";
+  try {
+    const anchors = readAnchors(stateDir);
+    if (anchors.problems.length > 0) return anchors.problems[0] ?? "anchor line 1 is not an anchor row";
+  } catch {
+    // A throw is evidence. `earlierCheckpointEvidence` names that refusal.
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Hashes of the prefix `assertLegacyLines` just accepted. The bound hash is
+ * the one the transition signed. A row after `legacyCount` is not hashed into
+ * this set, so an anchor of that checkpoint still refuses a fresh start.
+ */
+function verifiedPrefixHashes(prefix: readonly SignedCheckpoint[], boundHash: string): ReadonlySet<string> {
+  const ignore = new Set<string>([boundHash]);
+  for (const row of prefix) {
+    try {
+      ignore.add(checkpointHash(row));
+    } catch {
+      // A prefix row that cannot be hashed is not exempt.
+    }
+  }
+  return ignore;
+}
+
+/** The verified prefix. Empty when this restart is not the post-transition stream. */
+function restartIgnoreHashes(stream: CheckpointStream): ReadonlySet<string> {
+  return stream.legacyHashes;
+}
+
+function refuseFreshStart(stateDir: string, ignoreHashes: ReadonlySet<string>): void {
+  const problem = readerProblem(stateDir);
+  if (problem !== null) throw new CheckpointUnreadable(problem);
+  if (earlierCheckpointEvidence(stateDir, ignoreHashes)) throw new CheckpointUnreadable("prior-checkpoint");
+}
+
+type CheckpointHead = {
+  signed: SignedCheckpoint;
+  hash: string;
+  epoch: number;
+  startMs: number;
+  endMs: number;
+};
+
+type CheckpointStream = {
+  path: string;
+  boundHash: string | null;
+  legacyEndMs: number | null;
+  /** Verified prefix only. Never a checkpoint past `legacyCount`. */
+  legacyHashes: ReadonlySet<string>;
+};
+
+/** A v0.13 line that does not verify is named by its index. The file is not rewritten. */
+function assertLegacyLines(rows: readonly SignedCheckpoint[], publicKeyPem: string): void {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    let verified = false;
+    try {
+      verified = verifyCheckpointUnderPin(row, publicKeyPem) && verifyCheckpoint(row, publicKeyPem);
+    } catch {
+      verified = false;
+    }
+    if (!verified) throw new CheckpointUnreadable(`legacy-line ${i}`);
+  }
+  let brk: { index: number; reason: string } | null;
+  try {
+    brk = findCheckpointChainBreak([...rows], publicKeyPem);
+  } catch {
+    throw new CheckpointUnreadable("unverified");
+  }
+  if (brk !== null) throw new CheckpointUnreadable(`legacy-line ${brk.index}`);
+}
+
+/**
+ * Where the next checkpoint is written. A v0.13 file is verified and left
+ * byte for byte; the new sequence starts in `checkpoints-next.jsonl`, bound
+ * to that file by a signed transition. A file this version already writes
+ * stays `checkpoints.jsonl`.
+ */
+function openCheckpointStream(
+  stateDir: string,
+  keys: { privateKeyPem: string; publicKeyPem: string },
+): CheckpointStream {
+  const loaded = readCheckpointFile(stateDir);
+  if (loaded.problems.length > 0) throw new CheckpointUnreadable("unverified");
+  const transition = readCheckpointTransition(stateDir, keys.publicKeyPem);
+  if (transition.status === "invalid") throw new CheckpointUnreadable("unverified");
+  if (transition.status === "ok") {
+    if (!transitionMatches(transition.record, loaded.rows)) throw new CheckpointUnreadable("unverified");
+    const prefix = loaded.rows.slice(0, transition.record.claims.legacyCount);
+    assertLegacyLines(prefix, keys.publicKeyPem);
+    // This witness writes only the new stream after a transition. A row past
+    // the signed prefix was written by something else, such as an older
+    // witness after a downgrade. `verify` reads those rows as a stream of
+    // their own from the transition's end, and a new-stream window from that
+    // same end would put a record in two windows. Refuse by name instead.
+    const past = loaded.rows.length - transition.record.claims.legacyCount;
+    if (past > 0) throw new CheckpointUnreadable(`checkpoint file has ${past} row(s) past the signed transition`);
+    return {
+      path: nextCheckpointsPath(stateDir),
+      boundHash: transition.record.claims.legacyCheckpointHash,
+      legacyEndMs: transition.record.claims.legacyEndMs,
+      legacyHashes: verifiedPrefixHashes(prefix, transition.record.claims.legacyCheckpointHash),
+    };
+  }
+  if (!legacyCheckpointFile(loaded.rows)) {
+    return { path: checkpointsPath(stateDir), boundHash: null, legacyEndMs: null, legacyHashes: new Set() };
+  }
+  assertLegacyLines(loaded.rows, keys.publicKeyPem);
+  const last = loaded.rows[loaded.rows.length - 1]!;
+  let hash: string;
+  try {
+    hash = checkpointHash(last);
+  } catch {
+    throw new CheckpointUnreadable("unverified");
+  }
+  const recorded = recordedCheckpointHash(stateDir);
+  // A release that wrote the checkpoint file and no status hash is not a rollback.
+  // The verified file is the evidence. A hash that is present and is not this head is.
+  if (recorded !== null && recorded !== hash) throw new CheckpointUnreadable("rollback");
+  const endMs = last.claims.endMs;
+  if (typeof endMs !== "number" || !Number.isSafeInteger(endMs)) throw new CheckpointUnreadable("unverified");
+  const decisionHash = typeof last.claims.chainHeadHash === "string" ? last.claims.chainHeadHash : null;
+  const claims: CheckpointTransitionClaims = {
+    v: 1,
+    kind: "checkpoint-transition",
+    legacyCheckpointHash: hash,
+    legacyDecisionHash: decisionHash,
+    legacyEndMs: endMs,
+    legacyCount: loaded.rows.length,
+  };
+  const signed = signCheckpointTransition(claims, keys.privateKeyPem, keys.publicKeyPem);
+  writeFileAtomic(transitionPath(stateDir), `${JSON.stringify(signed)}\n`);
+  appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-transition", checkpointHash: hash });
+  return {
+    path: nextCheckpointsPath(stateDir),
+    boundHash: hash,
+    legacyEndMs: endMs,
+    legacyHashes: verifiedPrefixHashes(loaded.rows, hash),
+  };
+}
+
+/**
+ * The head this witness will extend. The whole file must verify under this
+ * witness's key, the epochs and windows must follow, the last hash must be
+ * the one the status file recorded, and that window must not end in the future.
+ * Anything else is refused before a line is written. An empty new stream may
+ * record the legacy hash: that is the transition, not a rollback. Anchor
+ * evidence of any other checkpoint still refuses, on this stream as well.
+ */
+function readCheckpointHead(
+  stateDir: string,
+  publicKeyPem: string,
+  nowMs: number,
+  stream: CheckpointStream,
+): CheckpointHead | null {
+  const recorded = recordedCheckpointHash(stateDir);
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    text = readFileSync(stream.path, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new Error("checkpoint-unreadable");
-  }
-  const trimmed = text.trim();
-  if (trimmed === "") {
-    // A missing file starts a chain. Zero bytes or whitespace are not that file.
-    // They also are not the hash recorded when the last checkpoint was written.
-    const recorded = recordedCheckpointHash(stateDir);
-    if (recorded === null || !trimmed.includes(recorded)) throw new Error("checkpoint-unreadable");
-  }
-  const lines = trimmed.split("\n").filter((line) => line !== "");
-  try {
-    const last = JSON.parse(lines[lines.length - 1] ?? "") as SignedCheckpoint;
-    if (!last || typeof last !== "object" || typeof last.coseHex !== "string" || !last.claims) {
-      throw new Error("checkpoint-unreadable");
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      if (stream.boundHash !== null) {
+        if (recorded !== null && recorded !== stream.boundHash) throw new CheckpointUnreadable("rollback");
+      } else if (recorded !== null) {
+        throw new CheckpointUnreadable("rollback");
+      }
+      refuseFreshStart(stateDir, restartIgnoreHashes(stream));
+      return null;
     }
-    return checkpointHash(last);
-  } catch (err) {
-    if (err instanceof Error && err.message === "checkpoint-unreadable") throw err;
-    throw new Error("checkpoint-unreadable");
+    throw new CheckpointUnreadable("unverified");
+  }
+  const lines = text.split("\n").filter((line) => line !== "");
+  if (lines.length === 0) {
+    if (stream.boundHash !== null) {
+      if (recorded !== null && recorded !== stream.boundHash) throw new CheckpointUnreadable("rollback");
+      refuseFreshStart(stateDir, restartIgnoreHashes(stream));
+      return null;
+    }
+    // A missing file starts a chain. Zero bytes or whitespace are not that file.
+    throw new CheckpointUnreadable(recorded === null ? "unverified" : "rollback");
+  }
+  const rows: SignedCheckpoint[] = [];
+  for (const line of lines) {
+    let row: SignedCheckpoint;
+    try {
+      row = JSON.parse(line) as SignedCheckpoint;
+    } catch {
+      throw new CheckpointUnreadable("unverified");
+    }
+    if (!row || typeof row !== "object" || typeof row.coseHex !== "string" || !row.claims) {
+      throw new CheckpointUnreadable("unverified");
+    }
+    let verified = false;
+    try {
+      verified = verifyCheckpointUnderPin(row, publicKeyPem) && verifyCheckpoint(row, publicKeyPem);
+    } catch {
+      verified = false;
+    }
+    if (!verified) throw new CheckpointUnreadable("unverified");
+    const { epoch, startMs, endMs } = row.claims;
+    if (
+      typeof epoch !== "number" ||
+      !Number.isSafeInteger(epoch) ||
+      epoch < 0 ||
+      typeof startMs !== "number" ||
+      !Number.isFinite(startMs) ||
+      typeof endMs !== "number" ||
+      !Number.isFinite(endMs) ||
+      !(endMs > startMs)
+    ) {
+      throw new CheckpointUnreadable("unverified");
+    }
+    rows.push(row);
+  }
+  let brk: { index: number; reason: string } | null;
+  try {
+    brk = findCheckpointChainBreak(rows, publicKeyPem);
+  } catch {
+    throw new CheckpointUnreadable("unverified");
+  }
+  if (brk !== null) throw new CheckpointUnreadable("unverified");
+  for (let i = 0; i < rows.length; i += 1) {
+    const claims = rows[i]!.claims;
+    if (claims.epoch !== i) throw new CheckpointUnreadable("unverified");
+    if (i === 0 && claims.prevCheckpointHash !== null) throw new CheckpointUnreadable("unverified");
+    if (i === 0 && stream.legacyEndMs !== null && claims.startMs !== stream.legacyEndMs) {
+      throw new CheckpointUnreadable("unverified");
+    }
+    if (i > 0 && claims.startMs !== rows[i - 1]!.claims.endMs) throw new CheckpointUnreadable("unverified");
+  }
+  const last = rows[rows.length - 1]!;
+  let hash: string;
+  try {
+    hash = checkpointHash(last);
+  } catch {
+    throw new CheckpointUnreadable("unverified");
+  }
+  if (recorded === null || hash !== recorded) {
+    throw new CheckpointUnreadable(recorded === null ? "unverified" : "rollback");
+  }
+  if (last.claims.endMs > nowMs) throw new CheckpointUnreadable("future-end");
+  return {
+    signed: last,
+    hash,
+    epoch: last.claims.epoch,
+    startMs: last.claims.startMs,
+    endMs: last.claims.endMs,
+  };
+}
+
+function earliestDecisionMs(decisions: readonly SignedDecisionRecord[]): number | null {
+  let earliest: number | null = null;
+  for (const row of decisions) {
+    const ts = row.claims.timestampMs;
+    if (typeof ts !== "number" || !Number.isFinite(ts)) continue;
+    if (earliest === null || ts < earliest) earliest = ts;
+  }
+  return earliest;
+}
+
+/** Open, write, fsync, close. A reader sees the line only after this returns. */
+function appendDurableLine(path: string, line: string): void {
+  const fd = openSync(path, "a", 0o600);
+  try {
+    const buf = Buffer.from(line, "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      const wrote = writeSync(fd, buf, offset);
+      if (wrote <= 0) throw new Error("checkpoint-write");
+      offset += wrote;
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
   }
 }
 
-function signWindowCheckpoint(
+/** Open, write, fsync, close. The status line is appended only after this returns. */
+function appendCheckpointLine(path: string, line: string): void {
+  appendDurableLine(path, line);
+}
+
+/**
+ * One checkpoint at a time. The window starts where the last one ended (the
+ * first starts at the earliest decision) and ends two seconds ago, so a line
+ * still being written stays outside. A request whose end is already covered
+ * returns that checkpoint and writes nothing. No decision in the window
+ * writes nothing and does not move the start.
+ */
+function writeWindowCheckpoint(
   stateDir: string,
-  window: CheckpointWindow,
   keys: { privateKeyPem: string; publicKeyPem: string },
-): SignedCheckpoint {
-  const startMs = window.startMs;
-  const endMs = window.endMs;
-  const inWindow = loadDecisions(stateDir).filter(
-    (d) => d.claims.timestampMs >= startMs && d.claims.timestampMs < endMs,
+  requestEndMs: number | null,
+  nowMs: number,
+): { signed: SignedCheckpoint; written: boolean } | null {
+  const stream = openCheckpointStream(stateDir, keys);
+  const head = readCheckpointHead(stateDir, keys.publicKeyPem, nowMs, stream);
+  if (requestEndMs !== null && head && requestEndMs <= head.endMs) {
+    return { signed: head.signed, written: false };
+  }
+  const decisions = loadDecisions(stateDir);
+  const startMs = head ? head.endMs : (stream.legacyEndMs ?? earliestDecisionMs(decisions));
+  if (startMs === null) return null;
+  const endMs = nowMs - CHECKPOINT_GRACE_MS;
+  if (!(endMs > startMs)) return head ? { signed: head.signed, written: false } : null;
+  const inWindow = decisions.filter(
+    (row) => row.claims.timestampMs >= startMs && row.claims.timestampMs < endMs,
   );
+  if (inWindow.length === 0) return head ? { signed: head.signed, written: false } : null;
   const claims = buildCheckpointClaims(
-    window.epoch,
+    head ? head.epoch + 1 : 0,
     inWindow,
     startMs,
     endMs,
-    lastCheckpointHash(stateDir),
+    head ? head.hash : null,
     totalsFromDecisionRecords,
     (row) => decisionRecordHash(row),
   );
   const signed = signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
-  appendFileSync(checkpointsPath(stateDir), `${JSON.stringify(signed)}\n`, { encoding: "utf8" });
+  appendCheckpointLine(stream.path, `${JSON.stringify(signed)}\n`);
   appendStatus(stateDir, {
     atMs: Date.now(),
     result: "checkpoint",
     checkpointHash: checkpointHash(signed),
   });
-  return signed;
+  return { signed, written: true };
+}
+
+/** Later calls wait until the one in front has finished, including its fsync. */
+function checkpointTurn(): <T>(work: () => T) => Promise<T> {
+  let chain: Promise<void> = Promise.resolve();
+  return (work) => {
+    const run = chain.then(() => work());
+    chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
 }
 
 export async function requestWitnessCheckpoint(
@@ -623,18 +1077,83 @@ export function anchorInTurn(run: () => Promise<void>, onFailure: () => void): (
   };
 }
 
+function witnessLockPath(stateDir: string): string {
+  return join(stateDir, "witness.lock");
+}
+
+function readWitnessLock(stateDir: string): { pid: number; startedAt: number } | null {
+  try {
+    const raw = JSON.parse(readFileSync(witnessLockPath(stateDir), "utf8")) as { pid?: unknown; startedAt?: unknown };
+    if (typeof raw.pid !== "number" || typeof raw.startedAt !== "number" || !Number.isFinite(raw.startedAt)) return null;
+    return { pid: raw.pid, startedAt: raw.startedAt };
+  } catch {
+    return null;
+  }
+}
+
+/** One writer for this state directory. A dead holder's file is taken once; a live one is left alone. */
+function acquireWitnessLock(stateDir: string): boolean {
+  const path = witnessLockPath(stateDir);
+  const body = JSON.stringify({ pid: process.pid, startedAt: Date.now() });
+  const create = (): boolean => {
+    try {
+      writeFileSync(path, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+      throw err;
+    }
+  };
+  if (create()) return true;
+  const holder = readWitnessLock(stateDir);
+  if (holder && lockHolderAlive(holder)) return false;
+  try {
+    unlinkSync(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  return create();
+}
+
+function releaseWitnessLock(stateDir: string): void {
+  try {
+    unlinkSync(witnessLockPath(stateDir));
+  } catch {
+    // already gone
+  }
+}
+
 export async function runWitness(stateDir: string): Promise<void> {
+  const intervalMs = checkpointIntervalMs(process.env);
+  if (intervalMs === null) {
+    process.stderr.write("checkpoint-interval-invalid\n");
+    process.exit(64);
+  }
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  if (!acquireWitnessLock(stateDir)) {
+    process.stderr.write("witness-locked\n");
+    process.exit(1);
+  }
+  try {
+    await runWitnessLocked(stateDir, intervalMs);
+  } finally {
+    releaseWitnessLock(stateDir);
+  }
+}
+
+async function runWitnessLocked(stateDir: string, intervalMs: number): Promise<void> {
   const existing = readWitnessListen(stateDir);
   // A restarted container runs the witness under the same pid; a listen file
   // written before this process started is not a running witness.
   if (existing && lockHolderAlive({ pid: existing.pid, startedAt: existing.startedAt })) {
     process.stderr.write(`witness-already-running:${existing.pid}\n`);
+    releaseWitnessLock(stateDir);
     process.exit(1);
   }
   const anchorConfig = witnessAnchorFromEnv();
   if (!anchorConfig.ok) {
     process.stderr.write(`witness-anchor-config: ${anchorConfig.reason}\n`);
+    releaseWitnessLock(stateDir);
     process.exit(64);
   }
   const anchor = anchorConfig.anchor;
@@ -657,10 +1176,12 @@ export async function runWitness(stateDir: string): Promise<void> {
     const issuer = statementIssuer(stateDir, anchor.chainPem);
     if (!issuer.ok) {
       process.stderr.write(`witness-anchor-config: ${issuer.reason}\n`);
+      releaseWitnessLock(stateDir);
       process.exit(64);
     }
   }
   const token = randomBytes(16).toString("hex");
+  const checkpointAt = checkpointTurn();
   const server = createServer((req, res) => {
     void (async () => {
       try {
@@ -696,28 +1217,38 @@ export async function runWitness(stateDir: string): Promise<void> {
             send(res, 401, { error: "unauthorized" });
             return;
           }
-          if (
-            typeof body.epoch !== "number" ||
-            !Number.isInteger(body.epoch) ||
-            typeof body.startMs !== "number" ||
-            typeof body.endMs !== "number" ||
-            body.endMs <= body.startMs
-          ) {
+          // epoch and startMs are accepted and ignored. The witness owns both.
+          const endMs = body.endMs;
+          if (typeof endMs !== "number" || !Number.isFinite(endMs)) {
             send(res, 400, { error: "window-invalid" });
             return;
           }
-          const signed = signWindowCheckpoint(
-            stateDir,
-            { epoch: body.epoch, startMs: body.startMs, endMs: body.endMs },
-            keys,
-          );
-          send(res, 200, signed);
+          const result = await checkpointAt(() => writeWindowCheckpoint(stateDir, keys, endMs, Date.now()));
+          if (!result) {
+            send(res, 200, {});
+            return;
+          }
+          send(res, 200, result.signed);
           // After the answer: the body waits 800 ms for it, a service up to 15 s.
-          anchorAfterCheckpoint();
+          if (result.written) anchorAfterCheckpoint();
           return;
         }
         send(res, 404, { error: "not-found" });
       } catch (err) {
+        if (err instanceof CheckpointUnreadable) {
+          try {
+            appendStatus(stateDir, {
+              atMs: Date.now(),
+              result: "checkpoint-refused",
+              reason: "checkpoint-unreadable",
+              detail: err.detail,
+            });
+          } catch {
+            process.stderr.write(`checkpoint-unreadable:${err.detail}\n`);
+          }
+          send(res, 409, { error: "checkpoint-unreadable" });
+          return;
+        }
         const reason = err instanceof Error ? err.message : "";
         if (reason === "checkpoint-unreadable") {
           appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-refused", reason });
@@ -737,6 +1268,32 @@ export async function runWitness(stateDir: string): Promise<void> {
     server.close();
     throw new Error("witness-bind");
   }
+  const noteCheckpointFailure = (err: unknown): void => {
+    const unreadable = err instanceof CheckpointUnreadable;
+    const reason = unreadable
+      ? "checkpoint-unreadable"
+      : err instanceof Error && err.message !== ""
+        ? err.message
+        : "exception";
+    // Where the status file cannot take the row, stderr is the only place left to name the refusal.
+    const fallback = unreadable ? `checkpoint-unreadable:${err.detail}` : `checkpoint-refused:${reason}`;
+    try {
+      appendStatus(stateDir, {
+        atMs: Date.now(),
+        result: "checkpoint-refused",
+        reason,
+        ...(unreadable ? { detail: err.detail } : {}),
+      });
+    } catch {
+      process.stderr.write(`${fallback}\n`);
+    }
+  };
+  try {
+    await checkpointAt(() => writeWindowCheckpoint(stateDir, keys, null, Date.now()));
+  } catch (err) {
+    noteCheckpointFailure(err);
+  }
+  anchorAfterCheckpoint();
   const listen: WitnessListen = {
     pid: process.pid,
     port: addr.port,
@@ -749,8 +1306,20 @@ export async function runWitness(stateDir: string): Promise<void> {
   process.stderr.write(`witness-pid:${process.pid}\n`);
   process.stderr.write(`witness-port:${addr.port}\n`);
   if (anchor) process.stderr.write(`witness-anchor:${anchor.serviceName}\n`);
+  const cadence = setInterval(() => {
+    void checkpointAt(() => writeWindowCheckpoint(stateDir, keys, null, Date.now()))
+      .then(() => {
+        anchorAfterCheckpoint();
+      })
+      .catch((err: unknown) => {
+        noteCheckpointFailure(err);
+        anchorAfterCheckpoint();
+      });
+  }, intervalMs);
   await new Promise<void>((resolve) => {
     const shutdown = () => {
+      clearInterval(cadence);
+      releaseWitnessLock(stateDir);
       try {
         unlinkSync(listenPath(stateDir));
       } catch {

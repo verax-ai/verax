@@ -272,9 +272,9 @@ function writeCheckpoints(dir: string, rows: SignedCheckpoint[]): void {
 const ZERO = { allow: "0", deny: "0", defer: "0" };
 
 /**
- * What a checkpoint counted is fixed by its head: the witness counted the
- * records in its window up to that record. The count, the head and the
- * totals must agree with each other and with the ledger up to that head.
+ * A window is every verified record whose time falls in it. The count, the
+ * head and the totals must agree with that set, and the head must be its
+ * last record in chain order.
  */
 describe("verifyLedger checkpoint count and head", () => {
   async function withLedger(fn: (dir: string, ledger: FileLedger) => Promise<void>): Promise<void> {
@@ -338,13 +338,18 @@ describe("verifyLedger checkpoint count and head", () => {
     });
   });
 
-  it("an empty window stays empty when a later record carries a time inside it", async () => {
+  it("an empty window fails when a later record carries a time inside it", async () => {
     await withLedger(async (dir, ledger) => {
       await appendDeny(dir, ledger, "e-0", 50);
       writeCheckpoints(dir, [signClaims({ epoch: 0, startMs: 10, endMs: 20, receiptCount: 0, chainHeadHash: null, totals: ZERO, prevCheckpointHash: null })]);
       await appendDeny(dir, ledger, "e-1", 15);
       const result = await verifyLedger(dir, pin);
-      assert.ok(!result.problems.some((p) => p.startsWith("checkpoint")), JSON.stringify(result.problems));
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.problems.some((p) => p.startsWith("checkpoint covers 0 record(s) in its window")),
+        JSON.stringify(result.problems),
+      );
+      assert.ok(result.problems.some((p) => p.startsWith("checkpoint late record:")), JSON.stringify(result.problems));
     });
   });
 });
@@ -380,7 +385,7 @@ describe("verifyLedger checkpoint totals", () => {
     }
   });
 
-  it("a record appended after the checkpoint with a time inside its window does not change what it counted", async () => {
+  it("a record appended after the checkpoint with a time inside its window is counted in that window", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-verify-totals-late-"));
     const ledger = new FileLedger(dir);
     const append = async (i: number) => {
@@ -415,7 +420,7 @@ describe("verifyLedger checkpoint totals", () => {
       await append(1);
       const result = await verifyLedger(dir, { checkpointPublicKeyPem: WITNESS.publicKeyPem });
       assert.ok(
-        !result.problems.some((p) => p.startsWith("checkpoint totals")),
+        result.problems.some((p) => p.startsWith("checkpoint totals do not match the records in its window")),
         JSON.stringify(result.problems),
       );
     } finally {

@@ -1,15 +1,16 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SignedCheckpoint } from "@cedulon/checkpoint";
+import { nextCheckpointsPath } from "./checkpoint-transition.ts";
 
 export function checkpointsPath(dir: string): string {
   return join(dir, "checkpoints.jsonl");
 }
 
-export function loadCheckpoints(dir: string): SignedCheckpoint[] {
+function readCheckpointLines(path: string): SignedCheckpoint[] {
   let text: string;
   try {
-    text = readFileSync(checkpointsPath(dir), "utf8");
+    text = readFileSync(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
@@ -27,6 +28,18 @@ export function loadCheckpoints(dir: string): SignedCheckpoint[] {
     }
   }
   return out;
+}
+
+export function loadCheckpoints(dir: string): SignedCheckpoint[] {
+  return readCheckpointLines(checkpointsPath(dir));
+}
+
+/**
+ * The original file, then `checkpoints-next.jsonl` when an upgrade wrote one.
+ * Verify reads both. Explain has to hand the same rows to the audit.
+ */
+export function loadCheckpointStream(dir: string): SignedCheckpoint[] {
+  return [...readCheckpointLines(checkpointsPath(dir)), ...readCheckpointLines(nextCheckpointsPath(dir))];
 }
 
 function isCheckpointRow(row: unknown): row is SignedCheckpoint {

@@ -119,7 +119,7 @@ describe("durable checkpoint", () => {
           claims?: { startMs?: number; endMs?: number };
         };
         assert.equal(bare.claims?.startMs, startMs);
-        assert.equal(bare.claims?.endMs, endMs);
+        assert.ok(typeof bare.claims?.endMs === "number" && bare.claims.endMs > Math.max(...times));
       } finally {
         services.ledger.close();
       }

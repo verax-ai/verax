@@ -142,7 +142,7 @@ export function verdictLine(
   if (checkpoint.receiptCount === null || checkpoint.ledgerHoldsRecord !== true) {
     return "VERIFIED (tail not covered: the newest checkpoint does not reach a known record)";
   }
-  const after = r.decisions - checkpoint.receiptCount;
+  const after = typeof r.tail.openTail === "number" ? r.tail.openTail : r.decisions - checkpoint.receiptCount;
   if (after > 0) return `VERIFIED (tail not covered: ${after} record(s) after the newest checkpoint)`;
   if (r.anchors.verified === 0) return "VERIFIED (rollback not checked: no anchored checkpoint)";
   return "VERIFIED";
@@ -369,6 +369,7 @@ export function renderVerify(
     lines.push(`checkpoint    newest covers ${covered}, head ${head}, ${holds}`);
   }
   lines.push(r.tail.line);
+  if (r.legacyCheckpoints) lines.push(r.legacyCheckpoints.line);
   lines.push(r.control.line);
   for (const warning of r.control.warnings) lines.push(`warning       ${warning}`);
   lines.push(r.anchors.line);

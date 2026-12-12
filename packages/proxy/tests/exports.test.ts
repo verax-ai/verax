@@ -74,6 +74,15 @@ const ALLOWED = new Set([
   // verax anchor reads the checkpoints and writes the anchor rows that
   // verifyLedger checks; the file formats and the receipt reader stay here.
   "readCheckpointFile",
+  // The witness reads a v0.13 checkpoint file, signs the transition, and
+  // continues in the next file. verax anchor registers that next file too.
+  "legacyCheckpointFile",
+  "nextCheckpointsPath",
+  "readCheckpointTransition",
+  "readNextCheckpointFile",
+  "signCheckpointTransition",
+  "transitionMatches",
+  "transitionPath",
   "anchorEntryHash",
   "appendAnchor",
   "readAnchors",
