@@ -21,7 +21,7 @@ type Fixture = {
 
 describe("policy fixtures", () => {
   const document = parsePolicyDocument(readFileSync(policyPath, "utf8"));
-  const policy = loadPolicy(document);
+  const policy = loadPolicy(document, { shape: "parsed" });
   const files = readdirSync(fixtureDir).filter((n) => n.endsWith(".json"));
 
   it("e: every fixture names a principal", () => {

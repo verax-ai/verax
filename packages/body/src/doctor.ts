@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
 import { indexCoverage, listPieceFiles, loadPolicy, unlabelledDownstreamNames } from "@verax-ai/proxy";
-import { loadConfig, isLoopbackHost } from "./config.ts";
+import { loadConfig, isLoopbackHost, policyFileRefusal } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
 import { httpCredentialFinding, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
 import { lockHolderAlive, lockState } from "@verax-ai/proxy";
@@ -307,13 +307,21 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
       let unlabelledMode: "both" | "neither" = "both";
       const policyPath = env.VERAX_POLICY_FILE?.trim() ?? "";
       if (policyPath !== "") {
-        try {
-          const policy = loadPolicy(JSON.parse(readFileSync(policyPath, "utf8")));
-          policyLabels = policy.toolLabels ?? {};
-          unlabelledMode = policy.unlabelledDownstream ?? "both";
-        } catch {
-          // A policy this process cannot read is already a failed start. Doctor
-          // does not invent labels for it.
+        // The same file-type check as policyVersionChecks. A directory, a
+        // POSIX FIFO, or a Windows device or named pipe is not a policy.
+        // Reading one waits on a writer. Device and pipe spellings are
+        // refused by the normalized path before stat: on Windows stat
+        // reports a pipe as a file. checkReadable stays off: opening a
+        // FIFO to test it also waits.
+        if (!policyFileRefusal(policyPath, { checkReadable: false })) {
+          try {
+            const policy = loadPolicy(JSON.parse(readFileSync(policyPath, "utf8")));
+            policyLabels = policy.toolLabels ?? {};
+            unlabelledMode = policy.unlabelledDownstream ?? "both";
+          } catch {
+            // A policy this process cannot read is already a failed start. Doctor
+            // does not invent labels for it.
+          }
         }
       }
       for (const name of unlabelledDownstreamNames(specs, policyLabels)) {
@@ -338,8 +346,40 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
   }
 
   checks.push(...jwksFileChecks(env, stateDir));
+  checks.push(...policyVersionChecks(env));
 
   return checks;
+}
+
+/**
+ * A loaded version 1 policy does not scan argument text or a tool result.
+ * The warning points at the section that says how to move to version 2.
+ * It is not a failed check: an existing install keeps the file it has.
+ */
+export function policyVersionChecks(env: NodeJS.ProcessEnv): DoctorCheck[] {
+  const policyPath = env.VERAX_POLICY_FILE?.trim() ?? "";
+  if (policyPath === "" || !existsSync(policyPath)) return [];
+  // The same file-type check start-up uses. A directory, a POSIX FIFO, or a
+  // Windows device or named pipe is not a policy, and reading one waits on
+  // a writer. checkReadable stays off: opening a FIFO to test it also waits.
+  if (policyFileRefusal(policyPath, { checkReadable: false })) return [];
+  let version: unknown;
+  try {
+    const raw = JSON.parse(readFileSync(policyPath, "utf8")) as { version?: unknown };
+    loadPolicy(raw);
+    version = raw.version;
+  } catch {
+    return [];
+  }
+  if (version !== 1) return [];
+  return [
+    {
+      id: "policy-version",
+      level: "warn",
+      detail:
+        "policy version 1 masks nothing: it does not scan argument text or a tool result. To move to version 2, see docs/STATUS.md (Data classes on arguments and results) and docs/UPGRADING.md. init and install do not rewrite a policy file that is already there.",
+    },
+  ];
 }
 
 /**
