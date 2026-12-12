@@ -55,6 +55,7 @@ verax demo
 
 memory.put / memory.get
   allowed; two signed records
+  masked [MASKED_PII]
 
 message.send -> ops@blocked.test
   refused egress-blocked (signed)
@@ -73,11 +74,12 @@ records  5
 effects  3
 ledger   removed on exit (run with --keep to keep it and check it with verax verify)
 
-Not shown here: data masking arrives with a downstream server such as Conarium; statement reconciliation needs a real statement (verax reconcile).
+Not shown here: statement reconciliation needs a real statement (verax reconcile).
 ```
 
 Node 22.6 or newer, `@verax-ai/body` 0.2.1 or later. The command records an
-allowed memory write and read, a
+allowed memory write and read. The note carries a fake identity number and
+an IBAN, and the output shows `[MASKED_PII]`. It also records a
 signed refuse of a message to a host off the policy list, and a payment held
 for the operator on this machine (approved when the terminal answers `y` and
 then types the amount, `100`; up to 0.5.0 the demo did not print that second
@@ -152,6 +154,8 @@ claude mcp add --transport http verax http://127.0.0.1:8787/mcp --header "Author
 
 The token can read and write memory through the gate; it cannot approve. The shipped policy refuses `spend` until you add a rule for it; a call your policy holds waits for `verax approve` on this machine, or for an approval through the operator door when one is set up. See docs/THREAT_MODEL.md.
 
+A new `verax init --local` writes `policy.json` from the shipped default, which is version 2. `memory.put` masks `email`, `entity-email`, `phone`, `tckn`, `ssn`, `iban`, `mrz` and `name` on the `body` argument. `message.read` masks `email`, `entity-email`, `card`, `ssn`, `iban`, `mrz` and `name` on each `text` string in the inbox JSON and leaves `ref` as the tool wrote it. `memory.get` and `audit.explain` name no classes. A directory that already has `policy.json` keeps that file; init and install do not rewrite it. A version 1 file masks nothing. `verax doctor` warns, and [docs/UPGRADING.md](docs/UPGRADING.md) says how to opt in.
+
 ### With Conarium
 
 `@verax-ai/body` 0.2.2 and later accepts `--with-conarium`. 0.2.1 does not
@@ -171,6 +175,7 @@ verax demo
 
 memory.put / memory.get
   allowed; two signed records
+  masked [MASKED_PII]
 
 message.send -> ops@blocked.test
   refused egress-blocked (signed)
@@ -357,7 +362,7 @@ doctor` names what is missing. The variables and the run steps are in
 ## Tools
 
 The policy decides which of these a token's scopes may call;
-`packages/proxy/policy/default.json` denies what it does not name.
+`packages/proxy/policy/default.json` denies what it does not name. A new install copies that file, version 2, so the four shipped rules also mask personal-data classes. An existing install keeps its own policy file.
 
 | Tool | Description |
 | --- | --- |
