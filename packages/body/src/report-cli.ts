@@ -195,9 +195,10 @@ export function subjectToolKey(subject: unknown): string | null {
  * Known verify / report problem-class prefixes, taken from the strings the
  * verifier and `completeVerify` push into `problems` (and the report's own
  * shell classes). Matched as a prefix of the problem line followed by a
- * space, a colon, or the end of the string; longest match wins. Anything
- * else is `unclassified`, so a ledger ref after a class cannot become the
- * class label.
+ * space, a colon, or the end of the string; longest match wins.
+ * `unknown-effect-field-` is the exception: the member name is glued on, and
+ * the class label is that prefix without the member. Anything else is
+ * `unclassified`, so a ledger ref after a class cannot become the class label.
  */
 const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "allow-while-halted",
@@ -289,12 +290,25 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "unreadable file",
   "unreadable row",
   "unsigned start row after a signed one",
+  "checkpoint epochs could not be checked",
+  "checkpoint-epoch-equivocation",
+  "checkpoint-epoch-gap",
+  "effect-class-mismatch",
+  "effect-outside-window",
+  "extract-scope-mismatch",
+  "guarantee-conditional",
+  "independence-statement-key-not-third-party",
+  "independence-statement-unreadable",
+  "json-duplicate-key",
+  "unknown-effect-field-",
 ].slice().sort((a, b) => b.length - a.length || a.localeCompare(b));
 
 /**
  * Stable class for a verify problem line: the longest known class prefix
- * followed by a space, a colon, or the end. Ledger detail after that prefix
- * is dropped. Anything that is not a known class is `unclassified`.
+ * followed by a space, a colon, or the end. `unknown-effect-field-<member>`
+ * is that one prefix; the member is not part of the label. Ledger detail
+ * after a prefix is dropped. Anything that is not a known class is
+ * `unclassified`.
  */
 export function problemClass(problem: string): string {
   for (const known of KNOWN_PROBLEM_CLASSES) {
@@ -302,6 +316,7 @@ export function problemClass(problem: string): string {
     if (!problem.startsWith(known)) continue;
     const next = problem[known.length];
     if (next === " " || next === ":") return known;
+    if (known === "unknown-effect-field-") return known;
   }
   return "unclassified";
 }
