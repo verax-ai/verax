@@ -181,6 +181,9 @@ describe("ledger readers: signed paths, views, large files", () => {
     assert.deepEqual(recordRefs('{"r\\u0065f":"a","x":{"ref":"n"}}'), ["a"]);
     assert.deepEqual(recordRefs('{"x":{"ref":"n"},"y":["ref","n"],"claims":{"x":{"ref":"n"}}}'), []);
     assert.deepEqual(recordRefs("not json"), []);
+    // A line cut inside claims or row still names the ref it completed there.
+    assert.deepEqual(recordRefs('{"claims":{"ref":"R","x":0,"x":1,"note":"abc'), ["R"]);
+    assert.deepEqual(recordRefs('{"row":{"ref":"R","note":"ab\\'), ["R"]);
     for (const [label, build] of [
       ["spaced", (ref: string, rest: string) => `{"ref" : ${JSON.stringify(ref)},"ref":"other",${rest}`],
       ["escaped", (ref: string, rest: string) => `{"r\\u0065f":${JSON.stringify(ref)},"ref":"other",${rest}`],
@@ -204,11 +207,13 @@ describe("ledger readers: signed paths, views, large files", () => {
     const path = join(dir, "decisions.jsonl");
     const lines = fileLines(path);
     const ref = (JSON.parse(lines[0]!) as { claims: { ref: string } }).claims.ref;
-    lines[1] = `{"x":{"ref":${JSON.stringify(ref)}},"x":1,${lines[1]!.slice(1)}`;
+    const nestedOnly = `${ref}-nested-only`;
+    lines[1] = `{"x":{"ref":${JSON.stringify(nestedOnly)}},"x":1,${lines[1]!.slice(1)}`;
     writeLines(path, lines);
     const out: string[] = [];
     const sink = { write: (s: string) => void out.push(s) };
-    await runExplain([dir, `${ref}-absent`], sink, sink);
+    // The asked ref is the one written in the unrelated nested object, so a reader that matched it there would say left out.
+    await runExplain([dir, nestedOnly], sink, sink);
     const text = out.join("");
     assert.doesNotMatch(text, /left out/);
     assert.match(text, /unknown ref/);

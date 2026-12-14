@@ -115,7 +115,12 @@ function objectMembers(line: string): Array<[unknown, string]> {
     i++;
     skipSpace();
     const end = valueEnd(i);
-    if (end < 0) return out;
+    if (end < 0) {
+      // A line cut inside an object still names the members it completed:
+      // the rest of the line is that object's text, read the same way.
+      if (line[i] === "{") out.push([key, line.slice(i)]);
+      return out;
+    }
     out.push([key, line.slice(i, end)]);
     i = end;
     skipSpace();
