@@ -4,10 +4,9 @@
  * is remembered on the server.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 
-import { canonical, decisionRecordHash, jsonDuplicateMemberName, type SignedDecisionRecord } from "@cedulon/core";
-import { listPieceFiles, operatorRemovalMark } from "@verax-ai/proxy";
+import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
+import { listPieceFiles, operatorRemovalMark, readLedgerLines, readLines, unreadLinesSegment } from "@verax-ai/proxy";
 import type { ApprovalSignature } from "@verax-ai/proxy";
 
 import {
@@ -151,37 +150,9 @@ const FILE_NOTE =
   "verified against the key carried in operator-credentials.json: this shows the files are internally consistent, not that the key was ever trusted. Pin a key you hold to check that.";
 const NO_KEY_NOTE = "no operator key was found in these files";
 
-/**
- * Ledger lines to parse, and how many were left out. A line with a repeated
- * member name is left out: `JSON.parse` would keep the last value, and
- * `verify` already refuses that line as `json-duplicate-key`. A report that
- * left a line out cannot say its check passed, so it counts them.
- */
-export function readLedgerLines(path: string): { lines: string[]; unread: number } {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { lines: [], unread: 0 };
-    throw err;
-  }
-  const lines: string[] = [];
-  let unread = 0;
-  for (const line of text.split("\n")) {
-    if (line === "") continue;
-    if (jsonDuplicateMemberName(line) !== null) unread += 1;
-    else lines.push(line);
-  }
-  return { lines, unread };
-}
-
-export function readLines(path: string): string[] {
-  return readLedgerLines(path).lines;
-}
-
-export function unreadLinesSegment(count: number): string {
-  return count > 0 ? ` | unread-lines ${count}` : "";
-}
+// The ledger line reader lives in the proxy so every reader can import it;
+// it is exported here again under the same names.
+export { readLedgerLines, readLines, unreadLinesSegment };
 
 type ApproverOnDisk = {
   via?: unknown;

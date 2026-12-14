@@ -907,7 +907,7 @@ export async function buildPeriodReport(
     anchorUnavailableReason: null,
   };
   try {
-    const anchorRows = readAnchors(dir).rows;
+    const anchorRows = readAnchors(dir, { checkLines: true }).rows;
     const inWindowRows = anchorRows.filter((r) => windowHashes.has(r.checkpointHash)).length;
     if (result.anchors.checked) {
       // An ok ledger has no failed receipt: every row verified.

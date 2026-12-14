@@ -143,6 +143,7 @@ import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { effectExtractShapeRefusal, verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
 
 import { anchorEntryHash, readAnchors } from "./anchors.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 import { sha256Canonical } from "./hash.ts";
 import { readCheckpointStatement } from "./signed-statement.ts";
@@ -969,7 +970,7 @@ const CONTROL_UNCHECKED: VerifyControl = {
  * parsed, so that tail is skipped. Any other line that is not JSON, and a
  * file whose every line fails to parse, is a problem.
  */
-function indexLineProblems(text: string): string[] {
+function indexLineProblems(text: string, indexFile: string, leftOut: ReadonlySet<number>): string[] {
   const lines = text.split("\n");
   const filled: { n: number; line: string }[] = [];
   for (let i = 0; i < lines.length; i += 1) {
@@ -979,6 +980,10 @@ function indexLineProblems(text: string): string[] {
   let parsedOk = 0;
   for (let i = 0; i < filled.length; i += 1) {
     const last = i === filled.length - 1;
+    if (leftOut.has(filled[i]!.n)) {
+      problems.push(`json-duplicate-key: ${indexFile} line ${filled[i]!.n}`);
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(filled[i]!.line);
@@ -992,6 +997,22 @@ function indexLineProblems(text: string): string[] {
     }
   }
   return problems;
+}
+
+/**
+ * `text` with each line that has a repeated member name emptied, so line
+ * numbers stay where they were, and the numbers of those lines.
+ */
+function withoutLeftOutLines(text: string): { text: string; leftOut: Set<number> } {
+  const lines = text.split("\n");
+  const leftOut = new Set<number>();
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i] !== "" && ledgerLineVerdict(lines[i]!) === "leave-out") {
+      leftOut.add(i + 1);
+      lines[i] = "";
+    }
+  }
+  return { text: leftOut.size === 0 ? text : lines.join("\n"), leftOut };
 }
 
 function effectRefsInIndex(text: string): Set<string> {
@@ -1026,11 +1047,14 @@ function indexStatement(
     const line = "index could not be read";
     return { index: { present: true, missing: 0, line }, problems: [line], effectRefs: null };
   }
-  const parseProblems = indexLineProblems(text);
-  const lines = parseIndexText(text);
+  // A line with a repeated member name is named as verify names one in the
+  // other ledger files, and every read of the index below goes without it.
+  const checked = withoutLeftOutLines(text);
+  const parseProblems = indexLineProblems(text, indexFile, checked.leftOut);
+  const lines = parseIndexText(checked.text);
   const named = new Set<string>();
   for (const line of lines) named.add(line.ref);
-  const effectRefs = effectRefsInIndex(text);
+  const effectRefs = effectRefsInIndex(checked.text);
   let missing = 0;
   for (const ref of named) {
     if (!decisionRefs.has(ref)) missing += 1;
@@ -1666,7 +1690,7 @@ function anchorStatement(
   problems: string[],
   required: AnchorRequirement = null,
 ): VerifyAnchors {
-  const read = readAnchors(dir);
+  const read = readAnchors(dir, { checkLines: true });
   if (!read.present) {
     problems.push(...requireAnchoredProblems(checkpoints, new Set(), required));
     return ANCHORS_NONE;

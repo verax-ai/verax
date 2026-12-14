@@ -15,6 +15,7 @@ import {
 import { join, posix, relative, resolve, win32 } from "node:path";
 
 import { writeFileAtomic } from "./atomic-write.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 
 export const LEGACY_PIECE_ID = "legacy";
 export const DEFAULT_PIECE_MAX_ROWS = 50_000;
@@ -539,12 +540,29 @@ export function decisionIndexCount(lines: readonly LedgerIndexLine[]): number {
  * compares this to the pieces; a short index is rebuilt on the next open
  * but a running body does not see the missing refs until then.
  */
-export function indexCoverage(dir: string): { refs: number; pieces: Set<string> } | null {
+export function indexCoverage(dir: string): { refs: number; pieces: Set<string>; unreadAt: number[] } | null {
   if (!existsSync(indexPath(dir))) return null;
-  const lines = readLedgerIndex(dir);
+  // A report's own read: a line with a repeated member name is left out and
+  // its line number returned. The writer reads the index through
+  // `parseIndexText` as before.
+  let text = "";
+  try {
+    text = readFileSync(indexPath(dir), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const all = text.split("\n");
+  const unreadAt: number[] = [];
+  for (let i = 0; i < all.length; i += 1) {
+    if (all[i] !== "" && ledgerLineVerdict(all[i]!) === "leave-out") {
+      unreadAt.push(i + 1);
+      all[i] = "";
+    }
+  }
+  const lines = parseIndexText(unreadAt.length === 0 ? text : all.join("\n"));
   const pieces = new Set<string>();
   for (const line of lines) pieces.add(line.piece);
-  return { refs: decisionIndexCount(lines), pieces };
+  return { refs: decisionIndexCount(lines), pieces, unreadAt };
 }
 
 export function manifestExists(dir: string): boolean {

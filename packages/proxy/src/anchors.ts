@@ -17,6 +17,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 
 export const ANCHORS_NAME = "checkpoint-anchors.jsonl";
 
@@ -97,8 +98,18 @@ function asRow(value: unknown): AnchorRow | null {
   return null;
 }
 
-/** Rows in file order. A line that is not a row is named, not skipped silently. */
-export function readAnchors(dir: string): { present: boolean; rows: AnchorRow[]; problems: string[] } {
+/**
+ * Rows in file order. A line that is not a row is named, not skipped silently.
+ *
+ * `checkLines` is for a reader that states a result: a line with a repeated
+ * member name is then named `json-duplicate-key` and left out, as `verify`
+ * names one in the other ledger files. The witness registers anchors from
+ * this file without it, so what it registers does not change here.
+ */
+export function readAnchors(
+  dir: string,
+  opts: { checkLines?: boolean } = {},
+): { present: boolean; rows: AnchorRow[]; problems: string[] } {
   const path = anchorsPath(dir);
   if (!existsSync(path)) return { present: false, rows: [], problems: [] };
   if (lstatSync(path).isSymbolicLink()) return { present: true, rows: [], problems: [`symbolic link: ${path}`] };
@@ -108,6 +119,10 @@ export function readAnchors(dir: string): { present: boolean; rows: AnchorRow[];
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!.trim();
     if (line === "") continue;
+    if (opts.checkLines === true && ledgerLineVerdict(line) === "leave-out") {
+      problems.push(`json-duplicate-key: ${path} line ${i + 1}`);
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);

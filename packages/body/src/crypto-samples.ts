@@ -7,7 +7,7 @@
 import { join } from "node:path";
 
 import { coseFromHex, decodeCbor, decodeCoseSign1, isCborMap, mapGet } from "@cedulon/cose";
-import { anchorsPath, checkpointsPath, decodeSign1, listPieceFiles } from "@verax-ai/proxy";
+import { anchorsPath, checkpointsPath, decodeSign1, ledgerLineVerdict, listPieceFiles } from "@verax-ai/proxy";
 
 import { describeCoseAlgorithm, type CryptoInventoryRow, type CryptoStatus } from "./crypto-inventory.ts";
 import { confinedFile, readStateTail } from "./crypto-state-file.ts";
@@ -30,7 +30,7 @@ type Tail =
   | { kind: "empty" }
   | { kind: "line"; line: string; skippedFragment: boolean };
 
-type ParsedLine = { kind: "malformed" } | { kind: "unreadable" } | { kind: "alg"; alg: number };
+type ParsedLine = { kind: "malformed" } | { kind: "unreadable" } | { kind: "left-out" } | { kind: "alg"; alg: number };
 
 type Gate = { files: string[] } | { status: CryptoStatus; reason: string };
 
@@ -132,6 +132,7 @@ function algFromReceipt(bytes: Buffer): number | null {
 }
 
 function parseCoseLine(line: string): ParsedLine {
+  if (ledgerLineVerdict(line) === "leave-out") return { kind: "left-out" };
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -148,6 +149,7 @@ function parseCoseLine(line: string): ParsedLine {
 }
 
 function parseReceiptLine(line: string): ParsedLine {
+  if (ledgerLineVerdict(line) === "leave-out") return { kind: "left-out" };
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -165,6 +167,9 @@ function parseReceiptLine(line: string): ParsedLine {
 
 function rowFromLine(id: string, role: string, parsed: ParsedLine, skippedFragment: boolean): CryptoInventoryRow {
   if (parsed.kind === "malformed") return stored(id, role, "error", "sample-malformed");
+  // The sampled line repeats a member name: it is not read, and the row says
+  // so in the name `verify` gives such a line.
+  if (parsed.kind === "left-out") return stored(id, role, "error", "json-duplicate-key");
   if (parsed.kind === "unreadable") return stored(id, role, "error", "cose-header-unreadable");
   const described = describeCoseAlgorithm(parsed.alg);
   const reason = described.reason ?? (skippedFragment ? "append-fragment" : "unverified-header");

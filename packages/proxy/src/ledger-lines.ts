@@ -1,0 +1,71 @@
+/**
+ * One reader for the ledger's JSON lines. A line such as
+ * `{"ref":"a","ref":"b"}` parses with `JSON.parse` to its last value, and
+ * `verify` refuses it as `json-duplicate-key`. A reader that would act on such
+ * a line leaves it out instead and counts it: a report that left a line out
+ * cannot say its check passed, and a reader that only collects values hands
+ * the count to its caller.
+ *
+ * The ledger writer's own reads do not come through here; they are left as
+ * they are.
+ */
+import { readFileSync } from "node:fs";
+
+import { jsonDuplicateMemberName } from "@cedulon/core";
+
+/** What a reader does with one ledger line. */
+export type LedgerLineVerdict = "use" | "leave-out";
+
+/**
+ * The check on one line, for readers that walk lines themselves (a tail, a
+ * bounded sample, a walk from the end). A line with a repeated member name
+ * is left out; any other line is used, including one that does not parse,
+ * which stays the reader's own problem.
+ */
+export function ledgerLineVerdict(line: string): LedgerLineVerdict {
+  return jsonDuplicateMemberName(line) === null ? "use" : "leave-out";
+}
+
+export type LedgerLines = {
+  /** The lines to parse, in file order, without the empty ones. */
+  lines: string[];
+  /** How many lines were left out. */
+  unread: number;
+  /** The 1-based line number of each line left out, so a command that reads a file twice counts a line once. */
+  unreadAt: number[];
+};
+
+/** `text` split into the lines to parse and the lines left out. */
+export function splitLedgerLines(text: string): LedgerLines {
+  const lines: string[] = [];
+  const unreadAt: number[] = [];
+  const all = text.split("\n");
+  for (let i = 0; i < all.length; i += 1) {
+    const line = all[i]!;
+    if (line === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") unreadAt.push(i + 1);
+    else lines.push(line);
+  }
+  return { lines, unread: unreadAt.length, unreadAt };
+}
+
+/** The ledger file at `path`, split as `splitLedgerLines` does. A missing file has no lines. */
+export function readLedgerLines(path: string): LedgerLines {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { lines: [], unread: 0, unreadAt: [] };
+    throw err;
+  }
+  return splitLedgerLines(text);
+}
+
+export function readLines(path: string): string[] {
+  return readLedgerLines(path).lines;
+}
+
+/** The text a report line ends with when it left lines out; empty when it left none. */
+export function unreadLinesSegment(count: number): string {
+  return count > 0 ? ` | unread-lines ${count}` : "";
+}

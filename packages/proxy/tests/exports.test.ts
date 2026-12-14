@@ -137,6 +137,15 @@ const ALLOWED = new Set([
   // not grow a second copy of the label table or the clear file.
   "unlabelledDownstreamNames",
   "appendTaintClearLine",
+  // One reader for ledger lines: the body's reports and the proxy's leave out
+  // a line with a repeated member name the same way and count it.
+  "ledgerLineVerdict",
+  "readLedgerLines",
+  "readLines",
+  "unreadLinesSegment",
+  "readLedgerTailLines",
+  "loadReconcileLedgerFromDir",
+  "CheckedInputsLog",
 ]);
 
 describe("B1 exports map", () => {

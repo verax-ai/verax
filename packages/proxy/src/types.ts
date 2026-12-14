@@ -451,6 +451,12 @@ export type ExplainPair = {
 
 export type ExplainResult = {
   record: SignedDecisionRecord;
+  /**
+   * Ledger lines left out for a repeated member name: checkpoint lines, and
+   * inputs lines when the inputs log counts them. Set only when some were;
+   * such an explanation does not pass.
+   */
+  unreadLines?: number;
   /** The model on the inputs row this record's `inputsHash` names, when that row matches. */
   model?: DecisionModel;
   /**

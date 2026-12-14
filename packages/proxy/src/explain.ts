@@ -3,7 +3,7 @@ import { findDecisionRecordChainBreak } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
 import { approvalHasAllow, approvalsLogFor, type ApprovalsLog } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
-import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { CheckedInputsLog, inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { taintOnInputs } from "./session-taint.ts";
 import { lookupResolvedBy } from "./ledger.ts";
 import { loadCheckpoints } from "./checkpoints.ts";
@@ -251,7 +251,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const sameParty = thirdPartyTrust !== undefined && [record.publicKeyPem, ...issuerKeys]
     .some(key => samePublicKey(thirdPartyTrust.publicKeyPem, key));
   const dir = (ledger as { dir?: unknown }).dir;
-  const checkpoints = typeof dir === "string" ? loadCheckpoints(dir) : [];
+  const loadedCheckpoints = typeof dir === "string" ? loadCheckpoints(dir) : null;
+  const checkpoints = loadedCheckpoints ?? [];
   const report = audit({
     receipts: decisions,
     checkpoints,
@@ -421,8 +422,11 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       detail: "claims.inputsHash is on the record; the inputs document is not on disk",
     });
   }
+  const unreadLines =
+    (loadedCheckpoints?.unread ?? 0) + (inputsLog instanceof CheckedInputsLog ? inputsLog.unreadLines() : 0);
   return {
     record,
+    ...(unreadLines > 0 ? { unreadLines } : {}),
     ...(model ? { model } : {}),
     ...(modelUnverified ? { modelUnverified: true } : {}),
     effect,

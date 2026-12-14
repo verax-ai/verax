@@ -3,12 +3,14 @@
  * A running body holds `ledger.lock`; this command has to work beside it.
  * The model line uses the same escapes as `verax model pin`.
  */
-import { readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 
 import type { SignedDecisionRecord } from "@cedulon/core";
 import {
+  CheckedInputsLog,
   explain,
   listPieceFiles,
+  readLedgerLines,
   terminalText,
   type Ledger,
   type LedgerEffect,
@@ -22,23 +24,31 @@ const USAGE = `usage: verax explain <stateDir> <ref>
   read from the inputs row the decision signed; "model unverified" when that
   row changed after signing. When the inputs name a taint source, also prints
   the rule and the record id of the call that tainted the session.
+  A ledger line with a repeated member name is left out; their number is
+  printed as unread-lines and the exit code is then 1.
   Does not take the ledger lock.
 `;
 
-function readJsonl(path: string): unknown[] {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
+/**
+ * The lines left out of each file for a repeated member name, by line number,
+ * so a file explain reads more than once counts each line once.
+ */
+type LeftOut = Map<string, Set<number>>;
+
+function readJsonl(path: string, leftOut: LeftOut): unknown[] {
+  const read = readLedgerLines(path);
+  if (read.unreadAt.length > 0) {
+    const seen = leftOut.get(path) ?? new Set<number>();
+    for (const n of read.unreadAt) seen.add(n);
+    leftOut.set(path, seen);
   }
-  const rows: unknown[] = [];
-  for (const line of text.split("\n")) {
-    if (line === "") continue;
-    rows.push(JSON.parse(line) as unknown);
-  }
-  return rows;
+  return read.lines.map((line) => JSON.parse(line) as unknown);
+}
+
+function leftOutCount(leftOut: LeftOut): number {
+  let n = 0;
+  for (const lines of leftOut.values()) n += lines.size;
+  return n;
 }
 
 function asEffect(value: unknown): LedgerEffect | null {
@@ -48,7 +58,7 @@ function asEffect(value: unknown): LedgerEffect | null {
   return null;
 }
 
-function readOnlyLedger(dir: string): Ledger {
+function readOnlyLedger(dir: string, leftOut: LeftOut): Ledger {
   const pieces = () => listPieceFiles(dir);
   const ledger = {
     dir,
@@ -60,7 +70,7 @@ function readOnlyLedger(dir: string): Ledger {
     async decisions(): Promise<SignedDecisionRecord[]> {
       const rows: SignedDecisionRecord[] = [];
       for (const piece of pieces()) {
-        for (const row of readJsonl(piece.decisions)) {
+        for (const row of readJsonl(piece.decisions, leftOut)) {
           rows.push(row as SignedDecisionRecord);
         }
       }
@@ -69,7 +79,7 @@ function readOnlyLedger(dir: string): Ledger {
     async effects(): Promise<LedgerEffect[]> {
       const rows: LedgerEffect[] = [];
       for (const piece of pieces()) {
-        for (const row of readJsonl(piece.effects)) {
+        for (const row of readJsonl(piece.effects, leftOut)) {
           const effect = asEffect(row);
           if (effect) rows.push(effect);
         }
@@ -121,7 +131,10 @@ export async function runExplain(
     return 1;
   }
   try {
-    const result = await explain(readOnlyLedger(stateDir), ref);
+    const leftOut: LeftOut = new Map();
+    const inputsLog = new CheckedInputsLog(() => listPieceFiles(stateDir).map((piece) => piece.inputs));
+    const result = await explain(readOnlyLedger(stateDir, leftOut), ref, { inputsLog });
+    const unreadLines = leftOutCount(leftOut) + (result.unreadLines ?? 0);
     if (result.modelUnverified) {
       stdout.write("model unverified\n");
     } else if (result.model) {
@@ -141,6 +154,12 @@ export async function runExplain(
       stdout.write(`rule text: ${terminalText(taint.ruleText ?? "")}\n`);
       stdout.write(`taint source: ${terminalText(taint.sourceRecordId)}\n`);
       stdout.write(`taint source ref: ${terminalText(taint.sourceRef)}\n`);
+    }
+    // What was printed came from the lines that were read; a line left out
+    // keeps the explanation from passing.
+    if (unreadLines > 0) {
+      stdout.write(`unread-lines: ${unreadLines}\n`);
+      return 1;
     }
     return 0;
   } catch (err) {
