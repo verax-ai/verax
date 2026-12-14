@@ -92,33 +92,6 @@ npx @verax-ai/body demo --keep
 npx -y -p @verax-ai/body verax verify <the directory it printed>
 ```
 
-### The same rules, animated
-
-Four short episodes show the same gate, with characters in place of a
-terminal. They are sample scenarios: the scenes are drawn in three.js and the
-voices are generated with ElevenLabs.
-
-Episode 1, "$1,850": a payment is held until a person approves it on a phone,
-and changing one cent in the record breaks its signature.
-
-https://github.com/user-attachments/assets/772ae1c4-2697-47a0-a228-36f0508b0d93
-
-Episode 2, "No rule, no way through": a call with no rule is refused, the same
-call under a new name is refused again, and both refusals are signed.
-
-https://github.com/user-attachments/assets/4fb86627-3310-4f10-b1a9-059d8fcffb28
-
-Episode 3, "The red lever": an operator halts the body, every later call is
-refused and signed, and a call that was already running is not cut off.
-
-https://github.com/user-attachments/assets/8d19eed9-3359-46b3-bd77-f2b1b1c4dd75
-
-Episode 4, "Who approved?": a held spend waits for `verax approve` on the
-machine, the agent cannot approve it, and the approver's operator id goes into
-the record.
-
-https://github.com/user-attachments/assets/0b8aade4-a970-4b63-835e-4837e2a39cc9
-
 ## Connect your agent
 
 Elevated `verax install` and `verax approve` run a copy of this program that only an administrator can change; a copy your account can change is refused. On Windows a passkey through the operator door (`verax install --operator-door <origin>`) approves without an elevated shell; without the door, an elevated CLI `approve` is the way. It has to be run from a separate administrator account, not this account elevated, because a same-user elevated shell inherits that user's environment variables and PowerShell profile, which the agent can set. Clear `NODE_OPTIONS` in that shell (`Remove-Item Env:NODE_OPTIONS`). Start that other account's PowerShell with `-NoProfile` (an elevated shell otherwise runs your `$PROFILE`, which your account can change):
