@@ -222,6 +222,20 @@ is reported as `boundary-deferred`, a warning, since its row may not be
 written yet. They report the forged allow in `fail-allow-while-halted` that
 way and still fail the vector at `control`.
 
+Verax signs one Effect Extract per effect row, with the window
+`[timestampMs, timestampMs + 1)`: single-row extracts, in the terms of
+decision profile -04 section 6.1. Under -04 a reader learns which allows should
+have a row from window extracts, each covering a period. These ledgers carry
+none, and Verax does not write them. So nothing signed says which allows should
+have a row: Verax holds every attested allow to a row by a rule of its own, the
+five-minute allowance after the newest record described above, and the
+unsigned `index.jsonl` is not that statement. `verax verify` says so on its
+`effect completeness` line and, when the ledger holds an attested allow, raises
+the condition `single-row-extracts-only`. It prints the comparison of
+`index.jsonl` with the bound rows as `index cross-check`. A condition changes
+neither `ok`, the exit code nor the first failing stage of any vector here;
+the human verdict line names it, as in `VERIFIED (conditional: ...)`.
+
 ## Independent runs
 
 Two readers ran the set with verifiers of their own and posted the results in

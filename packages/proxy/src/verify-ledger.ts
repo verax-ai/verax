@@ -22,7 +22,8 @@
  *               under `thirdPartyPublicKeyPems` supplied by the reader, equal
  *               to the stored row and bound by ref and effectHash. No body
  *               attestation is required; its resultHash is unattested. Keys
- *               shared with record/effect/witness signers are refused. Without
+ *               shared with record/effect/witness/checkpoint signers are
+ *               refused. Without
  *               a third-party pin the row is named unchecked and is not bound.
  *               For self/same-org rows, a
  *               thrown call relaxes only the hash, and only for the
@@ -205,7 +206,60 @@ export type VerifyResult = {
    * Empty when none verified. Same additive contract as attestedDecisions.
    */
   attestedCheckpoints: SignedCheckpoint[];
+  /**
+   * `conditional` exactly when `conditions` is not empty. A condition never
+   * changes `ok`, `problems` or the exit code; only `requireUnconditional`
+   * turns a conditional guarantee into a problem.
+   */
+  guarantee: "unconditional" | "conditional";
+  /** What the verdict rests on that these files cannot show. */
+  conditions: VerifyCondition[];
+  /** One entry per key that answered for effect rows, by witness class. */
+  extractRoots: VerifyExtractRoot[];
+  /** Where a reader could learn which allows should have an effect row. */
+  completeness: VerifyCompleteness;
 };
+
+export type VerifyCondition = {
+  code: string;
+  detail: string;
+  refs?: string[];
+  rule?: "core-window" | "verax-newest-record";
+};
+
+export type VerifyExtractRoot = {
+  witnessClass: "self" | "same-org" | "third-party";
+  /** Same meaning as `VerifyTrust.source`. */
+  source: "pinned" | "in-ledger" | "none";
+  /** SHA-256 of the key's SPKI DER, lowercase hex. */
+  spkiSha256: string | null;
+  /** Per-row receipts that verified under this key. */
+  rows: number;
+  /** Window extracts under this key. This verifier reads none, so it is 0. */
+  windows: number;
+  /** The decider key this extract key equals, compared as SPKI DER. */
+  sharesDeciderKey: "record" | "checkpoint" | null;
+  /** From the reader's independence statement; third-party roots only. */
+  party: string | null;
+  independent: boolean | null;
+};
+
+export type VerifyCompleteness = {
+  /**
+   * `single-row-only`: every effect row carries a one-row extract, and nothing
+   * signed states which allows should have a row. `no-allows`: no attested
+   * allow expects a row. Window extracts are not read, so they are not a source.
+   */
+  source: "single-row-only" | "no-allows";
+  windows: number;
+  coveredStartMs: number | null;
+  coveredEndMs: number | null;
+  /** The rule each attested allow was held to a row by. */
+  rules: ("core-window" | "verax-newest-record")[];
+};
+
+/** One `--independence` file as the reader gave it. `text` is null when it could not be read. */
+export type IndependenceStatementInput = { source: string; text: string | null };
 
 export type VerifyAnchors = {
   line: string;
@@ -275,6 +329,14 @@ export type VerifyOptions = {
   nowMs?: number;
   /** How close to the newest record an allow with no effect row is deferred rather than named. */
   boundaryAllowanceMs?: number;
+  /**
+   * The reader's statements that a pinned third-party key belongs to an
+   * independent party, each JSON `{ "publicKeyPem", "party", "independent" }`.
+   * Only an accepted `thirdPartyPublicKeyPems` key can be named.
+   */
+  independenceStatements?: readonly IndependenceStatementInput[];
+  /** A conditional guarantee adds the problem `guarantee-conditional: <codes>`. */
+  requireUnconditional?: boolean;
 };
 
 /**
@@ -760,6 +822,229 @@ function noteEffectCompleteness(
     }
   }
   return EFFECT_COMPLETENESS_CHECKED;
+}
+
+/** A row that verified, and the key it verified under. */
+type AnsweredRow = { witnessClass: VerifyExtractRoot["witnessClass"]; keyPem: string };
+
+type IndependenceStatement = { party: string; independent: boolean };
+
+/** Lowercase hex SHA-256 of the key's SPKI DER, or null for a key that does not parse. */
+function spkiSha256(pem: string): string | null {
+  try {
+    return createHash("sha256").update(createPublicKey(pem).export({ type: "spki", format: "der" })).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+/** Keys the checkpoint rows carry. A checkpoint file that is a symbolic link is not read. */
+function checkpointKeysCarried(dir: string): string[] {
+  if (symbolicLinkProblem(checkpointsPath(dir)) !== null) return [];
+  return readCheckpointFile(dir).rows.map((row) => row.publicKeyPem).filter(isPublicKeyPem);
+}
+
+/**
+ * Reads the reader's independence statements, keyed by the SPKI SHA-256 of
+ * the key each names. A file that is not JSON, has a member of the wrong type
+ * or names a key that does not parse is `independence-statement-unreadable`.
+ * A key that is not an accepted third-party pin, which takes in every record,
+ * effect, witness and checkpoint key, is
+ * `independence-statement-key-not-third-party`. Neither is kept.
+ */
+function independenceStatementsOf(
+  inputs: readonly IndependenceStatementInput[],
+  thirdPartyKeys: readonly string[],
+  problems: string[],
+): Map<string, IndependenceStatement[]> {
+  const byKey = new Map<string, IndependenceStatement[]>();
+  for (const input of inputs) {
+    let doc: unknown;
+    try {
+      doc = input.text === null ? undefined : JSON.parse(input.text);
+    } catch {
+      doc = undefined;
+    }
+    const fields = doc !== null && typeof doc === "object" && !Array.isArray(doc) ? (doc as Record<string, unknown>) : null;
+    const pem = fields?.publicKeyPem;
+    const hash = typeof pem === "string" ? spkiSha256(pem) : null;
+    if (
+      fields === null ||
+      typeof pem !== "string" ||
+      typeof fields.party !== "string" ||
+      typeof fields.independent !== "boolean" ||
+      hash === null
+    ) {
+      problems.push(`independence-statement-unreadable: ${input.source}`);
+      continue;
+    }
+    if (!thirdPartyKeys.some((key) => samePublicKey(key, pem))) {
+      problems.push(`independence-statement-key-not-third-party: ${hash}`);
+      continue;
+    }
+    const list = byKey.get(hash) ?? [];
+    list.push({ party: fields.party, independent: fields.independent });
+    byKey.set(hash, list);
+  }
+  return byKey;
+}
+
+const ROOT_CONDITION_ORDER = [
+  "extract-root-is-decider",
+  "extract-root-same-operator",
+  "extract-root-shares-decider-key",
+  "extract-independence-unstated",
+  "unauthenticated-extract",
+] as const;
+
+/**
+ * Decision profile -04 MUST-DP-9: name each key that answered for an effect
+ * row, compare it with the decider's record and checkpoint keys, and say what
+ * the guarantee then rests on. A `self` root is the decider's own effect key,
+ * a `same-org` root a witness under the same operator. A third-party root
+ * counts as independent only when the reader's statements for that key agree,
+ * say `independent: true` and name a party; `independent: false`, an empty
+ * party, or two statements that disagree leave
+ * `extract-independence-unstated` in place. A key taken from these files is
+ * `unauthenticated-extract`. Each of these is a condition, never a problem.
+ */
+function extractRootConditions(
+  answered: readonly AnsweredRow[],
+  keys: {
+    record: readonly (string | null | undefined)[];
+    checkpoint: readonly (string | null | undefined)[];
+    effectPinned: boolean;
+    witnessPinned: boolean;
+  },
+  statements: ReadonlyMap<string, readonly IndependenceStatement[]>,
+): { extractRoots: VerifyExtractRoot[]; conditions: VerifyCondition[] } {
+  const recordKeys = [...new Set(keys.record.filter(isPublicKeyPem))];
+  const checkpointKeys = [...new Set(keys.checkpoint.filter(isPublicKeyPem))];
+  const roots = new Map<string, VerifyExtractRoot>();
+  // Rows under one key carry the same PEM text, so each text is parsed once.
+  const hashByPem = new Map<string, string | null>();
+  for (const row of answered) {
+    if (!hashByPem.has(row.keyPem)) hashByPem.set(row.keyPem, spkiSha256(row.keyPem));
+    const hash = hashByPem.get(row.keyPem) ?? null;
+    const id = `${row.witnessClass}\0${hash ?? row.keyPem}`;
+    const known = roots.get(id);
+    if (known) {
+      known.rows += 1;
+      continue;
+    }
+    const pinned =
+      row.witnessClass === "third-party" ||
+      (row.witnessClass === "self" ? keys.effectPinned : keys.witnessPinned);
+    roots.set(id, {
+      witnessClass: row.witnessClass,
+      source: pinned ? "pinned" : "in-ledger",
+      spkiSha256: hash,
+      rows: 1,
+      windows: 0,
+      sharesDeciderKey: recordKeys.some((key) => samePublicKey(row.keyPem, key))
+        ? "record"
+        : checkpointKeys.some((key) => samePublicKey(row.keyPem, key))
+          ? "checkpoint"
+          : null,
+      party: null,
+      independent: null,
+    });
+  }
+  const found: Record<(typeof ROOT_CONDITION_ORDER)[number], VerifyCondition[]> = {
+    "extract-root-is-decider": [],
+    "extract-root-same-operator": [],
+    "extract-root-shares-decider-key": [],
+    "extract-independence-unstated": [],
+    "unauthenticated-extract": [],
+  };
+  for (const root of roots.values()) {
+    const named = `${root.witnessClass} extract key (SPKI SHA-256 ${root.spkiSha256 ?? "unknown"})`;
+    if (root.witnessClass === "self") {
+      found["extract-root-is-decider"].push({
+        code: "extract-root-is-decider",
+        detail: `${root.rows} row(s) signed under the body's own effect key, the ${named}`,
+      });
+    }
+    if (root.witnessClass === "same-org") {
+      found["extract-root-same-operator"].push({
+        code: "extract-root-same-operator",
+        detail: `${root.rows} row(s) signed by a witness under the same operator, the ${named}`,
+      });
+    }
+    if (root.sharesDeciderKey !== null) {
+      found["extract-root-shares-decider-key"].push({
+        code: "extract-root-shares-decider-key",
+        detail: `the ${named} is also the ${root.sharesDeciderKey} key`,
+      });
+    }
+    if (root.witnessClass === "third-party") {
+      const said = root.spkiSha256 === null ? [] : (statements.get(root.spkiSha256) ?? []);
+      const first = said[0];
+      const agree =
+        first !== undefined && said.every((s) => s.party === first.party && s.independent === first.independent);
+      if (agree) {
+        root.party = first.party;
+        root.independent = first.independent;
+      }
+      const unstated =
+        first === undefined
+          ? "no independence statement names it"
+          : !agree
+            ? "the independence statements for it disagree"
+            : first.independent !== true
+              ? "its independence statement does not say independent: true"
+              : first.party.trim() === ""
+                ? "its independence statement names no party"
+                : null;
+      if (unstated !== null) {
+        found["extract-independence-unstated"].push({
+          code: "extract-independence-unstated",
+          detail: `the ${named}: ${unstated}`,
+        });
+      }
+    }
+    if (root.source === "in-ledger") {
+      found["unauthenticated-extract"].push({
+        code: "unauthenticated-extract",
+        detail: `the ${named} was taken from these files, not pinned by the reader`,
+      });
+    }
+  }
+  return {
+    extractRoots: [...roots.values()],
+    conditions: ROOT_CONDITION_ORDER.flatMap((code) => found[code]),
+  };
+}
+
+const NO_ALLOWS: VerifyCompleteness = {
+  source: "no-allows",
+  windows: 0,
+  coveredStartMs: null,
+  coveredEndMs: null,
+  rules: [],
+};
+
+/**
+ * Decision profile -04 MUST-DP-12. Each row's extract covers that row alone,
+ * so nothing signed states which allows should have a row: Verax holds each
+ * attested allow to one by its own rule, the newest-record allowance, and
+ * `index.jsonl` is unsigned. That is `single-row-extracts-only`, raised only
+ * when an attested allow expects a row.
+ */
+function completenessOf(allowExpectsRow: boolean): {
+  completeness: VerifyCompleteness;
+  conditions: VerifyCondition[];
+} {
+  if (!allowExpectsRow) return { completeness: { ...NO_ALLOWS, rules: [] }, conditions: [] };
+  return {
+    completeness: { ...NO_ALLOWS, source: "single-row-only", rules: ["verax-newest-record"] },
+    conditions: [
+      {
+        code: "single-row-extracts-only",
+        detail: "every effect row carries a one-row extract; nothing signed states which allows should have a row",
+      },
+    ],
+  };
 }
 
 /** The core's default clock-skew allowance, which decision profile 6.1 applies unchanged. */
@@ -1376,6 +1661,10 @@ function unreadableResult(dir: string, problem: string): VerifyResult {
     problems: [problem],
     attestedDecisions: [],
     attestedCheckpoints: [],
+    guarantee: "unconditional",
+    conditions: [],
+    extractRoots: [],
+    completeness: { ...NO_ALLOWS, rules: [] },
   };
 }
 
@@ -1465,6 +1754,10 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       problems,
       attestedDecisions: [],
       attestedCheckpoints: [],
+      guarantee: "unconditional",
+      conditions: [],
+      extractRoots: [],
+      completeness: { ...NO_ALLOWS, rules: [] },
     };
   }
 
@@ -1571,11 +1864,16 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   const witnessKey = pinnedWitness !== "" ? pinnedWitness : sameKeyTaken;
   const selfCount = effectRows.filter((row) => row.witnessClass === "self").length;
   const sameCount = effectRows.filter((row) => row.witnessClass === "same-org").length;
+  const recordKeys = [anahtar, ...records.map(r => r.publicKeyPem)];
+  // The checkpoint key is pinned or carried by checkpoint rows, the same two
+  // places tailStatement takes it from.
+  const checkpointKeys = [opts.checkpointPublicKeyPem?.trim() ?? "", ...checkpointKeysCarried(dir)];
   const thirdPartyKeys = (opts.thirdPartyPublicKeyPems ?? []).filter((key) => {
     const roles = [
-      ["record", [anahtar, ...records.map(r => r.publicKeyPem)]],
+      ["record", recordKeys],
       ["effect", [effectKey, ...effectRows.filter(e => e.witnessClass === "self").map(e => e.receipt?.publicKeyPem)]],
       ["witness", [witnessKey, ...effectRows.filter(e => e.witnessClass === "same-org").map(e => e.receipt?.publicKeyPem)]],
+      ["checkpoint", checkpointKeys],
     ] as const;
     for (const [role, known] of roles) {
       if (known.some(pem => samePublicKey(key, pem))) {
@@ -1587,6 +1885,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     if (refusal) { problems.push(`third-party key rejected: ${refusal}`); return false; }
     return true;
   });
+  const statements = independenceStatementsOf(opts.independenceStatements ?? [], thirdPartyKeys, problems);
   const effectTrust = effectTrustOf(pinnedEffect, selfKeyTaken, selfCount);
   const witnessTrust = witnessTrustOf(pinnedWitness, sameKeyTaken, sameCount);
   if (pinnedEffect !== "" && pinnedWitness === "" && sameCount > 0) {
@@ -1603,6 +1902,9 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   const boundPrimaryRefs = new Set<string>();
   const primarySeen = new Set<string>();
   const duplicateSeen = new Set<string>();
+  const answered: AnsweredRow[] = [];
+  const classOf = (e: EffectOnDisk): AnsweredRow["witnessClass"] =>
+    e.witnessClass === "same-org" || e.witnessClass === "third-party" ? e.witnessClass : "self";
   for (const e of effectRows) {
     const ref = typeof e.row?.ref === "string" ? e.row.ref : null;
     const effectHash = typeof e.row?.effectHash === "string" ? e.row.effectHash : null;
@@ -1633,12 +1935,14 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
         );
         continue;
       }
-      if (!effectSignatureCoversRow(e, e.witnessClass === "same-org" ? witnessKey : effectKey)) {
+      const rowKey = e.witnessClass === "same-org" ? witnessKey : effectKey;
+      if (!effectSignatureCoversRow(e, rowKey)) {
         effectsOrphaned += 1;
         problems.push(effectProblem(e, ref));
         continue;
       }
       effectsBound += 1;
+      if (rowKey !== null) answered.push({ witnessClass: classOf(e), keyPem: rowKey });
       continue;
     }
     if (ref !== null && primarySeen.has(ref)) {
@@ -1685,23 +1989,35 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       );
       continue;
     }
+    let answeredKey: string | null;
     if (e.witnessClass === "third-party") {
-      if (!thirdPartyKeys.some(key => thirdPartyReceiptCoversRow(e.receipt, e.row, key))) {
+      const coveredBy = thirdPartyKeys.find(key => thirdPartyReceiptCoversRow(e.receipt, e.row, key));
+      if (coveredBy === undefined) {
         effectsOrphaned += 1;
         problems.push((opts.thirdPartyPublicKeyPems?.length ?? 0) === 0
           ? `third-party row ${ref ?? "(missing)"} unchecked: no pinned third-party key`
           : `third-party row ${ref ?? "(missing)"} receipt does not cover the row under an accepted pinned third-party key`);
         continue;
       }
+      answeredKey = coveredBy;
       // Only the effect row is signed; resultHash has no third-party attestation.
-    } else if (!effectSignatureCoversRow(e, e.witnessClass === "same-org" ? witnessKey : effectKey)) {
-      effectsOrphaned += 1;
-      problems.push(effectProblem(e, ref));
-      continue;
+    } else {
+      answeredKey = e.witnessClass === "same-org" ? witnessKey : effectKey;
+      if (!effectSignatureCoversRow(e, answeredKey)) {
+        effectsOrphaned += 1;
+        problems.push(effectProblem(e, ref));
+        continue;
+      }
     }
     effectsBound += 1;
     if (ref !== null) boundPrimaryRefs.add(ref);
+    if (answeredKey !== null) answered.push({ witnessClass: classOf(e), keyPem: answeredKey });
   }
+  const extract = extractRootConditions(
+    answered,
+    { record: recordKeys, checkpoint: checkpointKeys, effectPinned: pinnedEffect !== "", witnessPinned: pinnedWitness !== "" },
+    statements,
+  );
 
   const resultMeta = resultRecordMetaByRef(files.inputs, records, problems);
   const unbound = allowsWithoutEffect(
@@ -1773,6 +2089,15 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       : null,
   );
 
+  const allowExpectsRow = attested.some(
+    (rec) => rec.claims.decision === "allow" && typeof rec.claims.ref === "string" && !resultMeta.has(rec.claims.ref),
+  );
+  const complete = completenessOf(allowExpectsRow);
+  const conditions = [...extract.conditions, ...complete.conditions];
+  if (opts.requireUnconditional && conditions.length > 0) {
+    problems.push(`guarantee-conditional: ${[...new Set(conditions.map((c) => c.code))].join(", ")}`);
+  }
+
   const ok =
     problems.length === 0 && signaturesInvalid === 0 && chainBreakAt === null && effectsOrphaned === 0;
   const models = modelsFromInputs(files.inputs, records);
@@ -1801,6 +2126,10 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     problems,
     attestedDecisions: attested,
     attestedCheckpoints: tailed.attestedRows,
+    guarantee: conditions.length > 0 ? "conditional" : "unconditional",
+    conditions,
+    extractRoots: extract.extractRoots,
+    completeness: complete.completeness,
     ...(models.length > 0 ? { models } : {}),
   };
 }

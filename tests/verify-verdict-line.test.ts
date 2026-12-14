@@ -21,6 +21,8 @@ const golden = join(
 const pinned = { source: "pinned", publicKeyPem: null, note: "pinned in this test" };
 const inLedger = { source: "in-ledger", publicKeyPem: null, note: "carried in this test" };
 const anchored = { line: "anchors: 1 receipt", receipts: 1, verified: 1, checked: true };
+/** The golden ledger's self rows carry these conditions whichever trust fields a test sets. */
+const goldenCondition = "conditional: extract-root-is-decider and 2 more";
 
 function withFields(r: VerifyResult, fields: Record<string, unknown>): VerifyResult {
   return { ...r, ...fields } as VerifyResult;
@@ -58,25 +60,28 @@ describe("the last line of verify says what the run could show", () => {
     const lines: string[] = [];
     const code = await runVerify([golden], (s) => lines.push(s));
     assert.equal(code, 0, lines.join("\n"));
-    assert.equal(lines.join("\n").split("\n").at(-1), "VERIFIED (internal consistency only)");
+    assert.equal(lines.join("\n").split("\n").at(-1), `VERIFIED (internal consistency only; ${goldenCondition})`);
   });
 
   it("record key pinned, effect key still from the files: internal consistency only", async () => {
     const r = await verifyLedger(golden);
-    assert.equal(lastLine(withFields(r, { trust: pinned })), "VERIFIED (internal consistency only)");
+    assert.equal(lastLine(withFields(r, { trust: pinned })), `VERIFIED (internal consistency only; ${goldenCondition})`);
   });
 
   it("keys pinned, no checkpoint: the tail is named", async () => {
     const r = await verifyLedger(golden);
     assert.equal(
       lastLine(withFields(r, { trust: pinned, effectTrust: pinned })),
-      "VERIFIED (tail not covered: no checkpoint)",
+      `VERIFIED (tail not covered: no checkpoint; ${goldenCondition})`,
     );
   });
 
   it("keys pinned, checkpoint under a key from the file: internal consistency only", async () => {
     const r = await verifyLedger(golden);
-    assert.equal(lastLine(complete(r, { checkpointTrust: inLedger })), "VERIFIED (internal consistency only)");
+    assert.equal(
+      lastLine(complete(r, { checkpointTrust: inLedger })),
+      `VERIFIED (internal consistency only; ${goldenCondition})`,
+    );
   });
 
   it("operator credentials read from the state directory: internal consistency only", async () => {
@@ -84,11 +89,11 @@ describe("the last line of verify says what the run could show", () => {
     const fromFile = { line: "signatures", trustNote: "note", trustSource: "in-ledger" };
     assert.equal(
       lastLine(complete(r), fromFile as ApprovalSignatureReport),
-      "VERIFIED (internal consistency only)",
+      `VERIFIED (internal consistency only; ${goldenCondition})`,
     );
     assert.equal(
       lastLine(complete(r), undefined, fromFile as ControlSignatureReport),
-      "VERIFIED (internal consistency only)",
+      `VERIFIED (internal consistency only; ${goldenCondition})`,
     );
   });
 
@@ -96,20 +101,20 @@ describe("the last line of verify says what the run could show", () => {
     const r = await verifyLedger(golden);
     assert.equal(
       lastLine(complete(r, { tail: checkpointOf(r, r.decisions - 2, true) })),
-      "VERIFIED (tail not covered: 2 record(s) after the newest checkpoint)",
+      `VERIFIED (tail not covered: 2 record(s) after the newest checkpoint; ${goldenCondition})`,
     );
   });
 
   it("a checkpoint with no record count, or no head in the ledger, does not cover the tail", async () => {
     const r = await verifyLedger(golden);
-    const unknown = "VERIFIED (tail not covered: the newest checkpoint does not reach a known record)";
+    const unknown = `VERIFIED (tail not covered: the newest checkpoint does not reach a known record; ${goldenCondition})`;
     assert.equal(lastLine(complete(r, { tail: checkpointOf(r, null, true) })), unknown);
     assert.equal(lastLine(complete(r, { tail: checkpointOf(r, r.decisions, null) })), unknown);
   });
 
   it("no receipt that verified: rollback is not checked", async () => {
     const r = await verifyLedger(golden);
-    const expected = "VERIFIED (rollback not checked: no anchored checkpoint)";
+    const expected = `VERIFIED (rollback not checked: no anchored checkpoint; ${goldenCondition})`;
     assert.equal(
       lastLine(complete(r, { anchors: { line: "anchors: none", receipts: 0, verified: 0, checked: false } })),
       expected,
@@ -120,9 +125,38 @@ describe("the last line of verify says what the run could show", () => {
     );
   });
 
-  it("every key pinned, the tail covered and a receipt verified: plain VERIFIED", async () => {
+  it("every key pinned, the tail covered and a receipt verified: VERIFIED, still naming the condition", async () => {
     const r = await verifyLedger(golden);
-    assert.equal(lastLine(complete(r)), "VERIFIED");
+    assert.equal(lastLine(complete(r)), `VERIFIED (${goldenCondition})`);
+  });
+
+  it("without a condition every VERIFIED variant reads as it did, and the plain one is bare", async () => {
+    const r = await verifyLedger(golden);
+    const none = { guarantee: "unconditional", conditions: [] };
+    assert.equal(lastLine(withFields(r, none)), "VERIFIED (internal consistency only)");
+    assert.equal(
+      lastLine(withFields(r, { ...none, trust: pinned, effectTrust: pinned })),
+      "VERIFIED (tail not covered: no checkpoint)",
+    );
+    assert.equal(
+      lastLine(complete(r, { ...none, tail: checkpointOf(r, r.decisions - 2, true) })),
+      "VERIFIED (tail not covered: 2 record(s) after the newest checkpoint)",
+    );
+    assert.equal(
+      lastLine(complete(r, { ...none, anchors: { line: "anchors: none", receipts: 0, verified: 0, checked: false } })),
+      "VERIFIED (rollback not checked: no anchored checkpoint)",
+    );
+    assert.equal(lastLine(complete(r, none)), "VERIFIED");
+  });
+
+  it("one condition is named alone; a repeated code counts once", async () => {
+    const r = await verifyLedger(golden);
+    const one = { code: "extract-root-same-operator", detail: "a witness under the same operator" };
+    assert.equal(lastLine(complete(r, { conditions: [one] })), "VERIFIED (conditional: extract-root-same-operator)");
+    assert.equal(
+      lastLine(complete(r, { conditions: [one, { ...one, detail: "a second root" }] })),
+      "VERIFIED (conditional: extract-root-same-operator)",
+    );
   });
 
   it("a ledger that fails stays NOT VERIFIED", async () => {

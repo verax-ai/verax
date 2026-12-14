@@ -456,6 +456,10 @@ function failedVerifyShell(dir: string, problem: string): {
     problems: [problem],
     attestedDecisions: [],
     attestedCheckpoints: [],
+    guarantee: "unconditional",
+    conditions: [],
+    extractRoots: [],
+    completeness: { source: "no-allows", windows: 0, coveredStartMs: null, coveredEndMs: null, rules: [] },
   };
   return {
     result,

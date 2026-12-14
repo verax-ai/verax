@@ -14,7 +14,10 @@
  * that line is printed every time, not buried in a flag.
  * Third-party extracts require reader-held --third-party-key <file> pins
  * (repeatable). Their signed row binds to its decision, but resultHash is
- * unattested. A record, effect or witness key cannot be a third-party pin.
+ * unattested. A record, effect, witness or checkpoint key cannot be a
+ * third-party pin. `--independence <file>` states that a pinned third-party
+ * key belongs to an independent party; `--require-unconditional` fails a run
+ * whose guarantee is conditional.
  */
 import { readFileSync } from "node:fs";
 import { modelIncidentLine, modelIncidentRecord, readModelIncidents } from "./model-incident.ts";
@@ -30,7 +33,7 @@ export const EX_VERIFY_FAILED = 1;
 
 function usage(): string {
   return [
-    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--require-signed-starts] [--operator-credentials <file>] [--json]",
+    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
     "",
     "  <stateDir>        the directory holding decisions.jsonl and effects.jsonl",
     "  --key <file>      verify decision records against a public key you hold,",
@@ -52,7 +55,13 @@ function usage(): string {
     "  --third-party-key <file>",
     "                    pin a downstream effect-extract signer (repeatable).",
     "                    No key is taken from a third-party row. Its resultHash",
-    "                    is not attested. Body record/effect/witness keys refuse.",
+    "                    is not attested. Body record/effect/witness/checkpoint",
+    "                    keys refuse.",
+    "  --independence <file>",
+    "                    your statement that a --third-party-key belongs to an",
+    "                    independent party (repeatable): JSON with publicKeyPem,",
+    "                    party and independent. Without one for a key, its rows",
+    "                    carry extract-independence-unstated.",
     "  --checkpoint-key <file>",
     "                    verify every checkpoint row against a public key you",
     "                    hold, instead of one key taken from the checkpoint",
@@ -71,6 +80,10 @@ function usage(): string {
     "  --anchor-grace-ms <n>",
     "                    the grace for --require-anchored, in milliseconds",
     "                    (default 600000, ten minutes).",
+    "  --require-unconditional",
+    "                    a conditional guarantee becomes the problem",
+    "                    guarantee-conditional: <codes>, so the run fails.",
+    "                    Without it a condition never changes the exit code.",
     "  --require-signed-starts",
     "                    every row of starts.jsonl must be a signed start row.",
     "                    An unsigned row is start-row-unsigned, a line that",
@@ -122,8 +135,9 @@ const CONTROL_NOT_CHECKED: ControlSignatureReport = {
  * it is kept for a run that checked what that takes: every key from the reader,
  * a checkpoint reaching the newest record, and a receipt from a service someone
  * else runs, since only a checkpoint held elsewhere detects a rollback of the
- * files. Anything less names what is missing. The exit code and `--json` are
- * unchanged.
+ * files. Anything less names what is missing. A conditional guarantee is named
+ * on every VERIFIED line, `conditional: <first code>[ and N more]`. The exit
+ * code and `--json` are unchanged.
  */
 /** The line `verax verify` ends on. Shared with `verax report`. */
 export function verdictLine(
@@ -132,20 +146,69 @@ export function verdictLine(
   control: ControlSignatureReport,
 ): string {
   if (!r.ok) return "NOT VERIFIED";
+  const codes = conditionCodes(r);
+  const named = [
+    unverifiedPart(r, approval, control),
+    codes.length === 0
+      ? null
+      : `conditional: ${codes[0]}${codes.length > 1 ? ` and ${codes.length - 1} more` : ""}`,
+  ].filter((part): part is string => part !== null);
+  return named.length === 0 ? "VERIFIED" : `VERIFIED (${named.join("; ")})`;
+}
+
+/** Distinct condition codes, in the order the result lists them. */
+function conditionCodes(r: VerifyResult): string[] {
+  return [...new Set((r.conditions ?? []).map((c) => c.code))];
+}
+
+/** What a VERIFIED run did not check, or null when it checked all of it. */
+function unverifiedPart(
+  r: VerifyResult,
+  approval: ApprovalSignatureReport,
+  control: ControlSignatureReport,
+): string | null {
   const fromFiles =
     [r.trust, r.effectTrust, r.witnessTrust, r.checkpointTrust].some((trust) => trust?.source === "in-ledger") ||
     approval.trustSource === "in-ledger" ||
     control.trustSource === "in-ledger";
-  if (fromFiles || r.trust.source !== "pinned") return "VERIFIED (internal consistency only)";
+  if (fromFiles || r.trust.source !== "pinned") return "internal consistency only";
   const { checkpoint } = r.tail;
-  if (!checkpoint) return "VERIFIED (tail not covered: no checkpoint)";
+  if (!checkpoint) return "tail not covered: no checkpoint";
   if (checkpoint.receiptCount === null || checkpoint.ledgerHoldsRecord !== true) {
-    return "VERIFIED (tail not covered: the newest checkpoint does not reach a known record)";
+    return "tail not covered: the newest checkpoint does not reach a known record";
   }
   const after = r.decisions - checkpoint.receiptCount;
-  if (after > 0) return `VERIFIED (tail not covered: ${after} record(s) after the newest checkpoint)`;
-  if (r.anchors.verified === 0) return "VERIFIED (rollback not checked: no anchored checkpoint)";
-  return "VERIFIED";
+  if (after > 0) return `tail not covered: ${after} record(s) after the newest checkpoint`;
+  if (r.anchors.verified === 0) return "rollback not checked: no anchored checkpoint";
+  return null;
+}
+
+/**
+ * `effectCompleteness` keeps its values for JSON readers. The printed line
+ * says what it is: a cross-check against the unsigned `index.jsonl`.
+ */
+function indexCrossCheckLine(effectCompleteness: string): string {
+  return effectCompleteness === "effect completeness checked"
+    ? "index cross-check: each effect index.jsonl marks was compared with the bound effect rows; the index is unsigned"
+    : "index cross-check: not done; no readable index.jsonl";
+}
+
+function completenessLine(r: VerifyResult): string {
+  return r.completeness?.source === "single-row-only"
+    ? "effect completeness: single-row extracts only; nothing signed states which allows should have a row"
+    : "effect completeness: no attested allow, so no effect row is expected";
+}
+
+function extractRootsLine(r: VerifyResult): string {
+  const roots = r.extractRoots ?? [];
+  if (roots.length === 0) return "extract roots none";
+  return `extract roots ${roots
+    .map(
+      (root) =>
+        `${root.witnessClass}: ${root.rows} row(s), ${root.windows} window(s), key ${root.source}` +
+        (root.sharesDeciderKey === null ? "" : `, shares the ${root.sharesDeciderKey} key`),
+    )
+    .join("; ")}`;
 }
 
 export type CompletedVerify = {
@@ -346,7 +409,9 @@ export function renderVerify(
   );
   lines.push(`              ${r.checkpointTrust.note}`);
   lines.push(r.index.line);
-  lines.push(r.effectCompleteness);
+  lines.push(indexCrossCheckLine(r.effectCompleteness));
+  lines.push(completenessLine(r));
+  lines.push(extractRootsLine(r));
   lines.push(r.inputs.line);
   for (const model of r.models ?? []) {
     const digest = model.digest === null ? "none" : model.digest;
@@ -383,6 +448,8 @@ export function renderVerify(
     for (const p of r.problems.slice(0, 50)) lines.push(`  - ${p}`);
     if (r.problems.length > 50) lines.push(`  ... and ${r.problems.length - 50} more`);
   }
+  const codes = conditionCodes(r);
+  lines.push(`guarantee     ${codes.length === 0 ? "unconditional" : `conditional: ${codes.join(", ")}`}`);
   lines.push("");
   lines.push(verdictLine(r, approval, control));
   // Escape before the join. verify reads a ledger someone else wrote, and a
@@ -468,6 +535,27 @@ export async function runVerify(
     out("verify: --require-anchored needs --anchor-key: a receipt is checked only under a key you supply");
     return EX_VERIFY_FAILED;
   }
+  const independenceStatements: { source: string; text: string | null }[] = [];
+  while (args.includes("--independence")) {
+    const at = args.indexOf("--independence");
+    const path = args[at + 1];
+    if (!path || path.startsWith("-")) {
+      out("verify: --independence needs a file path");
+      return EX_VERIFY_FAILED;
+    }
+    // A file that cannot be read is named by the verifier as an unreadable statement.
+    let text: string | null = null;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch {
+      text = null;
+    }
+    independenceStatements.push({ source: path, text });
+    args.splice(at, 2);
+  }
+  const unconditionalAt = args.indexOf("--require-unconditional");
+  const requireUnconditional = unconditionalAt !== -1;
+  if (requireUnconditional) args.splice(unconditionalAt, 1);
   const signedStartsAt = args.indexOf("--require-signed-starts");
   const requireSignedStarts = signedStartsAt !== -1;
   if (requireSignedStarts) args.splice(signedStartsAt, 1);
@@ -529,6 +617,8 @@ export async function runVerify(
       ...(anchorPublicKeyPem ? { anchorPublicKeyPem } : {}),
       ...(requireAnchored ? { requireAnchored } : {}),
       ...(anchorGraceMs !== undefined ? { anchorGraceMs } : {}),
+      ...(independenceStatements.length > 0 ? { independenceStatements } : {}),
+      ...(requireUnconditional ? { requireUnconditional } : {}),
     });
   } catch (err) {
     const problem = err instanceof Error ? err.message : "ledger could not be read";
@@ -559,6 +649,10 @@ export async function runVerify(
       problems: [problem],
       attestedDecisions: [],
       attestedCheckpoints: [],
+      guarantee: "unconditional",
+      conditions: [],
+      extractRoots: [],
+      completeness: { source: "no-allows", windows: 0, coveredStartMs: null, coveredEndMs: null, rules: [] },
     };
     const starts = readStartSummary(dir, publicKeyPem ?? null, publicKeyPem ? "pinned" : "none", {
       requireSigned: requireSignedStarts,

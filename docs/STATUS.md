@@ -1238,6 +1238,62 @@ starting the body.
 Reading every closed piece's effects file can make the first open after the
 upgrade slower on a large ledger.
 
+## Extract roots, the guarantee and effect completeness — unreleased
+
+`verax verify` names every key that answered for an effect row: `extractRoots`
+in `--json` and the `extract roots` line, each with its witness class, rows,
+windows, key source and any decider key it shares. It also says what the result
+rests on that the files cannot show: `conditions`, `guarantee` and the
+`guarantee` line. Decision profile -04 MUST-DP-9 asks a verifier to state the
+extract root and to downgrade the guarantee when that root is the Decider or
+shares its key; it does not ask for independence. The conditions:
+
+- `extract-root-is-decider`: a row signed under the body's own effect key
+  (`self`), including `duplicate-effect` rows and rows written while the witness
+  did not answer.
+- `extract-root-same-operator`: a `same-org` row. The witness runs under the
+  same operator.
+- `extract-root-shares-decider-key`: an extract key equal to the record key or
+  the checkpoint key, compared as SPKI DER. The witness signs checkpoints and
+  effect rows with one key, so every witnessed ledger carries this one.
+- `extract-independence-unstated`: a third-party row verified under a
+  `--third-party-key` for which no `--independence <file>` says
+  `"independent": true` and names a party. The file is JSON with
+  `publicKeyPem`, `party` and `independent`. A statement that says
+  `independent: false`, names no party, or disagrees with another statement for
+  the same key leaves the condition in place; it is not a refusal.
+- `unauthenticated-extract`: an extract key taken from the files, not pinned.
+- `single-row-extracts-only` (MUST-DP-12): Verax signs one Effect Extract per
+  effect row, with the window `[timestampMs, timestampMs + 1)`: single-row
+  extracts (decision profile -04 section 6.1). Under -04 a reader learns which
+  allows should have a row from window extracts, and Verax writes none. So
+  nothing signed says which allows should have a row: Verax holds every attested
+  allow to a row by a rule of its own, the allowance after the newest record,
+  and the unsigned `index.jsonl` is not that statement. Raised only when the
+  ledger holds an attested allow; the `effect completeness` line and the
+  `completeness` member in `--json` say the same. The line that compares
+  `index.jsonl` with the bound rows is now printed as `index cross-check`; the
+  `effectCompleteness` member keeps its values.
+
+A condition never changes `ok`, `problems` or the exit code. Every `VERIFIED`
+line names it, after what the run did not check where there is something:
+`VERIFIED (conditional: extract-root-same-operator and 2 more)`,
+`VERIFIED (internal consistency only; conditional: ...)`. `verax report`
+carries the same verdict. `--require-unconditional` turns a conditional
+guarantee into the problem `guarantee-conditional: <codes>`, so the run fails.
+Three refusals are new: `third-party key equals checkpoint key; not accepted
+for third-party rows`; `independence-statement-unreadable: <file>` for a file
+that cannot be read, is not JSON, has a member of the wrong type or names a key
+that does not parse; and `independence-statement-key-not-third-party: <SPKI
+SHA-256>` for a statement naming a key that is not an accepted
+`--third-party-key`, which takes in every record, effect, witness and
+checkpoint key.
+
+What stays unproven: no ledger Verax writes today that holds an attested allow
+reaches an unconditional guarantee, since its extracts are single-row. An
+independence statement is the reader's own file: the profile can name it but
+not prove it, and Verax does not check who wrote it.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a
