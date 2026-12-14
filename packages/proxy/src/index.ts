@@ -23,6 +23,7 @@ export {
   createApprovalBudgetGuard,
   enqueueApprovalCommand,
   loadApprovalsFromDir,
+  loadApprovalLinesFromDir,
 } from "./approvals.ts";
 export {
   loadDecisionRefsFromDir,

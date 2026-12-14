@@ -325,7 +325,9 @@ function readDecisionLines(stateDir: string): DecisionClaims[] {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw err;
     }
-    claims.push(...claimsOfLines(fileLines(text)));
+    // A file can hold more lines than the piece limit. Spreading them into
+    // push throws once the argument list passes the engine's limit.
+    for (const claim of claimsOfLines(fileLines(text))) claims.push(claim);
   }
   return claims;
 }
@@ -459,7 +461,8 @@ export function loadReconcileLedgerFromDir(stateDir: string, opts: { approvals?:
   for (const path of decisionPaths(stateDir)) {
     const read = readLedgerLines(path);
     unreadLines += read.unread;
-    decisionLines.push(...read.lines);
+    // Same limit as readDecisionLines: one piece can be larger than a spread allows.
+    for (const line of read.lines) decisionLines.push(line);
   }
   const claims = claimsOfLines(decisionLines);
   const decisionForwardedHashes = forwardedHashesOf(claims, function* () {

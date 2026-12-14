@@ -277,6 +277,11 @@ export function createBodyServices(opts: {
         return memoryBelongsToOtherTenant(opts.stateDir, id, tenantKey(principal), store);
       }
       if (call.name === "audit.explain") {
+        // A left-out inputs line is not copied into the record. The owner
+        // cannot be named, so the call is a signed deny (`tenant-mismatch`).
+        // That is deliberate: see docs/STATUS.md, "Ledger lines with a
+        // repeated member name". The explain answer itself stays the parsed
+        // one, because that answer is hashed and signed.
         const ref = call.arguments.ref;
         if (typeof ref !== "string" || ref === "") return false;
         const decisions = await ledger.decisions();

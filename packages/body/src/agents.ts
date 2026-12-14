@@ -5,7 +5,7 @@
 // end of the ledger, so the answer costs the window and not the ledger.
 
 import { parseInventory } from "@verax-ai/inventory";
-import { loadApprovalsFromDir, type FileLedger } from "@verax-ai/proxy";
+import { loadApprovalLinesFromDir, type FileLedger } from "@verax-ai/proxy";
 
 import { matchingInputs } from "./inputs-read.ts";
 import { readInventoryFile } from "./inventory-file.ts";
@@ -31,6 +31,8 @@ export type AgentsAnswer = {
   agents: AgentRow[];
   /** Decisions in the window whose inputs document was not found or did not match its hash. */
   unattributed: number;
+  /** Approval lines left out for a repeated member name. Absent when none were. */
+  unreadLines?: number;
 };
 
 export async function agentsWindow(opts: {
@@ -66,7 +68,8 @@ export async function agentsWindow(opts: {
     else if (d.claims.decision === "defer") row.deferred += 1;
     if (row.lastMs === null || d.claims.timestampMs > row.lastMs) row.lastMs = d.claims.timestampMs;
   }
-  for (const approval of loadApprovalsFromDir(opts.stateDir)) {
+  const approvals = loadApprovalLinesFromDir(opts.stateDir);
+  for (const approval of approvals.rows) {
     if (approval.status === "pending") rowFor(approval.brain).pending += 1;
   }
   const door = readInventoryFile(opts.inventoryFile);
@@ -84,5 +87,11 @@ export async function agentsWindow(opts: {
   const agents = [...byBrain.values()].sort(
     (a, b) => b.pending - a.pending || (b.lastMs ?? -1) - (a.lastMs ?? -1) || a.brain.localeCompare(b.brain),
   );
-  return { fromMs: opts.fromMs, toMs: opts.toMs, agents, unattributed };
+  return {
+    fromMs: opts.fromMs,
+    toMs: opts.toMs,
+    agents,
+    unattributed,
+    ...(approvals.unread > 0 ? { unreadLines: approvals.unread } : {}),
+  };
 }

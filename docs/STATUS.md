@@ -1390,6 +1390,21 @@ nothing about a branch shown to another reader. A piece that closed while the
 witness was down has no checkpoint, and that window is not named on its own:
 the tail is still computed from the newest checkpoint.
 
+## Ledger lines with a repeated member name — unreleased
+
+`verax verify` refuses a JSON line that repeats a member name, as
+`json-duplicate-key`. A reporting reader (`verax explain`) leaves that line
+out, counts it, and does not pass. `audit.explain` and the operator contest
+read stay on the parsed answer: `JSON.parse` keeps the last value. That answer
+is hashed and signed, so the reporting change does not move a signed hash.
+
+The tenant gate on `audit.explain` is the exception. A left-out inputs line is
+not copied into the record. The owner cannot be named, and the call is a
+signed deny, `tenant-mismatch`. That deny is deliberate.
+
+A left-out revocation line still refuses every token, before any record is
+written. The refusal is named `revocation-unreadable`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

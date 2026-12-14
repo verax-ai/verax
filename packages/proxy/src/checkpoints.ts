@@ -42,6 +42,34 @@ export function loadCheckpoints(dir: string): SignedCheckpoint[] & { unread: num
   return Object.assign(out, { unread });
 }
 
+/**
+ * The checkpoint rows `JSON.parse` keeps, including a line with a repeated
+ * member name at its last value. `explain` hashes this answer into the
+ * ledger. The reporting reader is `loadCheckpoints`, which leaves that line out.
+ */
+export function loadParsedCheckpoints(dir: string): SignedCheckpoint[] {
+  let text: string;
+  try {
+    text = readFileSync(checkpointsPath(dir), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  const out: SignedCheckpoint[] = [];
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    try {
+      const row = JSON.parse(line) as SignedCheckpoint;
+      if (row && typeof row === "object" && row.claims && typeof row.coseHex === "string") {
+        out.push(row);
+      }
+    } catch {
+      // skip a truncated line; the next honest row still loads
+    }
+  }
+  return out;
+}
+
 function isCheckpointRow(row: unknown): row is SignedCheckpoint {
   if (!row || typeof row !== "object" || Array.isArray(row)) return false;
   const rec = row as { claims?: unknown; coseHex?: unknown };

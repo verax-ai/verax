@@ -3,7 +3,7 @@
  * A running body holds `ledger.lock`; this command has to work beside it.
  * The model line uses the same escapes as `verax model pin`.
  */
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 
 import type { SignedDecisionRecord } from "@cedulon/core";
 import {
@@ -26,6 +26,8 @@ const USAGE = `usage: verax explain <stateDir> <ref>
   the rule and the record id of the call that tainted the session.
   A ledger line with a repeated member name is left out; their number is
   printed as unread-lines and the exit code is then 1.
+  When the asked ref sits on a line left out, the command names that ref
+  as left out and prints the count. It does not call the ref unknown.
   Does not take the ledger lock.
 `;
 
@@ -49,6 +51,24 @@ function leftOutCount(leftOut: LeftOut): number {
   let n = 0;
   for (const lines of leftOut.values()) n += lines.size;
   return n;
+}
+
+/** The closing quote is part of the needle, so `"ref":"n"` is not `"ref":"n1"`. */
+function leftOutNamesRef(leftOut: LeftOut, ref: string): boolean {
+  const needle = `"ref":${JSON.stringify(ref)}`;
+  for (const [path, nums] of leftOut) {
+    let text: string;
+    try {
+      text = readFileSync(path, "utf8");
+    } catch {
+      continue;
+    }
+    const lines = text.split("\n");
+    for (const n of nums) {
+      if ((lines[n - 1] ?? "").includes(needle)) return true;
+    }
+  }
+  return false;
 }
 
 function asEffect(value: unknown): LedgerEffect | null {
@@ -130,10 +150,10 @@ export async function runExplain(
     stderr.write(code === "ENOENT" ? "explain-failed: no such directory\n" : "explain-failed: not a directory\n");
     return 1;
   }
+  const leftOut: LeftOut = new Map();
   try {
-    const leftOut: LeftOut = new Map();
     const inputsLog = new CheckedInputsLog(() => listPieceFiles(stateDir).map((piece) => piece.inputs));
-    const result = await explain(readOnlyLedger(stateDir, leftOut), ref, { inputsLog });
+    const result = await explain(readOnlyLedger(stateDir, leftOut), ref, { inputsLog, reportLeftOut: true });
     const unreadLines = leftOutCount(leftOut) + (result.unreadLines ?? 0);
     if (result.modelUnverified) {
       stdout.write("model unverified\n");
@@ -165,6 +185,12 @@ export async function runExplain(
   } catch (err) {
     const message = err instanceof Error ? err.message : "explain-failed";
     if (message.startsWith("explain-unknown-ref:")) {
+      const asked = message.slice("explain-unknown-ref:".length);
+      if (leftOutNamesRef(leftOut, asked)) {
+        stderr.write(`explain-failed: ref ${terminalText(asked)} left out\n`);
+        stderr.write(`unread-lines: ${leftOutCount(leftOut)}\n`);
+        return 1;
+      }
       stderr.write(`explain-failed: unknown ref\n`);
       return 1;
     }

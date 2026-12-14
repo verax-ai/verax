@@ -740,7 +740,9 @@ function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut
       },
     ];
   }
-  const { pending, problems } = pendingAnchors(stateDir, service);
+  // The witness calls pendingAnchors without this check, so a repeated member
+  // name there still keeps its last value. Doctor reports the line verify refuses.
+  const { pending, problems } = pendingAnchors(stateDir, service, { checkLines: true });
   if (problems.length > 0) {
     return [{ id: "anchor", level: "fail", detail: `anchors at ${service} cannot be read: ${problems[0]}` }];
   }

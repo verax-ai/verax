@@ -43,6 +43,9 @@ const ALLOWED = new Set([
   "createApprovalBudgetGuard",
   "enqueueApprovalCommand",
   "loadApprovalsFromDir",
+  // The agents list, the ledger API and the operator door count a line left
+  // out. The write path stays on loadApprovalsFromDir.
+  "loadApprovalLinesFromDir",
   "loadEffectsFromDir",
   "parseChannelJsonl",
   "parseCardCsv",
