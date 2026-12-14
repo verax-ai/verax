@@ -823,12 +823,15 @@ function witnessTrustOf(
     };
   }
   if (pinned.length > 1) {
+    const verifiedSame = answered.filter((row) => row.witnessClass === "same-org").length;
+    const covered =
+      verifiedSame >= sameOrgCount
+        ? "each same-org row verified under one of them"
+        : `${verifiedSame} of ${sameOrgCount} same-org row(s) verified under one of them`;
     return {
       source: "pinned",
       publicKeyPem: pinned[0]!,
-      note:
-        `verified against ${pinned.length} keys the reader supplied, not ones taken from these files; ` +
-        "each same-org row verified under one of them",
+      note: `verified against ${pinned.length} keys the reader supplied, not ones taken from these files; ${covered}`,
       ...listed,
     };
   }

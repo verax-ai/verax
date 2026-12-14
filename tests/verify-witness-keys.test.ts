@@ -185,6 +185,16 @@ describe("witness keys: a ledger across the change to a separate extract key", (
     ]);
   });
 
+  it("two pins that leave rows unverified: the witness line counts the rows that verified, it does not say each did", async () => {
+    const dir = ledger(ACROSS, shared);
+    const r = await verify(dir, { witnessPublicKeyPem: [extract.publicKeyPem, stranger.publicKeyPem] });
+    assert.equal(r.ok, false);
+    assert.doesNotMatch(r.witnessTrust.note, /each same-org row verified/);
+    assert.match(r.witnessTrust.note, /; 2 of 5 same-org row\(s\) verified under one of them$/);
+    const all = await verify(dir, { witnessPublicKeyPem: [shared.publicKeyPem, extract.publicKeyPem] });
+    assert.match(all.witnessTrust.note, /; each same-org row verified under one of them$/);
+  });
+
   it("T-A8: the repeatable --witness-key verifies the ledger and the line names two keys you supplied", async () => {
     const dir = ledger(ACROSS, shared);
     const args = [dir, ...pins, "--witness-key", pemFile(shared.publicKeyPem)];
