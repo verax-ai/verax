@@ -139,6 +139,8 @@ export type ApprovalSignatureReport = {
   signedAfterRemoval: number;
   unsignedHttp: number;
   cli: number;
+  /** Ledger lines left out for a repeated member name; any makes `ok` false. */
+  unreadLines: number;
   line: string;
   trustSource: "pinned" | "in-ledger" | "none";
   trustNote: string;
@@ -150,19 +152,35 @@ const FILE_NOTE =
 const NO_KEY_NOTE = "no operator key was found in these files";
 
 /**
- * Ledger lines to parse. A line with a repeated member name is left out:
- * `JSON.parse` would keep the last value, and `verify` already refuses that
- * line as `json-duplicate-key`, so no report reads a value verify refused.
+ * Ledger lines to parse, and how many were left out. A line with a repeated
+ * member name is left out: `JSON.parse` would keep the last value, and
+ * `verify` already refuses that line as `json-duplicate-key`. A report that
+ * left a line out cannot say its check passed, so it counts them.
  */
-export function readLines(path: string): string[] {
+export function readLedgerLines(path: string): { lines: string[]; unread: number } {
+  let text: string;
   try {
-    return readFileSync(path, "utf8")
-      .split("\n")
-      .filter((line) => line !== "" && jsonDuplicateMemberName(line) === null);
+    text = readFileSync(path, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { lines: [], unread: 0 };
     throw err;
   }
+  const lines: string[] = [];
+  let unread = 0;
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    if (jsonDuplicateMemberName(line) !== null) unread += 1;
+    else lines.push(line);
+  }
+  return { lines, unread };
+}
+
+export function readLines(path: string): string[] {
+  return readLedgerLines(path).lines;
+}
+
+export function unreadLinesSegment(count: number): string {
+  return count > 0 ? ` | unread-lines ${count}` : "";
 }
 
 type ApproverOnDisk = {
@@ -308,15 +326,19 @@ export async function verifyApprovalSignatures(
   // only the row the allow's signed inputsHash names speaks for that allow.
   const inputsByRef = new Map<string, Map<string, ApproverOnDisk | null>>();
   const removalByRef = new Map<string, Map<string, string>>();
+  let unreadLines = 0;
   for (const piece of listPieceFiles(stateDir)) {
-    for (const line of readLines(piece.decisions)) {
+    const decisionLines = readLedgerLines(piece.decisions);
+    const inputLines = readLedgerLines(piece.inputs);
+    unreadLines += decisionLines.unread + inputLines.unread;
+    for (const line of decisionLines.lines) {
       try {
         decisions.push(JSON.parse(line) as SignedDecisionRecord);
       } catch {
         // A line that does not parse is the ledger statement's problem.
       }
     }
-    for (const line of readLines(piece.inputs)) {
+    for (const line of inputLines.lines) {
       try {
         const row = JSON.parse(line) as { ref?: unknown; inputs?: { approver?: ApproverOnDisk } };
         if (typeof row.ref !== "string" || row.inputs === undefined) continue;
@@ -395,13 +417,14 @@ export async function verifyApprovalSignatures(
 
   const originSuffix = origins.length === 0 ? "" : ` | origin ${origins.join(", ")}`;
   const report: ApprovalSignatureReport = {
-    ok: signedFailed === 0 && signedAfterRemoval === 0,
+    ok: signedFailed === 0 && signedAfterRemoval === 0 && unreadLines === 0,
     signedVerified,
     signedFailed,
     signedAfterRemoval,
     unsignedHttp,
     cli,
-    line: `approval signatures  signed-verified ${signedVerified} | signed-failed ${signedFailed} | unsigned-http ${unsignedHttp} | cli ${cli}${other > 0 ? ` | other ${other}` : ""}${originSuffix}${signedAfterRemovalSegment(signedAfterRemoval)}`,
+    unreadLines,
+    line: `approval signatures  signed-verified ${signedVerified} | signed-failed ${signedFailed} | unsigned-http ${unsignedHttp} | cli ${cli}${other > 0 ? ` | other ${other}` : ""}${originSuffix}${signedAfterRemovalSegment(signedAfterRemoval)}${unreadLinesSegment(unreadLines)}`,
     trustSource: trust.trustSource,
     trustNote: trust.trustNote,
   };
