@@ -49,8 +49,10 @@
  *               A `self` row is checked under the effect key:
  *               `effectPublicKeyPem` when the reader pins one, otherwise the
  *               first receipt key on a `self` row. A `same-org` row is checked
- *               under the witness key: `witnessPublicKeyPem` when the reader
- *               pins one, otherwise the first receipt key on a `same-org` row.
+ *               under a witness key: one of `witnessPublicKeyPem` when the
+ *               reader pins one or more, otherwise the key the same-org rows
+ *               carry (see `witnessKeysTaken`), and the key that verified it
+ *               is the one named for it.
  *               Pinning one of those keys and leaving the other to the file
  *               does not verify: a pinned effect key with any `same-org` row
  *               requires a pinned witness key, and a pinned witness key with
@@ -157,8 +159,25 @@ import {
 export type VerifyTrust = {
   /** `pinned`: the caller supplied the key. `in-ledger`: read from the records. */
   source: "pinned" | "in-ledger" | "none";
+  /** The key, or the first of `keys` when there are more. */
   publicKeyPem: string | null;
   note: string;
+  /**
+   * `witnessTrust` only, and only when more than one witness key was pinned
+   * or taken from the rows: each key, in the order pinned or met, with the
+   * same-org rows that verified under it. Keys taken from the rows show the
+   * files are internally consistent, not that either key is trusted.
+   */
+  keys?: VerifyTrustKey[];
+};
+
+/** One witness key and the same-org rows it answered. */
+export type VerifyTrustKey = {
+  publicKeyPem: string;
+  /** Same-org rows that verified under this key, `duplicate-effect` rows included. */
+  rows: number;
+  /** The ref of each of those rows, in ledger order; a `duplicate-effect` row repeats its call's ref. */
+  refs: string[];
 };
 
 export type VerifyResult = {
@@ -322,8 +341,13 @@ export type VerifyOptions = {
   effectPublicKeyPem?: string;
   /** Out-of-band pins only. Third-party resultHash is never attested by the extract. */
   thirdPartyPublicKeyPems?: string[];
-  /** Verify `same-org` effect rows against this key instead of the one those rows carry. */
-  witnessPublicKeyPem?: string;
+  /**
+   * Verify each `same-org` effect row against this key, or against one of
+   * these keys, instead of a key those rows carry. A ledger written across
+   * the witness's change to a separate extract key needs both: the old shared
+   * key and the extract key.
+   */
+  witnessPublicKeyPem?: string | readonly string[];
   /** Verify every checkpoint row against this key instead of one key taken from the file. */
   checkpointPublicKeyPem?: string;
   /** The Transparency Service key that receipts in `checkpoint-anchors.jsonl` are checked under. */
@@ -669,7 +693,109 @@ function firstReceiptKey(rows: readonly EffectOnDisk[], sameOrg: boolean): strin
 const AGREE =
   "this shows the files are internally consistent, not that the key was ever trusted. Pin a key you hold to check that.";
 
-function witnessTrustOf(pinned: string, taken: string | null, sameOrgCount: number): VerifyTrust {
+/** The reader's witness pins, trimmed, empty ones dropped, each key once. */
+function witnessPinsOf(pinned: string | readonly string[] | undefined): string[] {
+  const list: readonly unknown[] = typeof pinned === "string" ? [pinned] : (pinned ?? []);
+  const keys: string[] = [];
+  for (const raw of list) {
+    const key = typeof raw === "string" ? raw.trim() : "";
+    if (key === "" || keys.some((known) => known === key || samePublicKey(known, key))) continue;
+    keys.push(key);
+  }
+  return keys;
+}
+
+type WitnessKeysTaken = {
+  keys: string[];
+  /** Where the second key's rows begin: effect row number in ledger order, from 1. */
+  switchAt: { row: number; ref: string | null } | null;
+  /** Why a second key the rows carry was not taken, or null. */
+  notTaken: string | null;
+  /** How many distinct keys the same-org rows carry. */
+  carried: number;
+};
+
+const NOTHING_TAKEN: WitnessKeysTaken = { keys: [], switchAt: null, notTaken: null, carried: 0 };
+
+/**
+ * With no `witnessPublicKeyPem`, the key a same-org row is checked under is
+ * taken from the same-org rows. A ledger written across the witness's change
+ * to a separate extract key holds rows under the old key, which also signed
+ * its checkpoints, and then rows under the extract key. Two keys are taken,
+ * the first and the second the rows carry, only when all of these hold:
+ *
+ * - every row under the first key comes before every row under the second
+ *   (one switch, in ledger order);
+ * - the first key is the key of a checkpoint that verified;
+ * - the second key is none of the record, effect and checkpoint keys these
+ *   files and the pins name.
+ *
+ * Otherwise only the first is taken, as before, and a row under another key
+ * does not verify. A one-switch order alone is not evidence of the change:
+ * nothing the witness says about itself, and no unsigned marker on a row, is
+ * read as one. Either way the keys came from these files: agreement is not
+ * trust.
+ */
+function witnessKeysTaken(
+  rows: readonly EffectOnDisk[],
+  known: {
+    checkpointVerified: string | null;
+    record: readonly (string | null | undefined)[];
+    effect: readonly (string | null | undefined)[];
+    checkpoint: readonly (string | null | undefined)[];
+  },
+): WitnessKeysTaken {
+  const distinct: { key: string; first: number; last: number; ref: string | null }[] = [];
+  rows.forEach((row, index) => {
+    if (row.witnessClass !== "same-org") return;
+    const pem = row.receipt?.publicKeyPem;
+    if (!isPublicKeyPem(pem)) return;
+    const seen = distinct.find((d) => d.key === pem || samePublicKey(d.key, pem));
+    if (seen) {
+      seen.last = index;
+      return;
+    }
+    distinct.push({ key: pem, first: index, last: index, ref: typeof row.row?.ref === "string" ? row.row.ref : null });
+  });
+  const [first, second] = distinct;
+  if (first === undefined) return NOTHING_TAKEN;
+  const one = (notTaken: string | null): WitnessKeysTaken => ({
+    keys: [first.key],
+    switchAt: null,
+    notTaken,
+    carried: distinct.length,
+  });
+  if (second === undefined) return one(null);
+  if (distinct.length > 2) return one(`the same-org rows carry ${distinct.length} keys`);
+  if (first.last > second.first) return one("the rows switch between the two keys more than once");
+  if (known.checkpointVerified === null) {
+    return one("no checkpoint verified, so the first key is not shown to be the checkpoint key");
+  }
+  if (!samePublicKey(first.key, known.checkpointVerified)) {
+    return one("the first key is not the key of a checkpoint that verified");
+  }
+  const roles = [
+    ["record", known.record],
+    ["effect", known.effect],
+    ["checkpoint", known.checkpoint],
+  ] as const;
+  for (const [role, keys] of roles) {
+    if (keys.some((key) => samePublicKey(second.key, key))) return one(`the second key is also the ${role} key`);
+  }
+  return {
+    keys: [first.key, second.key],
+    switchAt: { row: second.first + 1, ref: second.ref },
+    notTaken: null,
+    carried: 2,
+  };
+}
+
+function witnessTrustOf(
+  pinned: readonly string[],
+  taken: WitnessKeysTaken,
+  sameOrgCount: number,
+  answered: readonly AnsweredRow[],
+): VerifyTrust {
   if (sameOrgCount === 0) {
     return {
       source: "none",
@@ -677,18 +803,60 @@ function witnessTrustOf(pinned: string, taken: string | null, sameOrgCount: numb
       note: "no same-org effects, so no witness key was used",
     };
   }
-  if (pinned !== "") {
+  const used = pinned.length > 0 ? pinned : taken.keys;
+  const listed: Pick<VerifyTrust, "keys"> =
+    used.length > 1
+      ? {
+          keys: used.map((key) => {
+            const refs = answered
+              .filter((row) => row.witnessClass === "same-org" && row.keyPem === key)
+              .map((row) => row.ref ?? "(missing)");
+            return { publicKeyPem: key, rows: refs.length, refs };
+          }),
+        }
+      : {};
+  if (pinned.length === 1) {
     return {
       source: "pinned",
-      publicKeyPem: pinned,
+      publicKeyPem: pinned[0]!,
       note: "verified against a key the reader supplied, not one taken from these files",
     };
   }
-  if (taken) {
+  if (pinned.length > 1) {
+    return {
+      source: "pinned",
+      publicKeyPem: pinned[0]!,
+      note:
+        `verified against ${pinned.length} keys the reader supplied, not ones taken from these files; ` +
+        "each same-org row verified under one of them",
+      ...listed,
+    };
+  }
+  const [first, second] = taken.keys;
+  if (first !== undefined && second !== undefined && taken.switchAt !== null) {
+    const at = taken.switchAt;
     return {
       source: "in-ledger",
-      publicKeyPem: taken,
-      note: `verified against the key carried in the same-org effects themselves: ${AGREE}`,
+      publicKeyPem: first,
+      note:
+        `two keys taken from the rows, switching at row ${at.row}; the first is the checkpoint key; ` +
+        `agreement is not trust. Row ${at.row} counts the effect rows in ledger order from 1 ` +
+        `(ref ${at.ref ?? "(missing)"}). This shows the files are internally consistent, not that either ` +
+        "key was ever trusted. Pin both keys with --witness-key to check that.",
+      ...listed,
+    };
+  }
+  if (first !== undefined) {
+    const pinThem = taken.carried > 2 ? "pin each witness key" : "pin both keys";
+    return {
+      source: "in-ledger",
+      publicKeyPem: first,
+      note:
+        taken.notTaken === null
+          ? `verified against the key carried in the same-org effects themselves: ${AGREE}`
+          : "verified against the key carried in the first same-org row; the other key the same-org rows carry " +
+            `was not taken (${taken.notTaken}), so their rows under it do not verify: ${pinThem} with --witness-key ` +
+            `to check them. ${AGREE}`,
     };
   }
   return {
@@ -889,8 +1057,8 @@ function noteEffectCompleteness(
   return EFFECT_COMPLETENESS_CHECKED;
 }
 
-/** A row that verified, and the key it verified under. */
-type AnsweredRow = { witnessClass: VerifyExtractRoot["witnessClass"]; keyPem: string };
+/** A row that verified, the key it verified under, and its ref. */
+type AnsweredRow = { witnessClass: VerifyExtractRoot["witnessClass"]; keyPem: string; ref: string | null };
 
 type IndependenceStatement = { party: string; independent: boolean };
 
@@ -1955,7 +2123,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       effectsDeferred: [],
       trust: { source: "none", publicKeyPem: null, note: "no records, so no key was used" },
       effectTrust: effectTrustOf(opts.effectPublicKeyPem?.trim() ?? "", null, 0),
-      witnessTrust: witnessTrustOf(opts.witnessPublicKeyPem?.trim() ?? "", null, 0),
+      witnessTrust: witnessTrustOf(witnessPinsOf(opts.witnessPublicKeyPem), NOTHING_TAKEN, 0, []),
       checkpointTrust: emptyTail.checkpointTrust,
       index: emptyIndex.index,
       effectCompleteness,
@@ -2071,22 +2239,34 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   }
   const effectRows = locatedEffects.map((located) => located.effect);
   const pinnedEffect = opts.effectPublicKeyPem?.trim() ?? "";
-  const pinnedWitness = opts.witnessPublicKeyPem?.trim() ?? "";
+  const pinnedWitness = witnessPinsOf(opts.witnessPublicKeyPem);
   const selfKeyTaken = firstReceiptKey(effectRows, false);
-  const sameKeyTaken = firstReceiptKey(effectRows, true);
   const effectKey = pinnedEffect !== "" ? pinnedEffect : selfKeyTaken;
-  const witnessKey = pinnedWitness !== "" ? pinnedWitness : sameKeyTaken;
   const selfCount = effectRows.filter((row) => row.witnessClass === "self").length;
   const sameCount = effectRows.filter((row) => row.witnessClass === "same-org").length;
   const recordKeys = [anahtar, ...records.map(r => r.publicKeyPem)];
+  const effectKeys = [effectKey, ...effectRows.filter(e => e.witnessClass === "self").map(e => e.receipt?.publicKeyPem)];
   // The checkpoint key is pinned or carried by checkpoint rows, the same two
   // places tailStatement takes it from.
   const checkpointKeys = [opts.checkpointPublicKeyPem?.trim() ?? "", ...checkpointKeysCarried(dir)];
+  // Read before the effect rows: a second witness key is taken from the rows
+  // only when a checkpoint verified. Its problems keep their place below.
+  const tailed = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs, attested);
+  const taken =
+    pinnedWitness.length > 0
+      ? NOTHING_TAKEN
+      : witnessKeysTaken(effectRows, {
+          checkpointVerified: tailed.attestedRows.length > 0 ? tailed.checkpointTrust.publicKeyPem : null,
+          record: recordKeys,
+          effect: effectKeys,
+          checkpoint: checkpointKeys,
+        });
+  const witnessKeys = pinnedWitness.length > 0 ? pinnedWitness : taken.keys;
   const thirdPartyKeys = (opts.thirdPartyPublicKeyPems ?? []).filter((key) => {
     const roles = [
       ["record", recordKeys],
-      ["effect", [effectKey, ...effectRows.filter(e => e.witnessClass === "self").map(e => e.receipt?.publicKeyPem)]],
-      ["witness", [witnessKey, ...effectRows.filter(e => e.witnessClass === "same-org").map(e => e.receipt?.publicKeyPem)]],
+      ["effect", effectKeys],
+      ["witness", [...witnessKeys, ...effectRows.filter(e => e.witnessClass === "same-org").map(e => e.receipt?.publicKeyPem)]],
       ["checkpoint", checkpointKeys],
     ] as const;
     for (const [role, known] of roles) {
@@ -2101,15 +2281,22 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   });
   const statements = independenceStatementsOf(opts.independenceStatements ?? [], thirdPartyKeys, problems);
   const effectTrust = effectTrustOf(pinnedEffect, selfKeyTaken, selfCount);
-  const witnessTrust = witnessTrustOf(pinnedWitness, sameKeyTaken, sameCount);
-  if (pinnedEffect !== "" && pinnedWitness === "" && sameCount > 0) {
+  if (pinnedEffect !== "" && pinnedWitness.length === 0 && sameCount > 0) {
     problems.push("same-org rows need --witness-key when --effect-key is pinned");
   }
-  if (pinnedWitness !== "" && pinnedEffect === "" && selfCount > 0) {
+  if (pinnedWitness.length > 0 && pinnedEffect === "" && selfCount > 0) {
     problems.push("self rows need --effect-key when --witness-key is pinned");
   }
   noteEd25519(effectKey, problems);
-  noteEd25519(witnessKey, problems);
+  for (const key of witnessKeys) noteEd25519(key, problems);
+  // A same-org row verifies under one of the witness keys, and the one that
+  // verified it is the key named for it; any other row under the effect key.
+  const coveringKey = (e: EffectOnDisk): string | null =>
+    e.witnessClass === "same-org"
+      ? (witnessKeys.find((key) => effectSignatureCoversRow(e, key)) ?? null)
+      : effectSignatureCoversRow(e, effectKey)
+        ? effectKey
+        : null;
   let effects = effectRows.length;
   let effectsBound = 0;
   let effectsOrphaned = 0;
@@ -2162,14 +2349,14 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
         );
         continue;
       }
-      const rowKey = e.witnessClass === "same-org" ? witnessKey : effectKey;
-      if (!effectSignatureCoversRow(e, rowKey)) {
+      const rowKey = coveringKey(e);
+      if (rowKey === null) {
         effectsOrphaned += 1;
         problems.push(effectProblem(e, ref));
         continue;
       }
       effectsBound += 1;
-      if (rowKey !== null) answered.push({ witnessClass: classOf(e), keyPem: rowKey });
+      answered.push({ witnessClass: classOf(e), keyPem: rowKey, ref });
       continue;
     }
     if (ref !== null && primarySeen.has(ref)) {
@@ -2247,8 +2434,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       answeredKey = coveredBy;
       // Only the effect row is signed; resultHash has no third-party attestation.
     } else {
-      answeredKey = e.witnessClass === "same-org" ? witnessKey : effectKey;
-      if (!effectSignatureCoversRow(e, answeredKey)) {
+      answeredKey = coveringKey(e);
+      if (answeredKey === null) {
         effectsOrphaned += 1;
         problems.push(effectProblem(e, ref));
         continue;
@@ -2256,11 +2443,17 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     }
     effectsBound += 1;
     if (ref !== null) boundPrimaryRefs.add(ref);
-    if (answeredKey !== null) answered.push({ witnessClass: classOf(e), keyPem: answeredKey });
+    answered.push({ witnessClass: classOf(e), keyPem: answeredKey, ref });
   }
+  const witnessTrust = witnessTrustOf(pinnedWitness, taken, sameCount, answered);
   const extract = extractRootConditions(
     answered,
-    { record: recordKeys, checkpoint: checkpointKeys, effectPinned: pinnedEffect !== "", witnessPinned: pinnedWitness !== "" },
+    {
+      record: recordKeys,
+      checkpoint: checkpointKeys,
+      effectPinned: pinnedEffect !== "",
+      witnessPinned: pinnedWitness.length > 0,
+    },
     statements,
   );
 
@@ -2316,7 +2509,6 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   const indexed = indexStatement(dir, refler);
   const effectCompleteness = noteEffectCompleteness(indexed.effectRefs, boundPrimaryRefs, problems);
   const inputs = inputsStatement(files.inputs, records, problems);
-  const tailed = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs, attested);
   problems.push(...indexed.problems, ...tailed.problems);
   const stated = controlStatement(records);
   problems.push(...stated.violations);

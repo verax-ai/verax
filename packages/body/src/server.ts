@@ -25,7 +25,7 @@ import {
 import { createVerifier, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
 import { bumpMetric, bumpUnauthenticated } from "./metrics.ts";
 import { isRevokedJti } from "./revoke.ts";
-import { loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
+import { canonicalizeDirPath, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
 import { matchingInputs } from "./inputs-read.ts";
 import { readPolicySnapshots } from "./policy-store.ts";
 import { readHeartbeat, readInstallHealthNonce, readWitnessPulse } from "./health-extras.ts";
@@ -508,6 +508,28 @@ function downstreamLabelArgs(
   return Object.keys(downstreamLabels).length > 0 ? { downstreamLabels } : {};
 }
 
+/**
+ * The witness keys a downstream signer must not hold: the checkpoint key and
+ * the extract key. The witness writes them under `<stateDir>/keys`; a body
+ * with `keysDir` elsewhere reads both places, the same directory once. A file
+ * that is not there is skipped.
+ */
+function witnessPublicKeysFor(stateDir: string, keysDir: string): string[] {
+  const own = join(stateDir, "keys");
+  const dirs = canonicalizeDirPath(own) === canonicalizeDirPath(keysDir) ? [own] : [own, keysDir];
+  const found: string[] = [];
+  for (const dir of dirs) {
+    for (const name of ["witness.public.pem", "witness-extract.public.pem"]) {
+      try {
+        found.push(readFileSync(join(dir, name), "utf8"));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+  }
+  return found;
+}
+
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
   // Keys first: a weights mismatch signs its incident with the record key
@@ -533,13 +555,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
     await modelGate.assertStart();
   }
   const bodyPublicKeyPems = [signers.recordSigner.publicKeyPem, signers.effectSigner.publicKeyPem];
-  if (config.downstreamFile) {
-    try {
-      bodyPublicKeyPems.push(readFileSync(join(keysDir, "witness.public.pem"), "utf8"));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-  }
+  if (config.downstreamFile) bodyPublicKeyPems.push(...witnessPublicKeysFor(config.stateDir, keysDir));
   // Signer independence is configuration of the downstream document. It is
   // decided before the policy file is opened. The one snapshot taken after
   // that check is the version the attach decision and the recorded policy share.

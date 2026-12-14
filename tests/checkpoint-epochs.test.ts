@@ -347,9 +347,10 @@ describe("checkpoint epochs: the witness counts them", () => {
         ok: true,
         problems: [],
         tail: "tail: 3 record(s) after the newest checkpoint are not covered",
+        // The witness signs effect rows under its extract key, not the
+        // checkpoint key, so extract-root-shares-decider-key is gone.
         conditions: [
           "extract-root-same-operator",
-          "extract-root-shares-decider-key",
           "unauthenticated-extract",
           "single-row-extracts-only",
           "unstated-audit-scope",

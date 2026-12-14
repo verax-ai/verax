@@ -90,6 +90,7 @@ export type {
   VerifyResult,
   VerifyOptions,
   VerifyTrust,
+  VerifyTrustKey,
   VerifyControl,
   VerifyInputs,
   VerifyAnchors,

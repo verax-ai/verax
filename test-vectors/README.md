@@ -139,6 +139,15 @@ every allow has its row.
   Decider signs checkpoints; read that way, every valid vector that carries a
   checkpoint fails at `checkpoint-signature`. The next profile revision is to let a deployment pin
   a separate checkpoint key and require it to state which key it uses.
+- **Which key signs an effect extract.** In these ledgers the witness signs
+  its effect rows under the same key as its checkpoints, so each vector pins
+  `pins/witness-key.pem` as both `--witness-key` and `--checkpoint-key` and its
+  `same-org` rows carry `extract-root-shares-decider-key`. Verax's witness now
+  holds a second key for extracts. The witness signs checkpoints under one key
+  and effect extracts under another. Both are held by the Decider's operator: a
+  second key, not a second trust domain. A same-org row's guarantee is
+  therefore conditional (decision profile -04, MUST-DP-9). The vectors are not
+  changed by this.
 - **`fail-allow-while-halted`.** The forged allow has no effect row and sits
   30 ms after the halt's extract window, inside the core's five-minute
   clock-skew allowance. A verifier that applies no allowance, departing from

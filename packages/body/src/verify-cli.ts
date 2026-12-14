@@ -37,7 +37,7 @@ export const EX_VERIFY_FAILED = 1;
 
 function usage(): string {
   return [
-    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--decider <id>] [--channel <id>] [--window <startMs>/<endMs>] [--legacy-epochs-until <endMs>] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
+    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>]... [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--decider <id>] [--channel <id>] [--window <startMs>/<endMs>] [--legacy-epochs-until <endMs>] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
     "",
     "  <stateDir>        the directory holding decisions.jsonl and effects.jsonl",
     "  --key <file>      verify decision records against a public key you hold,",
@@ -52,10 +52,18 @@ function usage(): string {
     "                    is required too.",
     "  --witness-key <file>",
     "                    verify same-org effect rows against a public key you",
-    "                    hold, instead of one key taken from the first same-org",
-    "                    row. Agreement is not trust, the same as --key. When",
-    "                    this is set and the ledger has a self row, --effect-key",
-    "                    is required too.",
+    "                    hold (repeatable): each row must verify under one of",
+    "                    them. The witness signs effect extracts under",
+    "                    keys/witness-extract.public.pem and checkpoints under",
+    "                    keys/witness.public.pem; a ledger written before it",
+    "                    had the extract key holds rows under that one key, so",
+    "                    a ledger across the change needs both. Without this",
+    "                    flag one key is taken from the first same-org row, or",
+    "                    two when the rows switch once from the key of a",
+    "                    checkpoint that verified to a key no other role holds.",
+    "                    Agreement is not trust, the same as --key. When this",
+    "                    is set and the ledger has a self row, --effect-key is",
+    "                    required too.",
     "  --third-party-key <file>",
     "                    pin a downstream effect-extract signer (repeatable).",
     "                    No key is taken from a third-party row. Its resultHash",
@@ -411,12 +419,17 @@ export function renderVerify(
     publicKeyPem: null,
     note: "no same-org effects, so no witness key was used",
   };
+  const witnessKeys = witnessTrust.keys?.length ?? 0;
   lines.push(
     `same-org with ${
       witnessTrust.source === "pinned"
-        ? "a key you supplied"
+        ? witnessKeys > 1
+          ? `${witnessKeys} keys you supplied`
+          : "a key you supplied"
         : witnessTrust.source === "in-ledger"
-          ? "the key carried in these files"
+          ? witnessKeys > 1
+            ? `${witnessKeys} keys carried in these files`
+            : "the key carried in these files"
           : "no key"
     }`,
   );
@@ -492,7 +505,6 @@ export async function runVerify(
   const json = args.includes("--json");
   let publicKeyPem: string | undefined;
   let effectPublicKeyPem: string | undefined;
-  let witnessPublicKeyPem: string | undefined;
   let checkpointPublicKeyPem: string | undefined;
   const readKeyFlag = (flag: string): { ok: true; pem?: string } | { ok: false } => {
     const at = args.indexOf(flag);
@@ -521,9 +533,12 @@ export async function runVerify(
   const effectKey = readKeyFlag("--effect-key");
   if (!effectKey.ok) return EX_VERIFY_FAILED;
   effectPublicKeyPem = effectKey.pem;
-  const witnessKey = readKeyFlag("--witness-key");
-  if (!witnessKey.ok) return EX_VERIFY_FAILED;
-  witnessPublicKeyPem = witnessKey.pem;
+  const witnessPublicKeyPems: string[] = [];
+  while (args.includes("--witness-key")) {
+    const key = readKeyFlag("--witness-key");
+    if (!key.ok) return EX_VERIFY_FAILED;
+    if (key.pem) witnessPublicKeyPems.push(key.pem);
+  }
   const thirdPartyPublicKeyPems: string[] = [];
   while (args.includes("--third-party-key")) {
     const key = readKeyFlag("--third-party-key");
@@ -684,7 +699,11 @@ export async function runVerify(
       thirdPartyPublicKeyPems,
       ...(publicKeyPem ? { publicKeyPem } : {}),
       ...(effectPublicKeyPem ? { effectPublicKeyPem } : {}),
-      ...(witnessPublicKeyPem ? { witnessPublicKeyPem } : {}),
+      ...(witnessPublicKeyPems.length === 1
+        ? { witnessPublicKeyPem: witnessPublicKeyPems[0] }
+        : witnessPublicKeyPems.length > 1
+          ? { witnessPublicKeyPem: witnessPublicKeyPems }
+          : {}),
       ...(checkpointPublicKeyPem ? { checkpointPublicKeyPem } : {}),
       ...(anchorPublicKeyPem ? { anchorPublicKeyPem } : {}),
       ...(requireAnchored ? { requireAnchored } : {}),

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -276,15 +276,45 @@ test("config requires an Ed25519 SPKI public key", () => {
 test("openDownstream validates programmatic key configuration before connecting", async () => {
   await assert.rejects(openDownstream({ prefix: "shop", url: "http://localhost:1/mcp", effectKeyPem: "bad" }), /downstream-effect-key-invalid/);
 });
-for (const role of ["record", "effect", "witness"] as const) {
+const extractKeys = generateEffectExtractKeys();
+for (const role of ["record", "effect", "witness", "witness-extract"] as const) {
   test(`body config rejects its ${role} key as a downstream signer before attaching`, async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "tp-config-"));
     const signers = loadOrCreateSigners(stateDir);
     writeFileSync(join(stateDir, "keys", "witness.public.pem"), other.publicKeyPem);
-    const publicKeyPem = role === "record" ? signers.recordSigner.publicKeyPem : role === "effect" ? signers.effectSigner.publicKeyPem : other.publicKeyPem;
+    writeFileSync(join(stateDir, "keys", "witness-extract.public.pem"), extractKeys.publicKeyPem);
+    const publicKeyPem = role === "record" ? signers.recordSigner.publicKeyPem
+      : role === "effect" ? signers.effectSigner.publicKeyPem
+        : role === "witness" ? other.publicKeyPem : extractKeys.publicKeyPem;
     const downstreamFile = join(stateDir, "downstream.json");
     writeFileSync(downstreamFile, JSON.stringify({ prefix: "shop", url: "http://localhost:1/mcp", effectKeyPem: publicKeyPem.replace(/\n/g, "\r\n") }));
     await assert.rejects(listen({ stateDir, downstreamFile, policyFile: join(stateDir, "unused.json"),
       issuer: "http://localhost", jwksUrl: "http://localhost/jwks", audience: "test", bindHost: "127.0.0.1", bindPort: 0, tlsTerminated: false }), /downstream-effect-key-not-independent:shop/);
+  });
+}
+// The witness writes its keys under <stateDir>/keys; a body with its keys
+// directory elsewhere reads both places for this check.
+for (const role of ["witness checkpoint", "witness extract", "independent"] as const) {
+  test(`with the keys directory elsewhere, a downstream key equal to the ${role} key is ${role === "independent" ? "not refused as dependent" : "refused"}`, async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "tp-keysdir-"));
+    const keysDir = join(mkdtempSync(join(tmpdir(), "tp-keysdir-other-")), "keys");
+    loadOrCreateSigners(stateDir, keysDir);
+    const checkpoint = generateEffectExtractKeys();
+    const extract = generateEffectExtractKeys();
+    mkdirSync(join(stateDir, "keys"), { recursive: true });
+    writeFileSync(join(stateDir, "keys", "witness.public.pem"), checkpoint.publicKeyPem);
+    writeFileSync(join(stateDir, "keys", "witness-extract.public.pem"), extract.publicKeyPem);
+    const publicKeyPem = role === "witness checkpoint" ? checkpoint.publicKeyPem
+      : role === "witness extract" ? extract.publicKeyPem : generateEffectExtractKeys().publicKeyPem;
+    const downstreamFile = join(stateDir, "downstream.json");
+    writeFileSync(downstreamFile, JSON.stringify({ prefix: "shop", url: "http://localhost:1/mcp", effectKeyPem: publicKeyPem }));
+    const started = listen({ stateDir, keysDir, downstreamFile, policyFile: join(stateDir, "unused.json"),
+      issuer: "http://localhost", jwksUrl: "http://localhost/jwks", audience: "test", bindHost: "127.0.0.1", bindPort: 0, tlsTerminated: false });
+    if (role === "independent") {
+      // Past the independence check, the start stops at the missing policy file.
+      await assert.rejects(started, (err: unknown) => !String(err).includes("downstream-effect-key-not-independent"));
+    } else {
+      await assert.rejects(started, /downstream-effect-key-not-independent:shop/);
+    }
   });
 }
