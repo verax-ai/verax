@@ -35,11 +35,16 @@ function testKeys(): Keys {
   };
 }
 
-/** A process start, not a deadline: a busy CPU took over 5 s to strip types (see checkpoint-window). */
+/**
+ * A process start, not a deadline: a busy CPU took over 5 s to strip types (see checkpoint-window).
+ * Waits for this child's own listen file: on Windows a witness stopped with SIGTERM can leave its
+ * listen file behind, so the file existing is not enough; its pid must be this child's.
+ */
 async function waitFile(path: string, child: ChildProcess, ms = 30_000): Promise<void> {
   const deadline = Date.now() + ms;
+  const dir = dirname(path);
   while (Date.now() < deadline) {
-    if (existsSync(path)) return;
+    if (existsSync(path) && readWitnessListen(dir)?.pid === child.pid) return;
     if (child.exitCode !== null) throw new Error(`witness-exited:${child.exitCode}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

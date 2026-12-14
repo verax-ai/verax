@@ -1346,7 +1346,7 @@ order, with two checks that both always run:
 
 This acceptance is a compatibility exception, not -04 §4.4 compliance: `endMs`
 does not prove the writer's version, the reader vouches for it. Without the
-flag, or when a zero in the run ends after the bound, the run is two or more
+flag, or when a zero in the run ends after the bound, the run is one or more
 gaps and `checkpoint-epoch-equivocation: epoch 0`. Both new problems are the
 `checkpoint-signature` stage of the test vectors; every vector holds one
 checkpoint at epoch 0, and none of their results changes.
