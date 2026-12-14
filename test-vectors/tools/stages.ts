@@ -34,9 +34,13 @@ const LINES: { pattern: RegExp; stages: readonly Stage[] }[] = [
   { pattern: /^inputs (row|hash)/, stages: ["inputs-binding"] },
   {
     pattern:
-      /^(effect |thrown effect|duplicate-effect|decision-without-effect |ref .* has more than one effect row|same-org rows need|self rows need)/,
+      /^(effect |thrown effect|duplicate-effect|decision-without-effect |ref .* has more than one effect row|same-org rows need|self rows need|effect-class-mismatch:|extract-scope-mismatch:|effect-outside-window:|unknown-effect-field-)/,
     stages: ["effect-binding"],
   },
+  { pattern: /^json-duplicate-key:.*effects\.jsonl/, stages: ["effect-binding"] },
+  { pattern: /^json-duplicate-key:.*inputs\.jsonl/, stages: ["inputs-binding"] },
+  { pattern: /^json-duplicate-key:.*decisions\.jsonl/, stages: ["record-header"] },
+  { pattern: /^json-duplicate-key:.*checkpoints\.jsonl/, stages: ["checkpoint-signature"] },
   { pattern: /^index /, stages: ["index"] },
   { pattern: /^approval signatures: /, stages: ["approval-signature"] },
   { pattern: /^checkpoint (signature does not verify|chain )/, stages: ["checkpoint-signature"] },

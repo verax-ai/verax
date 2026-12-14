@@ -11,8 +11,11 @@
  *   signatures  each record verifies against a public key
  *   chain       each record names the hash of the one before it
  *   effects     an effect is bound only when a decision with that ref exists and
- *               its recorded `effectHash` equals the row's `effectHash`, and
- *               the row carries an attestation and a witness receipt that both
+ *               its recorded `effectHash` equals the row's `effectHash`, and,
+ *               for a normal row, that allow's `effectClass` equals the row's.
+ *               The hash is compared first. A normal row whose hash matches and
+ *               whose class does not is `effect-class-mismatch`. The row also
+ *               carries an attestation and a witness receipt that both
  *               verify under one effect key. The signed COSE payload is
  *               `{ ref, effectHash, witnessClass, resultHash }`, plus `session`
  *               and `sessionId` when the row carries `receivingSession`, compared
@@ -121,12 +124,18 @@ import {
   verifyCheckpointUnderPin,
   type SignedCheckpoint,
 } from "@cedulon/checkpoint";
-import { canonical, decisionRecordHash, findDecisionRecordChainBreak, verifyDecisionRecord } from "@cedulon/core";
+import {
+  canonical,
+  decisionRecordHash,
+  findDecisionRecordChainBreak,
+  jsonDuplicateMemberName,
+  verifyDecisionRecord,
+} from "@cedulon/core";
 import { decisionModelFrom } from "./model-record.ts";
 import type { DecisionModel } from "./types.ts";
 import type { SignedDecisionRecord } from "@cedulon/core";
 import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
-import { verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
+import { effectExtractShapeRefusal, verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
 
 import { anchorEntryHash, readAnchors } from "./anchors.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
@@ -337,6 +346,21 @@ export type VerifyOptions = {
   independenceStatements?: readonly IndependenceStatementInput[];
   /** A conditional guarantee adds the problem `guarantee-conditional: <codes>`. */
   requireUnconditional?: boolean;
+  /**
+   * The Decider this audit is of, compared with each extract's `deciderId`.
+   * This is not the decision record's `decider`. Unset means the reader did
+   * not state it (`unstated-audit-scope`).
+   */
+  deciderId?: string;
+  /** The channel this audit is of, compared with each extract's `channelId`. */
+  channelId?: string;
+  /**
+   * The half-open period under audit. A per-row extract is in scope when its
+   * own window lies inside this one. Unset means the reader did not state it
+   * (`unstated-audit-window`). Whether the rows cover the whole period is a
+   * separate question, and single-row extracts do not answer it.
+   */
+  auditWindow?: { startMs: number; endMs: number };
 };
 
 /**
@@ -443,9 +467,13 @@ function pieceFiles(
   return { decisions, effects, inputs };
 }
 
-/** Parses JSONL, reporting the line a bad row sits on rather than throwing. */
-function readJsonl(path: string, problems: string[]): unknown[] {
-  const out: unknown[] = [];
+/**
+ * Parses JSONL, reporting the line a bad row sits on rather than throwing.
+ * A repeated member name is refused before parse (`json-duplicate-key`):
+ * `JSON.parse` would keep the last value and drop the evidence.
+ */
+function readJsonlEntries(path: string, problems: string[]): { line: number; value: unknown }[] {
+  const out: { line: number; value: unknown }[] = [];
   const link = symbolicLinkProblem(path);
   if (link !== null) {
     problems.push(link);
@@ -462,13 +490,21 @@ function readJsonl(path: string, problems: string[]): unknown[] {
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!.trim();
     if (line === "") continue;
+    if (jsonDuplicateMemberName(line) !== null) {
+      problems.push(`json-duplicate-key: ${path} line ${i + 1}`);
+      continue;
+    }
     try {
-      out.push(JSON.parse(line));
+      out.push({ line: i + 1, value: JSON.parse(line) });
     } catch {
       problems.push(`unreadable row: ${path}:${i + 1} is not JSON`);
     }
   }
   return out;
+}
+
+function readJsonl(path: string, problems: string[]): unknown[] {
+  return readJsonlEntries(path, problems).map((entry) => entry.value);
 }
 
 type EffectOnDisk = {
@@ -583,7 +619,23 @@ function effectSignatureCoversRow(effect: EffectOnDisk, effectKey: string | null
   return true;
 }
 
+/**
+ * Unknown members and a row outside the extract's own window are already
+ * refused by the shape check. Name those two; every other failure keeps the
+ * sentence it had.
+ */
+function namedShapeProblem(effect: EffectOnDisk, ref: string | null): string | null {
+  if (!effect.receipt) return null;
+  const shape = effectExtractShapeRefusal(effect.receipt.body);
+  if (shape === "effect-outside-window" || (shape !== null && shape.startsWith("unknown-effect-field-"))) {
+    return `${shape}: ref ${ref ?? "(missing)"}`;
+  }
+  return null;
+}
+
 function effectProblem(effect: EffectOnDisk, ref: string | null): string {
+  const named = namedShapeProblem(effect, ref);
+  if (named) return named;
   const signedClass = effect.receipt?.body?.effects?.[0]?.effectClass;
   const diskClass = effect.row?.effectClass;
   if (typeof signedClass === "string" && signedClass !== diskClass) {
@@ -1678,6 +1730,69 @@ function isThrownEffectClass(effectClass: string): boolean {
   return effectClass.endsWith(":threw");
 }
 
+/**
+ * A normal row binds to an allow that carries both this hash and this class.
+ * `:threw` and `:halted` are not normal rows; they have their own class rules.
+ */
+function effectClassBinds(
+  ref: string,
+  effectHash: string,
+  effectClass: string,
+  records: readonly SignedDecisionRecord[],
+): boolean {
+  for (const r of records) {
+    if (r.claims.ref !== ref || r.claims.decision !== "allow") continue;
+    if (r.claims.effectHash !== effectHash) continue;
+    if (r.claims.effectClass === effectClass) return true;
+  }
+  return false;
+}
+
+/** A per-row extract is in scope when each stated axis agrees. An unstated axis is not a mismatch. */
+function extractScopeMismatch(effect: EffectOnDisk, opts: VerifyOptions): boolean {
+  const body = effect.receipt?.body;
+  if (!body) return false;
+  if (opts.deciderId !== undefined && body.deciderId !== opts.deciderId) return true;
+  if (opts.channelId !== undefined && body.channelId !== opts.channelId) return true;
+  if (opts.auditWindow !== undefined) {
+    const start = body.windowStartMs;
+    const end = body.windowEndMs;
+    const audit = opts.auditWindow;
+    const inside =
+      typeof start === "number" &&
+      typeof end === "number" &&
+      Number.isSafeInteger(start) &&
+      Number.isSafeInteger(end) &&
+      audit.startMs <= start &&
+      end <= audit.endMs;
+    if (!inside) return true;
+  }
+  return false;
+}
+
+/**
+ * Raised when an attested allow expects a row, or an extract was presented,
+ * and the reader did not state that axis. A ledger with neither has nothing
+ * to scope and stays unconditional.
+ */
+function auditScopeConditions(opts: VerifyOptions, scopeMatters: boolean): VerifyCondition[] {
+  if (!scopeMatters) return [];
+  const out: VerifyCondition[] = [];
+  if (opts.deciderId === undefined || opts.channelId === undefined) {
+    const detail =
+      opts.deciderId === undefined && opts.channelId === undefined
+        ? "the Decider and the channel were not stated"
+        : opts.deciderId === undefined
+          ? "the Decider was not stated"
+          : "the channel was not stated";
+    out.push({ code: "unstated-audit-scope", detail });
+  }
+  if (opts.auditWindow === undefined) {
+    out.push({ code: "unstated-audit-window", detail: "the audit window was not stated" });
+  }
+  return out;
+}
+
 function haltedBindsToSameAllow(
   ref: string | null,
   effectHash: string | null,
@@ -1846,16 +1961,18 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       allowedClassesByRef.set(r.claims.ref, allowed);
     }
   }
-  const effectRows: EffectOnDisk[] = [];
+  const locatedEffects: { line: number; effect: EffectOnDisk }[] = [];
   for (const path of files.effects) {
-    for (const row of readJsonl(path, problems)) {
+    for (const entry of readJsonlEntries(path, problems)) {
+      const row = entry.value;
       if (!row || typeof row !== "object" || Array.isArray(row)) {
         problems.push("effect is not an effect row");
         continue;
       }
-      effectRows.push(row as EffectOnDisk);
+      locatedEffects.push({ line: entry.line, effect: row as EffectOnDisk });
     }
   }
+  const effectRows = locatedEffects.map((located) => located.effect);
   const pinnedEffect = opts.effectPublicKeyPem?.trim() ?? "";
   const pinnedWitness = opts.witnessPublicKeyPem?.trim() ?? "";
   const selfKeyTaken = firstReceiptKey(effectRows, false);
@@ -1905,10 +2022,13 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   const answered: AnsweredRow[] = [];
   const classOf = (e: EffectOnDisk): AnsweredRow["witnessClass"] =>
     e.witnessClass === "same-org" || e.witnessClass === "third-party" ? e.witnessClass : "self";
-  for (const e of effectRows) {
+  for (const located of locatedEffects) {
+    const e = located.effect;
     const ref = typeof e.row?.ref === "string" ? e.row.ref : null;
     const effectHash = typeof e.row?.effectHash === "string" ? e.row.effectHash : null;
     const effectClass = typeof e.row?.effectClass === "string" ? e.row.effectClass : "";
+    const scopeMismatch = extractScopeMismatch(e, opts);
+    const shapeProblem = namedShapeProblem(e, ref);
     if (effectClass === "duplicate-effect") {
       // Duplicate refusals are body observations, never downstream receipts.
       if (e.witnessClass === "third-party") {
@@ -1923,6 +2043,16 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
         continue;
       }
       if (sig !== "") duplicateSeen.add(dupKey);
+      if (scopeMismatch) {
+        effectsOrphaned += 1;
+        problems.push(`extract-scope-mismatch: line ${located.line}`);
+        continue;
+      }
+      if (shapeProblem) {
+        effectsOrphaned += 1;
+        problems.push(shapeProblem);
+        continue;
+      }
       const fixed =
         ref === null ? null : sha256Canonical({ refused: "duplicate-effect", ref });
       const boundRefusal = ref !== null && refler.has(ref) && effectHash !== null && effectHash === fixed;
@@ -1950,6 +2080,16 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       continue;
     }
     if (ref !== null) primarySeen.add(ref);
+    if (scopeMismatch) {
+      effectsOrphaned += 1;
+      problems.push(`extract-scope-mismatch: line ${located.line}`);
+      continue;
+    }
+    if (shapeProblem) {
+      effectsOrphaned += 1;
+      problems.push(shapeProblem);
+      continue;
+    }
     const hashes = ref === null ? undefined : hashesByRef.get(ref);
     const hashMatch = effectHash !== null && hashes?.has(effectHash) === true;
     if (e.witnessClass !== "third-party" && isThrownEffectClass(effectClass)) {
@@ -1987,6 +2127,14 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
           ? `effect with no decision: ref ${ref ?? "(missing)"}`
           : `effect hash does not match its decision: ref ${ref}`,
       );
+      continue;
+    } else if (
+      ref === null ||
+      effectHash === null ||
+      !effectClassBinds(ref, effectHash, effectClass, records)
+    ) {
+      effectsOrphaned += 1;
+      problems.push(`effect-class-mismatch: ${ref ?? "(missing)"}`);
       continue;
     }
     let answeredKey: string | null;
@@ -2093,7 +2241,12 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     (rec) => rec.claims.decision === "allow" && typeof rec.claims.ref === "string" && !resultMeta.has(rec.claims.ref),
   );
   const complete = completenessOf(allowExpectsRow);
-  const conditions = [...extract.conditions, ...complete.conditions];
+  const scopeMatters = allowExpectsRow || effectRows.some((row) => row.receipt !== undefined);
+  const conditions = [
+    ...extract.conditions,
+    ...complete.conditions,
+    ...auditScopeConditions(opts, scopeMatters),
+  ];
   if (opts.requireUnconditional && conditions.length > 0) {
     problems.push(`guarantee-conditional: ${[...new Set(conditions.map((c) => c.code))].join(", ")}`);
   }

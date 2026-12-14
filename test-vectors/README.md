@@ -232,7 +232,11 @@ five-minute allowance after the newest record described above, and the
 unsigned `index.jsonl` is not that statement. `verax verify` says so on its
 `effect completeness` line and, when the ledger holds an attested allow, raises
 the condition `single-row-extracts-only`. It prints the comparison of
-`index.jsonl` with the bound rows as `index cross-check`. A condition changes
+`index.jsonl` with the bound rows as `index cross-check`. Until the reader
+passes `--decider`, `--channel` and `--window`, the same ledgers also carry
+`unstated-audit-scope` and `unstated-audit-window`. A stated window does not
+show that the 126 ms of `valid-full` is covered: the five 1 ms rows stay
+`single-row-extracts-only`. A condition changes
 neither `ok`, the exit code nor the first failing stage of any vector here;
 the human verdict line names it, as in `VERIFIED (conditional: ...)`.
 

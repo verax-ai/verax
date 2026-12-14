@@ -1273,11 +1273,21 @@ shares its key; it does not ask for independence. The conditions:
   ledger holds an attested allow; the `effect completeness` line and the
   `completeness` member in `--json` say the same. The line that compares
   `index.jsonl` with the bound rows is now printed as `index cross-check`; the
-  `effectCompleteness` member keeps its values.
+  `effectCompleteness` member keeps its values. A stated `--window` does not
+  retire this condition: five 1 ms rows inside a 126 ms period still do not
+  cover that period.
+- `unstated-audit-scope`: `--decider` or `--channel` was not given, and the
+  ledger has an attested allow that expects a row or an extract was presented.
+  One condition covers whichever of the two was left out. Neither flag defaults
+  to the writer's `verax-proxy` or `verax-body`.
+- `unstated-audit-window`: `--window <startMs>/<endMs>` was not given on the
+  same ledgers. A per-row extract is in scope when its own window lies inside
+  the stated one. A mismatch is the problem `extract-scope-mismatch: line N`,
+  not a condition.
 
 A condition never changes `ok`, `problems` or the exit code. Every `VERIFIED`
 line names it, after what the run did not check where there is something:
-`VERIFIED (conditional: extract-root-same-operator and 2 more)`,
+`VERIFIED (conditional: extract-root-same-operator and 4 more)`,
 `VERIFIED (internal consistency only; conditional: ...)`. `verax report`
 carries the same verdict. `--require-unconditional` turns a conditional
 guarantee into the problem `guarantee-conditional: <codes>`, so the run fails.

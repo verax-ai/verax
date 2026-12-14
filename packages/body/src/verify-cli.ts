@@ -17,7 +17,9 @@
  * unattested. A record, effect, witness or checkpoint key cannot be a
  * third-party pin. `--independence <file>` states that a pinned third-party
  * key belongs to an independent party; `--require-unconditional` fails a run
- * whose guarantee is conditional.
+ * whose guarantee is conditional. `--decider`, `--channel` and `--window`
+ * state which audit this reading is. Left unset, they are conditions, not
+ * a default of the writer's own ids.
  */
 import { readFileSync } from "node:fs";
 import { modelIncidentLine, modelIncidentRecord, readModelIncidents } from "./model-incident.ts";
@@ -33,7 +35,7 @@ export const EX_VERIFY_FAILED = 1;
 
 function usage(): string {
   return [
-    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
+    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--decider <id>] [--channel <id>] [--window <startMs>/<endMs>] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
     "",
     "  <stateDir>        the directory holding decisions.jsonl and effects.jsonl",
     "  --key <file>      verify decision records against a public key you hold,",
@@ -80,6 +82,16 @@ function usage(): string {
     "  --anchor-grace-ms <n>",
     "                    the grace for --require-anchored, in milliseconds",
     "                    (default 600000, ten minutes).",
+    "  --decider <id>    the Decider this audit is of, compared with each",
+    "                    extract's deciderId. Not the decision record's decider.",
+    "                    Left out, the reading reports unstated-audit-scope.",
+    "  --channel <id>    the channel this audit is of, compared with each",
+    "                    extract's channelId. Left out, the same condition.",
+    "  --window <startMs>/<endMs>",
+    "                    the half-open period under audit. A per-row extract",
+    "                    is in scope when its own window lies inside this one.",
+    "                    Left out, the reading reports unstated-audit-window.",
+    "                    The end must be after the start.",
     "  --require-unconditional",
     "                    a conditional guarantee becomes the problem",
     "                    guarantee-conditional: <codes>, so the run fails.",
@@ -553,6 +565,41 @@ export async function runVerify(
     independenceStatements.push({ source: path, text });
     args.splice(at, 2);
   }
+  const readStatedId = (flag: string): { ok: true; value?: string } | { ok: false } => {
+    const at = args.indexOf(flag);
+    if (at === -1) return { ok: true };
+    const value = args[at + 1];
+    if (!value || value.startsWith("-")) {
+      out(`verify: ${flag} needs the ${flag === "--decider" ? "decider" : "channel"} id`);
+      return { ok: false };
+    }
+    args.splice(at, 2);
+    return { ok: true, value };
+  };
+  const statedDecider = readStatedId("--decider");
+  if (!statedDecider.ok) return EX_VERIFY_FAILED;
+  const statedChannel = readStatedId("--channel");
+  if (!statedChannel.ok) return EX_VERIFY_FAILED;
+  let auditWindow: { startMs: number; endMs: number } | undefined;
+  const windowAt = args.indexOf("--window");
+  if (windowAt !== -1) {
+    const raw = args[windowAt + 1] ?? "";
+    const match = /^(-?\d+)\/(-?\d+)$/.exec(raw);
+    const startMs = match ? Number(match[1]) : Number.NaN;
+    const endMs = match ? Number(match[2]) : Number.NaN;
+    if (
+      !match ||
+      raw.startsWith("-") ||
+      !Number.isSafeInteger(startMs) ||
+      !Number.isSafeInteger(endMs) ||
+      endMs <= startMs
+    ) {
+      out("verify: --window needs <startMs>/<endMs>, and the end must be after the start");
+      return EX_VERIFY_FAILED;
+    }
+    auditWindow = { startMs, endMs };
+    args.splice(windowAt, 2);
+  }
   const unconditionalAt = args.indexOf("--require-unconditional");
   const requireUnconditional = unconditionalAt !== -1;
   if (requireUnconditional) args.splice(unconditionalAt, 1);
@@ -619,6 +666,9 @@ export async function runVerify(
       ...(anchorGraceMs !== undefined ? { anchorGraceMs } : {}),
       ...(independenceStatements.length > 0 ? { independenceStatements } : {}),
       ...(requireUnconditional ? { requireUnconditional } : {}),
+      ...(statedDecider.value !== undefined ? { deciderId: statedDecider.value } : {}),
+      ...(statedChannel.value !== undefined ? { channelId: statedChannel.value } : {}),
+      ...(auditWindow !== undefined ? { auditWindow } : {}),
     });
   } catch (err) {
     const problem = err instanceof Error ? err.message : "ledger could not be read";

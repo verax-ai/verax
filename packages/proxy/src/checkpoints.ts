@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SignedCheckpoint } from "@cedulon/checkpoint";
+import { jsonDuplicateMemberName } from "@cedulon/core";
 
 export function checkpointsPath(dir: string): string {
   return join(dir, "checkpoints.jsonl");
@@ -54,6 +55,10 @@ export function readCheckpointFile(dir: string): { rows: SignedCheckpoint[]; pro
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     if (line === "") continue;
+    if (jsonDuplicateMemberName(line) !== null) {
+      problems.push(`json-duplicate-key: ${checkpointsPath(dir)} line ${i + 1}`);
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);

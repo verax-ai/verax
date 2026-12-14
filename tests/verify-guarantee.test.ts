@@ -150,10 +150,10 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
   it("T-A1: a same-org ledger with every key pinned is VERIFIED (conditional: ...), and ok and the exit code stay", async () => {
     const human = await cli(vectorArgs("valid-anchored"));
     assert.equal(human.code, 0, human.text);
-    assert.equal(human.text.split("\n").at(-1), "VERIFIED (conditional: extract-root-same-operator and 2 more)");
+    assert.equal(human.text.split("\n").at(-1), "VERIFIED (conditional: extract-root-same-operator and 4 more)");
     assert.match(
       human.text,
-      /\nguarantee {5}conditional: extract-root-same-operator, extract-root-shares-decider-key, single-row-extracts-only\n\nVERIFIED/,
+      /\nguarantee {5}conditional: extract-root-same-operator, extract-root-shares-decider-key, single-row-extracts-only, unstated-audit-scope, unstated-audit-window\n\nVERIFIED/,
     );
     assert.match(human.text, /\nextract roots same-org: 5 row\(s\), 0 window\(s\), key pinned, shares the checkpoint key\n/);
     const { code, json } = await cliJson(vectorArgs("valid-anchored"));
@@ -165,6 +165,8 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
       "extract-root-same-operator",
       "extract-root-shares-decider-key",
       "single-row-extracts-only",
+      "unstated-audit-scope",
+      "unstated-audit-window",
     ]);
     const witness = readFileSync(join(vectors, "valid-anchored", "pins", "witness-key.pem"), "utf8");
     assert.deepEqual(json.extractRoots, [
@@ -189,7 +191,7 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
     assert.equal(r.ok, true, r.problems.join("\n"));
     assert.equal(r.effectsBound, 3);
     assert.deepEqual(codes(r).filter((code) => A_CODES.includes(code)), []);
-    assert.deepEqual(codes(r), ["single-row-extracts-only"]);
+    assert.deepEqual(codes(r), ["single-row-extracts-only", "unstated-audit-scope", "unstated-audit-window"]);
     assert.deepEqual(r.extractRoots, [
       {
         witnessClass: "third-party",
@@ -210,7 +212,13 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
     assert.equal(json.ok, true);
     assert.deepEqual(json.problems, []);
     assert.equal(json.guarantee, "conditional");
-    assert.deepEqual(codes(json), ["extract-root-is-decider", "unauthenticated-extract", "single-row-extracts-only"]);
+    assert.deepEqual(codes(json), [
+      "extract-root-is-decider",
+      "unauthenticated-extract",
+      "single-row-extracts-only",
+      "unstated-audit-scope",
+      "unstated-audit-window",
+    ]);
     assert.equal(json.extractRoots.length, 1);
     assert.equal(json.extractRoots[0]!.witnessClass, "self");
     assert.equal(json.extractRoots[0]!.source, "in-ledger");
@@ -222,14 +230,19 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
     const dir = thirdPartyLedger();
     const without = await verifyLedger(dir, pinnedThirdParty);
     assert.equal(without.ok, true, without.problems.join("\n"));
-    assert.deepEqual(codes(without), ["extract-independence-unstated", "single-row-extracts-only"]);
+    assert.deepEqual(codes(without), [
+      "extract-independence-unstated",
+      "single-row-extracts-only",
+      "unstated-audit-scope",
+      "unstated-audit-window",
+    ]);
     assert.match(without.conditions[0]!.detail, new RegExp(`${spki(thirdParty.publicKeyPem)}.*no independence statement`));
     assert.equal(without.extractRoots[0]!.independent, null);
     const stated = await verifyLedger(dir, {
       ...pinnedThirdParty,
       independenceStatements: [statement(thirdParty.publicKeyPem)],
     });
-    assert.deepEqual(codes(stated), ["single-row-extracts-only"]);
+    assert.deepEqual(codes(stated), ["single-row-extracts-only", "unstated-audit-scope", "unstated-audit-window"]);
     assert.deepEqual(stated.problems, without.problems);
   });
 
@@ -244,13 +257,17 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
       const r = await verifyLedger(dir, { ...pinnedThirdParty, independenceStatements });
       assert.equal(r.ok, true, `${name}: ${r.problems.join("\n")}`);
       assert.deepEqual(r.problems, [], name);
-      assert.deepEqual(codes(r), ["extract-independence-unstated", "single-row-extracts-only"], name);
+      assert.deepEqual(
+        codes(r),
+        ["extract-independence-unstated", "single-row-extracts-only", "unstated-audit-scope", "unstated-audit-window"],
+        name,
+      );
     }
     const agreeing = await verifyLedger(dir, {
       ...pinnedThirdParty,
       independenceStatements: [statement(thirdParty.publicKeyPem), statement(thirdParty.publicKeyPem)],
     });
-    assert.deepEqual(codes(agreeing), ["single-row-extracts-only"]);
+    assert.deepEqual(codes(agreeing), ["single-row-extracts-only", "unstated-audit-scope", "unstated-audit-window"]);
   });
 
   it("T-A5: a third-party key equal to the checkpoint key, pinned or carried by checkpoint rows, is refused", async () => {
@@ -328,7 +345,7 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
     const base = [dir, "--key", join(pins, "record.pem"), "--third-party-key", join(pins, "third-party.pem")];
     const stated = await cliJson([...base, "--independence", join(pins, "statement.json")]);
     assert.equal(stated.code, 0, JSON.stringify(stated.json.problems));
-    assert.deepEqual(codes(stated.json), ["single-row-extracts-only"]);
+    assert.deepEqual(codes(stated.json), ["single-row-extracts-only", "unstated-audit-scope", "unstated-audit-window"]);
     const absent = join(pins, "absent.json");
     const missing = await cliJson([...base, "--independence", absent]);
     assert.equal(missing.code, 1);
@@ -348,7 +365,7 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
     assert.equal(conditional.verification.ok, true);
     assert.equal(
       conditional.verification.verdict,
-      "VERIFIED (internal consistency only; conditional: extract-root-is-decider and 2 more)",
+      "VERIFIED (internal consistency only; conditional: extract-root-is-decider and 4 more)",
     );
 
     const denyOnly = join(vectors, "valid-deny-only", "ledger");
@@ -373,7 +390,7 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
     assert.equal(on.code, 1);
     assert.equal(on.json.ok, false);
     assert.deepEqual(on.json.problems, [
-      "guarantee-conditional: extract-root-is-decider, unauthenticated-extract, single-row-extracts-only",
+      "guarantee-conditional: extract-root-is-decider, unauthenticated-extract, single-row-extracts-only, unstated-audit-scope, unstated-audit-window",
     ]);
     assert.deepEqual(on.json.conditions, off.json.conditions);
     const human = await cli([golden, "--require-unconditional"]);

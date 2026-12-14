@@ -22,7 +22,7 @@ const pinned = { source: "pinned", publicKeyPem: null, note: "pinned in this tes
 const inLedger = { source: "in-ledger", publicKeyPem: null, note: "carried in this test" };
 const anchored = { line: "anchors: 1 receipt", receipts: 1, verified: 1, checked: true };
 /** The golden ledger's self rows carry these conditions whichever trust fields a test sets. */
-const goldenCondition = "conditional: extract-root-is-decider and 2 more";
+const goldenCondition = "conditional: extract-root-is-decider and 4 more";
 
 function withFields(r: VerifyResult, fields: Record<string, unknown>): VerifyResult {
   return { ...r, ...fields } as VerifyResult;
