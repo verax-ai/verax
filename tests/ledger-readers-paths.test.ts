@@ -23,7 +23,7 @@ import { EFFECT_SIGNER, queuedNonce, RECORD_SIGNER, tickingNow } from "../packag
 import { agentsWindow } from "../packages/body/src/agents.ts";
 import { pendingAnchors } from "../packages/body/src/anchor-cli.ts";
 import { runDoctor } from "../packages/body/src/doctor.ts";
-import { runExplain } from "../packages/body/src/explain-cli.ts";
+import { runExplain, recordRefs } from "../packages/body/src/explain-cli.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { auditExplain } from "../packages/body/src/tools/audit.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
@@ -172,6 +172,47 @@ describe("ledger readers: signed paths, views, large files", () => {
     assert.match(text, new RegExp(`ref ${ref} left out`));
     assert.match(text, /unread-lines: 1/);
     assert.doesNotMatch(text, /unknown ref/);
+  });
+
+  it("the ref on a left-out line is read as JSON: spacing and escapes are found, a nested ref is not", async () => {
+    assert.deepEqual(recordRefs('{"ref" : "a","ref":"b","x":1}'), ["a", "b"]);
+    assert.deepEqual(recordRefs('{"claims":{"ref":"c"},"claims":{"ref":"d"}}'), ["c", "d"]);
+    assert.deepEqual(recordRefs('{"row" : {"r\\u0065f":"e"}}'), ["e"]);
+    assert.deepEqual(recordRefs('{"r\\u0065f":"a","x":{"ref":"n"}}'), ["a"]);
+    assert.deepEqual(recordRefs('{"x":{"ref":"n"},"y":["ref","n"],"claims":{"x":{"ref":"n"}}}'), []);
+    assert.deepEqual(recordRefs("not json"), []);
+    for (const [label, build] of [
+      ["spaced", (ref: string, rest: string) => `{"ref" : ${JSON.stringify(ref)},"ref":"other",${rest}`],
+      ["escaped", (ref: string, rest: string) => `{"r\\u0065f":${JSON.stringify(ref)},"ref":"other",${rest}`],
+    ] as const) {
+      const dir = copyLedger(`explain-${label}`);
+      const path = join(dir, "decisions.jsonl");
+      const lines = fileLines(path);
+      const ref = (JSON.parse(lines[0]!) as { claims: { ref: string } }).claims.ref;
+      lines[0] = build(ref, lines[0]!.slice(1));
+      writeLines(path, lines);
+      const out: string[] = [];
+      const sink = { write: (s: string) => void out.push(s) };
+      const code = await runExplain([dir, ref], sink, sink);
+      const text = out.join("");
+      assert.equal(code, 1, text);
+      assert.match(text, new RegExp(`ref ${ref} left out`), label);
+      assert.match(text, /unread-lines: 1/, label);
+    }
+    // The ref sits only inside a nested value of a left-out line: not named as left out, and the count stays.
+    const dir = copyLedger("explain-nested");
+    const path = join(dir, "decisions.jsonl");
+    const lines = fileLines(path);
+    const ref = (JSON.parse(lines[0]!) as { claims: { ref: string } }).claims.ref;
+    lines[1] = `{"x":{"ref":${JSON.stringify(ref)}},"x":1,${lines[1]!.slice(1)}`;
+    writeLines(path, lines);
+    const out: string[] = [];
+    const sink = { write: (s: string) => void out.push(s) };
+    await runExplain([dir, `${ref}-absent`], sink, sink);
+    const text = out.join("");
+    assert.doesNotMatch(text, /left out/);
+    assert.match(text, /unknown ref/);
+    assert.match(text, /unread-lines: 1/);
   });
 
   it("reconcile reads 150000 decision lines without spreading them", () => {

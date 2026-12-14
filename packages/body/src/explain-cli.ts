@@ -53,9 +53,103 @@ function leftOutCount(leftOut: LeftOut): number {
   return n;
 }
 
-/** The closing quote is part of the needle, so `"ref":"n"` is not `"ref":"n1"`. */
+/**
+ * The members of one JSON object text, in order: each name decoded as JSON
+ * decodes it, with the raw text of its value. A name that appears more than
+ * once is listed each time. A text that is not a JSON object gives no member.
+ */
+function objectMembers(line: string): Array<[unknown, string]> {
+  const out: Array<[unknown, string]> = [];
+  const n = line.length;
+  let i = 0;
+  const skipSpace = (): void => {
+    while (i < n && (line[i] === " " || line[i] === "\t" || line[i] === "\r" || line[i] === "\n")) i++;
+  };
+  const stringEnd = (start: number): number => {
+    for (let j = start + 1; j < n; j++) {
+      if (line[j] === "\\") j++;
+      else if (line[j] === '"') return j + 1;
+    }
+    return -1;
+  };
+  const valueEnd = (start: number): number => {
+    const first = line[start];
+    if (first === '"') return stringEnd(start);
+    if (first === "{" || first === "[") {
+      let depth = 0;
+      for (let j = start; j < n; j++) {
+        const c = line[j];
+        if (c === '"') {
+          const end = stringEnd(j);
+          if (end < 0) return -1;
+          j = end - 1;
+        } else if (c === "{" || c === "[") depth++;
+        else if (c === "}" || c === "]") {
+          depth--;
+          if (depth === 0) return j + 1;
+        }
+      }
+      return -1;
+    }
+    let j = start;
+    while (j < n && line[j] !== "," && line[j] !== "}" && line[j] !== " " && line[j] !== "\t" && line[j] !== "\r") j++;
+    return j;
+  };
+  skipSpace();
+  if (line[i] !== "{") return out;
+  i++;
+  for (;;) {
+    skipSpace();
+    if (line[i] !== '"') return out;
+    const keyEnd = stringEnd(i);
+    if (keyEnd < 0) return out;
+    let key: unknown;
+    try {
+      key = JSON.parse(line.slice(i, keyEnd));
+    } catch {
+      return out;
+    }
+    i = keyEnd;
+    skipSpace();
+    if (line[i] !== ":") return out;
+    i++;
+    skipSpace();
+    const end = valueEnd(i);
+    if (end < 0) return out;
+    out.push([key, line.slice(i, end)]);
+    i = end;
+    skipSpace();
+    if (line[i] !== ",") return out;
+    i++;
+  }
+}
+
+/**
+ * The refs a ledger line names where the ledger keeps them: a top-level `ref`
+ * (an index line), `claims.ref` (a decision record) and `row.ref` (an effect
+ * row). Every value of a repeated name counts; a `ref` anywhere else does not.
+ */
+export function recordRefs(line: string): string[] {
+  const refs: string[] = [];
+  const take = (raw: string): void => {
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (typeof value === "string") refs.push(value);
+    } catch {
+      // not a value; nothing to name
+    }
+  };
+  for (const [key, raw] of objectMembers(line)) {
+    if (key === "ref") take(raw);
+    else if (key === "claims" || key === "row") {
+      for (const [inner, innerRaw] of objectMembers(raw)) if (inner === "ref") take(innerRaw);
+    }
+  }
+  return refs;
+}
+
+/** A left-out line names the ref when one of the refs it keeps is the ref. */
 function leftOutNamesRef(leftOut: LeftOut, ref: string): boolean {
-  const needle = `"ref":${JSON.stringify(ref)}`;
   for (const [path, nums] of leftOut) {
     let text: string;
     try {
@@ -65,7 +159,7 @@ function leftOutNamesRef(leftOut: LeftOut, ref: string): boolean {
     }
     const lines = text.split("\n");
     for (const n of nums) {
-      if ((lines[n - 1] ?? "").includes(needle)) return true;
+      if (recordRefs(lines[n - 1] ?? "").includes(ref)) return true;
     }
   }
   return false;
@@ -192,6 +286,10 @@ export async function runExplain(
         return 1;
       }
       stderr.write(`explain-failed: unknown ref\n`);
+      // A left-out line may hold the ref in a form this reader does not decode:
+      // the count stays visible so the answer is not read as a clean miss.
+      const unread = leftOutCount(leftOut);
+      if (unread > 0) stderr.write(`unread-lines: ${unread}\n`);
       return 1;
     }
     stderr.write(`explain-failed: ${terminalText(message.replace(/[\r\n]+/g, " ").slice(0, 300))}\n`);
