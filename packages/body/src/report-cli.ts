@@ -33,7 +33,7 @@ import {
   type VerifyResult,
 } from "@verax-ai/proxy";
 
-import { type ApprovalSignatureReport } from "./approval-signature.ts";
+import { readLines, type ApprovalSignatureReport } from "./approval-signature.ts";
 import { type ControlSignatureReport } from "./control-signature.ts";
 import { directoryAccess, EX_ELEVATION } from "./install.ts";
 import { completeVerify, EX_VERIFY_FAILED, verdictLine } from "./verify-cli.ts";
@@ -189,17 +189,6 @@ function bump(counts: DecisionCounts, decision: string): void {
 export function subjectToolKey(subject: unknown): string | null {
   if (typeof subject === "string" && subject !== "") return subject;
   return null;
-}
-
-function readLines(path: string): string[] {
-  try {
-    return readFileSync(path, "utf8")
-      .split("\n")
-      .filter((line) => line !== "");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
-  }
 }
 
 /**

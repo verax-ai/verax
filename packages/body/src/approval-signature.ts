@@ -6,7 +6,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
+import { canonical, decisionRecordHash, jsonDuplicateMemberName, type SignedDecisionRecord } from "@cedulon/core";
 import { listPieceFiles, operatorRemovalMark } from "@verax-ai/proxy";
 import type { ApprovalSignature } from "@verax-ai/proxy";
 
@@ -149,11 +149,16 @@ const FILE_NOTE =
   "verified against the key carried in operator-credentials.json: this shows the files are internally consistent, not that the key was ever trusted. Pin a key you hold to check that.";
 const NO_KEY_NOTE = "no operator key was found in these files";
 
+/**
+ * Ledger lines to parse. A line with a repeated member name is left out:
+ * `JSON.parse` would keep the last value, and `verify` already refuses that
+ * line as `json-duplicate-key`, so no report reads a value verify refused.
+ */
 export function readLines(path: string): string[] {
   try {
     return readFileSync(path, "utf8")
       .split("\n")
-      .filter((line) => line !== "");
+      .filter((line) => line !== "" && jsonDuplicateMemberName(line) === null);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
