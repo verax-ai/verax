@@ -153,6 +153,8 @@ export function createBodyServices(opts: {
   ledger.remoteWitness = (row, resultHash) => requestWitnessSign(opts.stateDir, row, resultHash);
   ledger.onPieceClose = async (window) => {
     await requestWitnessCheckpoint(opts.stateDir, {
+      // The witness sets the epoch from its own file and ignores this value.
+      // A witness from before epoch counting refuses a request without it.
       epoch: 0,
       startMs: window.startMs,
       endMs: window.endMs,

@@ -1304,6 +1304,60 @@ reaches an unconditional guarantee, since its extracts are single-row. An
 independence statement is the reader's own file: the profile can name it but
 not prove it, and Verax does not check who wrote it.
 
+## Consecutive checkpoint epochs — unreleased
+
+Decision profile -04 section 4.4 takes checkpoint epochs to be consecutive by
+construction, and two verified checkpoints for one epoch with different hashes
+are equivocation. Until this change every piece close sent `epoch: 0`, the
+witness signed what it was sent, and `verify` did not read the epoch, so a
+ledger with two pieces held two epoch-0 checkpoints.
+
+The witness now sets the epoch itself, from the same read of
+`checkpoints.jsonl` that gives `prevCheckpointHash`: the last row's epoch plus
+one, or 0 when the file is missing. It ignores the `epoch` a caller sends and
+accepts a request without one. A last row whose epoch is not a safe
+non-negative integer is `checkpoint-unreadable`, as an unreadable file is.
+Rows already in the file are not rewritten, re-signed or renumbered: after a
+run of epoch-0 rows the next checkpoint is epoch 1.
+
+Upgrade the witness first, then the body. The body still sends `epoch: 0`, so a
+new body keeps getting checkpoints from an older witness, which refuses a
+request without the field (`400 window-invalid`, and the piece then closes
+without a checkpoint). An older witness still writes epoch 0 on every row, so
+each piece closed before the witness is upgraded adds another epoch-0
+checkpoint.
+
+`verax verify` reads the epochs of the checkpoints that verified, in chain
+order, with two checks that both always run:
+
+- `checkpoint-epoch-gap: checkpoint N`: the first epoch must be 0 and each next
+  one the previous one plus one; N is the row's place in the file.
+- `checkpoint-epoch-equivocation: epoch E`: two verified checkpoints under the
+  checkpoint key carry epoch E with different hashes (Cedulon
+  `findEquivocation`).
+- `--legacy-epochs-until <endMs>` is the reader's statement that a leading run
+  of two or more linked epoch-0 checkpoints, each with `endMs` at most that
+  bound, was written before the witness counted epochs; the run is then the
+  condition `legacy-checkpoint-epochs`, both checks start at its last zero,
+  and a later 0 is still caught.
+- `legacy-checkpoint-epochs` gives how many checkpoints carry the repeated 0
+  and the stated bound, and like every condition it enters `problems` only
+  through `--require-unconditional`.
+
+This acceptance is a compatibility exception, not -04 §4.4 compliance: `endMs`
+does not prove the writer's version, the reader vouches for it. Without the
+flag, or when a zero in the run ends after the bound, the run is two or more
+gaps and `checkpoint-epoch-equivocation: epoch 0`. Both new problems are the
+`checkpoint-signature` stage of the test vectors; every vector holds one
+checkpoint at epoch 0, and none of their results changes.
+
+What stays unproven: comparing the presented checkpoints with an independent
+witness's own copies (MUST-T11-3) is a separate requirement; this change only
+makes the epochs consecutive, so a reader holding one linear chain still learns
+nothing about a branch shown to another reader. A piece that closed while the
+witness was down has no checkpoint, and that window is not named on its own:
+the tail is still computed from the newest checkpoint.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

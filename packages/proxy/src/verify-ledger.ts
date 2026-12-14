@@ -66,7 +66,9 @@
  * verify is named and `ok` is false. The `prevCheckpointHash` chain is
  * checked with `findCheckpointChainBreak`. The tail uses only the prefix
  * that verified. A key taken from the file shows the checkpoints agree
- * with each other, not that the key was ever trusted.
+ * with each other, not that the key was ever trusted. The epochs of the rows
+ * that verified must count 0, 1, 2, … in chain order, and no epoch may carry
+ * two hashes (decision profile -04 section 4.4); see `checkpointEpochStatement`.
  *
  * Inputs are a further statement. The writer appends a call's inputs row
  * before the record whose `inputsHash` commits to it, so a crash leaves at
@@ -119,6 +121,7 @@ import { join } from "node:path";
 import {
   checkpointHash,
   findCheckpointChainBreak,
+  findEquivocation,
   totalsFromDecisionRecords,
   verifyCheckpoint,
   verifyCheckpointUnderPin,
@@ -361,6 +364,16 @@ export type VerifyOptions = {
    * separate question, and single-row extracts do not answer it.
    */
   auditWindow?: { startMs: number; endMs: number };
+  /**
+   * The reader's statement that the checkpoints with `endMs` up to this bound
+   * were written before the witness counted epochs, when each one said epoch 0.
+   * A leading run of two or more linked epoch-0 checkpoints, all within the
+   * bound, is then the condition `legacy-checkpoint-epochs` instead of
+   * `checkpoint-epoch-equivocation: epoch 0`. `endMs` does not prove which
+   * writer made a row; the reader vouches for it. A value that is not a safe
+   * non-negative integer accepts nothing.
+   */
+  legacyEpochsUntilMs?: number;
 };
 
 /**
@@ -1243,11 +1256,13 @@ function tailStatement(
   dir: string,
   records: readonly SignedDecisionRecord[],
   checkpointPublicKeyPem: string,
+  legacyEpochsUntilMs: number | undefined,
   attested: readonly SignedDecisionRecord[] = records,
 ): {
   tail: VerifyTail;
   checkpointTrust: VerifyTrust;
   problems: string[];
+  conditions: VerifyCondition[];
   verified: VerifiedCheckpoint[];
   attestedRows: SignedCheckpoint[];
 } {
@@ -1259,6 +1274,7 @@ function tailStatement(
       tail: { line: TAIL_NONE, checkpoint: null },
       checkpointTrust: checkpointTrustOf(pinned, null, 0),
       problems: [checkpointLink],
+      conditions: [],
       verified: [],
       attestedRows: [],
     };
@@ -1272,6 +1288,7 @@ function tailStatement(
   const problems: string[] = [...loaded.problems];
   const verified: VerifiedCheckpoint[] = [];
   const attestedRows: SignedCheckpoint[] = [];
+  const attestedAt: number[] = [];
   noteEd25519(key, problems);
   for (let i = 0; i < rows.length; i += 1) {
     if (!checkpointRowVerifies(rows[i]!, key)) {
@@ -1279,6 +1296,7 @@ function tailStatement(
       continue;
     }
     attestedRows.push(rows[i]!);
+    attestedAt.push(i);
     try {
       const count = rows[i]!.claims.receiptCount;
       const endMs = rows[i]!.claims.endMs;
@@ -1308,10 +1326,13 @@ function tailStatement(
       `checkpoint chain breaks at checkpoint ${brk.index} (${brk.reason}): prevCheckpointHash does not match`,
     );
   }
+  const epochs = checkpointEpochStatement(attestedRows, attestedAt, key, legacyEpochsUntilMs);
+  problems.push(...epochs.problems);
+  const conditions = epochs.conditions;
   const covered = brk ? rows.slice(0, brk.index) : rows;
   const newest = covered.length > 0 ? covered[covered.length - 1]! : null;
   if (!newest) {
-    return { tail: { line: TAIL_NONE, checkpoint: null }, checkpointTrust, problems, verified, attestedRows };
+    return { tail: { line: TAIL_NONE, checkpoint: null }, checkpointTrust, problems, conditions, verified, attestedRows };
   }
   const claims = newest.claims;
   const receiptCount = typeof claims.receiptCount === "number" ? claims.receiptCount : null;
@@ -1343,9 +1364,82 @@ function tailStatement(
     tail: { line, checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord } },
     checkpointTrust,
     problems,
+    conditions,
     verified,
     attestedRows,
   };
+}
+
+/**
+ * Epochs over the checkpoints that verified, in chain order. The witness
+ * counts them, so they are consecutive by construction, and two verified
+ * checkpoints for one epoch with different hashes are equivocation (decision
+ * profile -04 section 4.4). Two checks, both always run, gaps first:
+ *
+ * - Gap: the first epoch is 0 and each next one the previous one plus one.
+ *   Each place where it is not is `checkpoint-epoch-gap: checkpoint N`, N being
+ *   the row's place in the file.
+ * - Equivocation: `findEquivocation` under the checkpoint key. A result is
+ *   `checkpoint-epoch-equivocation: epoch E`.
+ *
+ * A witness before epoch counting wrote epoch 0 on every row. A leading run of
+ * two or more epoch-0 rows, each linked to the one before, is accepted only
+ * when the reader states `legacyEpochsUntilMs` and every row in the run ends
+ * within it; it is then the condition `legacy-checkpoint-epochs`, and both
+ * checks start at the run's last zero, so a later 0 is still caught. This is a
+ * compatibility exception, not -04 section 4.4 compliance: `endMs` does not
+ * prove which writer made a row, the reader vouches for it. Comparing the
+ * presented checkpoints with a witness's own copies (MUST-T11-3) is a separate
+ * requirement and is not done here.
+ */
+function checkpointEpochStatement(
+  rows: readonly SignedCheckpoint[],
+  fileIndex: readonly number[],
+  key: string | null,
+  legacyEpochsUntilMs: number | undefined,
+): { problems: string[]; conditions: VerifyCondition[] } {
+  const epochOf = (i: number): unknown => rows[i]!.claims.epoch;
+  let run = 0;
+  while (run < rows.length && epochOf(run) === 0 && (run === 0 || linksTo(rows[run]!, rows[run - 1]!))) run += 1;
+  const bound = legacyEpochsUntilMs;
+  const legacy =
+    run >= 2 &&
+    bound !== undefined &&
+    Number.isSafeInteger(bound) &&
+    bound >= 0 &&
+    rows.slice(0, run).every((row) => typeof row.claims.endMs === "number" && row.claims.endMs <= bound);
+  const from = legacy ? run - 1 : 0;
+  const problems: string[] = [];
+  for (let i = from; i < rows.length; i += 1) {
+    const prev = i === from ? -1 : epochOf(i - 1);
+    if (typeof prev !== "number" || epochOf(i) !== prev + 1) {
+      problems.push(`checkpoint-epoch-gap: checkpoint ${fileIndex[i]!}`);
+    }
+  }
+  try {
+    const split = findEquivocation(rows.slice(from), key ?? undefined);
+    if (split !== null) problems.push(`checkpoint-epoch-equivocation: epoch ${String(split.epoch)}`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    problems.push(`checkpoint epochs could not be checked: ${message}`);
+  }
+  const conditions: VerifyCondition[] = legacy
+    ? [
+        {
+          code: "legacy-checkpoint-epochs",
+          detail: `${run} checkpoints carry the repeated epoch 0; the reader states they were written before epochs were counted (endMs <= ${String(bound)}), which endMs does not prove`,
+        },
+      ]
+    : [];
+  return { problems, conditions };
+}
+
+function linksTo(row: SignedCheckpoint, prev: SignedCheckpoint): boolean {
+  try {
+    return row.claims.prevCheckpointHash === checkpointHash(prev);
+  } catch {
+    return false;
+  }
 }
 
 /** `keyPem` is the key the checkpoint verified under, which also signs its Signed Statement. */
@@ -1841,9 +1935,12 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     noteEd25519(opts.publicKeyPem, problems);
     noteEd25519(opts.effectPublicKeyPem, problems);
     const emptyIndex = indexStatement(dir, new Set());
-    const emptyTail = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "");
+    const emptyTail = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs);
     const effectCompleteness = noteEffectCompleteness(emptyIndex.effectRefs, new Set(), problems);
     problems.push(...emptyIndex.problems, ...emptyTail.problems);
+    if (opts.requireUnconditional && emptyTail.conditions.length > 0) {
+      problems.push(`guarantee-conditional: ${[...new Set(emptyTail.conditions.map((c) => c.code))].join(", ")}`);
+    }
     const emptyControl = controlStatement(records);
     return {
       ok: false,
@@ -1869,8 +1966,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
       problems,
       attestedDecisions: [],
       attestedCheckpoints: [],
-      guarantee: "unconditional",
-      conditions: [],
+      guarantee: emptyTail.conditions.length > 0 ? "conditional" : "unconditional",
+      conditions: emptyTail.conditions,
       extractRoots: [],
       completeness: { ...NO_ALLOWS, rules: [] },
     };
@@ -2219,7 +2316,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   const indexed = indexStatement(dir, refler);
   const effectCompleteness = noteEffectCompleteness(indexed.effectRefs, boundPrimaryRefs, problems);
   const inputs = inputsStatement(files.inputs, records, problems);
-  const tailed = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", attested);
+  const tailed = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs, attested);
   problems.push(...indexed.problems, ...tailed.problems);
   const stated = controlStatement(records);
   problems.push(...stated.violations);
@@ -2246,6 +2343,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     ...extract.conditions,
     ...complete.conditions,
     ...auditScopeConditions(opts, scopeMatters),
+    ...tailed.conditions,
   ];
   if (opts.requireUnconditional && conditions.length > 0) {
     problems.push(`guarantee-conditional: ${[...new Set(conditions.map((c) => c.code))].join(", ")}`);

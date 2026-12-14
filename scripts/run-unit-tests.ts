@@ -41,9 +41,13 @@ function run(batch: string[], label: string, extra: string[] = []): number {
   return result.status === null ? 1 : result.status;
 }
 
+// A test that hangs fails with its name after two minutes instead of holding
+// the run. Node takes this only as a flag, not through NODE_OPTIONS.
+const TEST_TIMEOUT = "--test-timeout=120000";
+
 // Both passes run even when the first fails, so one report names every
 // failure rather than only the earliest.
-const restStatus = run(rest, "suites");
-const perfStatus = run(perf, "cost suites, alone", ["--test-concurrency=1"]);
+const restStatus = run(rest, "suites", [TEST_TIMEOUT]);
+const perfStatus = run(perf, "cost suites, alone", [TEST_TIMEOUT, "--test-concurrency=1"]);
 
 process.exit(restStatus || perfStatus);

@@ -240,6 +240,17 @@ show that the 126 ms of `valid-full` is covered: the five 1 ms rows stay
 neither `ok`, the exit code nor the first failing stage of any vector here;
 the human verdict line names it, as in `VERIFIED (conditional: ...)`.
 
+Builds after this change also read checkpoint epochs. Every vector here holds
+one checkpoint at epoch 0, so no result above changes. Where the verified
+checkpoints do not count 0, 1, 2, … in chain order, each place is
+`checkpoint-epoch-gap: checkpoint N`. Two verified checkpoints for one epoch
+with different hashes are `checkpoint-epoch-equivocation: epoch E`; both lines
+are the `checkpoint-signature` stage. `--legacy-epochs-until <endMs>` states
+that a leading run of linked epoch-0 checkpoints, each ending at most at that
+bound, was written before the witness counted epochs. Such a run is then the
+condition `legacy-checkpoint-epochs`, a compatibility exception the reader
+vouches for, since `endMs` does not prove which writer made a checkpoint.
+
 ## Independent runs
 
 Two readers ran the set with verifiers of their own and posted the results in

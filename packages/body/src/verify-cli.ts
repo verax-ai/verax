@@ -19,7 +19,9 @@
  * key belongs to an independent party; `--require-unconditional` fails a run
  * whose guarantee is conditional. `--decider`, `--channel` and `--window`
  * state which audit this reading is. Left unset, they are conditions, not
- * a default of the writer's own ids.
+ * a default of the writer's own ids. `--legacy-epochs-until <endMs>` is the
+ * reader's statement that leading epoch-0 checkpoints up to that bound were
+ * written before the witness counted epochs.
  */
 import { readFileSync } from "node:fs";
 import { modelIncidentLine, modelIncidentRecord, readModelIncidents } from "./model-incident.ts";
@@ -35,7 +37,7 @@ export const EX_VERIFY_FAILED = 1;
 
 function usage(): string {
   return [
-    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--decider <id>] [--channel <id>] [--window <startMs>/<endMs>] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
+    "usage: verax verify <stateDir> [--key <public.pem>] [--effect-key <public.pem>] [--witness-key <public.pem>] [--checkpoint-key <public.pem>] [--anchor-key <public.pem> [--require-anchored [--anchor-grace-ms <n>]]] [--decider <id>] [--channel <id>] [--window <startMs>/<endMs>] [--legacy-epochs-until <endMs>] [--independence <file>] [--require-unconditional] [--require-signed-starts] [--operator-credentials <file>] [--json]",
     "",
     "  <stateDir>        the directory holding decisions.jsonl and effects.jsonl",
     "  --key <file>      verify decision records against a public key you hold,",
@@ -92,6 +94,13 @@ function usage(): string {
     "                    is in scope when its own window lies inside this one.",
     "                    Left out, the reading reports unstated-audit-window.",
     "                    The end must be after the start.",
+    "  --legacy-epochs-until <endMs>",
+    "                    you vouch that the leading run of epoch-0 checkpoints",
+    "                    was written before the witness counted epochs. A run",
+    "                    whose every endMs is at most this bound is the",
+    "                    condition legacy-checkpoint-epochs instead of the",
+    "                    problem checkpoint-epoch-equivocation: epoch 0. endMs",
+    "                    does not prove which writer made a checkpoint.",
     "  --require-unconditional",
     "                    a conditional guarantee becomes the problem",
     "                    guarantee-conditional: <codes>, so the run fails.",
@@ -602,6 +611,20 @@ export async function runVerify(
     auditWindow = { startMs, endMs };
     args.splice(windowAt, 2);
   }
+  // The same rules as each half of --window: a safe integer, and not negative.
+  let legacyEpochsUntilMs: number | undefined;
+  const legacyAt = args.indexOf("--legacy-epochs-until");
+  if (legacyAt !== -1) {
+    const raw = args[legacyAt + 1] ?? "";
+    const match = /^(-?\d+)$/.exec(raw);
+    const bound = match ? Number(match[1]) : Number.NaN;
+    if (!match || raw.startsWith("-") || !Number.isSafeInteger(bound)) {
+      out("verify: --legacy-epochs-until needs <endMs>, a whole number of milliseconds");
+      return EX_VERIFY_FAILED;
+    }
+    legacyEpochsUntilMs = bound;
+    args.splice(legacyAt, 2);
+  }
   const unconditionalAt = args.indexOf("--require-unconditional");
   const requireUnconditional = unconditionalAt !== -1;
   if (requireUnconditional) args.splice(unconditionalAt, 1);
@@ -671,6 +694,7 @@ export async function runVerify(
       ...(statedDecider.value !== undefined ? { deciderId: statedDecider.value } : {}),
       ...(statedChannel.value !== undefined ? { channelId: statedChannel.value } : {}),
       ...(auditWindow !== undefined ? { auditWindow } : {}),
+      ...(legacyEpochsUntilMs !== undefined ? { legacyEpochsUntilMs } : {}),
     });
   } catch (err) {
     const problem = err instanceof Error ? err.message : "ledger could not be read";

@@ -321,6 +321,11 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
+/**
+ * What the body sends when a piece closes. The witness sets the epoch itself
+ * from its own checkpoint file and ignores `epoch`; the body still sends it,
+ * because a witness from before epoch counting refuses a request without it.
+ */
 export type CheckpointWindow = {
   epoch: number;
   startMs: number;
@@ -365,7 +370,13 @@ function recordedCheckpointHash(stateDir: string): string | null {
   return found;
 }
 
-function lastCheckpointHash(stateDir: string): string | null {
+/**
+ * The last row of the checkpoint file: its hash, which the next row links to,
+ * and its epoch, which the next row counts on from. Null when the file is
+ * missing. A last row whose epoch is not a safe non-negative integer is
+ * `checkpoint-unreadable`, like a row that does not parse.
+ */
+function lastCheckpoint(stateDir: string): { hash: string; epoch: number } | null {
   const path = checkpointsPath(stateDir);
   let text: string;
   try {
@@ -387,16 +398,27 @@ function lastCheckpointHash(stateDir: string): string | null {
     if (!last || typeof last !== "object" || typeof last.coseHex !== "string" || !last.claims) {
       throw new Error("checkpoint-unreadable");
     }
-    return checkpointHash(last);
+    const epoch: unknown = last.claims.epoch;
+    if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) {
+      throw new Error("checkpoint-unreadable");
+    }
+    return { hash: checkpointHash(last), epoch };
   } catch (err) {
     if (err instanceof Error && err.message === "checkpoint-unreadable") throw err;
     throw new Error("checkpoint-unreadable");
   }
 }
 
+/**
+ * Epochs are consecutive by construction (decision profile -04 section 4.4):
+ * the epoch comes from the same read of the file as `prevCheckpointHash`, the
+ * last row's epoch plus one, or 0 when there is no file. Rows already in the
+ * file are never rewritten, so after rows written before epoch counting (all
+ * epoch 0) the next row is epoch 1.
+ */
 function signWindowCheckpoint(
   stateDir: string,
-  window: CheckpointWindow,
+  window: { startMs: number; endMs: number },
   keys: { privateKeyPem: string; publicKeyPem: string },
 ): SignedCheckpoint {
   const startMs = window.startMs;
@@ -404,12 +426,13 @@ function signWindowCheckpoint(
   const inWindow = loadDecisions(stateDir).filter(
     (d) => d.claims.timestampMs >= startMs && d.claims.timestampMs < endMs,
   );
+  const last = lastCheckpoint(stateDir);
   const claims = buildCheckpointClaims(
-    window.epoch,
+    last === null ? 0 : last.epoch + 1,
     inWindow,
     startMs,
     endMs,
-    lastCheckpointHash(stateDir),
+    last === null ? null : last.hash,
     totalsFromDecisionRecords,
     (row) => decisionRecordHash(row),
   );
@@ -686,9 +709,9 @@ export async function runWitness(stateDir: string): Promise<void> {
           return;
         }
         if (req.method === "POST" && url.pathname === "/checkpoint") {
+          // A caller's `epoch` is not read: the witness counts epochs itself.
           const body = (await readJson(req)) as {
             token?: unknown;
-            epoch?: unknown;
             startMs?: unknown;
             endMs?: unknown;
           };
@@ -697,8 +720,6 @@ export async function runWitness(stateDir: string): Promise<void> {
             return;
           }
           if (
-            typeof body.epoch !== "number" ||
-            !Number.isInteger(body.epoch) ||
             typeof body.startMs !== "number" ||
             typeof body.endMs !== "number" ||
             body.endMs <= body.startMs
@@ -706,11 +727,7 @@ export async function runWitness(stateDir: string): Promise<void> {
             send(res, 400, { error: "window-invalid" });
             return;
           }
-          const signed = signWindowCheckpoint(
-            stateDir,
-            { epoch: body.epoch, startMs: body.startMs, endMs: body.endMs },
-            keys,
-          );
+          const signed = signWindowCheckpoint(stateDir, { startMs: body.startMs, endMs: body.endMs }, keys);
           send(res, 200, signed);
           // After the answer: the body waits 800 ms for it, a service up to 15 s.
           anchorAfterCheckpoint();
