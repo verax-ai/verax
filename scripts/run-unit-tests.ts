@@ -24,44 +24,12 @@
 // longest test timeout in the tree (five minutes).
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { globSync, writeFileSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { globSync } from "node:fs";
+import { availableParallelism } from "node:os";
 
 const DEFAULT_TEST_TIMEOUT_MS = 120_000;
 const DEFAULT_EXIT_GRACE_MS = 120_000;
 const SILENCE_MS = 360_000;
-
-const EXIT_GUARD = `
-const graceMs = Number(process.env.VERAX_UNIT_EXIT_GRACE_MS || "120000");
-const file = process.env.VERAX_UNIT_FILE || "unknown";
-const ignore = new Set(["PipeWrap", "TTYWrap"]);
-const orig = process.exit;
-let armed = false;
-process.exit = (code) => {
-  if (armed) return;
-  armed = true;
-  const status = typeof code === "number" ? code : (process.exitCode ?? 0);
-  process.exitCode = status;
-  const started = Date.now();
-  const open = () => process.getActiveResourcesInfo().filter((name) => !ignore.has(name));
-  const look = () => {
-    const leaked = open();
-    if (leaked.length === 0) {
-      orig(status);
-      return;
-    }
-    if (Date.now() - started >= graceMs) {
-      console.error("run-unit-tests: " + file + " did not exit; still open: " + leaked.join(", "));
-      orig(1);
-      return;
-    }
-    setTimeout(look, 200).unref();
-  };
-  look();
-};
-`;
 
 function discover(): string[] {
   return [
@@ -94,10 +62,9 @@ function parseArgs(argv: string[]): { graceMs: number; testTimeoutMs: number; fi
   return { graceMs, testTimeoutMs, files };
 }
 
-function guardPath(): string {
-  const path = join(tmpdir(), "verax-run-unit-tests-exit-guard.mjs");
-  writeFileSync(path, EXIT_GUARD, "utf8");
-  return path;
+/** The exit guard is a file in this tree, loaded by URL: nothing is written to a shared directory. */
+function guardUrl(): string {
+  return new URL("./exit-guard.mjs", import.meta.url).href;
 }
 
 function stopTree(child: ChildProcess): void {
@@ -127,7 +94,7 @@ function runFile(
       [
         "--experimental-strip-types",
         "--import",
-        pathToFileURL(guard).href,
+        guard,
         "--test",
         "--test-isolation=none",
         "--test-force-exit",
@@ -204,7 +171,7 @@ if (files.length === 0) {
 const isPerf = (file: string) => /-perf\.test\.ts$/.test(file);
 const perf = files.filter(isPerf);
 const rest = files.filter((file) => !isPerf(file));
-const guard = guardPath();
+const guard = guardUrl();
 const concurrency = Math.max(1, availableParallelism() - 1);
 
 const restStatus = await runBatch(rest, "suites", [], concurrency, graceMs, testTimeoutMs, guard);
