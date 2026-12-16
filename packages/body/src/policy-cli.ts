@@ -31,7 +31,8 @@ and a timestamp outside -8.64e15..8.64e15.
 
 Exit 0 when no rehearsed decision changes. Decisions that cannot be
 rehearsed are counted on their own and do not change this exit code.
-Exit 1 when some rehearsed decision changes.
+Exit 1 when some rehearsed decision changes, and when a ledger line was left
+out because it repeats a member name: the count is printed as unread lines.
 Exit 2 on usage or when the policy or the ledger cannot be read.
 
 A rehearsal shows what the recorded calls would get.
@@ -60,6 +61,7 @@ export function renderRehearsal(report: RehearsalReport, json: boolean): string 
   for (const [pair, count] of Object.entries(report.changes)) lines.push(`${pair}\t${count}`);
   const skipped = report.skipped.length;
   lines.push(`not rehearsable\t${skipped}`);
+  if (report.unreadLines !== undefined && report.unreadLines > 0) lines.push(`unread lines\t${report.unreadLines}`);
   for (const [reason, count] of Object.entries(report.notRehearsable)) {
     lines.push(["reason", reason, String(count)].join("\t"));
   }
@@ -158,7 +160,8 @@ export function runPolicy(argv: readonly string[], stdout: Io, stderr: Io, now: 
       ...(brain !== undefined ? { brain } : {}),
     });
     stdout.write(renderRehearsal(report, json));
-    return report.changed.length > 0 ? 1 : 0;
+    // A ledger line left out may be a decision that would change.
+    return report.changed.length > 0 || (report.unreadLines ?? 0) > 0 ? 1 : 0;
   } catch (err) {
     const message = err instanceof Error && err.message !== "" ? err.message : "rehearsal failed";
     const line = message.split(/\r?\n/, 1)[0];

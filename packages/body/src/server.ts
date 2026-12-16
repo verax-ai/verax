@@ -17,15 +17,15 @@ import {
   approvalDispatchArgs,
   explain,
   LedgerDenyUnrecorded,
-  loadApprovalsFromDir,
+  loadApprovalLinesFromDir,
   terminalText,
   type ApprovalRow,
   type LedgerCounts,
 } from "@verax-ai/proxy";
 import { createVerifier, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
 import { bumpMetric, bumpUnauthenticated } from "./metrics.ts";
-import { isRevokedJti } from "./revoke.ts";
-import { loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
+import { isRevokedJti, revocationRefusal } from "./revoke.ts";
+import { canonicalizeDirPath, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
 import { matchingInputs } from "./inputs-read.ts";
 import { readPolicySnapshots } from "./policy-store.ts";
 import { readHeartbeat, readInstallHealthNonce, readWitnessPulse } from "./health-extras.ts";
@@ -233,29 +233,36 @@ const HEADERS_TIMEOUT_MS = 20_000;
  * those arguments still hash to the signed request on the defer. Otherwise
  * the copies are left off and the row is marked unbound.
  */
-function approvalsForLedger(stateDir: string): Array<Omit<ApprovalRow, "amount" | "currency" | "payee"> & {
-  bound: boolean;
-  amount?: unknown;
-  currency?: unknown;
-  payee?: unknown;
-}> {
+function approvalsForLedger(stateDir: string): {
+  rows: Array<Omit<ApprovalRow, "amount" | "currency" | "payee"> & {
+    bound: boolean;
+    amount?: unknown;
+    currency?: unknown;
+    payee?: unknown;
+  }>;
+  unreadLines: number;
+} {
   const isBound = boundOnDisk(stateDir);
-  return loadApprovalsFromDir(stateDir).map((row) => {
-    const bound = isBound(row);
-    const shown = approvalDispatchArgs(row);
-    if (!bound) {
-      const { amount: _amount, currency: _currency, payee: _payee, ...rest } = row;
-      return { ...rest, bound: false, args: shown };
-    }
-    return {
-      ...row,
-      bound: true,
-      args: shown,
-      amount: shown.amountMinor,
-      currency: shown.currency,
-      payee: shown.payee,
-    };
-  });
+  const read = loadApprovalLinesFromDir(stateDir);
+  return {
+    unreadLines: read.unread,
+    rows: read.rows.map((row) => {
+      const bound = isBound(row);
+      const shown = approvalDispatchArgs(row);
+      if (!bound) {
+        const { amount: _amount, currency: _currency, payee: _payee, ...rest } = row;
+        return { ...rest, bound: false, args: shown };
+      }
+      return {
+        ...row,
+        bound: true,
+        args: shown,
+        amount: shown.amountMinor,
+        currency: shown.currency,
+        payee: shown.payee,
+      };
+    }),
+  };
 }
 
 // Unbounded GET /api/ledger stringified ~690 MB at 200k rows and threw Invalid string length (HTTP 500).
@@ -508,6 +515,28 @@ function downstreamLabelArgs(
   return Object.keys(downstreamLabels).length > 0 ? { downstreamLabels } : {};
 }
 
+/**
+ * The witness keys a downstream signer must not hold: the checkpoint key and
+ * the extract key. The witness writes them under `<stateDir>/keys`; a body
+ * with `keysDir` elsewhere reads both places, the same directory once. A file
+ * that is not there is skipped.
+ */
+function witnessPublicKeysFor(stateDir: string, keysDir: string): string[] {
+  const own = join(stateDir, "keys");
+  const dirs = canonicalizeDirPath(own) === canonicalizeDirPath(keysDir) ? [own] : [own, keysDir];
+  const found: string[] = [];
+  for (const dir of dirs) {
+    for (const name of ["witness.public.pem", "witness-extract.public.pem"]) {
+      try {
+        found.push(readFileSync(join(dir, name), "utf8"));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+  }
+  return found;
+}
+
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
   // Keys first: a weights mismatch signs its incident with the record key
@@ -533,13 +562,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
     await modelGate.assertStart();
   }
   const bodyPublicKeyPems = [signers.recordSigner.publicKeyPem, signers.effectSigner.publicKeyPem];
-  if (config.downstreamFile) {
-    try {
-      bodyPublicKeyPems.push(readFileSync(join(keysDir, "witness.public.pem"), "utf8"));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-  }
+  if (config.downstreamFile) bodyPublicKeyPems.push(...witnessPublicKeysFor(config.stateDir, keysDir));
   // Signer independence is configuration of the downstream document. It is
   // decided before the policy file is opened. The one snapshot taken after
   // that check is the version the attach decision and the recorded policy share.
@@ -800,7 +823,14 @@ export async function listen(config: BodyConfig): Promise<Server> {
       return;
     }
     const jti = typeof verified.payload.jti === "string" ? verified.payload.jti : "";
-    if (jti === "" || isRevokedJti(config.stateDir, jti)) {
+    const refusal = revocationRefusal(config.stateDir, jti);
+    if (refusal === "revocation-unreadable") {
+      process.stderr.write("verax: revocation-unreadable\n");
+      await bumpUnauthenticated(config.stateDir);
+      send(res, 401, { error: "revocation-unreadable" }, { "www-authenticate": wwwAuthenticate(config.audience) });
+      return;
+    }
+    if (jti === "" || refusal === "revoked") {
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
@@ -915,13 +945,15 @@ export async function listen(config: BodyConfig): Promise<Server> {
           const effectsFrom = more && decisions.length > 0 ? decisions[0]!.claims.timestampMs : from;
           const effects = await services.ledger.effectsWindow(effectsFrom, to);
           const hashes = [...new Set(decisions.map((d) => d.claims.policyHash))];
+          const approvals = approvalsForLedger(config.stateDir);
           send(res, 200, {
             decisions,
             effects,
             policy: { hash: services.policyHash, document: services.policyDocument },
             policies: readPolicySnapshots(config.stateDir, hashes),
             inputs: await matchingInputs(config.stateDir, decisions),
-            approvals: approvalsForLedger(config.stateDir),
+            approvals: approvals.rows,
+            ...(approvals.unreadLines > 0 ? { unreadLines: approvals.unreadLines } : {}),
             more,
             piecesTouched,
             limit,

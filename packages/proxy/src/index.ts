@@ -6,6 +6,12 @@ export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText,
 export type { PolicyParseOptions } from "./policy.ts";
 export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
 export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
+// One reader for ledger lines, so the body's readers leave out a line with a
+// repeated member name the same way the proxy's do, and count it.
+export { ledgerLineVerdict, readLedgerLines, readLines, unreadLinesSegment } from "./ledger-lines.ts";
+export type { LedgerLines, LedgerLineVerdict } from "./ledger-lines.ts";
+export { readLedgerTailLines } from "./jsonl-tail.ts";
+export { CheckedInputsLog } from "./inputs.ts";
 export { explain } from "./explain.ts";
 export { unlabelledDownstreamNames } from "./tool-labels.ts";
 export { appendTaintClearLine } from "./session-taint.ts";
@@ -17,12 +23,14 @@ export {
   createApprovalBudgetGuard,
   enqueueApprovalCommand,
   loadApprovalsFromDir,
+  loadApprovalLinesFromDir,
 } from "./approvals.ts";
 export {
   loadDecisionRefsFromDir,
   loadDecisionRequestHashesFromDir,
   loadSignedForwardedHashesFromDir,
   loadEffectsFromDir,
+  loadReconcileLedgerFromDir,
   parseCardCsv,
   parseChannelJsonl,
   reconcile,
@@ -90,6 +98,7 @@ export type {
   VerifyResult,
   VerifyOptions,
   VerifyTrust,
+  VerifyTrustKey,
   VerifyControl,
   VerifyInputs,
   VerifyAnchors,

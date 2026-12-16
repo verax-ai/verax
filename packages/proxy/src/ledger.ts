@@ -43,6 +43,7 @@ import {
   indexStampView,
   LEGACY_PIECE_ID,
   legacyPieceRow,
+  manifestExists,
   newPieceRow,
   nextPieceId,
   parseIndexText,
@@ -1230,6 +1231,13 @@ export class FileLedger implements Ledger {
     await this.fsyncPath(this.decisionsPath);
     await this.fsyncPath(this.effectsPath);
     await this.fsyncPath(this.inputsPath);
+    // The legacy piece is not in a manifest until this close. A deny-only
+    // piece never had an effects file; create only what is still missing
+    // before the manifest names it. A ledger that already has a manifest is
+    // not filled in, so a deleted file stays missing.
+    if (!manifestExists(this.dir) && closing.id === LEGACY_PIECE_ID) {
+      this.ensurePieceFiles(closing);
+    }
     closing.closed = true;
     closing.closedAtMs = Date.now();
     closing.n = this.activeDecisionN;
@@ -1240,12 +1248,13 @@ export class FileLedger implements Ledger {
       closing.lastMs ?? Date.now(),
     );
     const next = newPieceRow(nextId);
+    // The new piece's files exist before the manifest names them.
+    this.ensurePieceFiles(next);
     this.pieces.push(next);
     this.pruneCounted(Date.now());
     this.persistManifest();
     this.activeId = nextId;
     this.applyActivePaths();
-    this.ensurePieceFiles(next);
     this.activeDecisionN = 0;
     this.activeEffectN = 0;
     try {

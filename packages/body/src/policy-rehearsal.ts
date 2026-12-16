@@ -2,6 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 
 import {
+  ledgerLineVerdict,
   listPieceFiles,
   loadPolicy,
   sha256Canonical,
@@ -90,6 +91,8 @@ export type RehearsalReport = {
   notRehearsable: Record<string, number>;
   changed: RehearsalChange[];
   skipped: RehearsalSkip[];
+  /** Ledger lines left out for a repeated member name; set only when some were. */
+  unreadLines?: number;
 };
 
 export type RehearseOptions = {
@@ -289,24 +292,37 @@ function readFile(path: string, label: string): string | null {
   }
 }
 
-function parseJsonl(text: string, label: string): unknown[] {
-  const rows: unknown[] = [];
+/**
+ * The rows of one ledger file. A line with a repeated member name is left out
+ * and counted; it still takes its place, so `n` (the row's place among the
+ * file's non-empty lines) is what it would have been.
+ */
+function parseJsonl(text: string, label: string): { rows: { n: number; value: unknown }[]; unread: number } {
+  const rows: { n: number; value: unknown }[] = [];
+  let unread = 0;
+  let n = 0;
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!.trim();
     if (line === "") continue;
+    n += 1;
+    if (ledgerLineVerdict(line) === "leave-out") {
+      unread += 1;
+      continue;
+    }
     try {
-      rows.push(JSON.parse(line) as unknown);
+      rows.push({ n, value: JSON.parse(line) as unknown });
     } catch {
       throw new PolicyRehearsalError(`${label}:${i + 1}: not JSON`);
     }
   }
-  return rows;
+  return { rows, unread };
 }
 
 type LedgerRead = {
   decisions: { label: string; line: number; claims: Claims }[];
   inputs: Map<string, Record<string, unknown>>;
+  unreadLines: number;
 };
 
 function ledgerFiles(stateDir: string): { decisions: { label: string; path: string }[]; inputs: { label: string; path: string }[] } {
@@ -341,6 +357,7 @@ function readLedger(stateDir: string): LedgerRead {
   if (!st.isDirectory()) throw new PolicyRehearsalError("not a directory");
   const files = ledgerFiles(stateDir);
   const decisions: LedgerRead["decisions"] = [];
+  let unreadLines = 0;
   let sawDecisionFile = false;
   for (const file of files.decisions) {
     const text = readFile(file.path, file.label);
@@ -349,17 +366,17 @@ function readLedger(stateDir: string): LedgerRead {
       throw new PolicyRehearsalError(`missing piece: ${file.label}`);
     }
     sawDecisionFile = true;
-    const rows = parseJsonl(text, file.label);
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
+    const parsed = parseJsonl(text, file.label);
+    unreadLines += parsed.unread;
+    for (const { n, value: row } of parsed.rows) {
       if (row === null || typeof row !== "object" || Array.isArray(row)) {
-        throw new PolicyRehearsalError(`${file.label}:${i + 1}: not a decision`);
+        throw new PolicyRehearsalError(`${file.label}:${n}: not a decision`);
       }
       const claims = (row as { claims?: unknown }).claims;
       if (claims === null || typeof claims !== "object" || Array.isArray(claims)) {
-        throw new PolicyRehearsalError(`${file.label}:${i + 1}: not a decision`);
+        throw new PolicyRehearsalError(`${file.label}:${n}: not a decision`);
       }
-      decisions.push({ label: file.label, line: i + 1, claims: claims as Claims });
+      decisions.push({ label: file.label, line: n, claims: claims as Claims });
     }
   }
   if (!sawDecisionFile) throw new PolicyRehearsalError("no decisions file");
@@ -367,7 +384,9 @@ function readLedger(stateDir: string): LedgerRead {
   for (const file of files.inputs) {
     const text = readFile(file.path, file.label);
     if (text === null) continue;
-    for (const row of parseJsonl(text, file.label)) {
+    const parsed = parseJsonl(text, file.label);
+    unreadLines += parsed.unread;
+    for (const { value: row } of parsed.rows) {
       if (row === null || typeof row !== "object" || Array.isArray(row)) {
         throw new PolicyRehearsalError(`${file.label}: not an inputs row`);
       }
@@ -379,7 +398,7 @@ function readLedger(stateDir: string): LedgerRead {
       inputs.set(`${rec.ref}\0${sha256Canonical(body)}`, body);
     }
   }
-  return { decisions, inputs };
+  return { decisions, inputs, unreadLines };
 }
 
 function loadSnapshot(stateDir: string, hash: unknown): Loaded | null {
@@ -565,5 +584,6 @@ export function rehearsePolicy(stateDir: string, policy: Policy, opts: RehearseO
     notRehearsable: sortedCounts(reasons),
     changed,
     skipped,
+    ...(ledger.unreadLines > 0 ? { unreadLines: ledger.unreadLines } : {}),
   };
 }

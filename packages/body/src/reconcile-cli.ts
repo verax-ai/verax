@@ -2,15 +2,12 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
-  loadApprovalsFromDir,
-  loadDecisionRefsFromDir,
-  loadDecisionRequestHashesFromDir,
-  loadSignedForwardedHashesFromDir,
-  loadEffectsFromDir,
   loadPolicy,
+  loadReconcileLedgerFromDir,
   parseCardCsv,
   parseChannelJsonl,
   reconcile,
+  unreadLinesSegment,
 } from "@verax-ai/proxy";
 
 const SNAPSHOT_NAME = /^[0-9a-f]{64}\.json$/;
@@ -236,10 +233,10 @@ export function runReconcile(
           })
         : undefined;
     const channel = card ?? parseChannelJsonl(raw);
-    const effects = loadEffectsFromDir(parsed.stateDir);
-    const decisionRefs = loadDecisionRefsFromDir(parsed.stateDir);
-    const decisionRequestHashes = loadDecisionRequestHashesFromDir(parsed.stateDir);
-    const decisionForwardedHashes = loadSignedForwardedHashesFromDir(parsed.stateDir);
+    // One read of each ledger file: a left-out line is counted once, however
+    // many of the maps below it would have fed.
+    const ledger = loadReconcileLedgerFromDir(parsed.stateDir, { approvals: parsed.channel === "card" });
+    const { effects, decisionRefs, decisionRequestHashes, decisionForwardedHashes } = ledger;
     const loaded =
       parsed.channel === "card" ? loadDescriptorsFromDir(parsed.stateDir) : undefined;
     const descriptorsByPayee = loaded?.descriptorsByPayee;
@@ -249,22 +246,27 @@ export function runReconcile(
       decisionRefs,
       decisionRequestHashes,
       decisionForwardedHashes,
-      approvals: parsed.channel === "card" ? loadApprovalsFromDir(parsed.stateDir) : undefined,
+      approvals: parsed.channel === "card" ? ledger.approvals : undefined,
       skipped: card?.skipped,
       ...(descriptorsByPayee && Object.keys(descriptorsByPayee).length > 0
         ? { descriptorsByPayee }
         : {}),
     });
     if (loaded?.policyHash) report.scope.policyHash = loaded.policyHash;
+    if (ledger.unreadLines > 0) report.unreadLines = ledger.unreadLines;
     writeFileSync(parsed.outPath, `${JSON.stringify(report, null, 2)}\n`, { encoding: "utf8" });
     if (parsed.channel === "card") {
       const mismatch = report.ghost.filter((g) => g.reason === "amount-mismatch").length;
       const unknown = report.ghost.filter((g) => g.reason === "amount-unknown").length;
       writeErr(
-        `matched ${report.matched.length} | ghost ${report.ghost.length} | authorizedUnpaid ${report.authorizedUnpaid.length} | mismatch ${mismatch} | unknown ${unknown}\n`,
+        `matched ${report.matched.length} | ghost ${report.ghost.length} | authorizedUnpaid ${report.authorizedUnpaid.length} | mismatch ${mismatch} | unknown ${unknown}${unreadLinesSegment(ledger.unreadLines)}\n`,
       );
+    } else if (ledger.unreadLines > 0) {
+      writeErr(`reconcile${unreadLinesSegment(ledger.unreadLines)}\n`);
     }
-    return 0;
+    // The report is written either way; a ledger line it left out keeps it
+    // from passing.
+    return ledger.unreadLines > 0 ? 1 : 0;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code ?? (err instanceof Error ? err.message : "unknown");
     writeErr(`reconcile-failed:${code}\n`);

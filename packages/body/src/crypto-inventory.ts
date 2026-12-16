@@ -931,9 +931,12 @@ function downstreamRows(
   if (stateDir) {
     if (recordOk) pems.push(record.pem);
     if (effectOk) pems.push(effect.pem);
-    const witness = readKeysPublic(stateDir, cwd, env, "witness.public.pem");
-    if (witness.kind === "spki") pems.push(witness.pem);
-    else if (witness.kind === "bad") witnessBad = true;
+    // The checkpoint key and the extract key, from the same directory.
+    for (const name of ["witness.public.pem", "witness-extract.public.pem"]) {
+      const witness = readKeysPublic(stateDir, cwd, env, name);
+      if (witness.kind === "spki") pems.push(witness.pem);
+      else if (witness.kind === "bad") witnessBad = true;
+    }
   }
   const complete = Boolean(stateDir && recordOk && effectOk && !witnessBad);
   let specs: DownstreamSpec[];
@@ -1141,6 +1144,9 @@ function observeCryptoInventory(options: CollectCryptoOptions): {
   const record = stateDir ? readKeysPublic(stateDir, options.cwd, env, "record.public.pem") : "absent";
   const effect = stateDir ? readKeysPublic(stateDir, options.cwd, env, "effect.public.pem") : "absent";
   const witness = stateDir ? readPublic(stateDir, join(stateDir, "keys", "witness.public.pem")) : "absent";
+  const witnessExtract = stateDir
+    ? readPublic(stateDir, join(stateDir, "keys", "witness-extract.public.pem"))
+    : "absent";
   const jwks = jwksRows(env, options.cwd);
   const downstream = downstreamRows(env, options.cwd, stateDir, record, effect);
   const targets: CryptoTlsTarget[] = [...downstream.targets];
@@ -1152,6 +1158,7 @@ function observeCryptoInventory(options: CollectCryptoOptions): {
     keyRow("record-key", "record", record),
     keyRow("effect-key", "effect", effect),
     keyRow("witness-key", "witness", witness),
+    keyRow("witness-extract-key", "witness-extract", witnessExtract),
     ...codeRows(),
     ...collectStoredHeaderRows(stateDir),
     ...jwks.rows,

@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { sha256Canonical } from "./hash.ts";
 import { appendDurable, ledgerFs } from "./ledger.ts";
+import { readLedgerLines } from "./ledger-lines.ts";
 import type { DecisionInputs, InputsLog } from "./types.ts";
 
 type Row = { ref: string; inputs: DecisionInputs };
@@ -117,6 +118,71 @@ export class FileInputsLog implements InputsLog {
       }
     }
     return map;
+  }
+}
+
+/**
+ * The inputs files read for a report, never written. A line with a repeated
+ * member name is left out, and `unreadLines` counts each such physical line
+ * once however many lookups read it. Lookups answer as `FileInputsLog`'s do
+ * on the lines left. The proxy, the operator removal and revocation syncs and
+ * the session taint rebuild keep `FileInputsLog`: the rows they read feed
+ * what they write and sign.
+ */
+export class CheckedInputsLog implements InputsLog {
+  private readonly files: () => readonly string[];
+  private readonly leftOut = new Map<string, Set<number>>();
+
+  constructor(files: () => readonly string[]) {
+    this.files = files;
+  }
+
+  async append(): Promise<void> {
+    throw new Error("inputs-readonly");
+  }
+
+  async get(ref: string): Promise<DecisionInputs | null> {
+    let found: DecisionInputs | null = null;
+    for (const row of this.rows()) if (row.ref === ref) found = row.inputs;
+    return found;
+  }
+
+  async getMatching(ref: string, hash: string): Promise<DecisionInputs | null> {
+    let found: DecisionInputs | null = null;
+    for (const row of this.rows()) {
+      if (row.ref === ref && sha256Canonical(row.inputs) === hash) found = row.inputs;
+    }
+    return found;
+  }
+
+  async readIndex(): Promise<Map<string, DecisionInputs>> {
+    const map = new Map<string, DecisionInputs>();
+    for (const row of this.rows()) {
+      if (typeof row.ref !== "string") continue;
+      map.set(`${sha256Canonical(row.inputs)}:${row.ref}`, row.inputs);
+    }
+    return map;
+  }
+
+  /** Lines left out so far, each physical line once. */
+  unreadLines(): number {
+    let n = 0;
+    for (const lines of this.leftOut.values()) n += lines.size;
+    return n;
+  }
+
+  private rows(): Row[] {
+    const rows: Row[] = [];
+    for (const path of this.files()) {
+      const read = readLedgerLines(path);
+      if (read.unreadAt.length > 0) {
+        const seen = this.leftOut.get(path) ?? new Set<number>();
+        for (const n of read.unreadAt) seen.add(n);
+        this.leftOut.set(path, seen);
+      }
+      for (const line of read.lines) rows.push(JSON.parse(line) as Row);
+    }
+    return rows;
   }
 }
 

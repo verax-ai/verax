@@ -106,6 +106,7 @@ const STATIC_IDS = [
   "signed-statement-hash",
   "start-row-sig",
   "third-party-accept",
+  "witness-extract-key",
   "witness-key",
 ] as const;
 
@@ -445,6 +446,7 @@ describe("crypto inventory", () => {
     assert.equal(byId(report, "record-key").status, "not-configured");
     assert.equal(byId(report, "effect-key").status, "not-configured");
     assert.equal(byId(report, "witness-key").status, "not-configured");
+    assert.equal(byId(report, "witness-extract-key").status, "not-configured");
     assert.equal(byId(report, "passkey-enrolled").status, "not-configured");
     assert.equal(byId(report, "jwks-source").status, "not-configured");
     assert.equal(byId(report, "anchor-receipt-alg").status, "not-configured");
@@ -804,6 +806,37 @@ describe("crypto inventory", () => {
       assert.equal(byId(clean, "witness-key").algorithm, "ec");
       assertNoSentinels(JSON.stringify(clean));
       assert.equal(JSON.stringify(clean).includes(fresh.publicKeyPem), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the witness extract key row from the witness writer path and the downstream check from the keys-dir path", () => {
+    const dir = tempDir();
+    try {
+      const record = ed25519Pem();
+      const effect = ed25519Pem();
+      const extract = ed25519Pem();
+      const override = join(dir, "override-keys");
+      mkdirSync(join(dir, "keys"), { recursive: true });
+      mkdirSync(override);
+      writeFileSync(join(dir, "keys", "witness-extract.public.pem"), extract.publicKeyPem);
+      writeFileSync(join(override, "record.public.pem"), record.publicKeyPem);
+      writeFileSync(join(override, "effect.public.pem"), effect.publicKeyPem);
+      writeFileSync(join(override, "witness-extract.public.pem"), extract.publicKeyPem);
+      const down = join(dir, "down.json");
+      writeFileSync(down, JSON.stringify({ prefix: "alpha", url: `https://${HOST}/${PATH}`, effectKeyPem: extract.publicKeyPem }));
+      const collided = collect({ VERAX_KEYS_DIR: override, VERAX_DOWNSTREAM: down }, dir);
+      assert.equal(byId(collided, "witness-extract-key").algorithm, "Ed25519");
+      assert.equal(byId(collided, "witness-extract-key").role, "witness-extract");
+      assert.equal(byId(collided, "witness-key").reason, "public-key-missing");
+      assert.equal(byId(collided, "downstream-config").status, "error");
+      assert.equal(collided.rows.some((row) => row.id.startsWith("downstream-pin.")), false);
+      rmSync(join(override, "witness-extract.public.pem"));
+      const clean = collect({ VERAX_KEYS_DIR: override, VERAX_DOWNSTREAM: down }, dir);
+      assert.equal(byId(clean, "downstream-pin.downstream-1").status, "configured");
+      assert.equal(byId(clean, "witness-extract-key").algorithm, "Ed25519");
+      assertNoSentinels(JSON.stringify(clean));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -329,11 +329,19 @@ export async function registerStatement(
   };
 }
 
-/** Checkpoint hashes in this directory with no row at `serviceName`, in file order. */
-export function pendingAnchors(dir: string, serviceName: string): { pending: string[]; problems: string[] } {
+/**
+ * Checkpoint hashes in this directory with no row at `serviceName`, in file order.
+ * `checkLines` names a repeated member name in the anchors file, as verify does.
+ * The witness and `verax anchor` omit it, so what they register does not change.
+ */
+export function pendingAnchors(
+  dir: string,
+  serviceName: string,
+  opts: { checkLines?: boolean } = {},
+): { pending: string[]; problems: string[] } {
   const loaded = readCheckpointFile(dir);
   if (loaded.problems.length > 0) return { pending: [], problems: loaded.problems };
-  const existing = readAnchors(dir);
+  const existing = readAnchors(dir, { checkLines: opts.checkLines === true });
   if (existing.problems.length > 0) return { pending: [], problems: existing.problems };
   const done = new Set(existing.rows.filter((r) => r.service === serviceName).map((r) => r.checkpointHash));
   return { pending: loaded.rows.map((row) => checkpointHash(row)).filter((hash) => !done.has(hash)), problems: [] };

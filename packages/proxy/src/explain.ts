@@ -3,10 +3,10 @@ import { findDecisionRecordChainBreak } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
 import { approvalHasAllow, approvalsLogFor, type ApprovalsLog } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
-import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { CheckedInputsLog, inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { taintOnInputs } from "./session-taint.ts";
 import { lookupResolvedBy } from "./ledger.ts";
-import { loadCheckpoints } from "./checkpoints.ts";
+import { loadCheckpoints, loadParsedCheckpoints } from "./checkpoints.ts";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
 import type { ExplainOpts, ExplainPair, ExplainResult, ExplainWarning, InputsLog, Ledger, LedgerEffect } from "./types.ts";
 import { decisionModelFrom } from "./model-record.ts";
@@ -251,7 +251,21 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const sameParty = thirdPartyTrust !== undefined && [record.publicKeyPem, ...issuerKeys]
     .some(key => samePublicKey(thirdPartyTrust.publicKeyPem, key));
   const dir = (ledger as { dir?: unknown }).dir;
-  const checkpoints = typeof dir === "string" ? loadCheckpoints(dir) : [];
+  // A repeated member name on a checkpoint changes the audit findings, and
+  // those findings are hashed into the signed tool answer. Only the reporting
+  // path (`verax explain`, `opts.reportLeftOut`) leaves that line out.
+  const reportLeftOut = opts?.reportLeftOut === true;
+  let checkpoints: ReturnType<typeof loadParsedCheckpoints> = [];
+  let checkpointUnread = 0;
+  if (typeof dir === "string") {
+    if (reportLeftOut) {
+      const loaded = loadCheckpoints(dir);
+      checkpoints = loaded;
+      checkpointUnread = loaded.unread;
+    } else {
+      checkpoints = loadParsedCheckpoints(dir);
+    }
+  }
   const report = audit({
     receipts: decisions,
     checkpoints,
@@ -421,8 +435,11 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       detail: "claims.inputsHash is on the record; the inputs document is not on disk",
     });
   }
+  const unreadLines =
+    checkpointUnread + (reportLeftOut && inputsLog instanceof CheckedInputsLog ? inputsLog.unreadLines() : 0);
   return {
     record,
+    ...(unreadLines > 0 ? { unreadLines } : {}),
     ...(model ? { model } : {}),
     ...(modelUnverified ? { modelUnverified: true } : {}),
     effect,

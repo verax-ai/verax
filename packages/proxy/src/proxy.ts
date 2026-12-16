@@ -1600,6 +1600,8 @@ export function createProxy(deps: ProxyDeps) {
           deps.checkTenantMismatch &&
           (await deps.checkTenantMismatch(dispatched, principal))
         ) {
+          // Includes the deliberate audit.explain deny when an inputs line was
+          // left out (docs/STATUS.md, repeated member name). This deny is signed.
           decision = "deny";
           reasonCode = "tenant-mismatch";
         }

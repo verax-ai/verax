@@ -436,6 +436,12 @@ export type ExplainOpts = {
   issuerTrust?: { publicKeyPem: string | readonly string[]; source?: "env" | "own-key" };
   extract?: import("@cedulon/effect-extract").SignedEffectExtract | import("@cedulon/x402-adapter").SignedRailExtract;
   inputsLog?: InputsLog;
+  /**
+   * Leave a checkpoint line with a repeated member name out of the audit and
+   * count it. Only `verax explain` sets this. The tool answer and the operator
+   * contest stay on the parsed checkpoints, because that answer is hashed and signed.
+   */
+  reportLeftOut?: boolean;
 };
 
 export type ExplainTrustRoot = {
@@ -451,6 +457,13 @@ export type ExplainPair = {
 
 export type ExplainResult = {
   record: SignedDecisionRecord;
+  /**
+   * Ledger lines left out for a repeated member name on the reporting path
+   * (`reportLeftOut`): checkpoint lines, and inputs lines when the inputs log
+   * counts them. Set only when some were; such an explanation does not pass.
+   * Absent on the tool answer, which is hashed and signed.
+   */
+  unreadLines?: number;
   /** The model on the inputs row this record's `inputsHash` names, when that row matches. */
   model?: DecisionModel;
   /**

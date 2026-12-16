@@ -1,4 +1,4 @@
-import { createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
+import { createPrivateKey, createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -21,6 +21,7 @@ import {
   checkpointsPath,
   listPieceFiles,
   readIssuerChain,
+  samePublicKey,
   signEffectAttestation,
   type LedgerEffect,
 } from "@verax-ai/proxy";
@@ -44,7 +45,14 @@ export type WitnessListen = {
   pid: number;
   port: number;
   token: string;
+  /** The checkpoint key: it signs checkpoints and is the key anchoring registers. */
   publicKeyPem: string;
+  /**
+   * The key that signs every `/sign` answer. Absent in a listen file written
+   * before the witness held a separate extract key; the body then checks the
+   * answer under `publicKeyPem`.
+   */
+  extractPublicKeyPem?: string;
   startedAt: number;
   /** The Transparency Service this witness registers each checkpoint with, or absent. */
   anchorService?: string;
@@ -226,12 +234,11 @@ function writePemAtomic(path: string, pem: string): void {
 /** The same writer the listen file goes through, so its test measures it. */
 export const writeListenForTest = writeFileAtomic;
 
-export function loadOrCreateWitnessKeys(stateDir: string): { privateKeyPem: string; publicKeyPem: string } {
-  const dir = join(stateDir, "keys");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const priv = join(dir, "witness.private.pem");
-  const pub = join(dir, "witness.public.pem");
-  const pair = existsSync(priv) && existsSync(pub)
+type WitnessKeyPair = { privateKeyPem: string; publicKeyPem: string };
+
+/** Both files read, both written, or null when only one of them exists. */
+function loadOrCreatePair(priv: string, pub: string): WitnessKeyPair | null {
+  return existsSync(priv) && existsSync(pub)
     ? { privateKeyPem: readFileSync(priv, "utf8"), publicKeyPem: readFileSync(pub, "utf8") }
     : existsSync(priv) || existsSync(pub)
       ? null
@@ -245,8 +252,74 @@ export function loadOrCreateWitnessKeys(stateDir: string): { privateKeyPem: stri
           writePemAtomic(pub, created.publicKeyPem);
           return created;
         })();
+}
+
+/** The checkpoint key: it signs checkpoints and is the key anchoring registers. */
+export function loadOrCreateWitnessKeys(stateDir: string): WitnessKeyPair {
+  const dir = join(stateDir, "keys");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const pair = loadOrCreatePair(join(dir, "witness.private.pem"), join(dir, "witness.public.pem"));
   if (!pair) throw new Error("witness-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness");
+  return pair;
+}
+
+/**
+ * The body's record and effect public keys this process can read: in
+ * `<stateDir>/keys`, and in `VERAX_KEYS_DIR` when it is set here. A body
+ * that was given its keys directory another way, or that has not made its
+ * keys yet, is not seen; a missing or unreadable file is skipped.
+ */
+function readableBodyKeys(stateDir: string, env: NodeJS.ProcessEnv): string[] {
+  const dirs = [join(stateDir, "keys")];
+  const override = env.VERAX_KEYS_DIR?.trim() ?? "";
+  if (override !== "") dirs.push(override);
+  const found: string[] = [];
+  for (const dir of dirs) {
+    for (const name of ["record.public.pem", "effect.public.pem"]) {
+      try {
+        found.push(readFileSync(join(dir, name), "utf8"));
+      } catch {
+        // Not readable here: compared when it is, never a refusal on its own.
+      }
+    }
+  }
+  return found;
+}
+
+/** The public key the private file holds, or null when it does not parse. */
+function publicOfPrivate(privateKeyPem: string): string | null {
+  try {
+    return createPublicKey(createPrivateKey(privateKeyPem)).export({ type: "spki", format: "pem" }).toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The extract key signs every `/sign` answer: the per-row effect extract and
+ * the COSE attestation. It is a second key, not a second trust domain: the
+ * same operator holds it and the checkpoint key. A start is refused when only
+ * one of its two files exists (`witness-extract-keys-partial`), and when it
+ * equals the checkpoint key or a body key this process can read
+ * (`witness-extract-key-not-separate`), compared for the public file and for
+ * the key the private file holds.
+ */
+export function loadOrCreateWitnessExtractKeys(
+  stateDir: string,
+  checkpointPublicKeyPem: string,
+  env: NodeJS.ProcessEnv = process.env,
+): WitnessKeyPair {
+  const dir = join(stateDir, "keys");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const pair = loadOrCreatePair(join(dir, "witness-extract.private.pem"), join(dir, "witness-extract.public.pem"));
+  if (!pair) throw new Error("witness-extract-keys-partial");
+  assertEd25519PublicKey(pair.publicKeyPem, "witness-extract");
+  const own = [pair.publicKeyPem, publicOfPrivate(pair.privateKeyPem)];
+  const others = [checkpointPublicKeyPem, ...readableBodyKeys(stateDir, env)];
+  if (own.some((key) => others.some((other) => samePublicKey(key, other)))) {
+    throw new Error("witness-extract-key-not-separate");
+  }
   return pair;
 }
 
@@ -257,7 +330,9 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
       typeof raw.pid !== "number" ||
       typeof raw.port !== "number" ||
       typeof raw.token !== "string" ||
-      typeof raw.publicKeyPem !== "string"
+      typeof raw.publicKeyPem !== "string" ||
+      (raw.extractPublicKeyPem !== undefined &&
+        (typeof raw.extractPublicKeyPem !== "string" || raw.extractPublicKeyPem.trim() === ""))
     ) {
       return null;
     }
@@ -266,6 +341,7 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
       port: raw.port,
       token: raw.token,
       publicKeyPem: raw.publicKeyPem,
+      ...(raw.extractPublicKeyPem !== undefined ? { extractPublicKeyPem: raw.extractPublicKeyPem } : {}),
       startedAt: typeof raw.startedAt === "number" ? raw.startedAt : 0,
       ...(typeof raw.anchorService === "string" && raw.anchorService !== "" ? { anchorService: raw.anchorService } : {}),
     };
@@ -321,6 +397,11 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
+/**
+ * What the body sends when a piece closes. The witness sets the epoch itself
+ * from its own checkpoint file and ignores `epoch`; the body still sends it,
+ * because a witness from before epoch counting refuses a request without it.
+ */
 export type CheckpointWindow = {
   epoch: number;
   startMs: number;
@@ -365,7 +446,13 @@ function recordedCheckpointHash(stateDir: string): string | null {
   return found;
 }
 
-function lastCheckpointHash(stateDir: string): string | null {
+/**
+ * The last row of the checkpoint file: its hash, which the next row links to,
+ * and its epoch, which the next row counts on from. Null when the file is
+ * missing. A last row whose epoch is not a safe non-negative integer is
+ * `checkpoint-unreadable`, like a row that does not parse.
+ */
+function lastCheckpoint(stateDir: string): { hash: string; epoch: number } | null {
   const path = checkpointsPath(stateDir);
   let text: string;
   try {
@@ -387,16 +474,27 @@ function lastCheckpointHash(stateDir: string): string | null {
     if (!last || typeof last !== "object" || typeof last.coseHex !== "string" || !last.claims) {
       throw new Error("checkpoint-unreadable");
     }
-    return checkpointHash(last);
+    const epoch: unknown = last.claims.epoch;
+    if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) {
+      throw new Error("checkpoint-unreadable");
+    }
+    return { hash: checkpointHash(last), epoch };
   } catch (err) {
     if (err instanceof Error && err.message === "checkpoint-unreadable") throw err;
     throw new Error("checkpoint-unreadable");
   }
 }
 
+/**
+ * Epochs are consecutive by construction (decision profile -04 section 4.4):
+ * the epoch comes from the same read of the file as `prevCheckpointHash`, the
+ * last row's epoch plus one, or 0 when there is no file. Rows already in the
+ * file are never rewritten, so after rows written before epoch counting (all
+ * epoch 0) the next row is epoch 1.
+ */
 function signWindowCheckpoint(
   stateDir: string,
-  window: CheckpointWindow,
+  window: { startMs: number; endMs: number },
   keys: { privateKeyPem: string; publicKeyPem: string },
 ): SignedCheckpoint {
   const startMs = window.startMs;
@@ -404,12 +502,13 @@ function signWindowCheckpoint(
   const inWindow = loadDecisions(stateDir).filter(
     (d) => d.claims.timestampMs >= startMs && d.claims.timestampMs < endMs,
   );
+  const last = lastCheckpoint(stateDir);
   const claims = buildCheckpointClaims(
-    window.epoch,
+    last === null ? 0 : last.epoch + 1,
     inWindow,
     startMs,
     endMs,
-    lastCheckpointHash(stateDir),
+    last === null ? null : last.hash,
     totalsFromDecisionRecords,
     (row) => decisionRecordHash(row),
   );
@@ -471,7 +570,11 @@ function pemSame(left: string, right: string): boolean {
   return left.replace(/\r\n/g, "\n").trim() === right.replace(/\r\n/g, "\n").trim();
 }
 
-/** The listen file's key, not whichever key answered on the port. */
+/**
+ * The listen file's extract key, not whichever key answered on the port. A
+ * listen file from a witness that had no extract key names only the
+ * checkpoint key, and the answer is checked under that one.
+ */
 function answerMatchesListenKey(
   body: {
     receipt?: LedgerEffect["receipt"];
@@ -560,7 +663,7 @@ export async function requestWitnessSign(
       });
       return null;
     }
-    if (!answerMatchesListenKey(body, row, resultHash, listen.publicKeyPem)) {
+    if (!answerMatchesListenKey(body, row, resultHash, listen.extractPublicKeyPem ?? listen.publicKeyPem)) {
       appendStatus(stateDir, {
         atMs: Date.now(),
         ref: row.ref,
@@ -651,6 +754,7 @@ export async function runWitness(stateDir: string): Promise<void> {
       )
     : () => undefined;
   const keys = loadOrCreateWitnessKeys(stateDir);
+  const extractKeys = loadOrCreateWitnessExtractKeys(stateDir, keys.publicKeyPem);
   if (anchor?.chainPem) {
     // A chain for another key would start a witness whose every statement the
     // service refuses; the operator hears it here instead.
@@ -681,14 +785,14 @@ export async function runWitness(stateDir: string): Promise<void> {
             return;
           }
           const resultHash = typeof body.resultHash === "string" ? body.resultHash : undefined;
-          const signed = signEffectAttestation(row, WITNESS_CLASS, resultHash, keys);
+          const signed = signEffectAttestation(row, WITNESS_CLASS, resultHash, extractKeys);
           send(res, 200, { witnessClass: WITNESS_CLASS, ...signed });
           return;
         }
         if (req.method === "POST" && url.pathname === "/checkpoint") {
+          // A caller's `epoch` is not read: the witness counts epochs itself.
           const body = (await readJson(req)) as {
             token?: unknown;
-            epoch?: unknown;
             startMs?: unknown;
             endMs?: unknown;
           };
@@ -697,8 +801,6 @@ export async function runWitness(stateDir: string): Promise<void> {
             return;
           }
           if (
-            typeof body.epoch !== "number" ||
-            !Number.isInteger(body.epoch) ||
             typeof body.startMs !== "number" ||
             typeof body.endMs !== "number" ||
             body.endMs <= body.startMs
@@ -706,11 +808,7 @@ export async function runWitness(stateDir: string): Promise<void> {
             send(res, 400, { error: "window-invalid" });
             return;
           }
-          const signed = signWindowCheckpoint(
-            stateDir,
-            { epoch: body.epoch, startMs: body.startMs, endMs: body.endMs },
-            keys,
-          );
+          const signed = signWindowCheckpoint(stateDir, { startMs: body.startMs, endMs: body.endMs }, keys);
           send(res, 200, signed);
           // After the answer: the body waits 800 ms for it, a service up to 15 s.
           anchorAfterCheckpoint();
@@ -742,6 +840,7 @@ export async function runWitness(stateDir: string): Promise<void> {
     port: addr.port,
     token,
     publicKeyPem: keys.publicKeyPem,
+    extractPublicKeyPem: extractKeys.publicKeyPem,
     startedAt: Date.now(),
     ...(anchor ? { anchorService: anchor.serviceName } : {}),
   };

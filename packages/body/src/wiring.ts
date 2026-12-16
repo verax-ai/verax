@@ -153,6 +153,8 @@ export function createBodyServices(opts: {
   ledger.remoteWitness = (row, resultHash) => requestWitnessSign(opts.stateDir, row, resultHash);
   ledger.onPieceClose = async (window) => {
     await requestWitnessCheckpoint(opts.stateDir, {
+      // The witness sets the epoch from its own file and ignores this value.
+      // A witness from before epoch counting refuses a request without it.
       epoch: 0,
       startMs: window.startMs,
       endMs: window.endMs,
@@ -275,6 +277,11 @@ export function createBodyServices(opts: {
         return memoryBelongsToOtherTenant(opts.stateDir, id, tenantKey(principal), store);
       }
       if (call.name === "audit.explain") {
+        // A left-out inputs line is not copied into the record. The owner
+        // cannot be named, so the call is a signed deny (`tenant-mismatch`).
+        // That is deliberate: see docs/STATUS.md, "Ledger lines with a
+        // repeated member name". The explain answer itself stays the parsed
+        // one, because that answer is hashed and signed.
         const ref = call.arguments.ref;
         if (typeof ref !== "string" || ref === "") return false;
         const decisions = await ledger.decisions();
