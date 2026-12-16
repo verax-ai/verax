@@ -26,6 +26,22 @@ export function ledgerLineVerdict(line: string): LedgerLineVerdict {
   return jsonDuplicateMemberName(line) === null ? "use" : "leave-out";
 }
 
+/** 1-based line of the first repeated member name, or null. A blank line is not a line. */
+export function repeatedMemberLine(text: string): number | null {
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") return i + 1;
+  }
+  return null;
+}
+
+/** One JSON document. True when its text repeats a member name. */
+export function repeatedMemberDocument(text: string): boolean {
+  return ledgerLineVerdict(text) === "leave-out";
+}
+
 export type LedgerLines = {
   /** The lines to parse, in file order, without the empty ones. */
   lines: string[];

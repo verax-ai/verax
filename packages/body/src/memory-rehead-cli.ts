@@ -1,7 +1,7 @@
-import { FileLedger } from "@verax-ai/proxy";
+import { assertLedgerOpen, FileLedger } from "@verax-ai/proxy";
 import { EX_CONFIG } from "./config.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
-import { reheadMemoryFromChain } from "./memory-store.ts";
+import { assertMemoryCommandFiles, reheadMemoryFromChain } from "./memory-store.ts";
 
 function usage(): string {
   return "verax memory rehead <stateDir>\n";
@@ -28,7 +28,7 @@ export async function runMemoryRehead(
   }
   let ledger: FileLedger;
   try {
-    ledger = new FileLedger(stateDir);
+    ledger = FileLedger.hold(stateDir);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.startsWith("ledger-locked")) {
@@ -40,17 +40,21 @@ export async function runMemoryRehead(
   }
   try {
     const keysDir = env.VERAX_KEYS_DIR;
+    const headDir = resolveHeadDir(stateDir, keysDir, env.VERAX_MEMORY_HEAD_DIR);
+    assertLedgerOpen(stateDir);
+    assertMemoryCommandFiles(stateDir, headDir, false);
     const signers = loadOrCreateSigners(stateDir, keysDir);
     const publicKeyPem = assertRecordKeyTrust({
       stateDir,
       keysDir,
       recordSigner: signers.recordSigner,
     });
+    ledger.load();
     const result = reheadMemoryFromChain({
       stateDir,
       publicKeyPem,
       privateKeyPem: signers.recordSigner.privateKeyPem,
-      headDir: resolveHeadDir(stateDir, keysDir, env.VERAX_MEMORY_HEAD_DIR),
+      headDir,
     });
     if (!result.ok) {
       stderr.write("memory-rehead-invalid\n");

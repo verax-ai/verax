@@ -4,11 +4,18 @@ export { CANONICAL_HASH, effectDescriptor, sha256Canonical } from "./hash.ts";
 export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } from "./third-party.ts";
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";
-export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf } from "./ledger.ts";
+export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf, assertLedgerOpen } from "./ledger.ts";
 export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 // One reader for ledger lines, so the body's readers leave out a line with a
 // repeated member name the same way the proxy's do, and count it.
-export { ledgerLineVerdict, readLedgerLines, readLines, unreadLinesSegment } from "./ledger-lines.ts";
+export {
+  ledgerLineVerdict,
+  readLedgerLines,
+  readLines,
+  repeatedMemberDocument,
+  repeatedMemberLine,
+  unreadLinesSegment,
+} from "./ledger-lines.ts";
 export type { LedgerLines, LedgerLineVerdict } from "./ledger-lines.ts";
 export { readLedgerTailLines } from "./jsonl-tail.ts";
 export { CheckedInputsLog } from "./inputs.ts";

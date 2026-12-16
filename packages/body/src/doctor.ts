@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
 import { indexCoverage, ledgerLineVerdict, listPieceFiles, loadPolicy, unlabelledDownstreamNames } from "@verax-ai/proxy";
@@ -11,7 +11,8 @@ import { lockHolderAlive, lockState } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 import { pendingAnchors } from "./anchor-cli.ts";
 import { readWitnessListen } from "./witness.ts";
-import { pathIsInsideDir, resolveKeysDir } from "./keys.ts";
+import { pathIsInsideDir, resolveHeadDir, resolveKeysDir } from "./keys.ts";
+import { MEMORY_COMMITS_FILE, memoryHeadPath } from "./memory-store.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { readModelIncidents } from "./model-incident.ts";
 import { SECRET_VALUE_RE } from "./secret-pattern.ts";
@@ -162,7 +163,12 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
     checks.push(...evidenceChecks(stateDir, env, leftOut));
     checks.push(...modelIncidentChecks(stateDir, env.VERAX_KEYS_DIR));
     checks.push(...anchorChecks(stateDir, env, leftOut));
-    checks.push(...leftOutChecks(leftOut));
+    const headPath = memoryHeadPath(
+      stateDir,
+      resolveHeadDir(stateDir, env.VERAX_KEYS_DIR, env.VERAX_MEMORY_HEAD_DIR),
+    );
+    noteMemoryOpenFiles(stateDir, headPath, leftOut);
+    checks.push(...leftOutChecks(stateDir, headPath, leftOut));
     const custody = keyCustodyCheck(
       stateDir,
       env,
@@ -657,15 +663,41 @@ function noteLeftOut(leftOut: LeftOut, path: string, n: number): void {
   leftOut.set(path, seen);
 }
 
-function leftOutChecks(leftOut: LeftOut): DoctorCheck[] {
-  let n = 0;
-  for (const lines of leftOut.values()) n += lines.size;
-  if (n === 0) return [];
+function displayLeftOut(stateDir: string, headPath: string, path: string): string {
+  if (resolve(path) === resolve(headPath)) return `head:${basename(path)}`;
+  const rel = relative(stateDir, path);
+  if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return rel.replaceAll("\\", "/");
+  return basename(path);
+}
+
+function noteMemoryOpenFiles(stateDir: string, headPath: string, leftOut: LeftOut): void {
+  try {
+    for (const piece of listPieceFiles(stateDir)) countJsonl(piece.inputs, leftOut);
+  } catch {
+    // A manifest that cannot be read is already its own check.
+  }
+  countJsonl(join(stateDir, MEMORY_COMMITS_FILE), leftOut);
+  countJsonl(headPath, leftOut);
+}
+
+function leftOutChecks(stateDir: string, headPath: string, leftOut: LeftOut): DoctorCheck[] {
+  const rows: { file: string; line: number }[] = [];
+  for (const [path, lines] of leftOut) {
+    const file = displayLeftOut(stateDir, headPath, path);
+    for (const line of lines) rows.push({ file, line });
+  }
+  rows.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
+  if (rows.length === 0) return [];
+  const shown = rows.slice(0, 20);
+  const rest = rows.length - shown.length;
+  const list = shown.map((row) => `${row.file}:${row.line}`).join(", ");
+  const more = rest > 0 ? ` and ${rest} more` : "";
   return [
     {
       id: "ledger-lines",
       level: "fail",
-      detail: `${n} ledger line(s) left out: each repeats a member name, which verify names json-duplicate-key; checks above did not read them`,
+      detail:
+        `${rows.length} ledger line(s) left out: ${list}${more}; each repeats a member name, which verify names json-duplicate-key; checks above did not read them`,
     },
   ];
 }
