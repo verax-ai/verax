@@ -6,8 +6,8 @@
  * cannot say its check passed, and a reader that only collects values hands
  * the count to its caller.
  *
- * The ledger writer's own reads do not come through here; they are left as
- * they are.
+ * The ledger writer uses this same check and stops. Leaving the line out
+ * would change the next line it writes.
  */
 import { readFileSync } from "node:fs";
 

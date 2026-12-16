@@ -34,7 +34,7 @@ export type TailOpts = {
    */
   endOffset?: number;
   /**
-   * Unset, every line is parsed, as the ledger writer reads it. Set, a line
+   * Unset, every line is parsed. Set, a line
    * with a repeated member name is not parsed: `readJsonlTail` calls this
    * once for each such line it reaches and goes on, and
    * `seekOffsetByTimestamp` passes over it as it passes over a blank line.

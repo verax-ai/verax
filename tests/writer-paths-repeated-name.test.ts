@@ -8,9 +8,9 @@
  */
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { cpSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -61,28 +61,42 @@ function repeatInputsOnFirstLine(dir: string): { ref: string; inputs: unknown } 
   return own;
 }
 
-/**
- * sha256 of the index the writer builds when it opens the golden ledger with
- * inputs line 1 repeating `inputs`, as the base tree writes it. Measured on
- * the base tree with this test.
- */
-const INDEX_SHA256_ON_BASE = "3211612041f2a98b7c89d5f4161216b794a8a3096249840c4baf465753b2c066";
+/** Every file under `dir` except the lock the open creates and releases. */
+function snapshotExceptLock(dir: string): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  const walk = (current: string): void => {
+    for (const name of readdirSync(current)) {
+      if (name === "ledger.lock") continue;
+      const path = join(current, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else out.set(relative(dir, path).replaceAll("\\", "/"), readFileSync(path));
+    }
+  };
+  walk(dir);
+  return out;
+}
 
 describe("write and sign paths read a repeated-member line as before", () => {
-  it("the index the writer rebuilds is byte for byte the base tree's", () => {
+  it("the ledger writer stops on inputs.jsonl line 1 and leaves the directory unchanged", () => {
     const dir = goldenCopy("index");
-    const own = repeatInputsOnFirstLine(dir);
-    new FileLedger(dir).close();
-    const index = readFileSync(join(dir, "index.jsonl"));
-    const row = index
-      .toString("utf8")
-      .split("\n")
-      .filter((line) => line !== "")
-      .map((line) => JSON.parse(line) as { ref: string; tenantRef: string })
-      .find((line) => line.ref === own.ref);
-    // The writer read the line's last value: the alias of the row the decision names.
-    assert.ok(row && row.tenantRef !== "", index.toString("utf8"));
-    assert.equal(sha256(index), INDEX_SHA256_ON_BASE);
+    repeatInputsOnFirstLine(dir);
+    const before = snapshotExceptLock(dir);
+    assert.throws(
+      () => {
+        new FileLedger(dir).close();
+      },
+      (err: unknown) => {
+        const error = err as Error;
+        assert.equal(error.name, "LedgerRepeatedMemberError");
+        assert.equal(error.message, "ledger-line-repeated-member:inputs.jsonl:1");
+        return true;
+      },
+    );
+    const after = snapshotExceptLock(dir);
+    assert.deepEqual([...after.keys()].sort(), [...before.keys()].sort());
+    for (const [name, bytes] of before) assert.ok(after.get(name)!.equals(bytes), name);
+    assert.equal(existsSync(join(dir, "index.jsonl")), false);
+    assert.equal(existsSync(join(dir, "ledger.lock")), false);
   });
 
   it("the inputs log the proxy, the syncs and the taint rebuild read keeps the last value", async () => {

@@ -108,6 +108,7 @@ function appendSigned(
       RECORD_SIGNER.privateKeyPem,
       RECORD_SIGNER.publicKeyPem,
     ),
+    { ref: claims.ref, inputsHash: claims.inputsHash },
   );
 }
 

@@ -341,6 +341,7 @@ export async function applyTaintClearFile(opts: {
           opts.recordSigner.privateKeyPem,
           opts.recordSigner.publicKeyPem,
         ),
+        inputs,
       );
       // Seen before the effect row. A throw there must not sign this line again.
       opts.memory.recorded.add(requestHash);

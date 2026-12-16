@@ -356,7 +356,7 @@ export function createProxy(deps: ProxyDeps) {
       );
       signedHashByRef.set(opts.ref, decisionRecordHash(signed));
       return signed;
-    });
+    }, inputs);
     if (opts.inputs.approver?.resolves) {
       const kind =
         opts.reasonCode === "expired" ? "expired" : opts.decision === "allow" ? "allow" : null;
@@ -797,7 +797,7 @@ export function createProxy(deps: ProxyDeps) {
       } else {
         await controlQueue.enqueue(() =>
           run({
-            appendDecisionChained: (build) => deps.ledger.appendDecisionChained(build),
+            appendDecisionChained: (build, inputs) => deps.ledger.appendDecisionChained(build, inputs),
             appendEffect: (row, witnessClass, resultHash, externalReceipt) => deps.ledger.appendEffect(row, witnessClass, resultHash, externalReceipt),
           }),
         );

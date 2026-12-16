@@ -204,5 +204,6 @@ async function writeRemoval(
       opts.recordSigner.privateKeyPem,
       opts.recordSigner.publicKeyPem,
     ),
+    inputs,
   );
 }

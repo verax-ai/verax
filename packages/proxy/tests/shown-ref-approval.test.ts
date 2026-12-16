@@ -1437,7 +1437,7 @@ class UnindexedLedger implements Ledger {
     this.inner = inner;
   }
   appendDecision: Ledger["appendDecision"] = (signed) => this.inner.appendDecision(signed);
-  appendDecisionChained: Ledger["appendDecisionChained"] = (build) => this.inner.appendDecisionChained(build);
+  appendDecisionChained: Ledger["appendDecisionChained"] = (build, inputs) => this.inner.appendDecisionChained(build, inputs);
   appendEffect: Ledger["appendEffect"] = (row, witnessClass, resultHash, externalReceipt) =>
     this.inner.appendEffect(row, witnessClass, resultHash, externalReceipt);
   decisions: Ledger["decisions"] = () => this.inner.decisions();

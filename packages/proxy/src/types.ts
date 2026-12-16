@@ -184,7 +184,10 @@ export type ExtractWindow = {
  */
 export type Ledger = {
   appendDecision(signed: SignedDecisionRecord): Promise<void>;
-  appendDecisionChained(build: (prevRecordHash: string | null) => SignedDecisionRecord): Promise<void>;
+  appendDecisionChained(
+    build: (prevRecordHash: string | null) => SignedDecisionRecord,
+    inputs?: DecisionInputs | { ref: string; inputsHash: string },
+  ): Promise<void>;
   appendEffect(row: EffectRow, witnessClass?: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
   decisions(): Promise<SignedDecisionRecord[]>;
   effects(): Promise<LedgerEffect[]>;

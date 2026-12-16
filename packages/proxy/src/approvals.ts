@@ -549,6 +549,7 @@ async function approvePendingUnlocked(opts: {
         opts.recordSigner.privateKeyPem,
         opts.recordSigner.publicKeyPem,
       ),
+      inputs,
     );
     noteResolution(opts.ledger, opts.ref, { ref: expireRef, kind: "expired" });
     await opts.approvals.updateStatus(opts.ref, "expired");
@@ -607,6 +608,7 @@ async function approvePendingUnlocked(opts: {
         opts.recordSigner.privateKeyPem,
         opts.recordSigner.publicKeyPem,
       ),
+      refused,
     );
     return { ok: false, reason: refusal };
   }
@@ -656,6 +658,7 @@ async function approvePendingUnlocked(opts: {
       opts.recordSigner.privateKeyPem,
       opts.recordSigner.publicKeyPem,
     ),
+    inputs,
   );
   noteResolution(opts.ledger, opts.ref, { ref: allowRef, kind: "allow" });
   // The allow is on the ledger. Mark the snapshot approved before the effect

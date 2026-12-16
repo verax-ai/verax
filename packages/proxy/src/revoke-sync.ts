@@ -207,5 +207,6 @@ async function writeRevoke(
       opts.recordSigner.privateKeyPem,
       opts.recordSigner.publicKeyPem,
     ),
+    inputs,
   );
 }

@@ -23,7 +23,7 @@ export const ledgerFs = {
   readFileSync,
   open,
 };
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { canonical, decisionRecordHash } from "@cedulon/core";
 import { coseToHex, signCoseSign1 } from "@cedulon/cose";
@@ -41,6 +41,7 @@ import {
   indexFormatPath,
   indexPath,
   indexStampView,
+  manifestPath,
   LEGACY_PIECE_ID,
   legacyPieceRow,
   manifestExists,
@@ -56,6 +57,7 @@ import {
   type LedgerManifest,
   type LedgerPieceRow,
 } from "./ledger-manifest.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { terminalText } from "./policy.ts";
 import { tenantKey } from "./tenant.ts";
 import type {
@@ -74,7 +76,10 @@ export type PermissionCheck = "owner-only" | "not checked on this platform";
 
 /** Appends that already hold the ledger queue. Calling the public methods from here deadlocks. */
 export type LedgerWriter = {
-  appendDecisionChained(build: (prevRecordHash: string | null) => SignedDecisionRecord): Promise<void>;
+  appendDecisionChained(
+    build: (prevRecordHash: string | null) => SignedDecisionRecord,
+    inputs?: DecisionInputs | { ref: string; inputsHash: string },
+  ): Promise<void>;
   appendEffect(row: EffectRow, witnessClass: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
 };
 
@@ -111,10 +116,61 @@ async function readJsonl<T>(path: string): Promise<T[]> {
   }
 }
 
-function readJsonlSync<T>(path: string): T[] {
+/** A ledger line or ledger JSON file repeated a member name. The message is the error name. */
+export class LedgerRepeatedMemberError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LedgerRepeatedMemberError";
+  }
+}
+
+function ledgerRel(dir: string, path: string): string {
+  return relative(dir, path).replaceAll("\\", "/");
+}
+
+function assertJsonlLines(dir: string, path: string, text: string): void {
+  const rel = ledgerRel(dir, path);
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") {
+      throw new LedgerRepeatedMemberError(`ledger-line-repeated-member:${rel}:${i + 1}`);
+    }
+  }
+}
+
+/**
+ * One JSON file, not a line. A missing file, or a path that cannot be read
+ * as a file, is not a repeated member: the reader that already owns that
+ * path still decides. A directory where the stamp should be is that case.
+ */
+function assertJsonDocument(dir: string, path: string): void {
+  let text: string;
   try {
-    return parseJsonl<T>(ledgerFs.readFileSync(path, "utf8"));
+    text = readFileSync(path, "utf8");
+  } catch {
+    return;
+  }
+  if (ledgerLineVerdict(text) === "leave-out") {
+    throw new LedgerRepeatedMemberError(`ledger-manifest-repeated-member:${ledgerRel(dir, path)}`);
+  }
+}
+
+function isDiskInputs(
+  value: DecisionInputs | { ref: string; inputsHash: string },
+): value is { ref: string; inputsHash: string } {
+  const row = value as { ref?: unknown; inputsHash?: unknown; principal?: unknown };
+  return typeof row.ref === "string" && typeof row.inputsHash === "string" && row.principal === undefined;
+}
+
+function readJsonlSync<T>(dir: string, path: string): T[] {
+  try {
+    const text = ledgerFs.readFileSync(path, "utf8");
+    assertJsonlLines(dir, path, text);
+    return parseJsonl<T>(text);
   } catch (err) {
+    if (err instanceof LedgerRepeatedMemberError) throw err;
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
@@ -239,6 +295,28 @@ function isJsonObject(buf: Buffer): boolean {
     return false;
   }
   return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+}
+
+/** The index bytes `settleIndexTail` would leave, without touching the file. */
+function previewSettledIndex(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let lastNl = -1;
+  for (let i = buf.length - 1; i >= 0; i -= 1) {
+    if (buf[i] === 0x0a) {
+      lastNl = i;
+      break;
+    }
+  }
+  const tailAt = lastNl + 1;
+  if (tailAt === buf.length) return buf;
+  const tail = buf.subarray(tailAt);
+  if (isJsonObject(tail)) {
+    const out = Buffer.allocUnsafe(buf.length + 1);
+    buf.copy(out, 0, 0, buf.length);
+    out[buf.length] = 0x0a;
+    return out;
+  }
+  return Buffer.from(buf.subarray(0, tailAt));
 }
 
 /**
@@ -507,7 +585,10 @@ export class MemoryLedger implements Ledger {
     });
   }
 
-  async appendDecisionChained(build: (prevRecordHash: string | null) => SignedDecisionRecord): Promise<void> {
+  async appendDecisionChained(
+    build: (prevRecordHash: string | null) => SignedDecisionRecord,
+    _inputs?: DecisionInputs | { ref: string; inputsHash: string },
+  ): Promise<void> {
     return this.q.enqueue(() => this.appendDecisionChainedUnlocked(build));
   }
 
@@ -529,7 +610,7 @@ export class MemoryLedger implements Ledger {
   async exclusive<T>(fn: (writer: LedgerWriter) => Promise<T>): Promise<T> {
     return this.q.enqueue(() =>
       fn({
-        appendDecisionChained: (build) => this.appendDecisionChainedUnlocked(build),
+        appendDecisionChained: (build, _inputs) => this.appendDecisionChainedUnlocked(build),
         appendEffect: (row, witnessClass, resultHash, externalReceipt) => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
       }),
     );
@@ -821,6 +902,9 @@ export class FileLedger implements Ledger {
     this.reauthByHash.clear();
     this.countedAt.length = 0;
     this.countsReadable = true;
+    // Read and check every file this open will use before the first change.
+    // A repeated member name stops the open. The lock may still be created.
+    assertJsonDocument(this.dir, manifestPath(this.dir));
     const stored = readLedgerManifest(this.dir);
     this.pieces = stored ? stored.pieces.map((p) => ({ ...p })) : [legacyPieceRow()];
     const open = [...this.pieces].reverse().find((p) => !p.closed) ?? this.pieces[this.pieces.length - 1]!;
@@ -828,23 +912,23 @@ export class FileLedger implements Ledger {
     this.applyActivePaths();
     let activeDecisions: SignedDecisionRecord[] = [];
     try {
-      activeDecisions = readJsonlSync<SignedDecisionRecord>(this.decisionsPath);
+      activeDecisions = readJsonlSync<SignedDecisionRecord>(this.dir, this.decisionsPath);
     } catch (err) {
+      if (err instanceof LedgerRepeatedMemberError) throw err;
       this.countsReadable = false;
       warnLedger("index repair unreadable", this.decisionsPath, err);
     }
     const closedN = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.n, 0);
-    // The tail is settled first, so this read is the file this open keeps.
-    // The stamp's prefix hash is taken from these bytes, not from a second
-    // read of index.jsonl. Appends later in this open sit past them.
-    settleIndexTail(indexPath(this.dir));
+    const indexFile = indexPath(this.dir);
     let indexBytes: Buffer;
     try {
-      indexBytes = readFileSync(indexPath(this.dir));
+      indexBytes = readFileSync(indexFile);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") indexBytes = Buffer.alloc(0);
       else throw err;
     }
+    assertJsonlLines(this.dir, indexFile, indexBytes.toString("utf8"));
+    assertJsonDocument(this.dir, indexFormatPath(this.dir));
     let indexLines = parseIndexText(indexBytes.toString("utf8"));
     // A short or missing index is still rebuilt from the pieces. The count
     // is not usable when the active decisions file could not be read: an
@@ -853,10 +937,32 @@ export class FileLedger implements Ledger {
     // can name every decision and still lack the effect line; that is an
     // append. A stamp whose prefix matches names the last closed piece it
     // checked, and only later closed pieces are read.
-    let rebuilt = false;
-    if (this.countsReadable && decisionIndexCount(indexLines) < closedN + activeDecisions.length) {
-      indexLines = this.rebuildIndex(activeDecisions);
-      rebuilt = true;
+    const willRebuild = this.countsReadable && decisionIndexCount(indexLines) < closedN + activeDecisions.length;
+    let activeEffects: LedgerEffect[] = [];
+    const closedRefs: { ref: string; pieceId: string }[] = [];
+    if (willRebuild) {
+      indexLines = this.collectRebuildLines(activeDecisions);
+      activeEffects = readJsonlSync<LedgerEffect>(this.dir, this.effectsPath);
+    } else {
+      // The stamp is judged on the bytes settle would leave, before settle runs.
+      const settled = previewSettledIndex(indexBytes);
+      const view = indexStampView(this.dir, settled);
+      const closed = this.pieces.filter((p) => p.closed);
+      const toScan =
+        view.current && view.cursor !== undefined ? (this.closedPiecesAfter(view.cursor) ?? closed) : closed;
+      activeEffects = readJsonlSync<LedgerEffect>(this.dir, this.effectsPath);
+      for (let i = 0; i < toScan.length; i += 1) {
+        if (i > 0) this.touchHeldLock();
+        const piece = toScan[i]!;
+        for (const ref of primaryEffectRefs(this.dir, this.pieceFile(piece.effects), piece)) {
+          closedRefs.push({ ref, pieceId: piece.id });
+        }
+      }
+    }
+
+    settleIndexTail(indexFile);
+    if (willRebuild) {
+      writeFileAtomic(indexFile, indexLines.map((l) => lineOf(l)).join(""));
     }
     for (const line of indexLines) this.applyIndexLine(line);
     for (const line of indexLines) {
@@ -888,7 +994,6 @@ export class FileLedger implements Ledger {
     if (activeDecisions.length > 0) open.lastMs = activeDecisions[activeDecisions.length - 1]!.claims.timestampMs;
     open.n = activeDecisions.length;
     this.effectCount = 0;
-    const activeEffects = readJsonlSync<LedgerEffect>(this.effectsPath);
     for (const effect of activeEffects) {
       this.effectCount += 1;
       if (effect.row.effectClass === "duplicate-effect") continue;
@@ -902,19 +1007,14 @@ export class FileLedger implements Ledger {
     this.effectCount = closedEffects + activeEffects.length;
     open.effectN = activeEffects.length;
     // The count rebuild already read every piece's effects. Do not read them again.
-    const closed = this.pieces.filter((p) => p.closed);
-    let toScan: LedgerPieceRow[];
-    if (rebuilt) {
-      toScan = [];
-    } else {
-      const view = indexStampView(this.dir, indexBytes);
-      if (view.current && view.cursor !== undefined) {
-        toScan = this.closedPiecesAfter(view.cursor) ?? closed;
-      } else {
-        toScan = closed;
+    if (!willRebuild) {
+      let prevPiece = "";
+      for (const item of closedRefs) {
+        if (prevPiece !== "" && item.pieceId !== prevPiece) this.touchHeldLock();
+        prevPiece = item.pieceId;
+        this.appendIndexEffectIfMissing(item.ref, item.pieceId);
       }
     }
-    this.repairClosedPieceEffects(toScan);
     if (this.countsReadable) {
       try {
         writeIndexStamp(this.dir, this.newestClosedPieceId());
@@ -960,22 +1060,7 @@ export class FileLedger implements Ledger {
     }
   }
 
-  /**
-   * Append effect lines for primary refs in these closed pieces that the
-   * index already names as decisions. Never rewrites index.jsonl. Throws
-   * ledger-effects-unreadable:<id> when a piece's effects cannot be read
-   * or parsed, or when the file is missing and effectN > 0. The constructor
-   * releases the lock. No stamp is written, so the next open tries again.
-   */
-  private repairClosedPieceEffects(pieces: readonly LedgerPieceRow[]): void {
-    for (let i = 0; i < pieces.length; i += 1) {
-      if (i > 0) this.touchHeldLock();
-      const piece = pieces[i]!;
-      const refs = primaryEffectRefs(this.pieceFile(piece.effects), piece);
-      for (const ref of refs) this.appendIndexEffectIfMissing(ref, piece.id);
-    }
-  }
-
+  /** The effect line for a ref the index already names. Null when the decision line is absent. */
   private indexEffectLine(ref: string, pieceId: string): LedgerIndexLine | null {
     const existing = this.byRef.get(ref);
     if (!existing) return null;
@@ -1067,14 +1152,16 @@ export class FileLedger implements Ledger {
     this.countedAt.length = w;
   }
 
-  private rebuildIndex(activeDecisions: SignedDecisionRecord[]): LedgerIndexLine[] {
+  private collectRebuildLines(activeDecisions: SignedDecisionRecord[]): LedgerIndexLine[] {
     // Recovery reads every piece once. An effect or an inputs row can sit in
-    // a later piece than the decision that names it.
+    // a later piece than the decision that names it. The file is written after.
     const effectSet = new Set<string>();
     const inputsByKey = new Map<string, DecisionInputs>();
-    for (const piece of this.pieces) {
-      for (const ref of primaryEffectRefs(this.pieceFile(piece.effects), piece)) effectSet.add(ref);
-      for (const [ref, rows] of inputsByRef(this.pieceFile(piece.inputs))) {
+    for (let i = 0; i < this.pieces.length; i += 1) {
+      if (i > 0) this.touchHeldLock();
+      const piece = this.pieces[i]!;
+      for (const ref of primaryEffectRefs(this.dir, this.pieceFile(piece.effects), piece)) effectSet.add(ref);
+      for (const [ref, rows] of inputsByRef(this.dir, this.pieceFile(piece.inputs))) {
         for (const inputs of rows) inputsByKey.set(inputsKey(ref, sha256Canonical(inputs)), inputs);
       }
     }
@@ -1082,7 +1169,7 @@ export class FileLedger implements Ledger {
     for (const piece of this.pieces) {
       const path = this.pieceFile(piece.decisions);
       const recs =
-        piece.id === this.activeId ? activeDecisions : readJsonlSync<SignedDecisionRecord>(path);
+        piece.id === this.activeId ? activeDecisions : readJsonlSync<SignedDecisionRecord>(this.dir, path);
       for (const rec of recs) {
         const row = indexRowOf(rec);
         if (!row) continue;
@@ -1114,44 +1201,86 @@ export class FileLedger implements Ledger {
         });
       }
     }
-    const text = lines.map((l) => lineOf(l)).join("");
-    writeFileAtomic(indexPath(this.dir), text);
     return lines;
   }
 
-  /** Last matching row in the active piece's inputs tail. Closed pieces are not read. */
-  private async inputsFromActiveTail(ref: string, hash: string): Promise<DecisionInputs | null> {
+  /**
+   * Newest matching row in the active piece's inputs file, within the last
+   * INPUTS_TAIL_MAX lines. Closed pieces are not read. A repeated member
+   * name stops the call. The walk stops at the first hash match.
+   */
+  private inputsFromActiveTail(ref: string, hash: string): DecisionInputs | null {
+    let text: string;
+    try {
+      text = ledgerFs.readFileSync(this.inputsPath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
+    const lines = text.split("\n");
     let seen = 0;
-    let found: DecisionInputs | null = null;
-    await readLedgerTail<{ ref?: unknown; inputs?: DecisionInputs }>(this.inputsPath, (row) => {
-      if (seen >= INPUTS_TAIL_MAX) return "stop";
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]!;
+      // A blank or whitespace-only line is passed over, as the tail reader did.
+      if (line.trim() === "") continue;
+      if (seen >= INPUTS_TAIL_MAX) return null;
       seen += 1;
-      if (typeof row.ref === "string" && row.ref === ref && row.inputs && sha256Canonical(row.inputs) === hash) {
-        found = row.inputs;
-        return "stop";
+      if (ledgerLineVerdict(line) === "leave-out") {
+        throw new LedgerRepeatedMemberError(
+          `ledger-line-repeated-member:${ledgerRel(this.dir, this.inputsPath)}:${i + 1}`,
+        );
       }
-      return "skip";
-    });
-    return found;
+      const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
+      if (typeof row.ref === "string" && row.ref === ref && row.inputs && sha256Canonical(row.inputs) === hash) {
+        return row.inputs;
+      }
+    }
+    return null;
   }
 
-  private async writeIndexForDecision(signed: SignedDecisionRecord): Promise<void> {
+  /**
+   * Inputs in hand before `build`. An object is returned as it is. A disk
+   * handle uses the remembered row, then the active tail, and can stop the
+   * call before anything is written. No handle reads nothing.
+   */
+  private resolveHint(hint?: DecisionInputs | { ref: string; inputsHash: string }): DecisionInputs | null {
+    if (!hint) return null;
+    if (!isDiskInputs(hint)) return hint;
+    const recent = this.recentInputs.get(inputsKey(hint.ref, hint.inputsHash)) ?? null;
+    if (recent && sha256Canonical(recent) === hint.inputsHash) return recent;
+    return this.inputsFromActiveTail(hint.ref, hint.inputsHash);
+  }
+
+  /** Keep a prepared row only when it is the one this decision's inputsHash names. */
+  private acceptPrepared(signed: SignedDecisionRecord, hinted: DecisionInputs | null): DecisionInputs | null {
+    if (!hinted) return null;
+    const row = indexRowOf(signed);
+    if (!row || typeof row.inputsHash !== "string") return null;
+    return sha256Canonical(hinted) === row.inputsHash ? hinted : null;
+  }
+
+  /** Remembered row, or the active tail, for a decision that is already signed. */
+  private resolveSignedInputs(signed: SignedDecisionRecord): DecisionInputs | null {
+    const row = indexRowOf(signed);
+    if (!row || typeof row.inputsHash !== "string") return null;
+    const recent = this.recentInputs.get(inputsKey(row.ref, row.inputsHash)) ?? null;
+    if (recent && sha256Canonical(recent) === row.inputsHash) return recent;
+    return this.inputsFromActiveTail(row.ref, row.inputsHash);
+  }
+
+  private async writeIndexForDecision(signed: SignedDecisionRecord, prepared: DecisionInputs | null): Promise<void> {
     const row = indexRowOf(signed);
     if (!row) return;
     // The alias is the principal on the row this decision's inputsHash names.
     // The ref's newest inputs row, or the Nth row beside the Nth decision, can
     // be a different call. No matching row means no alias.
-    let inputs: DecisionInputs | null = null;
-    if (typeof row.inputsHash === "string") {
+    let inputs = prepared;
+    if (inputs === null && typeof row.inputsHash === "string") {
       const key = inputsKey(row.ref, row.inputsHash);
       const recent = this.recentInputs.get(key) ?? null;
-      if (recent && sha256Canonical(recent) === row.inputsHash) {
-        inputs = recent;
-        this.recentInputs.delete(key);
-      } else {
-        inputs = await this.inputsFromActiveTail(row.ref, row.inputsHash);
-      }
+      if (recent && sha256Canonical(recent) === row.inputsHash) inputs = recent;
     }
+    if (typeof row.inputsHash === "string") this.recentInputs.delete(inputsKey(row.ref, row.inputsHash));
     const principal = inputs?.principal;
     const tenantRef =
       principal && typeof principal.brain === "string"
@@ -1387,6 +1516,7 @@ export class FileLedger implements Ledger {
   async appendDecision(signed: SignedDecisionRecord): Promise<void> {
     return this.q.enqueue(async () => {
       this.assertOwned();
+      const prepared = this.resolveSignedInputs(signed);
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
       const line = lineOf(signed);
       await appendDurable(this.decisionsPath, line);
@@ -1401,22 +1531,28 @@ export class FileLedger implements Ledger {
         noteReauth(this.reauthByHash, row);
         noteCounted(this.countedAt, row);
       }
-      await this.writeIndexForDecision(signed);
+      await this.writeIndexForDecision(signed, prepared);
       await this.maybeRotate();
     });
   }
 
-  async appendDecisionChained(build: (prevRecordHash: string | null) => SignedDecisionRecord): Promise<void> {
-    return this.q.enqueue(() => this.appendDecisionChainedUnlocked(build));
+  async appendDecisionChained(
+    build: (prevRecordHash: string | null) => SignedDecisionRecord,
+    inputs?: DecisionInputs | { ref: string; inputsHash: string },
+  ): Promise<void> {
+    return this.q.enqueue(() => this.appendDecisionChainedUnlocked(build, inputs));
   }
 
   private async appendDecisionChainedUnlocked(
     build: (prevRecordHash: string | null) => SignedDecisionRecord,
+    inputs?: DecisionInputs | { ref: string; inputsHash: string },
   ): Promise<void> {
     this.assertOwned();
+    const hinted = this.resolveHint(inputs);
     const prev = await this.lastDecisionHashUnlocked();
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     const signed = build(prev);
+    const prepared = this.acceptPrepared(signed, hinted);
     const line = lineOf(signed);
     await appendDurable(this.decisionsPath, line);
     await this.pulse("decisions.jsonl", line, "decision");
@@ -1430,7 +1566,7 @@ export class FileLedger implements Ledger {
       noteReauth(this.reauthByHash, row);
       noteCounted(this.countedAt, row);
     }
-    await this.writeIndexForDecision(signed);
+    await this.writeIndexForDecision(signed, prepared);
     await this.maybeRotate();
   }
 
@@ -1438,7 +1574,7 @@ export class FileLedger implements Ledger {
   async exclusive<T>(fn: (writer: LedgerWriter) => Promise<T>): Promise<T> {
     return this.q.enqueue(() =>
       fn({
-        appendDecisionChained: (build) => this.appendDecisionChainedUnlocked(build),
+        appendDecisionChained: (build, inputs) => this.appendDecisionChainedUnlocked(build, inputs),
         appendEffect: (row, witnessClass, resultHash, externalReceipt) => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
       }),
     );
@@ -1723,16 +1859,18 @@ function inputsKey(ref: string, hash: string): string {
   return `${ref}\0${hash}`;
 }
 
-function inputsByRef(path: string): Map<string, DecisionInputs[]> {
+function inputsByRef(dir: string, path: string): Map<string, DecisionInputs[]> {
   const out = new Map<string, DecisionInputs[]>();
   let text: string;
   try {
     // Same seam as the other ledger reads, so a test can see a full-file scan.
     text = ledgerFs.readFileSync(path, "utf8");
   } catch (err) {
+    if (err instanceof LedgerRepeatedMemberError) throw err;
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return out;
     throw err;
   }
+  assertJsonlLines(dir, path, text);
   for (const line of text.split("\n")) {
     if (line === "") continue;
     const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
@@ -1744,23 +1882,26 @@ function inputsByRef(path: string): Map<string, DecisionInputs[]> {
   return out;
 }
 
-function primaryEffectRefs(path: string, piece: { id: string; effectN: number }): Set<string> {
+function primaryEffectRefs(dir: string, path: string, piece: { id: string; effectN: number }): Set<string> {
   let text: string;
   try {
     text = ledgerFs.readFileSync(path, "utf8");
   } catch (err) {
+    if (err instanceof LedgerRepeatedMemberError) throw err;
     // A piece that closed with no effects may never have had a file.
     // A piece the manifest counts effects for must still have them.
     if ((err as NodeJS.ErrnoException).code === "ENOENT" && piece.effectN === 0) return new Set();
     throw new Error(`ledger-effects-unreadable:${piece.id}`);
   }
+  assertJsonlLines(dir, path, text);
   try {
     const refs = new Set<string>();
     for (const effect of parseJsonl<LedgerEffect>(text)) {
       if (effect.row.effectClass !== "duplicate-effect") refs.add(effect.row.ref);
     }
     return refs;
-  } catch {
+  } catch (err) {
+    if (err instanceof LedgerRepeatedMemberError) throw err;
     throw new Error(`ledger-effects-unreadable:${piece.id}`);
   }
 }
