@@ -1,7 +1,7 @@
 import { createPrivateKey, createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 import {
   buildCheckpointClaims,
@@ -22,6 +22,8 @@ import {
   checkpointsPath,
   listPieceFiles,
   readIssuerChain,
+  repeatedMemberDocument,
+  repeatedMemberLine,
   samePublicKey,
   signEffectAttestation,
   type LedgerEffect,
@@ -31,8 +33,6 @@ import {
   readAnchorTokenFile,
   registerCheckpoint,
   registerStatement,
-  repeatedMemberJson,
-  repeatedMemberJsonl,
   serviceNameOf,
   serviceUrl,
   statementIssuer,
@@ -51,6 +51,28 @@ export class WitnessRepeatedMemberError extends Error {
     this.name = "WitnessRepeatedMemberError";
   }
 }
+
+/** `POST /checkpoint` or `POST /sign` sent a body that repeats a member name. Nothing is signed. */
+class RequestRepeatedMemberError extends Error {
+  constructor() {
+    super("request-repeated-member");
+    this.name = "RequestRepeatedMemberError";
+  }
+}
+
+/**
+ * The reads a checkpoint request makes. Tests count them here, the same way
+ * the ledger's own reads are counted, without replacing `node:fs`.
+ */
+export const witnessFileRead = {
+  readFileSync,
+};
+
+/** The two signers a witness request can reach. A refused body calls neither. */
+export const witnessSigners = {
+  signCheckpoint,
+  signEffectAttestation,
+};
 
 export type WitnessListen = {
   pid: number;
@@ -406,6 +428,9 @@ async function readJson(req: IncomingMessage, limit = 65_536): Promise<unknown> 
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8");
+  // Last value would keep a second token or a second row. Refuse before any
+  // state file is read and before anything is signed.
+  if (text !== "" && repeatedMemberDocument(text)) throw new RequestRepeatedMemberError();
   return text === "" ? {} : JSON.parse(text);
 }
 
@@ -430,31 +455,28 @@ export type CheckpointWindow = {
   endMs: number;
 };
 
-function loadDecisions(stateDir: string): SignedDecisionRecord[] {
-  const out: SignedDecisionRecord[] = [];
-  for (const piece of listPieceFiles(stateDir)) {
-    try {
-      const text = readFileSync(piece.decisions, "utf8");
-      for (const line of text.split("\n")) {
-        if (line === "") continue;
-        out.push(JSON.parse(line) as SignedDecisionRecord);
-      }
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
-    }
-  }
-  return out;
+function memberFileName(dir: string, path: string): string {
+  const rel = relative(resolve(dir), resolve(path));
+  return rel === "" ? path : rel.replaceAll("\\", "/");
 }
 
-/** Last checkpoint hash this process recorded. A truncated file is compared with it. */
-function recordedCheckpointHash(stateDir: string): string | null {
-  let text: string;
+function refuseRepeatedLine(dir: string, path: string, text: string, kind: string): void {
+  const line = repeatedMemberLine(text);
+  if (line === null) return;
+  throw new WitnessRepeatedMemberError(`${kind}:${memberFileName(dir, path)}:${line}`);
+}
+
+/** A missing file, or one this read cannot open, is not a repeated member. */
+function readOptionalText(path: string): string | null {
   try {
-    text = readFileSync(statusPath(stateDir), "utf8");
+    return witnessFileRead.readFileSync(path, "utf8");
   } catch {
     return null;
   }
+}
+
+function recordedFromStatus(text: string | null): string | null {
+  if (text === null) return null;
   let found: string | null = null;
   for (const line of text.split("\n")) {
     if (line === "") continue;
@@ -469,25 +491,21 @@ function recordedCheckpointHash(stateDir: string): string | null {
 }
 
 /**
- * The last row of the checkpoint file: its hash, which the next row links to,
- * and its epoch, which the next row counts on from. Null when the file is
- * missing. A last row whose epoch is not a safe non-negative integer is
- * `checkpoint-unreadable`, like a row that does not parse.
+ * The last row of checkpoint text already read: its hash, which the next row
+ * links to, and its epoch, which the next row counts on from. Null when the
+ * file is missing. A last row whose epoch is not a safe non-negative integer
+ * is `checkpoint-unreadable`, like a row that does not parse.
  */
-function lastCheckpoint(stateDir: string): { hash: string; epoch: number } | null {
-  const path = checkpointsPath(stateDir);
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new Error("checkpoint-unreadable");
-  }
+function lastFromCheckpointText(
+  text: string | null,
+  statusText: string | null,
+): { hash: string; epoch: number } | null {
+  if (text === null) return null;
   const trimmed = text.trim();
   if (trimmed === "") {
     // A missing file starts a chain. Zero bytes or whitespace are not that file.
     // They also are not the hash recorded when the last checkpoint was written.
-    const recorded = recordedCheckpointHash(stateDir);
+    const recorded = recordedFromStatus(statusText);
     if (recorded === null || !trimmed.includes(recorded)) throw new Error("checkpoint-unreadable");
   }
   const lines = trimmed.split("\n").filter((line) => line !== "");
@@ -508,28 +526,71 @@ function lastCheckpoint(stateDir: string): { hash: string; epoch: number } | nul
 }
 
 /**
- * Every file the checkpoint request reads, and every file the registration
- * after it reads, before the signature. The manifest and each piece's
- * decisions are what `loadDecisions` reads. The checkpoint file, the status
- * file and the anchors file are read whole: a later line is not a reason to
- * skip an earlier repeated member.
+ * Everything the signature uses, each file read once. The repeated-member
+ * check is that read. The manifest keeps the device and inode check inside
+ * its open, and each piece path is the one `listPieceFiles` confined.
+ * Status is read even when the checkpoint file already names its last row:
+ * a repeated member there still stops the signature. The anchors file is
+ * checked here too. The registration after the signature reads the checkpoint
+ * and anchors files again on its own.
  */
-function witnessCheckpointStop(stateDir: string): string | null {
-  const manifest = repeatedMemberJson(
-    stateDir,
-    join(stateDir, "ledger-manifest.json"),
-    "ledger-manifest-repeated-member",
-  );
-  if (manifest) return manifest;
-  for (const piece of listPieceFiles(stateDir)) {
-    const decisions = repeatedMemberJsonl(stateDir, piece.decisions, "ledger-line-repeated-member");
-    if (decisions) return decisions;
+function readCheckpointWindow(stateDir: string): {
+  decisions: SignedDecisionRecord[];
+  last: { hash: string; epoch: number } | null;
+} {
+  const manifestFile = join(stateDir, "ledger-manifest.json");
+  const pieces = listPieceFiles(stateDir, undefined, undefined, (text) => {
+    if (!repeatedMemberDocument(text)) return;
+    throw new WitnessRepeatedMemberError(
+      `ledger-manifest-repeated-member:${memberFileName(stateDir, manifestFile)}`,
+    );
+  });
+  const kept: string[] = [];
+  let ioError: NodeJS.ErrnoException | null = null;
+  for (const piece of pieces) {
+    let text: string;
+    try {
+      text = witnessFileRead.readFileSync(piece.decisions, "utf8");
+    } catch (err) {
+      const error = err as NodeJS.ErrnoException;
+      if (error.code === "ENOENT") continue;
+      if (!ioError) ioError = error;
+      continue;
+    }
+    refuseRepeatedLine(stateDir, piece.decisions, text, "ledger-line-repeated-member");
+    kept.push(text);
   }
-  const checkpoint = repeatedMemberJsonl(stateDir, checkpointsPath(stateDir), "checkpoint-line-repeated-member");
-  if (checkpoint) return checkpoint;
-  const status = repeatedMemberJsonl(stateDir, statusPath(stateDir), "witness-status-line-repeated-member");
-  if (status) return status;
-  return repeatedMemberJsonl(stateDir, anchorsPath(stateDir), "anchor-line-repeated-member");
+  const checkpointFile = checkpointsPath(stateDir);
+  let checkpointText: string | null = null;
+  let checkpointUnreadable = false;
+  try {
+    checkpointText = witnessFileRead.readFileSync(checkpointFile, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") checkpointUnreadable = true;
+  }
+  if (checkpointText !== null) {
+    refuseRepeatedLine(stateDir, checkpointFile, checkpointText, "checkpoint-line-repeated-member");
+  }
+  const statusFile = statusPath(stateDir);
+  const statusText = readOptionalText(statusFile);
+  if (statusText !== null) {
+    refuseRepeatedLine(stateDir, statusFile, statusText, "witness-status-line-repeated-member");
+  }
+  const anchorFile = anchorsPath(stateDir);
+  const anchorText = readOptionalText(anchorFile);
+  if (anchorText !== null) {
+    refuseRepeatedLine(stateDir, anchorFile, anchorText, "anchor-line-repeated-member");
+  }
+  if (ioError) throw ioError;
+  const decisions: SignedDecisionRecord[] = [];
+  for (const text of kept) {
+    for (const line of text.split("\n")) {
+      if (line === "") continue;
+      decisions.push(JSON.parse(line) as SignedDecisionRecord);
+    }
+  }
+  if (checkpointUnreadable) throw new Error("checkpoint-unreadable");
+  return { decisions, last: lastFromCheckpointText(checkpointText, statusText) };
 }
 
 /**
@@ -544,14 +605,13 @@ function signWindowCheckpoint(
   window: { startMs: number; endMs: number },
   keys: { privateKeyPem: string; publicKeyPem: string },
 ): SignedCheckpoint {
-  const refusal = witnessCheckpointStop(stateDir);
-  if (refusal) throw new WitnessRepeatedMemberError(refusal);
   const startMs = window.startMs;
   const endMs = window.endMs;
-  const inWindow = loadDecisions(stateDir).filter(
+  const loaded = readCheckpointWindow(stateDir);
+  const inWindow = loaded.decisions.filter(
     (d) => d.claims.timestampMs >= startMs && d.claims.timestampMs < endMs,
   );
-  const last = lastCheckpoint(stateDir);
+  const last = loaded.last;
   const claims = buildCheckpointClaims(
     last === null ? 0 : last.epoch + 1,
     inWindow,
@@ -561,7 +621,7 @@ function signWindowCheckpoint(
     totalsFromDecisionRecords,
     (row) => decisionRecordHash(row),
   );
-  const signed = signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
+  const signed = witnessSigners.signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
   appendFileSync(checkpointsPath(stateDir), `${JSON.stringify(signed)}\n`, { encoding: "utf8" });
   appendStatus(stateDir, {
     atMs: Date.now(),
@@ -775,7 +835,13 @@ export function anchorInTurn(run: () => Promise<void>, onFailure: () => void): (
   };
 }
 
-export async function runWitness(stateDir: string): Promise<void> {
+export type WitnessServer = {
+  port: number;
+  token: string;
+  close: () => Promise<void>;
+};
+
+export async function startWitnessServer(stateDir: string): Promise<WitnessServer> {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const existing = readWitnessListen(stateDir);
   // A restarted container runs the witness under the same pid; a listen file
@@ -834,7 +900,7 @@ export async function runWitness(stateDir: string): Promise<void> {
             return;
           }
           const resultHash = typeof body.resultHash === "string" ? body.resultHash : undefined;
-          const signed = signEffectAttestation(row, WITNESS_CLASS, resultHash, extractKeys);
+          const signed = witnessSigners.signEffectAttestation(row, WITNESS_CLASS, resultHash, extractKeys);
           send(res, 200, { witnessClass: WITNESS_CLASS, ...signed });
           return;
         }
@@ -865,6 +931,10 @@ export async function runWitness(stateDir: string): Promise<void> {
         }
         send(res, 404, { error: "not-found" });
       } catch (err) {
+        if (err instanceof RequestRepeatedMemberError) {
+          send(res, 400, { error: "request-repeated-member" });
+          return;
+        }
         if (err instanceof WitnessRepeatedMemberError) {
           // The window was valid. 409 is the same refusal as an unreadable
           // checkpoint, without the status line that refusal appends.
@@ -903,14 +973,23 @@ export async function runWitness(stateDir: string): Promise<void> {
   process.stderr.write(`witness-pid:${process.pid}\n`);
   process.stderr.write(`witness-port:${addr.port}\n`);
   if (anchor) process.stderr.write(`witness-anchor:${anchor.serviceName}\n`);
-  await new Promise<void>((resolve) => {
-    const shutdown = () => {
+  const close = (): Promise<void> =>
+    new Promise((resolve) => {
       try {
         unlinkSync(listenPath(stateDir));
       } catch {
         // already gone
       }
       server.close(() => resolve());
+    });
+  return { port: addr.port, token, close };
+}
+
+export async function runWitness(stateDir: string): Promise<void> {
+  const started = await startWitnessServer(stateDir);
+  await new Promise<void>((resolve) => {
+    const shutdown = () => {
+      void started.close().then(() => resolve());
     };
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);

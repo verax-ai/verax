@@ -38,6 +38,14 @@ export async function auditExplain(
   try {
     result = await explain(ledger, ref, opts);
   } catch (err) {
+    if (err instanceof Error && err.message.startsWith("checkpoint-line-repeated-member:")) {
+      // The answer is this error. The proxy signs it as the ordinary effect.
+      // Findings are not built.
+      return {
+        content: [{ type: "text", text: JSON.stringify({ error: err.message }) }],
+        isError: true,
+      };
+    }
     if (err instanceof Error && err.message.startsWith("explain-unknown-ref:")) {
       // Spoken the same as a tenant-mismatch refuse so the two calls look alike.
       // The operator HTTP contest path still names unknown-ref.

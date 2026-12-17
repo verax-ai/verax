@@ -346,7 +346,12 @@ function readManifestAll(fd: number): string {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-export function readLedgerManifest(dir: string, maxManifestBytes?: number, identity?: ManifestIdentity): LedgerManifest | null {
+export function readLedgerManifest(
+  dir: string,
+  maxManifestBytes?: number,
+  identity?: ManifestIdentity,
+  onText?: (text: string) => void,
+): LedgerManifest | null {
   let text: string;
   try {
     text = readManifestText(manifestPath(dir), maxManifestBytes, identity);
@@ -355,6 +360,10 @@ export function readLedgerManifest(dir: string, maxManifestBytes?: number, ident
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new Error("ledger-manifest-unreadable: " + (err as Error).message);
   }
+  // The bytes just read. A caller that must refuse a repeated member does it
+  // here, on this read, and the device and inode check above stays the one
+  // the open already made.
+  onText?.(text);
   let raw: Partial<LedgerManifest>;
   try {
     raw = JSON.parse(text) as Partial<LedgerManifest>;
@@ -451,8 +460,13 @@ export function requireLedgerPiecePath(dir: string, rel: string): string {
   return resolve(dir, rel);
 }
 
-export function listPieceFiles(dir: string, maxManifestBytes?: number, identity?: ManifestIdentity): PieceFiles[] {
-  const manifest = readLedgerManifest(dir, maxManifestBytes, identity);
+export function listPieceFiles(
+  dir: string,
+  maxManifestBytes?: number,
+  identity?: ManifestIdentity,
+  onText?: (text: string) => void,
+): PieceFiles[] {
+  const manifest = readLedgerManifest(dir, maxManifestBytes, identity, onText);
   const pieces = manifest?.pieces ?? [legacyPieceRow()];
   return pieces.map((p) => ({
     id: p.id,

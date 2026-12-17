@@ -251,8 +251,9 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const sameParty = thirdPartyTrust !== undefined && [record.publicKeyPem, ...issuerKeys]
     .some(key => samePublicKey(thirdPartyTrust.publicKeyPem, key));
   const dir = (ledger as { dir?: unknown }).dir;
-  // A repeated member name on a checkpoint changes the audit findings, and
-  // those findings are hashed into the signed tool answer. Only the reporting
+  // A repeated member name on a checkpoint would change the audit findings,
+  // and those findings would be hashed into the signed tool answer. The
+  // signed path stops before the findings are built. Only the reporting
   // path (`verax explain`, `opts.reportLeftOut`) leaves that line out.
   const reportLeftOut = opts?.reportLeftOut === true;
   let checkpoints: ReturnType<typeof loadParsedCheckpoints> = [];

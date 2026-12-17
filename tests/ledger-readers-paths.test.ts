@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { approvalDispatchHash } from "../packages/proxy/src/approvals.ts";
 import { anchorsPath, readAnchors } from "../packages/proxy/src/anchors.ts";
 import { explain } from "../packages/proxy/src/explain.ts";
+import { sha256Canonical } from "../packages/proxy/src/hash.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -111,49 +112,69 @@ function doorCall(
 }
 
 describe("ledger readers: signed paths, views, large files", () => {
-  it("audit.explain signs the same hash when a checkpoint line repeats a member", async () => {
+  it("audit.explain stops before findings when a checkpoint line repeats a member", async () => {
     const intact = copyLedger("hash-intact");
     const repeated = copyLedger("hash-repeated");
     const line = fileLines(join(intact, "checkpoints.jsonl"))[0]!;
-    // The last coseHex is the line's own, so JSON.parse keeps the checkpoint.
+    // The last coseHex is the line's own, so a parser that kept the last value would keep the checkpoint.
     writeLines(join(repeated, "checkpoints.jsonl"), [`{"coseHex":"aa",${line.slice(1)}`]);
     const ref = (JSON.parse(fileLines(join(intact, "decisions.jsonl"))[2]!) as { claims: { ref: string } }).claims.ref;
-    const stdout = { out: [] as string[], write: (s: string) => void 0 };
     const cliOut: string[] = [];
     const cli = { write: (s: string) => void cliOut.push(s) };
     const cliCode = await runExplain([repeated, ref], cli, cli);
     assert.equal(cliCode, 1, cliOut.join(""));
     assert.match(cliOut.join(""), /unread-lines: 1/);
+    assert.doesNotMatch(cliOut.join(""), /checkpoint-line-repeated-member/);
+    const stop = "checkpoint-line-repeated-member:checkpoints.jsonl:1";
     const principal = { brain: "agent-1", scopes: new Set(["verax:read"]) };
-    const signed = async (dir: string): Promise<{ hash: string; summary: string; unread?: number }> => {
-      const ledger = new FileLedger(dir);
-      try {
-        const shown = await explain(ledger, ref);
-        const proxy = createProxy({
-          policy,
-          recordSigner: RECORD_SIGNER,
-          effectSigner: EFFECT_SIGNER,
-          ledger,
-          now: tickingNow(1_700_000_000_000, 10),
-          nonce: queuedNonce(["h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"]),
-          inner: (call) => auditExplain(call, ledger),
-        });
-        const result = await proxy.call({ name: "audit.explain", arguments: { ref } }, principal);
-        assert.equal(result.isError, false, result.content[0]?.text);
-        const effects = await ledger.effects();
-        const row = [...effects].reverse().find((e) => e.row.effectClass === "audit.explain");
-        assert.ok(row?.resultHash, "the explain answer was not signed");
-        return { hash: row.resultHash, summary: shown.finding.summary, unread: shown.unreadLines };
-      } finally {
-        ledger.close();
-      }
-    };
-    const before = await signed(intact);
-    const after = await signed(repeated);
-    assert.equal(after.unread, undefined);
-    assert.equal(after.summary, before.summary);
-    assert.equal(after.hash, before.hash);
-    assert.equal(stdout.out.length, 0);
+    const ledger = new FileLedger(repeated);
+    try {
+      await assert.rejects(
+        () => explain(ledger, ref),
+        (err: unknown) => err instanceof Error && err.message === stop,
+      );
+      const proxy = createProxy({
+        policy,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: tickingNow(1_700_000_000_000, 10),
+        nonce: queuedNonce(["h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"]),
+        inner: (call) => auditExplain(call, ledger),
+      });
+      const result = await proxy.call({ name: "audit.explain", arguments: { ref } }, principal);
+      assert.equal(result.isError, true, result.content[0]?.text);
+      const answer = JSON.parse(result.content[0]?.text ?? "") as { error?: string; finding?: unknown };
+      assert.equal(answer.error, stop);
+      assert.equal(answer.finding, undefined);
+      const { effectReceipt, ...signedAnswer } = result;
+      assert.equal(effectReceipt, undefined);
+      const effects = await ledger.effects();
+      const row = [...effects].reverse().find((e) => e.row.effectClass === "audit.explain");
+      assert.ok(row?.resultHash, "the error answer was not signed");
+      assert.equal(row.resultHash, sha256Canonical(signedAnswer));
+      assert.equal(row.row.effectClass, "audit.explain");
+    } finally {
+      ledger.close();
+    }
+    const clean = new FileLedger(intact);
+    try {
+      const shown = await explain(clean, ref);
+      assert.equal(shown.unreadLines, undefined);
+      const proxy = createProxy({
+        policy,
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger: clean,
+        now: tickingNow(1_700_000_000_000, 10),
+        nonce: queuedNonce(["h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8"]),
+        inner: (call) => auditExplain(call, clean),
+      });
+      const result = await proxy.call({ name: "audit.explain", arguments: { ref } }, principal);
+      assert.equal(result.isError, false, result.content[0]?.text);
+    } finally {
+      clean.close();
+    }
   });
 
   it("explain names a ref that sits on a left-out line and keeps the unread count", async () => {

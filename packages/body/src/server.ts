@@ -1045,6 +1045,10 @@ export async function listen(config: BodyConfig): Promise<Server> {
         send(res, 404, { error: "unknown-ref" });
         return;
       }
+      if (msg.startsWith("checkpoint-line-repeated-member:")) {
+        send(res, 409, { error: msg });
+        return;
+      }
       if (err instanceof URIError) {
         send(res, 400, { error: "bad-request" });
         return;

@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import type { SignedCheckpoint } from "@cedulon/checkpoint";
 import { jsonDuplicateMemberName } from "@cedulon/core";
 
-import { ledgerLineVerdict } from "./ledger-lines.ts";
+import { ledgerLineVerdict, repeatedMemberLine } from "./ledger-lines.ts";
 
 export function checkpointsPath(dir: string): string {
   return join(dir, "checkpoints.jsonl");
@@ -43,17 +43,25 @@ export function loadCheckpoints(dir: string): SignedCheckpoint[] & { unread: num
 }
 
 /**
- * The checkpoint rows `JSON.parse` keeps, including a line with a repeated
- * member name at its last value. `explain` hashes this answer into the
- * ledger. The reporting reader is `loadCheckpoints`, which leaves that line out.
+ * The checkpoint rows for a signed explain answer. A line with a repeated
+ * member name stops that answer before any finding is built. The thrown
+ * message is `checkpoint-line-repeated-member:<file>:<line>`. The reporting
+ * reader is `loadCheckpoints`, which leaves that line out.
  */
 export function loadParsedCheckpoints(dir: string): SignedCheckpoint[] {
+  const path = checkpointsPath(dir);
   let text: string;
   try {
-    text = readFileSync(checkpointsPath(dir), "utf8");
+    text = readFileSync(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
+  }
+  const found = repeatedMemberLine(text);
+  if (found !== null) {
+    const rel = relative(resolve(dir), resolve(path));
+    const name = rel === "" ? path : rel.replaceAll("\\", "/");
+    throw new Error(`checkpoint-line-repeated-member:${name}:${found}`);
   }
   const out: SignedCheckpoint[] = [];
   for (const line of text.split("\n")) {

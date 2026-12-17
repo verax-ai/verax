@@ -1395,8 +1395,10 @@ the tail is still computed from the newest checkpoint.
 `verax verify` refuses a JSON line that repeats a member name, as
 `json-duplicate-key`. A reporting reader (`verax explain`) leaves that line
 out, counts it, and does not pass. `audit.explain` and the operator contest
-read stay on the parsed answer: `JSON.parse` keeps the last value. That answer
-is hashed and signed, so the reporting change does not move a signed hash.
+stop on a checkpoint line that repeats a member name, before findings are
+built. The error is `checkpoint-line-repeated-member:<file>:<line>`. The tool
+returns that error, and the effect row signs it. The contest answers 409
+with the same error.
 
 The tenant gate on `audit.explain` is the exception. A left-out inputs line is
 not copied into the record. The owner cannot be named, and the call is a
