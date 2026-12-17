@@ -14,18 +14,22 @@
  */
 import { createHash, createPublicKey, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 import {
   anchorEntryHash,
+  anchorsPath,
   appendAnchor,
   checkpointStatement,
+  checkpointsPath,
   decodeCborItem,
   isEntryId,
   readAnchors,
   readCcfReceipt,
   readCheckpointFile,
   readIssuerChain,
+  repeatedMemberDocument,
+  repeatedMemberLine,
   verifyCcfReceipt,
   verifyReceipt,
   type AnchorRow,
@@ -124,7 +128,46 @@ export function serviceNameOf(service: URL): string {
 
 export type Registered =
   | { ok: true; row: AnchorRow; checked: boolean }
-  | { ok: false; reason: "unreachable" | "unauthorized" | "wrong-receipt" | "receipt-unverified"; message: string };
+  | {
+      ok: false;
+      reason: "unreachable" | "unauthorized" | "wrong-receipt" | "receipt-unverified" | "register-answer-repeated-member";
+      message: string;
+    };
+
+function repeatedMemberFile(path: string): { line: number } | null {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+  const line = repeatedMemberLine(text);
+  return line === null ? null : { line };
+}
+
+function repeatedMemberName(dir: string, path: string): string {
+  const rel = relative(resolve(dir), resolve(path));
+  return rel === "" ? path : rel.replaceAll("\\", "/");
+}
+
+/** A JSON line file. `<kind>:<file>:<line>` for the first repeated member, or null. */
+export function repeatedMemberJsonl(dir: string, path: string, kind: string): string | null {
+  const found = repeatedMemberFile(path);
+  if (!found) return null;
+  return `${kind}:${repeatedMemberName(dir, path)}:${found.line}`;
+}
+
+/** One JSON document. `<kind>:<file>` when the text repeats a member, or null. */
+export function repeatedMemberJson(dir: string, path: string, kind: string): string | null {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+  if (!repeatedMemberDocument(text)) return null;
+  return `${kind}:${repeatedMemberName(dir, path)}`;
+}
 
 function authHeaders(base: Record<string, string>, token: string | null): Record<string, string> {
   if (token === null) return base;
@@ -157,7 +200,17 @@ export async function registerCheckpoint(
     });
     if (res.status === 401) return { ok: false, reason: "unauthorized", message: "HTTP 401" };
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    answer = JSON.parse(await boundedText(res)) as RegisterAnswer;
+    const text = await boundedText(res);
+    // The request reached the service. A repeated member keeps its last value
+    // under JSON.parse, so the receipt is refused before it is kept.
+    if (repeatedMemberDocument(text)) {
+      return {
+        ok: false,
+        reason: "register-answer-repeated-member",
+        message: "register-answer-repeated-member",
+      };
+    }
+    answer = JSON.parse(text) as RegisterAnswer;
   } catch (err) {
     return { ok: false, reason: "unreachable", message: err instanceof Error ? err.message : String(err) };
   }
@@ -331,14 +384,22 @@ export async function registerStatement(
 
 /**
  * Checkpoint hashes in this directory with no row at `serviceName`, in file order.
- * `checkLines` names a repeated member name in the anchors file, as verify does.
- * The witness and `verax anchor` omit it, so what they register does not change.
+ * `checkLines` names a repeated member in the anchors file as verify does
+ * (`json-duplicate-key`). Without it, the witness and `verax anchor` stop on
+ * the first such line in the checkpoint file, then the anchors file, and do
+ * not register from the last value.
  */
 export function pendingAnchors(
   dir: string,
   serviceName: string,
   opts: { checkLines?: boolean } = {},
 ): { pending: string[]; problems: string[] } {
+  if (opts.checkLines !== true) {
+    const checkpoint = repeatedMemberJsonl(dir, checkpointsPath(dir), "checkpoint-line-repeated-member");
+    if (checkpoint) return { pending: [], problems: [checkpoint] };
+    const anchor = repeatedMemberJsonl(dir, anchorsPath(dir), "anchor-line-repeated-member");
+    if (anchor) return { pending: [], problems: [anchor] };
+  }
   const loaded = readCheckpointFile(dir);
   if (loaded.problems.length > 0) return { pending: [], problems: loaded.problems };
   const existing = readAnchors(dir, { checkLines: opts.checkLines === true });
@@ -500,7 +561,9 @@ export async function runAnchor(
             ? `anchor: ${short} not registered: unauthorized`
             : got.reason === "wrong-receipt"
               ? `anchor: ${short} ${got.message}`
-              : `anchor: ${short} receipt does not verify under --service-key; not kept`,
+              : got.reason === "register-answer-repeated-member"
+                ? `anchor: ${short} not registered: register-answer-repeated-member`
+                : `anchor: ${short} receipt does not verify under --service-key; not kept`,
       );
       continue;
     }

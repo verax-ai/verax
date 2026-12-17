@@ -103,8 +103,8 @@ function asRow(value: unknown): AnchorRow | null {
  *
  * `checkLines` is for a reader that states a result: a line with a repeated
  * member name is then named `json-duplicate-key` and left out, as `verify`
- * names one in the other ledger files. The witness registers anchors from
- * this file without it, so what it registers does not change here.
+ * names one in the other ledger files. The witness and `verax anchor` stop
+ * before they use this read without the check.
  */
 export function readAnchors(
   dir: string,

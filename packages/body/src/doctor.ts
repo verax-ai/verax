@@ -3,7 +3,15 @@ import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
-import { indexCoverage, ledgerLineVerdict, listPieceFiles, loadPolicy, unlabelledDownstreamNames } from "@verax-ai/proxy";
+import {
+  anchorsPath,
+  checkpointsPath,
+  indexCoverage,
+  ledgerLineVerdict,
+  listPieceFiles,
+  loadPolicy,
+  unlabelledDownstreamNames,
+} from "@verax-ai/proxy";
 import { loadConfig, isLoopbackHost } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
 import { httpCredentialFinding, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
@@ -746,7 +754,16 @@ const HEARTBEAT_FUTURE_SKEW_MS = 60_000;
  * than from this shell's environment, which can differ. Checkpoints held only
  * on this host can be removed with the ledger; that is what anchoring is for.
  */
+function noteWitnessRecordFiles(stateDir: string, leftOut: LeftOut): void {
+  countJsonl(checkpointsPath(stateDir), leftOut);
+  countJsonl(anchorsPath(stateDir), leftOut);
+  countJsonl(join(stateDir, "witness-status.jsonl"), leftOut);
+}
+
 function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut): DoctorCheck[] {
+  // Named whether or not a witness is running and whether or not anything is
+  // waiting to be anchored. This read does not write.
+  noteWitnessRecordFiles(stateDir, leftOut);
   const listen = readWitnessListen(stateDir);
   const running = listen !== null && lockHolderAlive({ pid: listen.pid, startedAt: listen.startedAt });
   const service = running ? listen.anchorService : undefined;
@@ -772,8 +789,8 @@ function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut
       },
     ];
   }
-  // The witness calls pendingAnchors without this check, so a repeated member
-  // name there still keeps its last value. Doctor reports the line verify refuses.
+  // verify's name for the same line, when a witness is running and the anchor
+  // check reads the files. The lines themselves are already in `leftOut`.
   const { pending, problems } = pendingAnchors(stateDir, service, { checkLines: true });
   if (problems.length > 0) {
     return [{ id: "anchor", level: "fail", detail: `anchors at ${service} cannot be read: ${problems[0]}` }];

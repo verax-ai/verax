@@ -16,6 +16,7 @@ import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedul
 import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { verifyEffectExtract } from "@cedulon/effect-extract";
 import {
+  anchorsPath,
   appendAnchor,
   checkpointStatement,
   checkpointsPath,
@@ -30,6 +31,8 @@ import {
   readAnchorTokenFile,
   registerCheckpoint,
   registerStatement,
+  repeatedMemberJson,
+  repeatedMemberJsonl,
   serviceNameOf,
   serviceUrl,
   statementIssuer,
@@ -40,6 +43,14 @@ import { lockHolderAlive } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
 const WITNESS_CLASS = "same-org" as const;
+
+/** A file this witness would sign or register from repeats a member name. The message is the error name. */
+export class WitnessRepeatedMemberError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WitnessRepeatedMemberError";
+  }
+}
 
 export type WitnessListen = {
   pid: number;
@@ -155,6 +166,17 @@ export async function anchorPendingCheckpoints(
 ): Promise<void> {
   const { pending, problems } = pendingAnchors(stateDir, anchor.serviceName);
   if (problems.length > 0) {
+    // A repeated member stops before the request and before any append. The
+    // unreadable status line is an append, so this stop does not write one.
+    if (
+      problems.every(
+        (problem) =>
+          problem.startsWith("checkpoint-line-repeated-member:") ||
+          problem.startsWith("anchor-line-repeated-member:"),
+      )
+    ) {
+      return;
+    }
     appendStatus(stateDir, {
       atMs: Date.now(),
       result: "anchor-failed",
@@ -486,6 +508,31 @@ function lastCheckpoint(stateDir: string): { hash: string; epoch: number } | nul
 }
 
 /**
+ * Every file the checkpoint request reads, and every file the registration
+ * after it reads, before the signature. The manifest and each piece's
+ * decisions are what `loadDecisions` reads. The checkpoint file, the status
+ * file and the anchors file are read whole: a later line is not a reason to
+ * skip an earlier repeated member.
+ */
+function witnessCheckpointStop(stateDir: string): string | null {
+  const manifest = repeatedMemberJson(
+    stateDir,
+    join(stateDir, "ledger-manifest.json"),
+    "ledger-manifest-repeated-member",
+  );
+  if (manifest) return manifest;
+  for (const piece of listPieceFiles(stateDir)) {
+    const decisions = repeatedMemberJsonl(stateDir, piece.decisions, "ledger-line-repeated-member");
+    if (decisions) return decisions;
+  }
+  const checkpoint = repeatedMemberJsonl(stateDir, checkpointsPath(stateDir), "checkpoint-line-repeated-member");
+  if (checkpoint) return checkpoint;
+  const status = repeatedMemberJsonl(stateDir, statusPath(stateDir), "witness-status-line-repeated-member");
+  if (status) return status;
+  return repeatedMemberJsonl(stateDir, anchorsPath(stateDir), "anchor-line-repeated-member");
+}
+
+/**
  * Epochs are consecutive by construction (decision profile -04 section 4.4):
  * the epoch comes from the same read of the file as `prevCheckpointHash`, the
  * last row's epoch plus one, or 0 when there is no file. Rows already in the
@@ -497,6 +544,8 @@ function signWindowCheckpoint(
   window: { startMs: number; endMs: number },
   keys: { privateKeyPem: string; publicKeyPem: string },
 ): SignedCheckpoint {
+  const refusal = witnessCheckpointStop(stateDir);
+  if (refusal) throw new WitnessRepeatedMemberError(refusal);
   const startMs = window.startMs;
   const endMs = window.endMs;
   const inWindow = loadDecisions(stateDir).filter(
@@ -816,6 +865,12 @@ export async function runWitness(stateDir: string): Promise<void> {
         }
         send(res, 404, { error: "not-found" });
       } catch (err) {
+        if (err instanceof WitnessRepeatedMemberError) {
+          // The window was valid. 409 is the same refusal as an unreadable
+          // checkpoint, without the status line that refusal appends.
+          send(res, 409, { error: err.message });
+          return;
+        }
         const reason = err instanceof Error ? err.message : "";
         if (reason === "checkpoint-unreadable") {
           appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-refused", reason });

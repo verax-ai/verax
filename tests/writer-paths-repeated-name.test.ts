@@ -1,10 +1,10 @@
 /**
  * The paths that write or sign keep reading a line with a repeated member
  * name as they did: `JSON.parse` keeps the last value, and what they write
- * from it is unchanged here. The report paths read the same files through
- * their own checked readers. Each test uses a line whose last value changes
- * what the path would write if the line were left out, and pins what it
- * reads or writes.
+ * from it is unchanged here. The witness's anchor read is the exception: it
+ * stops. The report paths read the same files through their own checked
+ * readers. Each test uses a line whose last value changes what the path
+ * would write if the line were left out, and pins what it reads or writes.
  */
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
@@ -131,7 +131,7 @@ describe("write and sign paths read a repeated-member line as before", () => {
     assert.deepEqual(loadApprovalsFromDir(dir).map((r) => r.status), ["pending"]);
   });
 
-  it("the witness's anchor read keeps the last value, so it registers nothing twice", () => {
+  it("the witness's anchor read stops on a repeated member instead of keeping the last value", () => {
     const dir = tempDir("anchors");
     const coseHex = (JSON.parse(fileLines(join(goldenSrc, "effects.jsonl"))[0]!) as { attestation: { coseHex: string } })
       .attestation.coseHex;
@@ -152,7 +152,10 @@ describe("write and sign paths read a repeated-member line as before", () => {
     };
     writeLines(anchorsPath(dir), [`{"service":"other",${JSON.stringify(row).slice(1)}`]);
     assert.deepEqual(readAnchors(dir).problems, []);
-    assert.deepEqual(pendingAnchors(dir, "svc"), { pending: [], problems: [] });
+    assert.deepEqual(pendingAnchors(dir, "svc"), {
+      pending: [],
+      problems: ["anchor-line-repeated-member:checkpoint-anchors.jsonl:1"],
+    });
   });
 
   it("the alarm delivery read keeps the last value, so a delivered alarm is not sent again", () => {

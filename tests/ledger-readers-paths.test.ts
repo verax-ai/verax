@@ -262,7 +262,9 @@ describe("ledger readers: signed paths, views, large files", () => {
     assert.ok(anchor, JSON.stringify(runDoctor({ VERAX_STATE_DIR: dir }, [])));
     assert.equal(anchor.level, "fail");
     assert.match(anchor.detail, /json-duplicate-key/);
-    assert.deepEqual(pendingAnchors(dir, "svc").problems, []);
+    assert.deepEqual(pendingAnchors(dir, "svc").problems, [
+      "anchor-line-repeated-member:checkpoint-anchors.jsonl:1",
+    ]);
   });
 
   it("approval views leave out a repeated-member line and count it", async () => {
