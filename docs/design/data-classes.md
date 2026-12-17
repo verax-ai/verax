@@ -37,13 +37,27 @@ below is a test in `packages/proxy/tests/data-classes.test.ts`.
   `scanCharCap`, and per-rule `dataClasses` that override the document's
   choice for that rule's tool. Class names are Conarium's span classes; an
   unknown name or choice, or `local` without `localTools`, stops the load.
-  Under `version: 1` these keys are refused, and arguments are forwarded as
-  before.
+  A policy file that contains `dataClassFields` or `resultClassFields` at
+  any depth is refused (`policy-internal-key`). Under `version: 1` these
+  keys are refused, and arguments are forwarded as before.
 - **What is scanned.** Every string, object key and number in the call's
   arguments, at any depth, and Verax's own `_ref` and `_inputs`. This
   differs from the egress rule above: classes are not read only where an
   extractor points, because a value that is not scanned would leave
-  unmasked.
+  unmasked. A rule may name `fields`. The list limits what is rewritten.
+  Every other argument is still scanned, including nested objects, keys
+  and arrays. A `mask` class there is a signed deny,
+  `data-class-unlisted-field:#<n>:<class>`. `#1` is the first top-level
+  own key, in enumeration order, and a nested hit uses that same index.
+  `<class>` is the first masked class found there. No refusal carries
+  the argument's name, raw, hashed or truncated, for every class the
+  policy masks or blocks and for any `scanCharCap`; the block, local and
+  number refusals name the class only. Only the listed fields are rewritten. A file type is still
+  read on every argument. A missing `fieldsByTool` map means no field
+  limit: arguments are scanned and string values are rewritten. A number
+  is never rewritten. A number that matches no class keeps its type and
+  value. A number that matches a `mask` class is a signed deny,
+  `data-class-number:<class>`. `block` and `local` are unchanged.
 - **Refusals**, each a signed deny and the tool is not reached:
   `data-class-block:<class>`, `data-class-local:<class>`,
   `file-type-block:<ext>` (in the arguments and in `_ref` / `_inputs`, with
@@ -51,7 +65,11 @@ below is a test in `packages/proxy/tests/data-classes.test.ts`.
   quotes and shell punctuation; in each token a URL query or fragment is
   cut, escapes are decoded, an NTFS stream suffix, trailing separators and
   dot segments are dropped; this is a filter on names as they appear, not a
-  boundary: a name the agent encodes or renames is not caught), `data-class-key:<class>` (a key cannot be masked),
+  boundary: a name the agent encodes or renames is not caught),   `data-class-key:<class>` (a key cannot be masked),
+  `data-class-number:<class>` (a number that matches a `mask` class),
+  `data-class-unlisted-field:#<n>:<class>` (a `mask` class outside the listed
+  fields; `#<n>` is the top-level argument's position, `<class>` is the
+  masked class, and the argument's name is not written),
   `data-class-meta:<class>` (a class in `_ref` or `_inputs`),
   `data-class-unscanned` (a key that could not be scanned; or a value that
   could not be scanned when any class is `block` or `local`, even if another
@@ -87,7 +105,47 @@ masker, which is
   A block over the scan cap is split at line breaks into pieces under the
   cap; a single line over the cap is replaced whole. A line of exactly the
   cap followed by a break is scanned without the break, and the break is
-  put back. A `block` class in a text block or a transcript withholds the
+  put back. A rule may name `fields`. `message.read` lists `text`. The
+  payload is one line, or an array of lines. A line is an object whose
+  `text` is a string. Any other JSON shape is an error
+  (`withheld:result-inbox-shape:<ref>`, signed deny `result-inbox-shape`),
+  not a success, and it is not scanned as a string line. Text that is not
+  JSON stays a string line and is scanned one line at a time. Only `text`
+  is rewritten. Every other string, key and number is scanned. A `mask` class
+  outside `text` is an error that names that field's position and the class
+  (`withheld:result-unlisted-field:#<n>:<class>:<ref>`, signed deny
+  `result-unlisted-field:#<n>:<class>`). `#1` is the first own key of the
+  inbox line, in enumeration order. Lines are walked from first to last.
+  A nested hit uses the index of the line field that contains it. The
+  field's name is not written. A
+  number is not rewritten. A JSON number is scanned as the token it was
+  written as, including an exponent, `-0` and a digit string longer than
+  2^53. The result is parsed with `JSON.parse`'s reviver, which keeps each
+  number as `JSON.rawJSON(context.source)`, so a rewritten result (masked
+  `text`, a repeated key) sends that same token: `9007199254740993`, `-0`,
+  `3E+2` and `1e400` come out as written, not as the double's decimal form
+  or `null`. Where that parse is not possible, the result is the scan
+  error. A number that matches no class keeps its exact text.
+  A number that matches a `mask` class is an error that names the class
+  (`withheld:result-class-number:<class>:<ref>`, signed deny
+  `result-class-number:<class>`). The text pipeline's card run is 13 to 16
+  digits, so a longer digit string is not a card even when the token is
+  scanned. Nesting deeper than 64 objects or arrays is an error that names
+  that limit (`withheld:result-depth:64:<ref>`, signed deny `result-depth`).
+  The walk stops at 64 and does not throw. A string or a key outside the listed
+  fields that is longer than the scan cap, or that the masker replaces as
+  a whole, is an error that names the limit, not the raw text. One inbox
+  line with a mask class outside `text` makes every `message.read` return
+  that error until the line is removed; the gate does not skip the line.
+  A repeated key is not returned as the original bytes: the result is the
+  scanned object, serialized again. The result object is rebuilt on a
+  prototype that is null, so a `__proto__` field stays an own field after
+  masking. Argument objects keep `__proto__` as an own field too. A tool
+  name is read as an own property of the field map, so `constructor` is
+  not a field list. A missing `fieldsByTool` map means no field limit: the block is
+  a string line. A listed string longer than
+  the scan cap is an error (`withheld:scanCharCap:<cap>:<ref>`, signed deny
+  `result-scan-cap`), not a label in place of the result. A `block` class in a text block or a transcript withholds the
   whole result (`withheld:result-class-block:<class>:<ref>`); the tool has
   already run. A throw from the masker while scanning a text block or a
   transcript withholds the whole result
@@ -127,7 +185,8 @@ masker, which is
   stderr line names the directory.
 - **Record.** The effect row's `resultHash` is the hash of the result as the
   tool returned it. When the gate changes or withholds anything, a chained
-  decision names the call in `inputs.resultOf` and carries
+  decision names the call in `inputs.resultOf`. An unchanged scanned result
+  adds no further record. The record carries
   `inputs.resultClasses: { masked, transcribed, withheld, returnedHash }`:
   counts and the hash of what the agent received, never a value or
   transcript. An `allow` carries the effect row's `resultHash` as its
@@ -325,7 +384,8 @@ an error. The tool has already run, and its effect row stands.
 
 **Record.** The effect row's `resultHash` stays the hash of the result as the
 tool returned it. When the gate changes or withholds anything, a signed
-decision record is chained with its own ref: `inputs.resultOf` names the
+decision record is chained with its own ref. An unchanged scanned result
+adds no further record. `inputs.resultOf` names the
 call's ref, its `requestHash` is that effect row's `resultHash`, and
 `inputs.resultClasses` carries `{ masked, transcribed, withheld,
 returnedHash }`: counts, and the hash of what the agent received, never a

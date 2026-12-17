@@ -1,6 +1,6 @@
 {
-  "d573ff18b5342d034f91511cac6ba63ca62cf6f53a7fb03740016efce53f6676": {
-    "version": 1,
+  "6df75d9c0df13b9971d4e377453ba96e1465409b99bf026815586b390984b571": {
+    "version": 2,
     "default": "deny",
     "rules": [
       {
@@ -17,7 +17,20 @@
         "requires": [
           "verax:memory"
         ],
-        "text": "Writing memory needs the memory scope."
+        "text": "Writing memory needs the memory scope.",
+        "dataClasses": {
+          "fields": [
+            "body"
+          ],
+          "email": "mask",
+          "entity-email": "mask",
+          "phone": "mask",
+          "tckn": "mask",
+          "ssn": "mask",
+          "iban": "mask",
+          "mrz": "mask",
+          "name": "mask"
+        }
       },
       {
         "id": "audit-explain",
@@ -33,7 +46,19 @@
         "requires": [
           "verax:read"
         ],
-        "text": "Reading the inbox needs the read scope."
+        "text": "Reading the inbox needs the read scope.",
+        "resultClasses": {
+          "fields": [
+            "text"
+          ],
+          "email": "mask",
+          "entity-email": "mask",
+          "card": "mask",
+          "ssn": "mask",
+          "iban": "mask",
+          "mrz": "mask",
+          "name": "mask"
+        }
       }
     ]
   }

@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "default": "deny",
   "rules": [
     {
@@ -12,7 +12,18 @@
       "id": "memory-put",
       "tool": "memory.put",
       "requires": ["verax:memory"],
-      "text": "Writing memory needs the memory scope."
+      "text": "Writing memory needs the memory scope.",
+      "dataClasses": {
+        "fields": ["body"],
+        "email": "mask",
+        "entity-email": "mask",
+        "phone": "mask",
+        "tckn": "mask",
+        "ssn": "mask",
+        "iban": "mask",
+        "mrz": "mask",
+        "name": "mask"
+      }
     },
     {
       "id": "audit-explain",
@@ -24,7 +35,17 @@
       "id": "message-read",
       "tool": "message.read",
       "requires": ["verax:read"],
-      "text": "Reading the inbox needs the read scope."
+      "text": "Reading the inbox needs the read scope.",
+      "resultClasses": {
+        "fields": ["text"],
+        "email": "mask",
+        "entity-email": "mask",
+        "card": "mask",
+        "ssn": "mask",
+        "iban": "mask",
+        "mrz": "mask",
+        "name": "mask"
+      }
     }
   ]
 }

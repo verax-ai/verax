@@ -1,5 +1,5 @@
 import { parseIJson } from "@cedulon/core";
-import { dataClassMapHasLocal, parseDataClassMap } from "./data-classes.ts";
+import { dataClassMapHasLocal, parseClassFieldList, parseDataClassSpec } from "./data-classes.ts";
 import { defaultDiskFreeBytes } from "./disk.ts";
 import { sha256Canonical } from "./hash.ts";
 import { parseToolLabelMap } from "./tool-labels.ts";
@@ -51,7 +51,11 @@ export type PolicyRule = {
   egress?: true;
   amount?: PolicyAmount;
   dataClasses?: Readonly<Record<string, DataClassChoice>>;
+  /** Set when the rule's `dataClasses` names `fields`. Part of the policy hash. */
+  dataClassFields?: readonly string[];
   resultClasses?: Readonly<Record<string, ResultClassChoice>>;
+  /** Set when the rule's `resultClasses` names `fields`. Part of the policy hash. */
+  resultClassFields?: readonly string[];
 };
 
 export type PolicyDocument = {
@@ -154,7 +158,15 @@ const DOCUMENT_KEYS_V2 = new Set([
   "scanCharCap",
 ]);
 const RULE_KEYS = new Set(["id", "tool", "requires", "text", "mode", "spend", "egress", "amount"]);
-const RULE_KEYS_V2 = new Set([...RULE_KEYS, "dataClasses", "resultClasses"]);
+const RULE_KEYS_V2 = new Set([
+  ...RULE_KEYS,
+  "dataClasses",
+  "resultClasses",
+  // Present on a document that has already been parsed. The file spelling is
+  // `fields` inside the class map; these keys are how that list round-trips.
+  "dataClassFields",
+  "resultClassFields",
+]);
 const DEFAULT_TRANSCRIBER_TIMEOUT_MS = 60_000;
 const MAX_TRANSCRIBER_TIMEOUT_MS = 600_000;
 const SPEND_KEYS = new Set(["maxAmountMinor", "currency", "payees", "dailyMaxMinor", "dayOffsetMinutes", "descriptors"]);
@@ -176,7 +188,37 @@ export type PolicyParseOptions = {
    * dropped unknown keys; its hash was taken without them.
    */
   unknownKeys?: "refuse" | "ignore";
+  /**
+   * "file" (the default) is an operator policy. `dataClassFields` and
+   * `resultClassFields` are internal names and are refused at any depth.
+   * "parsed" is a document this parser already produced. Those names are the
+   * round-trip of `fields` and are checked as a field list.
+   */
+  shape?: "file" | "parsed";
 };
+
+const INTERNAL_POLICY_KEYS = new Set(["dataClassFields", "resultClassFields"]);
+
+/** A policy file must not carry the parser's own field-list names at any depth. */
+function rejectInternalPolicyKeys(value: unknown): void {
+  const stack: unknown[] = [value];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== "object") continue;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (const item of cur) stack.push(item);
+      continue;
+    }
+    const rec = cur as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (INTERNAL_POLICY_KEYS.has(key)) throw new Error(`policy-internal-key:${key}`);
+      stack.push(rec[key]);
+    }
+  }
+}
 
 function rejectUnknownKeys(
   rec: Record<string, unknown>,
@@ -341,10 +383,38 @@ function asRule(raw: unknown, index: number, options: PolicyParseOptions, versio
     rule.amount = asAmount(rec.amount, rec.id, options);
   }
   if (version === 2 && rec.dataClasses !== undefined) {
-    rule.dataClasses = parseDataClassMap(rec.dataClasses);
+    const parsed = parseDataClassSpec(rec.dataClasses, { side: "argument", where: "rule", tool: rule.tool });
+    rule.dataClasses = parsed.choices;
+    if (parsed.fields) rule.dataClassFields = parsed.fields;
   }
   if (version === 2 && rec.resultClasses !== undefined) {
-    rule.resultClasses = parseResultClassMap(rec.resultClasses);
+    const parsed = parseResultClassSpec(rec.resultClasses, { where: "rule", tool: rule.tool });
+    rule.resultClasses = parsed.choices;
+    if (parsed.fields) rule.resultClassFields = parsed.fields;
+  }
+  // A parsed rule names the list beside the class map. Loading that object
+  // again has to accept the list, and it has to be the same list the map named.
+  if (version === 2 && rec.dataClassFields !== undefined) {
+    const listed = parseClassFieldList(rec.dataClassFields, {
+      side: "argument",
+      where: "rule",
+      tool: rule.tool,
+    });
+    if (rule.dataClassFields !== undefined && listed.join("\0") !== rule.dataClassFields.join("\0")) {
+      throw new Error("policy-data-class-field");
+    }
+    rule.dataClassFields = listed;
+  }
+  if (version === 2 && rec.resultClassFields !== undefined) {
+    const listed = parseClassFieldList(rec.resultClassFields, {
+      side: "result",
+      where: "rule",
+      tool: rule.tool,
+    });
+    if (rule.resultClassFields !== undefined && listed.join("\0") !== rule.resultClassFields.join("\0")) {
+      throw new Error("policy-result-class-field");
+    }
+    rule.resultClassFields = listed;
   }
   return rule;
 }
@@ -476,6 +546,7 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
     throw new Error("policy-not-object");
   }
   const rec = raw as Record<string, unknown>;
+  if (options.shape !== "parsed") rejectInternalPolicyKeys(rec);
   const version: 1 | 2 | undefined = rec.version === 2 ? 2 : rec.version === 1 ? 1 : undefined;
   if (version === 2) {
     rejectUnknownKeys(rec, DOCUMENT_KEYS_V2, "policy-unknown-key", options);
@@ -553,7 +624,7 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
   }
   if (version === 2) {
     if (rec.dataClasses !== undefined) {
-      document.dataClasses = parseDataClassMap(rec.dataClasses);
+      document.dataClasses = parseDataClassSpec(rec.dataClasses, { side: "argument", where: "document" }).choices;
     }
     if (rec.localTools !== undefined) {
       document.localTools = asLocalTools(rec.localTools);
@@ -572,7 +643,7 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
       document.scanCharCap = rec.scanCharCap;
     }
     if (rec.resultClasses !== undefined) {
-      document.resultClasses = parseResultClassMap(rec.resultClasses);
+      document.resultClasses = parseResultClassSpec(rec.resultClasses, { where: "document" }).choices;
     }
     if (rec.media !== undefined) {
       document.media = parseMedia(rec.media);
@@ -592,14 +663,17 @@ export function parsePolicyDocument(json: unknown, options: PolicyParseOptions =
   return document;
 }
 
-function parseResultClassMap(raw: unknown): Record<string, ResultClassChoice> {
-  const map = parseDataClassMap(raw);
+function parseResultClassSpec(
+  raw: unknown,
+  scope: { where: "document" } | { where: "rule"; tool: string },
+): { choices: Record<string, ResultClassChoice>; fields?: readonly string[] } {
+  const parsed = parseDataClassSpec(raw, { side: "result", ...scope });
   const out: Record<string, ResultClassChoice> = {};
-  for (const [name, choice] of Object.entries(map)) {
+  for (const [name, choice] of Object.entries(parsed.choices)) {
     if (choice === "local") throw new Error(`policy-result-class-local:${name}`);
     out[name] = choice;
   }
-  return out;
+  return parsed.fields === undefined ? { choices: out } : { choices: out, fields: parsed.fields };
 }
 
 function countToken(haystack: string, needle: string): number {
@@ -747,6 +821,15 @@ export function ruleTextHash(text: string): string {
   return sha256Canonical(text);
 }
 
+/** A map with no prototype, so `constructor` is not an inherited field list. */
+function ownMap<T>(entries: readonly (readonly [string, T])[]): Record<string, T> {
+  const out = Object.create(null) as Record<string, T>;
+  for (const [key, value] of entries) {
+    Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
+  }
+  return out;
+}
+
 export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Policy {
   const document = parsePolicyDocument(json, options);
   const hash = sha256Canonical(document);
@@ -788,10 +871,15 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
             ? {
                 dataClasses: {
                   document: document.dataClasses ?? {},
-                  byTool: Object.fromEntries(
+                  byTool: ownMap(
                     document.rules
                       .filter((rule) => rule.dataClasses !== undefined)
                       .map((rule) => [rule.tool, rule.dataClasses!]),
+                  ),
+                  fieldsByTool: ownMap(
+                    document.rules
+                      .filter((rule) => rule.dataClassFields !== undefined)
+                      .map((rule) => [rule.tool, rule.dataClassFields!]),
                   ),
                   localTools: document.localTools ?? [],
                   blockedFileTypes: [...(document.fileTypes?.block ?? [])],
@@ -803,10 +891,15 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
             ? {
                 resultClasses: {
                   document: document.resultClasses ?? {},
-                  byTool: Object.fromEntries(
+                  byTool: ownMap(
                     document.rules
                       .filter((rule) => rule.resultClasses !== undefined)
                       .map((rule) => [rule.tool, rule.resultClasses!]),
+                  ),
+                  fieldsByTool: ownMap(
+                    document.rules
+                      .filter((rule) => rule.resultClassFields !== undefined)
+                      .map((rule) => [rule.tool, rule.resultClassFields!]),
                   ),
                 },
               }

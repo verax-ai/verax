@@ -22,20 +22,25 @@ function tenantDir(stateDir: string, principal: Principal): string {
   return join(stateDir, "tenants", tenantKey(principal));
 }
 
+/**
+ * The inbox rows as one JSON array, each row in the bytes it was stored as.
+ * A row is parsed only to check that it is JSON; it is not written again, so
+ * a number stays as stored (`9007199254740993`, `-0`, `1e400`) and a deeply
+ * nested row reaches the gate, which refuses it by name, instead of a writer
+ * that runs out of stack.
+ */
 export async function messageRead(_call: ToolCall, stateDir: string, principal: Principal): Promise<ToolResult> {
   const path = join(tenantDir(stateDir, principal), "inbox.jsonl");
-  let rows: unknown[] = [];
+  let rows: string[] = [];
   try {
     const text = await readFile(path, "utf8");
-    rows = text
-      .split("\n")
-      .filter((line) => line !== "")
-      .map((line) => JSON.parse(line) as unknown);
+    rows = text.split("\n").filter((line) => line !== "");
+    for (const row of rows) JSON.parse(row);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   return {
-    content: [{ type: "text", text: JSON.stringify(rows) }],
+    content: [{ type: "text", text: `[${rows.join(",")}]` }],
     isError: false,
   };
 }

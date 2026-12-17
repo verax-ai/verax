@@ -12,7 +12,11 @@ import { listen } from "./server.ts";
 import { shippedPolicyPath } from "./shipped-policy.ts";
 
 const NOT_SHOWN =
-  "Not shown here: data masking arrives with a downstream server such as Conarium; statement reconciliation needs a real statement (verax reconcile).";
+  "Not shown here: statement reconciliation needs a real statement (verax reconcile).";
+
+/** Checksum-valid stand-ins. The demo prints the mask, never these digits. */
+const DEMO_TCKN = "10000000146";
+const DEMO_IBAN = "TR33 0006 1005 1978 6457 8413 26";
 
 const NOT_SHOWN_WITH_CONARIUM =
   "Not shown here: a real database (these are Conarium's sample rows); statement reconciliation needs a real statement (verax reconcile).";
@@ -375,7 +379,7 @@ export async function runDemo(argv: string[], env: NodeJS.ProcessEnv, io: DemoIo
       name: "memory.put",
       arguments: {
         id: "demo-note",
-        body: { text: "loopback demo" },
+        body: { text: `loopback demo ${DEMO_TCKN} ${DEMO_IBAN}` },
         source: { kind: "demo" },
         validUntilMs: Date.now() + 60 * 60 * 1000,
       },
@@ -383,8 +387,18 @@ export async function runDemo(argv: string[], env: NodeJS.ProcessEnv, io: DemoIo
     if (put.isError) throw new Error(`demo: memory.put ${toolText(put)}`);
     const got = await client.callTool({ name: "memory.get", arguments: { id: "demo-note" } });
     if (got.isError) throw new Error(`demo: memory.get ${toolText(got)}`);
+    const gotText = toolText(got);
+    if (
+      gotText.includes(DEMO_TCKN) ||
+      gotText.includes("1978 6457") ||
+      gotText.includes(DEMO_IBAN.replaceAll(" ", ""))
+    ) {
+      throw new Error("demo: memory.get returned an unmasked value");
+    }
+    if (!gotText.includes(MASKED_PII)) throw new Error("demo: memory.get did not return a masked value");
     writeOut("memory.put / memory.get\n");
     writeOut("  allowed; two signed records\n");
+    writeOut("  masked [MASKED_PII]\n");
     writeOut("\n");
 
     const sent = await client.callTool({

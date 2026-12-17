@@ -1312,6 +1312,121 @@ describe("install hardening c4", () => {
     }
   }
 
+  it("uninstall --keep-state then install --force keeps policy.json byte for byte", { skip: process.platform !== "win32" }, async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-policy-v2-")));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const policyPath = join(programData, "Verax", "state", "policy.json");
+    const err: string[] = [];
+    const port = await freePort();
+    let healthListening = false;
+    const health = createHttpServer((req, res) => {
+      if (req.url !== "/healthz") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const nonceFile = join(programData, "Verax", "state", "install-health-nonce");
+      let nonce = "";
+      try {
+        nonce = readFileSync(nonceFile, "utf8").trim();
+      } catch {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, nonce }));
+    });
+    const ensureHealth = (): void => {
+      if (healthListening) return;
+      healthListening = true;
+      health.listen(port, "127.0.0.1");
+    };
+    const env = { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") };
+    const windowsMachineRoots = { programData, programFiles };
+    const exec = (argv: readonly string[], stdin?: string) => {
+      const blob = argv.join("\n");
+      if (stdin && stdin.startsWith("[")) {
+        const out: Record<string, string> = {};
+        for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
+        return { status: 0, stdout: JSON.stringify(out), stderr: "" };
+      }
+      if (blob.includes("Register-ScheduledTask")) {
+        ensureHealth();
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+      if (blob.includes(".Sddl")) {
+        const matched = blob.match(/LiteralPath '([^']*)'/);
+        const target = (matched?.[1] ?? "").replace(/''/g, "'");
+        return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+      }
+      if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+      if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+      if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+      if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+      if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
+      if (argv.includes("install") && argv.includes("--prefix")) {
+        stageBody(argv, winOpts.bodyVersion);
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    const io = { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } };
+    const kept = Buffer.from(
+      '{"version":1,"default":"deny","rules":[{"id":"kept","tool":"memory.get","requires":["verax:read"],"text":"kept-by-upgrade"}]}\n',
+      "utf8",
+    );
+    try {
+      const first = await runInstall(["install", "--port", String(port)], {
+        platform: "win32",
+        env,
+        windowsMachineRoots,
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        healthTimeoutMs: 10_000,
+        exec,
+        io,
+      });
+      assert.equal(first, 0, err.join(""));
+      assert.equal(existsSync(policyPath), true, "install did not write policy.json");
+      writeFileSync(policyPath, kept);
+      err.length = 0;
+      const removed = await runUninstall(["uninstall", "--keep-state"], {
+        platform: "win32",
+        env,
+        windowsMachineRoots,
+        elevated: () => true,
+        codeProbe: () => false,
+        exec,
+        io,
+      });
+      assert.equal(removed, 0, err.join(""));
+      assert.deepEqual(readFileSync(policyPath), kept);
+      await new Promise<void>((resolve) => health.close(() => resolve()));
+      healthListening = false;
+      err.length = 0;
+      const second = await runInstall(["install", "--port", String(port), "--force"], {
+        platform: "win32",
+        env,
+        windowsMachineRoots,
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        healthTimeoutMs: 10_000,
+        exec,
+        io,
+      });
+      assert.equal(second, 0, err.join(""));
+      assert.deepEqual(readFileSync(policyPath), kept);
+    } finally {
+      await new Promise<void>((resolve) => health.close(() => resolve()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a task registered between uninstall --keep-state and the next install", { skip: process.platform !== "win32" }, async () => {
     await secondRegistration(true);
   });

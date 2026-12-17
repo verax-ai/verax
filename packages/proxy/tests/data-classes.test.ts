@@ -8,8 +8,11 @@ import { verifyDecisionRecord } from "@cedulon/core";
 import { approvalArgsBound, approvePending, createApprovalBudgetGuard } from "../src/approvals.ts";
 import { loadDecisionRequestHashesFromDir, loadSignedForwardedHashesFromDir } from "../src/reconcile.ts";
 import { sha256Canonical } from "../src/hash.ts";
-import { loadPolicy } from "../src/policy.ts";
+import { gateDataClasses } from "../src/data-classes.ts";
+import { gateResultClasses } from "../src/result-classes.ts";
+import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
 import { createProxy, LedgerDenyUnrecorded } from "../src/proxy.ts";
+import type { DataClassConfig, Policy, ResultClassConfig } from "../src/types.ts";
 import { diskProbe } from "../src/disk.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import type { Principal, ToolCall } from "../src/types.ts";
@@ -76,8 +79,77 @@ describe("data classes: the policy document", () => {
     assert.throws(() => policyV2({ dataClasses: { email: "redact" } }), /email/);
   });
 
+  it("refuses a field list on the document, an unknown field, an empty list and a duplicate", () => {
+    assert.throws(
+      () => policyV2({ dataClasses: { fields: ["body"], email: "mask" } }),
+      /policy-data-class-field:document/,
+    );
+    assert.throws(
+      () => policyV2({}, { dataClasses: { fields: ["id"], email: "mask" } }),
+      /policy-data-class-field:id/,
+    );
+    assert.throws(
+      () => policyV2({}, { dataClasses: { fields: [], email: "mask" } }),
+      /policy-data-class-field/,
+    );
+    assert.throws(
+      () => policyV2({}, { dataClasses: { fields: ["body", "body"], email: "mask" } }),
+      /policy-data-class-field:body/,
+    );
+    assert.doesNotThrow(() => policyV2({}, { dataClasses: { fields: ["body"], email: "mask" } }));
+  });
+
   it("refuses local without a list of local tools", () => {
     assert.throws(() => policyV2({ dataClasses: { email: "local" } }), /local/);
+  });
+
+  it("a policy file refuses dataClassFields and resultClassFields at any level", () => {
+    const rule = {
+      id: "memory-put",
+      tool: "memory.put",
+      requires: ["verax:memory"],
+      text: "Writing memory needs the memory scope.",
+    };
+    const samples = [
+      { version: 2, default: "deny", rules: [], dataClassFields: ["body"] },
+      { version: 2, default: "deny", rules: [], resultClassFields: ["text"] },
+      { version: 2, default: "deny", rules: [{ ...rule, dataClassFields: ["body"] }] },
+      { version: 2, default: "deny", rules: [{ ...rule, resultClassFields: ["text"] }] },
+      {
+        version: 2,
+        default: "deny",
+        rules: [],
+        dataClasses: { email: "mask", box: { dataClassFields: ["body"] } },
+      },
+      {
+        version: 2,
+        default: "deny",
+        rules: [],
+        limits: { diskFreeBytes: 1, nest: [{ resultClassFields: ["text"] }] },
+      },
+    ];
+    for (const sample of samples) {
+      assert.throws(() => loadPolicy(sample), /policy-internal-key:/, JSON.stringify(sample));
+      assert.throws(() => loadPolicy(JSON.stringify(sample)), /policy-internal-key:/);
+      assert.throws(() => loadPolicy(sample, { unknownKeys: "ignore" }), /policy-internal-key:/);
+    }
+    const raw = {
+      version: 2,
+      default: "deny",
+      rules: [{ ...rule, dataClasses: { fields: ["body"], email: "mask" } }],
+    };
+    const parsed = parsePolicyDocument(raw);
+    assert.throws(() => loadPolicy(parsed), /policy-internal-key:dataClassFields/);
+    const again = loadPolicy(parsed, { shape: "parsed" });
+    assert.equal(again.hash, loadPolicy(raw).hash);
+    assert.deepEqual(again.dataClasses?.fieldsByTool?.["memory.put"], ["body"]);
+    const bad = structuredClone(parsed);
+    bad.rules[0]!.dataClassFields = ["id"];
+    assert.throws(() => loadPolicy(bad, { shape: "parsed" }), /policy-data-class-field:id/);
+    assert.throws(
+      () => loadPolicy({ ...parsed, dataClassFields: ["body"] }, { shape: "parsed" }),
+      /policy-unknown-key:dataClassFields/,
+    );
   });
 });
 
@@ -237,6 +309,57 @@ describe("data classes: the gate", () => {
     await proxy.call({ name: "memory.put", arguments: { id: "n12", body: `${"x".repeat(20_000)} TC ${TCKN}` } }, P);
     const sent = JSON.stringify(received);
     assert.ok(!sent.includes(TCKN), "a blocked TCKN over the default cap reached the tool raw");
+  });
+
+  it("masking a class does not turn a number into text", async () => {
+    const policy = policyV2({ dataClasses: { tckn: "mask" } });
+    const { proxy, received } = harness(policy, ["r-num-mask"]);
+    const n = 42;
+    const result = await proxy.call({ name: "memory.put", arguments: { id: "n-num", body: n } }, P);
+    assert.equal(result.isError, false, result.content[0]?.text);
+    assert.strictEqual(received[0]?.arguments.body, n);
+    assert.equal(typeof received[0]?.arguments.body, "number");
+  });
+
+  it("a field list scans body and leaves id, a sibling string and a number", async () => {
+    const policy = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        fileTypes: { block: [".pem"] },
+        rules: [
+          {
+            id: "memory-put",
+            tool: "memory.put",
+            requires: ["verax:memory"],
+            text: "Writing memory needs the memory scope.",
+            dataClasses: { fields: ["body"], email: "mask", tckn: "mask" },
+          },
+        ],
+      }),
+    );
+    const { proxy, received } = harness(policy, ["r-fields", "r-field-pem"]);
+    const n = 42;
+    const result = await proxy.call(
+      {
+        name: "memory.put",
+        arguments: { id: "note-1", tag: "src-1", body: { text: `mail ${EMAIL}`, n } },
+      },
+      P,
+    );
+    assert.equal(result.isError, false, result.content[0]?.text);
+    const sent = received[0]?.arguments;
+    assert.equal(sent?.id, "note-1");
+    assert.equal(sent?.tag, "src-1");
+    const body = sent?.body as { text: string; n: number };
+    assert.equal(body.text.includes(EMAIL), false, body.text);
+    assert.strictEqual(body.n, n);
+    const pem = await proxy.call(
+      { name: "memory.put", arguments: { id: "C:/keys/Server.PEM", body: "note" } },
+      P,
+    );
+    assert.equal(received.length, 1);
+    assert.match(pem.content[0]?.text ?? "", /^denied:file-type-block:\.pem:/);
   });
 
   it("a blocked class in an object key, or as a number, is refused", async () => {
@@ -935,5 +1058,294 @@ describe("data classes: the gate", () => {
     const args = { id: "n8", body: `mail ${EMAIL} TC ${TCKN}` };
     await proxy.call({ name: "memory.put", arguments: args }, P);
     assert.deepEqual(received[0].arguments, args);
+  });
+
+  it("a mask class on a number is a signed deny and a number that matches none keeps its type", async () => {
+    const mask = policyV2({ dataClasses: { tckn: "mask" } });
+    const { proxy, ledger, received } = harness(mask, ["r-num-mask"]);
+    const n = Number(TCKN);
+    const denied = await proxy.call({ name: "memory.put", arguments: { id: "n-num", body: n } }, P);
+    assert.equal(received.length, 0, `a masked TCKN number reached the tool: ${JSON.stringify(received)}`);
+    assert.match(denied.content[0]?.text ?? "", /^denied:data-class-number:tckn:/);
+    assert.equal(denied.content[0]?.text?.includes(TCKN), false);
+    const [rec] = await ledger.decisions();
+    assert.equal(rec?.claims.decision, "deny");
+    assert.equal(rec?.claims.reasonCode, "data-class-number:tckn");
+    assert.equal(verifyDecisionRecord(rec!, RECORD_SIGNER.publicKeyPem), true);
+
+    const listed = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        rules: [
+          {
+            id: "memory-put",
+            tool: "memory.put",
+            requires: ["verax:memory"],
+            text: "Writing memory needs the memory scope.",
+            dataClasses: { fields: ["body"], tckn: "mask" },
+          },
+        ],
+      }),
+    );
+    const inside = harness(listed, ["r-num-in", "r-num-out", "r-num-keep"]);
+    const inBody = await inside.proxy.call(
+      { name: "memory.put", arguments: { id: "n-in", body: { n } } },
+      P,
+    );
+    const outside = await inside.proxy.call(
+      { name: "memory.put", arguments: { id: "n-out", validUntilMs: n, body: "plain" } },
+      P,
+    );
+    assert.match(inBody.content[0]?.text ?? "", /^denied:data-class-number:tckn:/);
+    assert.match(outside.content[0]?.text ?? "", /^denied:data-class-number:tckn:/);
+    const kept = await inside.proxy.call(
+      { name: "memory.put", arguments: { id: "n-keep", body: { text: "plain", n: 42 } } },
+      P,
+    );
+    assert.equal(kept.isError, false, kept.content[0]?.text);
+    const body = inside.received[0]?.arguments.body as { text: string; n: number };
+    assert.strictEqual(body.n, 42);
+    assert.equal(typeof body.n, "number");
+
+    const local = policyV2({ dataClasses: { tckn: "local" }, localTools: ["memory.get"] });
+    const localRun = harness(local, ["r-num-local"]);
+    const localOut = await localRun.proxy.call({ name: "memory.put", arguments: { id: "n-loc", body: n } }, P);
+    assert.match(localOut.content[0]?.text ?? "", /^denied:data-class-local:tckn:/);
+    assert.equal(localRun.received.length, 0);
+  });
+
+  it("a mask class outside the listed fields is a signed deny and block still applies there", async () => {
+    const policy = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        dataClasses: { tckn: "block" },
+        rules: [
+          {
+            id: "memory-put",
+            tool: "memory.put",
+            requires: ["verax:memory"],
+            text: "Writing memory needs the memory scope.",
+            dataClasses: { fields: ["body"], email: "mask" },
+          },
+        ],
+      }),
+    );
+    const { proxy, ledger, received } = harness(policy, ["r-unlist", "r-block-id"]);
+    const denied = await proxy.call(
+      {
+        name: "memory.put",
+        arguments: {
+          id: "note-1",
+          source: { tags: [EMAIL], nest: { [EMAIL]: "k" } },
+          body: "plain",
+        },
+      },
+      P,
+    );
+    assert.equal(received.length, 0, JSON.stringify(received));
+    assert.match(denied.content[0]?.text ?? "", /^denied:data-class-unlisted-field:#2:email:/);
+    assert.equal(denied.content[0]?.text?.includes(EMAIL), false);
+    assert.equal(denied.content[0]?.text?.includes("source"), false);
+    const [rec] = await ledger.decisions();
+    assert.equal(rec?.claims.decision, "deny");
+    assert.equal(rec?.claims.reasonCode, "data-class-unlisted-field:#2:email");
+    assert.equal(verifyDecisionRecord(rec!, RECORD_SIGNER.publicKeyPem), true);
+
+    const blocked = await proxy.call(
+      { name: "memory.put", arguments: { id: TCKN, body: "plain" } },
+      P,
+    );
+    assert.match(blocked.content[0]?.text ?? "", /^denied:data-class-block:tckn:/);
+    assert.equal(received.length, 0);
+  });
+
+  it("a missing fieldsByTool means no field limit", async () => {
+    const dataClasses: DataClassConfig = {
+      document: { email: "mask" },
+      byTool: {},
+      localTools: [],
+      blockedFileTypes: [],
+    };
+    const resultClasses: ResultClassConfig = {
+      document: { email: "mask" },
+      byTool: {},
+    };
+    const gated = gateDataClasses(
+      { name: "memory.put", arguments: { id: EMAIL, body: `mail ${EMAIL}` } },
+      dataClasses,
+    );
+    assert.equal(gated.action, "forward");
+    if (gated.action === "forward") {
+      const sent = JSON.stringify(gated.arguments);
+      assert.equal(sent.includes(EMAIL), false, sent);
+    }
+    const policy: Policy = {
+      hash: "ab",
+      approvalTtlMs: 1,
+      limits: { diskFreeBytes: 1 },
+      evaluate: () => ({ decision: "allow", reasonCode: "allow", rule: null }),
+      rule: () => null,
+      dataClasses,
+      resultClasses,
+    };
+    const inbox = JSON.stringify([{ text: "hello", ref: EMAIL }]);
+    const res = await gateResultClasses(
+      { content: [{ type: "text", text: inbox }], isError: false },
+      "message.read",
+      "r-fields",
+      "hash",
+      P,
+      { policy, nonce: () => "n-fields", now: () => 1, writeRecord: async () => {} },
+    );
+    assert.equal(res.isError, false, res.content[0]?.type === "text" ? res.content[0].text : "");
+    const seen = res.content[0]?.type === "text" ? res.content[0].text : "";
+    assert.equal(seen.includes(EMAIL), false, seen);
+    assert.equal(seen.includes("result-unlisted-field"), false, seen);
+  });
+
+  function ledgerFiles(dir: string): { rel: string; text: string }[] {
+    const out: { rel: string; text: string }[] = [];
+    for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+      const path = join(dir, name);
+      if (!statSync(path).isFile()) continue;
+      out.push({ rel: name.replaceAll("\\", "/"), text: readFileSync(path, "utf8") });
+    }
+    return out;
+  }
+
+  /** The model text and every FileLedger file, including decisions, inputs and the evidence copy. */
+  function assertNameAbsent(dir: string, modelText: string, needles: string[]): void {
+    const files = ledgerFiles(dir);
+    const rels = files.map((file) => file.rel);
+    assert.ok(rels.includes("decisions.jsonl"), rels.join(","));
+    assert.ok(rels.includes("inputs.jsonl"), rels.join(","));
+    assert.ok(rels.includes("evidence-copy/decisions.jsonl"), rels.join(","));
+    for (const needle of needles) {
+      assert.equal(modelText.includes(needle), false, modelText);
+      for (const file of files) assert.equal(file.text.includes(needle), false, `${file.rel} contains the name`);
+    }
+  }
+
+  it("a refusal names the position and the class, and the argument name is absent from the ledger", async () => {
+    const policy = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        scanCharCap: 65_536,
+        rules: [
+          {
+            id: "memory-put",
+            tool: "memory.put",
+            requires: ["verax:memory"],
+            text: "Writing memory needs the memory scope.",
+            dataClasses: {
+              fields: ["body"],
+              email: "mask",
+              tckn: "mask",
+              name: "mask",
+              ip: "mask",
+              connection: "mask",
+            },
+          },
+        ],
+      }),
+    );
+    const person = "Dr. Ayşe Yılmaz";
+    const longKey = `${EMAIL} ${"x".repeat(20_000)}`;
+    const conn = "postgres://ayse:Hunter2pass@db.internal:5432/crm";
+    const cases: { args: Record<string, unknown>; reason: string; needles: string[] }[] = [
+      { args: { [EMAIL]: "1", body: "x" }, reason: "data-class-unlisted-field:#1:email", needles: [EMAIL] },
+      { args: { [TCKN]: "1", body: "x" }, reason: "data-class-unlisted-field:#1:tckn", needles: [TCKN] },
+      { args: { [person]: "1", body: "x" }, reason: "data-class-unlisted-field:#1:name", needles: [person, "Yılmaz", "Ayşe"] },
+      { args: { id: "n-1", body: "x", "192.168.10.20": "1" }, reason: "data-class-unlisted-field:#3:ip", needles: ["192.168.10.20"] },
+      { args: { id: "n-1", body: "x", [longKey]: "1" }, reason: "data-class-unlisted-field:#3:email", needles: [EMAIL, longKey] },
+      { args: { id: "n-1", body: "x", [conn]: "1" }, reason: "data-class-unlisted-field:#3:email", needles: ["Hunter2pass", conn] },
+    ];
+    for (const [i, item] of cases.entries()) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-dc-key-"));
+      const ledger = new FileLedger(dir);
+      try {
+        const proxy = createProxy({
+          policy,
+          recordSigner: RECORD_SIGNER,
+          effectSigner: EFFECT_SIGNER,
+          ledger,
+          now: tickingNow(),
+          nonce: queuedNonce([`r-key-${i}`]),
+          inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+        });
+        const out = await proxy.call({ name: "memory.put", arguments: item.args }, P);
+        const text = out.content[0]?.text ?? "";
+        assert.equal(out.isError, true, text);
+        assert.equal(text.startsWith(`denied:${item.reason}:`), true, text);
+        const [rec] = await ledger.decisions();
+        assert.equal(rec?.claims.reasonCode, item.reason, text);
+        assert.equal(verifyDecisionRecord(rec!, RECORD_SIGNER.publicKeyPem), true);
+        assertNameAbsent(dir, text, item.needles);
+      } finally {
+        ledger.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+      }
+    }
+  });
+
+  it("a __proto__ field inside a listed argument stays an own field", async () => {
+    const policy = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        rules: [
+          {
+            id: "memory-put",
+            tool: "memory.put",
+            requires: ["verax:memory"],
+            text: "Writing memory needs the memory scope.",
+            dataClasses: { fields: ["body"], email: "mask" },
+          },
+        ],
+      }),
+    );
+    const { proxy, received } = harness(policy, ["r-proto", "r-proto-mail"]);
+    const kept = JSON.parse('{"id":"n-1","body":{"__proto__":{"tag":"kept"},"k":"v"}}') as {
+      id: string;
+      body: Record<string, unknown>;
+    };
+    const out = await proxy.call({ name: "memory.put", arguments: kept }, P);
+    assert.equal(out.isError, false, out.content[0]?.text);
+    const body = received[0]?.arguments.body as Record<string, unknown>;
+    assert.equal(Object.prototype.hasOwnProperty.call(body, "__proto__"), true);
+    assert.deepEqual(body["__proto__"], { tag: "kept" });
+    assert.equal(body.k, "v");
+
+    const mailed = JSON.parse(`{"id":"n-2","body":{"__proto__":{"tag":${JSON.stringify(EMAIL)}},"k":"v"}}`) as {
+      id: string;
+      body: Record<string, unknown>;
+    };
+    const masked = await proxy.call({ name: "memory.put", arguments: mailed }, P);
+    assert.equal(masked.isError, false, masked.content[0]?.text);
+    const sent = JSON.stringify(received[1]?.arguments);
+    assert.equal(sent.includes(EMAIL), false, sent);
+    const mailedBody = received[1]?.arguments.body as Record<string, unknown>;
+    assert.equal(Object.prototype.hasOwnProperty.call(mailedBody, "__proto__"), true);
+  });
+
+  it("a tool named constructor or hasOwnProperty does not throw when the document masks", async () => {
+    for (const tool of ["constructor", "hasOwnProperty"]) {
+      const policy = loadPolicy(
+        JSON.stringify({
+          version: 2,
+          default: "deny",
+          dataClasses: { email: "mask" },
+          rules: [{ id: tool, tool, requires: ["verax:memory"], text: "The call is allowed." }],
+        }),
+      );
+      const { proxy, received } = harness(policy, ["r-ctor"]);
+      const out = await proxy.call({ name: tool, arguments: { body: `mail ${EMAIL}` } }, P);
+      assert.equal(out.isError, false, `${tool} ${out.content[0]?.text}`);
+      const sent = JSON.stringify(received[0]?.arguments);
+      assert.equal(sent.includes(EMAIL), false, sent);
+    }
   });
 });

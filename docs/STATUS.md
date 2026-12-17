@@ -22,7 +22,7 @@ what that test covers, not a wider claim.
 
 | Capability | Since | What it does | What it does not do | Guard |
 | --- | --- | --- | --- | --- |
-| Policy gate | 0.1.0; unknown keys refused 0.5.0 | Every `tools/call` passes a fail-closed policy and leaves a signed decision record before anything runs. A refusal is recorded the same way as an allow. Since 0.5.0 a policy file that carries a key the parser does not know, or a `spend` block on a rule that is not the `spend` tool, does not load; a snapshot already on disk is still read. | Filter prompt injection. The policy reads arguments in two places: `spend` (currency, cap per call, payee list, daily limit) and the recipient host of `message.send` (egress allow-list). Otherwise it sees the tool name and the token's scopes, not the argument text or a tool result. | `policy-fixtures`, `deny-no-effect`, `policy-unknown-keys` |
+| Policy gate | 0.1.0; unknown keys refused 0.5.0 | Every `tools/call` passes a fail-closed policy and leaves a signed decision record before anything runs. A refusal is recorded the same way as an allow. Since 0.5.0 a policy file that carries a key the parser does not know, or a `spend` block on a rule that is not the `spend` tool, does not load; a snapshot already on disk is still read. A new install writes the shipped default, which is version 2. `memory.put` masks the personal-data classes it names on arguments, and `message.read` masks the classes it names on results. `memory.get` and `audit.explain` name none: a version hash or a ref is a digit run the masker would replace. | Filter prompt injection. A version 1 policy reads arguments in three places: `spend` (currency, cap per call, payee list, daily limit), the recipient host of `message.send` (egress allow-list), and an amount condition (`amount`). It does not scan argument text or a tool result. A version 2 policy also scans the classes its rules name. The shipped default is version 2 for a new install. An existing install keeps its policy file; init and install do not rewrite it. | `policy-fixtures`, `deny-no-effect`, `policy-unknown-keys`, `default-policy-v2` |
 | Effect record | 0.1.0 | A call that ran leaves an effect row bound to its decision by `effectHash`, including a call that threw. | Stop a tool server from writing outside the effect it declared. The row states what the body was told. | `effect-hash-contract`, `record-and-extract` |
 | Operator approval | 0.1.0; one winner 0.1.2; signed HTTP approval 0.4.2; the operator door and the wider display class 0.6.0 | A call the policy holds becomes `defer`; `verax approve` on this machine, or the panel after a passkey sign-in (`POST /api/approve`, which needs `verax:approve`), resolves it. The launcher that opens that panel, `verax desktop`, is not released. On a released install a held call is approved with the CLI at the machine or, since 0.6.0, through the operator door from another device, which is off unless the operator names an origin for it (row *Operator door*). Either way the approver's operator id is bound into the record by hash. Since 0.1.2 four parallel approvals of one request leave one allow and the losers answer `already-resolved`. Since 0.4.2 an HTTP approval requires a passkey assertion when an operator is registered. The challenge is the SHA-256 of a canonical document bound to that defer record, so the assertion cannot be reused for another request. `verax verify` checks each signed approval again against the operator's public key without asking the body. A CLI approval stays unsigned. The panel button asks for a passkey assertion and posts it with the approval. `verax desktop` is still not released. A test produces an assertion with Chromium's virtual authenticator and checks it with the body's verifier. Since 0.6.0 the `verax approve` prompt writes every code point of `DISPLAY_ESCAPE_CLASS` in a held call as an escape: controls and format characters as before, and also the characters that draw nothing (variation selectors, default-ignorable code points, the braille blank, spaces other than U+0020), combining marks, and unassigned, private-use and surrogate code points. In 0.5.1 the prompt escaped only controls and format characters, so a held spend's `reference` could carry text the operator did not see; payee and amount were shown exactly, and the payee list is matched exactly. | Approve without an operator. There is no auto-approve path. A remote approval needs the operator door, an enrolled passkey and an assertion for that request. Sign a CLI approval. Refuse a held call for the characters it carries: the spend gate's refusal class is unchanged, and the prompt shows more without refusing anything new. Release `verax desktop`. Click the panel button in Chromium; the virtual-authenticator test signs on its own page. | `approval-queue`, `admission` (d), `operator-passkey`, `signed-approval`, `webauthn-browser`, `attack-r6` (R6-1b), `operator-door` |
 | Operator door | 0.6.0; enroll says it replaced a live code 0.6.1 | A second listener for approving from another device, off unless `VERAX_OPERATOR_DOOR` names an origin: HTTPS, or `http://localhost` for a trial on the machine, a name and not an IP address. `verax install --operator-door <origin>` and `verax init --local --operator-door <origin>` write it, refusing at install an origin the body would refuse at start and a port that is taken. It binds loopback (`VERAX_OPERATOR_BIND`, default `127.0.0.1:8788`); the TLS endpoint in front of it is the operator's. It answers thirteen API routes (sign-in, sign-out, the waiting list, the approval and its challenge, halt and resume and their challenges, enrolment) and its own page (`GET /`, `/door.js`, `/door.css`), and `404` to everything else, `/mcp`, `/api/ledger` and `/healthz` included. Sign-in is a passkey assertion from a credential in `operator-credentials.json` over a challenge the door made for its own origin; a challenge is stateless, good once and for two minutes. A session is a random value the body keeps in memory for ten minutes, so a restart ends every session. A session does not approve: each approval needs an assertion over that request's challenge, and a resume needs one too; a halt is taken unsigned when the passkey does not answer. While no passkey is enrolled every API route but enrolment answers `403 no-operator`; the page loads, because the screen that takes a pairing code comes before anyone is enrolled. Enrolment takes a one-time pairing code from `verax operator enroll` at the machine: good for five minutes and one enrolment; a new code replaces a live one, and `enroll` says so on stderr; five wrong tries across both enrolment routes end it, and every refusal is one answer, `pairing-refused`. Enrolment asks for no attestation and refuses one. The two listeners take none of each other's tokens. The door answers for its own name or its own loopback address, and refuses an `Origin` that is not its own, and a `POST` without one. Before anything is proved a body is at most 16 KiB, at most 32 are read at once, and one slower than five seconds is dropped; every answer closes its connection. The page loads only its own two files (`default-src 'none'`, `frame-ancestors 'none'`, Trusted Types), keeps the session in memory, writes every value as text, escapes the characters `verax approve` escapes, and lays an agent's text out left to right whatever its script. A held spend is listed with its payee, amount, currency and reference, read by the same function the CLI uses. Install end to end on Windows, Linux and macOS enrols a software passkey through the installed door, signs in and reads the waiting list. | Terminate TLS: the door speaks plain HTTP on loopback. Limit connections or request rate: that belongs at the operator's TLS endpoint, and a caller who keeps the 32 busy can delay a sign-in. Check what device holds a passkey: the pairing code is what vouches for it. Keep a pairing code open against a caller who can reach the door: one who keeps guessing can keep an enrolment from happening, and enrols nobody. Refresh the page by itself: the list is as old as the last request, and an approval for a request that has changed under its reference answers `409 stale`. Have the operator type the amount back, or refuse a spend whose amount cannot be read, as `verax approve` does: the page shows such an amount as unreadable. Hide the summaries from whoever terminates TLS. Protect against the administrator of the host. Reach a body that is off or cut from the network. The door has had code reviews; it has not had an independent attack round. The page has been driven in Chromium with a virtual authenticator, and used from one Android phone to enrol a passkey and approve one held spend; it has not been opened on an iPhone. | `operator-door`, `operator-door-page-browser`, `webauthn-registration`, `install-e2e`, `init-local` |
@@ -615,12 +615,68 @@ command the operator runs on this machine). The masker is
 `@conarium-ai/mask`, pinned to an exact version (0.3.5); transcripts use its
 `speech` pipeline, text results and a tool's error text its `text` pipeline.
 A call's signed decision carries the argument counts and a hash of what was
-forwarded; each gated result leaves its own chained signed decision with
-counts and a hash of what the agent received. Neither holds a value or a
-transcript, and `verax verify` holds a result record to the call's effect
+forwarded. A result record is chained only when the gate changes or withholds
+the result; an unchanged scanned result adds no further record. The record
+carries counts and a hash of what the agent received. Neither holds a value or a
+transcript. A refusal does not name a field or an argument: the name is not
+copied raw, hashed or truncated, for every class the policy masks or blocks,
+at any `scanCharCap`, on the argument and on the result. A masked class
+outside the listed fields is refused with the position (`#1`, `#2`, …) and
+the class. A blocked class, a number that matches a masked class, and the
+scan cap are refused with the class or the limit only, with no position. On an argument, `#1` is the
+first top-level own key in enumeration order, and a nested hit uses that
+index. On a result, `#1` is the first own key of the inbox line, lines are
+walked from first to last, and a nested hit uses the line field that contains
+it. `verax verify` holds a result record to the call's effect
 row. Rule by rule,
 what is in the tree is `docs/design/data-classes.md` ("What is in the tree"
 and "Results and audio"); this section does not restate it.
+
+A new install copies the shipped default, which is version 2. `memory.put`
+masks `email`, `entity-email`, `phone`, `tckn`, `ssn`, `iban`, `mrz` and
+`name` on the `body` argument only. `message.read` masks `email`,
+`entity-email`, `card`, `ssn`, `iban`, `mrz` and `name` on each `text`
+string in the result. Only `text` is rewritten; every other string, key and
+number is scanned. A mask class outside `text` is an error that names the
+position and the class
+(`withheld:result-unlisted-field:#<n>:<class>:<ref>`, signed deny
+`result-unlisted-field:#<n>:<class>`). The result stays
+JSON when the line shape holds. A repeated key is returned from the scanned
+object, not from the original bytes. A `text` value longer than the scan cap
+is an error that names the limit, not a success. A string or a key outside
+the listed fields that is longer than the cap, or that the masker replaces
+as a whole, is that same error, not the raw text. A number is never rewritten.
+A JSON number in a result is scanned as the token it was written as,
+including an exponent, `-0` and a digit string longer than 2^53, and a
+rewritten result sends that same token, so a number that matches no class
+keeps its type and its exact text. `message.read` itself writes each inbox
+number as it is stored. A number in an
+argument that matches a mask class is a signed deny
+(`data-class-number:<class>`). A number in a result that matches a mask class
+is an error that names the class
+(`withheld:result-class-number:<class>:<ref>`, signed deny
+`result-class-number:<class>`). The text pipeline reads a card as 13 to 16
+digits, so a longer digit string is not that class. A result nested deeper
+than 64 objects or arrays is an error that names that limit
+(`withheld:result-depth:64:<ref>`, signed deny `result-depth`). One inbox
+line with a mask class outside
+`text` makes every `message.read` return that error until the line is removed.
+A `fields` list limits what is rewritten. Other arguments are still scanned,
+and a mask class outside the list denies the call
+(`data-class-unlisted-field:#<n>:<class>`). A `fields` list on the document,
+or a name outside the closed set, is refused at load.
+`memory.get` and `audit.explain` name no classes, and `memory.put` names
+none on its result: those values carry a version hash or a ref, and the
+masker replaces a digit run inside one. A version 1 policy does not scan
+classes: it reads arguments in three places, `spend`, the recipient host
+of `message.send`, and an amount condition. An existing install keeps its
+`policy.json` byte for byte.
+`verax init --local` and `verax install` do not rewrite a file that is
+already there. To opt in, set `"version": 2` on that file and add
+`dataClasses` and `resultClasses` on the rules, using the shipped file as
+the example, then restart the body. The class-by-class omissions and the
+steps are in [docs/UPGRADING.md](UPGRADING.md). `verax doctor` warns when
+the loaded policy is version 1. The warning does not change the exit code.
 
 ### Upgrading from 0.7.0
 

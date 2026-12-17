@@ -71,6 +71,12 @@ export type ResultClassChoice = "allow" | "mask" | "block";
 export type DataClassConfig = {
   document: Readonly<Record<string, DataClassChoice>>;
   byTool: Readonly<Record<string, Readonly<Record<string, DataClassChoice>>>>;
+  /**
+   * Top-level argument names a rule told the gate to rewrite. Absent, or a
+   * tool with no entry, means no field limit: every argument is scanned and
+   * string values are rewritten.
+   */
+  fieldsByTool?: Readonly<Record<string, readonly string[]>>;
   localTools: readonly string[];
   blockedFileTypes: readonly string[];
   scanCharCap?: number;
@@ -79,6 +85,12 @@ export type DataClassConfig = {
 export type ResultClassConfig = {
   document: Readonly<Record<string, ResultClassChoice>>;
   byTool: Readonly<Record<string, Readonly<Record<string, ResultClassChoice>>>>;
+  /**
+   * Result field names a rule told the gate to rewrite inside JSON. Absent,
+   * or a tool with no entry, means no field limit: text blocks are scanned
+   * as text, one line at a time.
+   */
+  fieldsByTool?: Readonly<Record<string, readonly string[]>>;
 };
 
 export type AudioChoice = "allow" | "transcribe" | "withhold";

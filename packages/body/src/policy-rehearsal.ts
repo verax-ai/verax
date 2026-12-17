@@ -156,7 +156,9 @@ function outsidePolicy(reason: string): string {
 function argumentTextMatters(policy: Policy, tool: string): boolean {
   const cfg = policy.dataClasses;
   if (!cfg) return false;
-  const choices = { ...cfg.document, ...(cfg.byTool[tool] ?? {}) };
+  const over = Object.hasOwn(cfg.byTool, tool) ? cfg.byTool[tool] : undefined;
+  const extra = over !== null && typeof over === "object" && !Array.isArray(over) ? over : undefined;
+  const choices = { ...cfg.document, ...(extra ?? {}) };
   for (const choice of Object.values(choices)) {
     if (choice === "mask" || choice === "block" || choice === "local") return true;
   }

@@ -22,21 +22,21 @@
 <text class="m" x="22" y="94" fill="#c9d1d9" style="animation:b0 18.5s infinite">verax demo</text>
 <text class="m" x="22" y="136" fill="#c9d1d9" style="animation:b1 18.5s infinite">memory.put / memory.get</text>
 <text class="m" x="22" y="157" fill="#7ee787" style="animation:b1 18.5s infinite">  allowed; two signed records</text>
-<text class="m" x="22" y="199" fill="#c9d1d9" style="animation:b2 18.5s infinite">message.send -&gt; ops@blocked.test</text>
-<text class="m" x="22" y="220" fill="#ff7b72" style="animation:b2 18.5s infinite">  refused egress-blocked (signed)</text>
-<text class="m" x="22" y="241" fill="#8b949e" style="animation:b2 18.5s infinite">  ref 8e25a6a2-46bb-422d-9da7-b3da947d1454</text>
-<text class="m" x="22" y="283" fill="#c9d1d9" style="animation:b3 18.5s infinite">spend 100 minor USD sample-merchant</text>
-<text class="m" x="22" y="304" fill="#d29922" style="animation:b3 18.5s infinite">  held</text>
-<text class="m" x="22" y="325" fill="#e6edf3" style="animation:b3 18.5s infinite">Approve this payment as the operator on this machine? [y/N]<tspan fill="#7ee787" style="animation:y 18.5s infinite"> y</tspan></text>
-<text class="m" x="22" y="346" fill="#e6edf3" style="animation:q 18.5s infinite">Type the amount in minor units to approve it (100):<tspan fill="#7ee787" style="animation:n 18.5s infinite"> 100</tspan></text>
-<text class="m" x="22" y="367" fill="#7ee787" style="animation:o 18.5s infinite">  approved; operator id bound on the record</text>
-<text class="m" x="22" y="409" fill="#c9d1d9" style="animation:b4 18.5s infinite">audit.explain of the refuse</text>
-<text class="m" x="22" y="430" fill="#c9d1d9" style="animation:b4 18.5s infinite">  finding none</text>
-<text class="m" x="22" y="451" fill="#c9d1d9" style="animation:b4 18.5s infinite">  trust-root own-key</text>
-<text class="m" x="22" y="472" fill="#c9d1d9" style="animation:b4 18.5s infinite">  chain and signatures read back</text>
-<text class="m" x="22" y="514" fill="#8b949e" style="animation:b5 18.5s infinite">records  6</text>
-<text class="m" x="22" y="535" fill="#8b949e" style="animation:b5 18.5s infinite">effects  4</text>
-<text class="m" x="22" y="556" fill="#8b949e" style="animation:b5 18.5s infinite">ledger   removed on exit (run with --keep to keep it and check it with verax verify)</text>
-<text class="m" x="22" y="598" fill="#8b949e" style="animation:b6 18.5s infinite">Not shown here: data masking arrives with a downstream server such as Conarium; statement</text>
-<text class="m" x="22" y="619" fill="#8b949e" style="animation:b6 18.5s infinite">  reconciliation needs a real statement (verax reconcile).</text>
+<text class="m" x="22" y="178" fill="#7ee787" style="animation:b1 18.5s infinite">  masked [MASKED_PII]</text>
+<text class="m" x="22" y="220" fill="#c9d1d9" style="animation:b2 18.5s infinite">message.send -&gt; ops@blocked.test</text>
+<text class="m" x="22" y="241" fill="#ff7b72" style="animation:b2 18.5s infinite">  refused egress-blocked (signed)</text>
+<text class="m" x="22" y="262" fill="#8b949e" style="animation:b2 18.5s infinite">  ref 8e25a6a2-46bb-422d-9da7-b3da947d1454</text>
+<text class="m" x="22" y="304" fill="#c9d1d9" style="animation:b3 18.5s infinite">spend 100 minor USD sample-merchant</text>
+<text class="m" x="22" y="325" fill="#d29922" style="animation:b3 18.5s infinite">  held</text>
+<text class="m" x="22" y="346" fill="#e6edf3" style="animation:b3 18.5s infinite">Approve this payment as the operator on this machine? [y/N]<tspan fill="#7ee787" style="animation:y 18.5s infinite"> y</tspan></text>
+<text class="m" x="22" y="367" fill="#e6edf3" style="animation:q 18.5s infinite">Type the amount in minor units to approve it (100):<tspan fill="#7ee787" style="animation:n 18.5s infinite"> 100</tspan></text>
+<text class="m" x="22" y="388" fill="#7ee787" style="animation:o 18.5s infinite">  approved; operator id bound on the record</text>
+<text class="m" x="22" y="430" fill="#c9d1d9" style="animation:b4 18.5s infinite">audit.explain of the refuse</text>
+<text class="m" x="22" y="451" fill="#c9d1d9" style="animation:b4 18.5s infinite">  finding none</text>
+<text class="m" x="22" y="472" fill="#c9d1d9" style="animation:b4 18.5s infinite">  trust-root own-key</text>
+<text class="m" x="22" y="493" fill="#c9d1d9" style="animation:b4 18.5s infinite">  chain and signatures read back</text>
+<text class="m" x="22" y="535" fill="#8b949e" style="animation:b5 18.5s infinite">records  6</text>
+<text class="m" x="22" y="556" fill="#8b949e" style="animation:b5 18.5s infinite">effects  4</text>
+<text class="m" x="22" y="577" fill="#8b949e" style="animation:b5 18.5s infinite">ledger   removed on exit (run with --keep to keep it and check it with verax verify)</text>
+<text class="m" x="22" y="619" fill="#8b949e" style="animation:b6 18.5s infinite">Not shown here: statement reconciliation needs a real statement (verax reconcile).</text>
 </svg>

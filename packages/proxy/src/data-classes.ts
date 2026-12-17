@@ -24,6 +24,31 @@ export const SPAN_CLASSES: readonly SpanClass[] = [
 
 const SPAN_CLASS_SET = new Set<string>(SPAN_CLASSES);
 const CHOICES = new Set<string>(["allow", "mask", "local", "block"]);
+const FIELDS_KEY = "fields";
+
+/**
+ * Free-text argument names a rule may list under `dataClasses.fields`.
+ * `memory.put` keeps the note in `body`. `id` is the key a later read uses,
+ * `source` is provenance, and the two times are numbers. A name outside this
+ * list refuses the load: a misspelt field would scan nothing and read as if
+ * the classes had been masked.
+ */
+const ARGUMENT_TEXT_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  "memory.put": ["body"],
+};
+
+/**
+ * Free-text result names a rule may list under `resultClasses.fields`.
+ * `message.read` returns the inbox as JSON; `text` is the message.
+ * `ref` is how the caller cites the row, so it is not in this list.
+ */
+const RESULT_TEXT_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  "message.read": ["text"],
+};
+
+export type ClassFieldScope =
+  | { side: "argument" | "result"; where: "document" }
+  | { side: "argument" | "result"; where: "rule"; tool: string };
 /** Conarium's default when the policy does not set `scanCharCap`. */
 export const DEFAULT_SCAN_CHAR_CAP = 16_384;
 /** Nested objects or arrays deeper than this cannot be hashed or scanned safely. */
@@ -38,19 +63,57 @@ export type DataClassGateResult =
       dataClasses: { masked: Record<string, number>; forwardedHash: string };
     };
 
-export function parseDataClassMap(raw: unknown): Record<string, DataClassChoice> {
+function fieldError(side: "argument" | "result", name?: string): string {
+  const prefix = side === "argument" ? "policy-data-class-field" : "policy-result-class-field";
+  return name === undefined ? prefix : `${prefix}:${name}`;
+}
+
+/**
+ * Class map plus an optional list of argument or result names to scan.
+ * The version 2 map itself has no place for a field name: every key has to
+ * be a span class. `fields` is the one extra key, and only on a rule.
+ * A document-level list would apply to every tool, so it is refused.
+ */
+export function parseDataClassSpec(
+  raw: unknown,
+  scope: ClassFieldScope,
+): { choices: Record<string, DataClassChoice>; fields?: readonly string[] } {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("policy-data-class-unknown");
   }
   const out: Record<string, DataClassChoice> = {};
+  let fields: readonly string[] | undefined;
   for (const [name, choice] of Object.entries(raw as Record<string, unknown>)) {
+    if (name === FIELDS_KEY) {
+      fields = parseFieldList(choice, scope);
+      continue;
+    }
     if (!SPAN_CLASS_SET.has(name)) throw new Error(`policy-data-class-unknown:${name}`);
     if (typeof choice !== "string" || !CHOICES.has(choice)) {
       throw new Error(`policy-data-class-choice:${name}`);
     }
     out[name] = choice as DataClassChoice;
   }
-  return out;
+  return fields === undefined ? { choices: out } : { choices: out, fields };
+}
+
+export function parseClassFieldList(raw: unknown, scope: ClassFieldScope): readonly string[] {
+  return parseFieldList(raw, scope);
+}
+
+function parseFieldList(raw: unknown, scope: ClassFieldScope): readonly string[] {
+  if (scope.where === "document") throw new Error(fieldError(scope.side, "document"));
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error(fieldError(scope.side));
+  const allowed = new Set((scope.side === "argument" ? ARGUMENT_TEXT_FIELDS : RESULT_TEXT_FIELDS)[scope.tool] ?? []);
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || item === "") throw new Error(fieldError(scope.side));
+    if (seen.has(item) || !allowed.has(item)) throw new Error(fieldError(scope.side, item));
+    seen.add(item);
+    names.push(item);
+  }
+  return names;
 }
 
 export function dataClassMapHasLocal(
@@ -174,7 +237,32 @@ function addCounts(into: Record<string, number>, add: Record<string, number> | u
 }
 
 function choicesFor(config: DataClassConfig, tool: string): Record<string, DataClassChoice> {
-  return { ...config.document, ...(config.byTool[tool] ?? {}) };
+  const over = Object.hasOwn(config.byTool, tool) ? config.byTool[tool] : undefined;
+  const extra = over !== null && typeof over === "object" && !Array.isArray(over) ? over : undefined;
+  return { ...config.document, ...(extra ?? {}) };
+}
+
+/**
+ * A refusal names a field by its place in enumeration order, `#1`, `#2`, …
+ * `index` is zero-based. The field's name is not part of the token.
+ */
+function fieldPosition(index: number): string {
+  return `#${index + 1}`;
+}
+
+/** An own field list. `constructor` on a normal object is not one. */
+export function ownFieldList(
+  map: Readonly<Record<string, readonly string[]>> | undefined,
+  tool: string,
+): readonly string[] | undefined {
+  if (map === undefined || !Object.hasOwn(map, tool)) return undefined;
+  const fields = map[tool];
+  return Array.isArray(fields) ? fields : undefined;
+}
+
+/** Own property, including `__proto__`. Assignment would set the prototype. */
+function putOwn(out: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(out, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** Conarium leaves the IP detector off unless the operator names `ip`. */
@@ -299,12 +387,18 @@ export function scanCallMeta(call: ToolCall, config: DataClassConfig): string | 
   return null;
 }
 
-type ScanKind = "value" | "key" | "number";
+type ScanKind = "value" | "key" | "number" | "unlisted";
 
 type ScanState = {
   classCounts: Record<string, number>;
   masked: Record<string, number>;
   keyClasses: Record<string, number>;
+  numberClasses: Record<string, number>;
+  /**
+   * First mask class outside the field list, and the top-level argument's
+   * position. The argument's name is not stored.
+   */
+  unlistedField: { position: string; className: string } | null;
   fileType: string | undefined;
   error: string | null;
 };
@@ -344,11 +438,13 @@ export function gateDataClasses(
     classCounts: {},
     masked: {},
     keyClasses: {},
+    numberClasses: {},
+    unlistedField: null,
     fileType: undefined,
     error: null,
   };
 
-  const scanText = (text: string, kind: ScanKind): string => {
+  const scanText = (text: string, kind: ScanKind, position: string | null = null): string => {
     if (state.fileType === undefined) {
       state.fileType = blockedFileType(text, config.blockedFileTypes);
     }
@@ -356,50 +452,86 @@ export function gateDataClasses(
       const result = maskField(text, opts);
       addCounts(state.classCounts, result.classes);
       if (kind === "key") addCounts(state.keyClasses, result.classes);
-      else addCounts(state.masked, result.masked);
+      else if (kind === "value") addCounts(state.masked, result.masked);
+      else if (kind === "number") addCounts(state.numberClasses, result.classes);
+      else if (kind === "unlisted" && state.unlistedField === null && position !== null) {
+        for (const cls of SPAN_CLASSES) {
+          if ((result.classes?.[cls] ?? 0) > 0 && choices[cls] === "mask") {
+            state.unlistedField = { position, className: cls };
+            break;
+          }
+        }
+      }
       const unscanned = couldNotScan(text, result, effectiveCap);
       if (unscanned && state.error === null) {
         // A key cannot be rewritten; an unscanned key is always a deny.
-        // A value the masker could not scan, while any class is block or
-        // local, is a deny even if another class is mask.
-        if (kind === "key" || hasBlockOrLocal) {
+        // An unlisted value cannot be rewritten either. A value the masker
+        // could not scan, while any class is block or local, is a deny even
+        // if another class is mask.
+        if (kind === "key" || kind === "unlisted" || hasBlockOrLocal) {
           state.error = "data-class-unscanned";
         }
       }
-      // Keys cannot be rewritten; values (and numbers) take the engine's text,
-      // which is the whole-field label when the string could not be scanned.
-      return kind === "key" ? text : result.text;
+      // Keys cannot be rewritten. A number cannot be rewritten either: a label
+      // would turn a count or a time into text, and a tool that reads a missing
+      // number as zero would store 0. Block and local still see the class. A
+      // mask on a number denies later (`data-class-number`). An unlisted string
+      // is not rewritten; a mask class there denies later. A listed value takes
+      // the engine's text, which is the whole-field label when the string
+      // could not be scanned.
+      return kind === "value" ? result.text : text;
     } catch {
       if (state.error === null) state.error = "data-class-error";
       return text;
     }
   };
 
-  const walk = (value: unknown, depth: number): unknown => {
+  const walk = (value: unknown, depth: number, mode: "rewrite" | "scan", position: string | null): unknown => {
     if (depth > MAX_ARGUMENT_DEPTH) {
       if (state.error === null) state.error = "data-class-unscanned";
       return value;
     }
-    if (typeof value === "string") return scanText(value, "value");
-    if (typeof value === "number" || typeof value === "bigint") {
-      const text = asDecimalString(value);
-      const replaced = scanText(text, "number");
-      return replaced === text ? value : replaced;
+    if (typeof value === "string") {
+      return mode === "rewrite" ? scanText(value, "value") : scanText(value, "unlisted", position);
     }
-    if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1));
+    if (typeof value === "number" || typeof value === "bigint") {
+      scanText(asDecimalString(value), "number");
+      return value;
+    }
+    if (Array.isArray(value)) return value.map((item) => walk(item, depth + 1, mode, position));
     if (value !== null && typeof value === "object") {
       const src = value as Record<string, unknown>;
       const out: Record<string, unknown> = {};
       for (const key of Object.keys(src)) {
-        scanText(key, "key");
-        out[key] = walk(src[key], depth + 1);
+        if (mode === "rewrite") scanText(key, "key");
+        else scanText(key, "unlisted", position);
+        putOwn(out, key, walk(src[key], depth + 1, mode, position));
       }
       return out;
     }
     return value;
   };
 
-  const argumentsOut = walk(call.arguments, 0) as Record<string, unknown>;
+  // A field list limits what is rewritten, not what is seen. Listed arguments
+  // are masked. Every other argument is still scanned: block and local apply
+  // everywhere, and a mask class outside the list denies. A missing map means
+  // there is no field limit. File types stay on every string.
+  const fields = ownFieldList(config.fieldsByTool, call.name);
+  const listed = fields && fields.length > 0 ? new Set(fields) : null;
+  const argumentsOut: Record<string, unknown> = {};
+  const argumentKeys = Object.keys(call.arguments);
+  for (let i = 0; i < argumentKeys.length; i++) {
+    const key = argumentKeys[i]!;
+    const position = fieldPosition(i);
+    const rewrite = listed === null || listed.has(key);
+    if (rewrite) {
+      scanText(key, "key");
+      putOwn(argumentsOut, key, walk(call.arguments[key], 1, "rewrite", null));
+    } else {
+      scanText(key, "unlisted", position);
+      putOwn(argumentsOut, key, walk(call.arguments[key], 1, "scan", position));
+    }
+  }
 
   if (state.fileType !== undefined) {
     return { action: "deny", reasonCode: `file-type-block:${state.fileType}` };
@@ -424,6 +556,15 @@ export function gateDataClasses(
     if (choices[cls] === "mask" && (state.keyClasses[cls] ?? 0) > 0) {
       return { action: "deny", reasonCode: `data-class-key:${cls}` };
     }
+  }
+  for (const cls of SPAN_CLASSES) {
+    if (choices[cls] === "mask" && (state.numberClasses[cls] ?? 0) > 0) {
+      return { action: "deny", reasonCode: `data-class-number:${cls}` };
+    }
+  }
+  if (state.unlistedField !== null) {
+    const hit = state.unlistedField;
+    return { action: "deny", reasonCode: `data-class-unlisted-field:${hit.position}:${hit.className}` };
   }
 
   return {

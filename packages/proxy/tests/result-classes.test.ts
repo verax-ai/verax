@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -24,6 +24,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const FAKE_TRANSCRIBER = join(here, "fixtures", "fake-transcriber.mjs");
 
 const TCKN = "10000000146";
+const IBAN = "TR33 0006 1005 1978 6457 8413 26";
 const EMAIL = "ayse.yilmaz@example.com";
 // The values as fixtures/transcript-tr.txt spells them.
 const SPOKEN_TCKN = "1-0-0-0-0-0-0-0-1-4-6";
@@ -139,6 +140,53 @@ describe("result classes: the policy document", () => {
     assert.throws(() => policy({ resultClasses: { "e-mail": "mask" } }), /e-mail/);
     assert.throws(() => policy({ resultClasses: { email: "redact" } }), /email/);
     assert.throws(() => policy({}, { resultClasses: { email: "local" } }), /local/);
+  });
+
+  it("refuses a result field list on the document, on the wrong tool, and for ref", () => {
+    assert.throws(
+      () => policy({ resultClasses: { fields: ["text"], email: "mask" } }),
+      /policy-result-class-field:document/,
+    );
+    assert.throws(
+      () => policy({}, { resultClasses: { fields: ["text"], email: "mask" } }),
+      /policy-result-class-field:text/,
+    );
+    assert.throws(
+      () =>
+        loadPolicy(
+          JSON.stringify({
+            version: 2,
+            default: "deny",
+            rules: [
+              {
+                id: "message-read",
+                tool: "message.read",
+                requires: ["verax:read"],
+                text: "Reading the inbox needs the read scope.",
+                resultClasses: { fields: ["ref"], email: "mask" },
+              },
+            ],
+          }),
+        ),
+      /policy-result-class-field:ref/,
+    );
+    assert.doesNotThrow(() =>
+      loadPolicy(
+        JSON.stringify({
+          version: 2,
+          default: "deny",
+          rules: [
+            {
+              id: "message-read",
+              tool: "message.read",
+              requires: ["verax:read"],
+              text: "Reading the inbox needs the read scope.",
+              resultClasses: { fields: ["text"], email: "mask" },
+            },
+          ],
+        }),
+      ),
+    );
   });
 
   it("refuses transcribe without a usable transcriber, and an unknown media kind or choice", () => {
@@ -688,5 +736,424 @@ describe("result classes: the ledger", () => {
     const res = await proxy.call(CALL, P);
     assert.equal(res.isError, true);
     assert.equal(textOf(res), "result-unrecorded:r-1");
+  });
+
+  it("message.read masks text inside JSON and keeps ref when the line is over the cap", async () => {
+    const pol = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        scanCharCap: 64,
+        rules: [
+          {
+            id: "message-read",
+            tool: "message.read",
+            requires: ["verax:read"],
+            text: "Reading the inbox needs the read scope.",
+            resultClasses: { fields: ["text"], tckn: "mask", iban: "mask", email: "mask" },
+          },
+        ],
+      }),
+    );
+    const row = {
+      ref: "row-1",
+      id: "5551234567",
+      text: `loopback ${TCKN} ${IBAN}`,
+      // Each string is under the cap. The serialized line is not. A single
+      // unlisted string over the cap is an error, covered separately.
+      pad: "x".repeat(40),
+      extra: "y".repeat(40),
+    };
+    const line = JSON.stringify([row]);
+    assert.ok(line.length > 64);
+    const { proxy } = harness(pol, result([{ type: "text", text: line }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, false, textOf(res));
+    const parsed = JSON.parse(textOf(res)) as { ref: string; id: string; text: string }[];
+    assert.equal(parsed[0]?.ref, "row-1");
+    assert.equal(parsed[0]?.id, "5551234567");
+    assert.equal(parsed[0]?.text.includes(TCKN), false);
+    assert.equal(parsed[0]?.text.includes("1978 6457"), false);
+  });
+
+  it("a message.read text field over the scan cap is an error that names the limit", async () => {
+    const pol = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        scanCharCap: 64,
+        rules: [
+          {
+            id: "message-read",
+            tool: "message.read",
+            requires: ["verax:read"],
+            text: "Reading the inbox needs the read scope.",
+            resultClasses: { fields: ["text"], email: "mask" },
+          },
+        ],
+      }),
+    );
+    const line = JSON.stringify([{ ref: TCKN, text: "y".repeat(80) }]);
+    const { proxy, ledger } = harness(pol, result([{ type: "text", text: line }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, true);
+    assert.match(textOf(res), /^withheld:scanCharCap:64:/);
+    assert.notEqual(textOf(res), "[MASKED_PII]");
+    const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-scan-cap");
+    assert.ok(deny);
+    assert.equal(deny.claims.decision, "deny");
+  });
+
+  function messagePolicy(resultClasses: Record<string, unknown>) {
+    return loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        rules: [
+          {
+            id: "message-read",
+            tool: "message.read",
+            requires: ["verax:read"],
+            text: "Reading the inbox needs the read scope.",
+            resultClasses,
+          },
+        ],
+      }),
+    );
+  }
+
+  it("an inbox line that is not an object with a string text is an error", async () => {
+    const pol = messagePolicy({ fields: ["text"], email: "mask" });
+    const lines = [
+      JSON.stringify(`mail ${EMAIL}`),
+      JSON.stringify([`mail ${EMAIL}`]),
+      JSON.stringify([{ text: [`mail ${EMAIL}`], ref: "row-1" }]),
+      JSON.stringify([{ text: { body: `mail ${EMAIL}` }, ref: "row-1" }]),
+    ];
+    for (const [i, line] of lines.entries()) {
+      const { proxy, ledger } = harness(pol, result([{ type: "text", text: line }]));
+      const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+      assert.equal(res.isError, true, line);
+      assert.match(textOf(res), /^withheld:result-inbox-shape:/, line);
+      assert.equal(textOf(res).includes(EMAIL), false, textOf(res));
+      const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-inbox-shape");
+      assert.ok(deny, `no signed deny for shape ${i}`);
+      assert.equal(deny.claims.decision, "deny");
+      assert.equal(verifyDecisionRecord(deny, RECORD_SIGNER.publicKeyPem), true);
+    }
+    const raw = `mail ${EMAIL}\nstill a line`;
+    const { proxy } = harness(pol, result([{ type: "text", text: raw }]));
+    const kept = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(kept.isError, false, textOf(kept));
+    assert.equal(textOf(kept).includes(EMAIL), false, textOf(kept));
+    assert.equal(textOf(kept).includes("result-inbox-shape"), false);
+  });
+
+  it("a mask class outside text names the field and block still withholds", async () => {
+    const pol = messagePolicy({ fields: ["text"], email: "mask", tckn: "block" });
+    const line = JSON.stringify([{ text: "hello", ref: EMAIL, meta: { tags: [EMAIL], [EMAIL]: "k" } }]);
+    const { proxy, ledger } = harness(pol, result([{ type: "text", text: line }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, true);
+    assert.match(textOf(res), /^withheld:result-unlisted-field:#2:email:/);
+    assert.equal(textOf(res).includes(EMAIL), false, textOf(res));
+    assert.equal(textOf(res).includes("ref"), false, textOf(res));
+    const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-unlisted-field:#2:email");
+    assert.ok(deny);
+    assert.equal(deny.claims.decision, "deny");
+    assert.equal(verifyDecisionRecord(deny, RECORD_SIGNER.publicKeyPem), true);
+
+    const nested = JSON.stringify([{ text: "hello", meta: { tags: [EMAIL], [EMAIL]: "k" } }]);
+    const nestedRun = harness(pol, result([{ type: "text", text: nested }]));
+    const nestedRes = await nestedRun.proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.match(textOf(nestedRes), /^withheld:result-unlisted-field:#2:email:/);
+    assert.equal(textOf(nestedRes).includes("meta"), false, textOf(nestedRes));
+    assert.equal(textOf(nestedRes).includes(EMAIL), false, textOf(nestedRes));
+
+    const blocked = JSON.stringify([{ text: "hello", ref: TCKN }]);
+    const blockRun = harness(pol, result([{ type: "text", text: blocked }]));
+    const blockRes = await blockRun.proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.match(textOf(blockRes), /^withheld:result-class-block:tckn:/);
+  });
+
+  it("a __proto__ sibling survives masking", async () => {
+    const pol = messagePolicy({ fields: ["text"], email: "mask" });
+    const raw = `[{"text":"mail ${EMAIL}","ref":"row-1","__proto__":{"admin":true},"flag":false,"n":3,"tags":["a","b"],"meta":{"k":"v"}}]`;
+    const before = (JSON.parse(raw) as Record<string, unknown>[])[0]!;
+    const { proxy } = harness(pol, result([{ type: "text", text: raw }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, false, textOf(res));
+    const after = (JSON.parse(textOf(res)) as Record<string, unknown>[])[0]!;
+    assert.deepEqual(Object.keys(after), Object.keys(before));
+    for (const key of Object.keys(before)) {
+      if (key === "text") {
+        assert.equal(String(after[key]).includes(EMAIL), false, String(after[key]));
+        assert.notEqual(after[key], before[key]);
+        continue;
+      }
+      assert.deepEqual(after[key], before[key], key);
+    }
+  });
+
+  function ledgerFiles(dir: string): { rel: string; text: string }[] {
+    const out: { rel: string; text: string }[] = [];
+    for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+      const path = join(dir, name);
+      if (!statSync(path).isFile()) continue;
+      out.push({ rel: name.replaceAll("\\", "/"), text: readFileSync(path, "utf8") });
+    }
+    return out;
+  }
+
+  function assertNameAbsent(dir: string, modelText: string, needles: string[]): void {
+    const files = ledgerFiles(dir);
+    const rels = files.map((file) => file.rel);
+    assert.ok(rels.includes("decisions.jsonl"), rels.join(","));
+    assert.ok(rels.includes("inputs.jsonl"), rels.join(","));
+    assert.ok(rels.includes("evidence-copy/decisions.jsonl"), rels.join(","));
+    for (const needle of needles) {
+      assert.equal(modelText.includes(needle), false, modelText);
+      for (const file of files) assert.equal(file.text.includes(needle), false, `${file.rel} contains the name`);
+    }
+  }
+
+  it("a refusal names the position and the class, and the result key is absent from the ledger", async () => {
+    const pol = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        scanCharCap: 65_536,
+        rules: [
+          {
+            id: "message-read",
+            tool: "message.read",
+            requires: ["verax:read"],
+            text: "Reading the inbox needs the read scope.",
+            resultClasses: { fields: ["text"], email: "mask", tckn: "mask", name: "mask", ip: "mask" },
+          },
+        ],
+      }),
+    );
+    const person = "Dr. Ayşe Yılmaz";
+    const longKey = `${EMAIL} ${"x".repeat(20_000)}`;
+    const cases: { line: string; reason: string; needles: string[] }[] = [
+      {
+        line: JSON.stringify([{ text: "hi", [EMAIL]: "x" }]),
+        reason: "result-unlisted-field:#2:email",
+        needles: [EMAIL],
+      },
+      {
+        line: JSON.stringify([{ text: "hi", [TCKN]: "x" }]),
+        reason: "result-unlisted-field:#2:tckn",
+        needles: [TCKN],
+      },
+      {
+        line: JSON.stringify([{ text: "hi", [person]: "x" }]),
+        reason: "result-unlisted-field:#2:name",
+        needles: [person, "Yılmaz", "Ayşe"],
+      },
+      {
+        line: JSON.stringify([{ text: "hi", "192.168.10.20": "x" }]),
+        reason: "result-unlisted-field:#2:ip",
+        needles: ["192.168.10.20"],
+      },
+      {
+        line: JSON.stringify([{ text: "hi", [longKey]: 1 }]),
+        reason: "result-unlisted-field:#2:email",
+        needles: [EMAIL, longKey],
+      },
+    ];
+    for (const item of cases) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-rc-key-"));
+      const ledger = new FileLedger(dir);
+      try {
+        const { proxy } = harness(pol, result([{ type: "text", text: item.line }]), ledger);
+        const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+        const text = textOf(res);
+        assert.equal(res.isError, true, text);
+        assert.equal(text.startsWith(`withheld:${item.reason}:`), true, text);
+        const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === item.reason);
+        assert.ok(deny, text);
+        assert.equal(deny.claims.decision, "deny");
+        assertNameAbsent(dir, text, item.needles);
+      } finally {
+        ledger.close();
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+      }
+    }
+  });
+
+  function luhnCheckDigit(body: string): string {
+    let sum = 0;
+    for (let i = 0; i < body.length; i++) {
+      let digit = Number(body[body.length - 1 - i]);
+      if (i % 2 === 0) {
+        digit *= 2;
+        if (digit > 9) digit -= 9;
+      }
+      sum += digit;
+    }
+    return body + String((10 - (sum % 10)) % 10);
+  }
+
+  it("a card written as an exponent or past 2^53 is scanned from that decimal text", async () => {
+    const card = "4111111111111111";
+    const troy = luhnCheckDigit("979203123456789");
+    const pol = messagePolicy({ fields: ["text"], card: "mask" });
+    const lines = [
+      `[{"text":"hi","amount":${card}e5}]`,
+      `[{"text":"hi","meta":{"n":[${card}E+3]}}]`,
+      `[{"text":"hi","amount":${card}e0}]`,
+      `[{"text":"hi","amount":${troy}}]`,
+    ];
+    for (const line of lines) {
+      const { proxy, ledger } = harness(pol, result([{ type: "text", text: line }]));
+      const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+      const text = textOf(res);
+      assert.equal(res.isError, true, `${line} -> ${text}`);
+      assert.match(text, /^withheld:result-class-number:card:/, text);
+      assert.equal(text.includes(card), false, text);
+      assert.equal(text.includes(troy), false, text);
+      const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-class-number:card");
+      assert.ok(deny, text);
+    }
+  });
+
+  it("a rewritten result sends every number as it was written", async () => {
+    const pol = messagePolicy({ fields: ["text"], email: "mask" });
+    const numbers = `"big":9007199254740993,"neg":-0,"exp":3E+2,"huge":1e400,"deep":{"n":[12.50,-1E-7]}`;
+    const lines = [
+      // `text` is masked, so the line is written again.
+      `[{"text":"mail ${EMAIL}",${numbers}}]`,
+      // A repeated key is written again from the scanned object.
+      `[{"text":"hi","text":"again",${numbers}}]`,
+    ];
+    for (const line of lines) {
+      const { proxy } = harness(pol, result([{ type: "text", text: line }]));
+      const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+      const text = textOf(res);
+      assert.notEqual(res.isError, true, text);
+      assert.notEqual(text, line, "the result was not rewritten");
+      for (const token of ["9007199254740993", ":-0,", "3E+2", "1e400", "12.50", "-1E-7"]) {
+        assert.equal(text.includes(token), true, `${token} missing from ${text}`);
+      }
+      assert.equal(text.includes("null"), false, text);
+      assert.equal(text.includes(EMAIL), false, text);
+    }
+  });
+
+  it("a result nested deeper than 64 is a named refusal", async () => {
+    const pol = messagePolicy({ fields: ["text"], email: "mask" });
+    for (const depth of [80, 3_000]) {
+      const deep = "[".repeat(depth) + JSON.stringify(EMAIL) + "]".repeat(depth);
+      const line = `[{"text":"hi","x":${deep}}]`;
+      const { proxy, ledger } = harness(pol, result([{ type: "text", text: line }]));
+      const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+      const text = textOf(res);
+      assert.equal(res.isError, true, text);
+      assert.match(text, /^withheld:result-depth:64:/, `${depth} ${text}`);
+      assert.equal(text.includes(EMAIL), false, text);
+      const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-depth");
+      assert.ok(deny, `${depth} ${text}`);
+      assert.equal(deny.claims.decision, "deny");
+      assert.equal(verifyDecisionRecord(deny, RECORD_SIGNER.publicKeyPem), true);
+    }
+  });
+
+  it("a card number as a JSON number is an error that names the class, and a plain number stays", async () => {
+    const card = "4111111111111111";
+    const pol = messagePolicy({ fields: ["text"], card: "mask", email: "mask" });
+    const { proxy, ledger } = harness(pol, result([{ type: "text", text: `[{"text":"hi","amount":${card}}]` }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, true, textOf(res));
+    assert.match(textOf(res), /^withheld:result-class-number:card:/);
+    assert.equal(textOf(res).includes(card), false, textOf(res));
+    const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-class-number:card");
+    assert.ok(deny);
+    assert.equal(deny.claims.decision, "deny");
+
+    const keptRun = harness(pol, result([{ type: "text", text: `[{"text":"hi","n":42,"f":2.5}]` }]));
+    const kept = await keptRun.proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(kept.isError, false, textOf(kept));
+    const parsed = JSON.parse(textOf(kept)) as { n: number; f: number }[];
+    assert.strictEqual(parsed[0]?.n, 42);
+    assert.strictEqual(parsed[0]?.f, 2.5);
+    assert.equal(typeof parsed[0]?.n, "number");
+  });
+
+  it("an unlisted string or key longer than the scan cap is an error that names the limit", async () => {
+    const pol = loadPolicy(
+      JSON.stringify({
+        version: 2,
+        default: "deny",
+        scanCharCap: 64,
+        rules: [
+          {
+            id: "message-read",
+            tool: "message.read",
+            requires: ["verax:read"],
+            text: "Reading the inbox needs the read scope.",
+            resultClasses: { fields: ["text"], email: "mask" },
+          },
+        ],
+      }),
+    );
+    const from = `${EMAIL} ${"x".repeat(80)}`;
+    const { proxy, ledger } = harness(pol, result([{ type: "text", text: JSON.stringify([{ text: "hi", from }]) }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, true, textOf(res));
+    assert.match(textOf(res), /^withheld:scanCharCap:64:/);
+    assert.equal(textOf(res).includes(EMAIL), false, textOf(res));
+    const deny = (await ledger.decisions()).find((rec) => rec.claims.reasonCode === "result-scan-cap");
+    assert.ok(deny);
+
+    const key = `${EMAIL} ${"y".repeat(80)}`;
+    const keyRun = harness(pol, result([{ type: "text", text: JSON.stringify([{ text: "hi", [key]: 1 }]) }]));
+    const keyRes = await keyRun.proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(keyRes.isError, true, textOf(keyRes));
+    assert.match(textOf(keyRes), /^withheld:scanCharCap:64:/);
+    assert.equal(textOf(keyRes).includes(EMAIL), false, textOf(keyRes));
+
+    const plain = "z".repeat(80);
+    const plainRun = harness(pol, result([{ type: "text", text: JSON.stringify([{ text: "hi", note: plain }]) }]));
+    const plainRes = await plainRun.proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(plainRes.isError, true, textOf(plainRes));
+    assert.match(textOf(plainRes), /^withheld:scanCharCap:64:/);
+    assert.equal(textOf(plainRes).includes(plain), false, textOf(plainRes));
+  });
+
+  it("a repeated key is returned as the scanned object, not the original bytes", async () => {
+    const pol = messagePolicy({ fields: ["text"], email: "mask" });
+    const raw = `[{"text":"mail ${EMAIL}","text":"hi"}]`;
+    const { proxy } = harness(pol, result([{ type: "text", text: raw }]));
+    const res = await proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(res.isError, false, textOf(res));
+    assert.equal(textOf(res).includes(EMAIL), false, textOf(res));
+    const parsed = JSON.parse(textOf(res)) as { text: string }[];
+    assert.equal(parsed[0]?.text, "hi");
+
+    const nested = `[{"text":"hi","meta":{"a":"mail ${EMAIL}","a":"ok"}}]`;
+    const nestedRun = harness(pol, result([{ type: "text", text: nested }]));
+    const nestedRes = await nestedRun.proxy.call({ name: "message.read", arguments: {} }, P);
+    assert.equal(nestedRes.isError, false, textOf(nestedRes));
+    assert.equal(textOf(nestedRes).includes(EMAIL), false, textOf(nestedRes));
+  });
+
+  it("a tool named constructor does not throw while scanning a result", async () => {
+    for (const tool of ["constructor", "hasOwnProperty"]) {
+      const pol = loadPolicy(
+        JSON.stringify({
+          version: 2,
+          default: "deny",
+          resultClasses: { email: "mask" },
+          rules: [{ id: tool, tool, requires: ["verax:read"], text: "Reading needs the read scope." }],
+        }),
+      );
+      const line = JSON.stringify([{ text: `mail ${EMAIL}`, ref: "row-1" }]);
+      const { proxy } = harness(pol, result([{ type: "text", text: line }]));
+      const res = await proxy.call({ name: tool, arguments: {} }, P);
+      assert.equal(res.isError, false, `${tool} ${textOf(res)}`);
+      assert.equal(textOf(res).includes(EMAIL), false, textOf(res));
+    }
   });
 });

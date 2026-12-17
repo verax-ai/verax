@@ -1,5 +1,5 @@
 {"ref":"n1","inputs":{"principal":{"brain":"brain-1","scopes":["verax:memory","verax:read"]},"inputs":[]}}
-{"ref":"n2","inputs":{"principal":{"brain":"brain-1","scopes":["verax:memory","verax:read"]},"inputs":[]}}
+{"ref":"n2","inputs":{"principal":{"brain":"brain-1","scopes":["verax:memory","verax:read"]},"inputs":[],"dataClasses":{"masked":{},"forwardedHash":"5214c86ebee26f5bd97ef1fe786cab63260e72cd70ef2117549fd3fa93b9b5e9"}}}
 {"ref":"n3","inputs":{"principal":{"brain":"brain-1","scopes":["verax:memory","verax:read"]},"inputs":[]}}
 {"ref":"n4","inputs":{"principal":{"brain":"brain-1","scopes":[]},"inputs":[]}}
 {"ref":"n5","inputs":{"principal":{"brain":"brain-1","scopes":["verax:memory","verax:read"]},"inputs":[]}}

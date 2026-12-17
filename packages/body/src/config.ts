@@ -165,8 +165,64 @@ export function parseJwksPin(raw: string): { keys: Record<string, unknown>[] } |
   }
 }
 
-/** A directory or an unreadable file. A path that is not there is left to the read. */
+/**
+ * Fold a Windows path so device and pipe spellings compare equal.
+ * Slashes become `\`, repeated separators collapse, and the result is
+ * lower case. A trailing dot or space on a segment is dropped, which is
+ * what Windows does; a segment that is only `.`, `..` or `?` stays, because
+ * that dot is the `\\.\` prefix and `?` is the `\\?\` prefix.
+ */
+function normalizeWinPath(path: string): string {
+  const parts: string[] = [];
+  for (const raw of path.replaceAll("/", "\\").split("\\")) {
+    let seg = raw;
+    if (seg !== "." && seg !== ".." && seg !== "?") seg = seg.replace(/[.\s]+$/g, "");
+    seg = seg.toLowerCase();
+    if (seg === "" && parts.length >= 2) continue;
+    parts.push(seg);
+  }
+  return parts.join("\\");
+}
+
+/**
+ * A Windows device path or named pipe. `statSync` reports a pipe as a file,
+ * and opening it waits on a writer. The check is the normalized path, before
+ * any stat or read.
+ *
+ * Refused: `\\.\` and `\\?\` (and `//./`, `//?/`) when the path is not a
+ * drive file (`\\?\C:\...`) and not an extended UNC file (`\\?\UNC\server\share\...`);
+ * `\\.\pipe\`, `\\?\pipe\`, `\\.\GLOBALROOT\`, `\Device\NamedPipe\`; a UNC
+ * path with any segment named `pipe` (`\\localhost\pipe\`, `\\127.0.0.1\pipe\`,
+ * `\\<host>\pipe\`, `\\?\UNC\<host>\pipe\`). That is wider than the pipe
+ * share: a folder named `pipe` on a file share is refused too, and a policy
+ * kept there has to move. An extended or device path to a file on a drive
+ * (`\\?\C:\...`, `\\.\C:\...`) is not refused here, whatever its folders are
+ * called, unless it has a `..` segment.
+ */
+function isDeviceOrPipePath(path: string): boolean {
+  const norm = normalizeWinPath(path);
+  if (!norm.startsWith("\\\\")) return false;
+  const parts = norm.split("\\");
+  const local = parts[2] === "." || parts[2] === "?";
+  const next = parts[3] ?? "";
+  // `\\?\C:\...` and `\\.\C:\...` name a file on a drive, and a folder there
+  // named `pipe` or `globalroot` is a folder. `\\.\` paths are still
+  // normalized by Windows, so `\\.\C:\..\pipe\x` is the pipe: a `..` segment
+  // keeps the path out of this exemption.
+  if (local && /^[a-z]:$/.test(next) && !parts.includes("..")) return false;
+  if (parts.some((seg) => seg === "pipe")) return true;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (parts[i] === "device" && parts[i + 1] === "namedpipe") return true;
+  }
+  if (parts.includes("globalroot")) return true;
+  if (!local) return false;
+  if (parts[2] === "?" && next === "unc") return false;
+  return true;
+}
+
+/** A directory, a named pipe, or an unreadable file. A path that is not there is left to the read. */
 export function policyFileRefusal(path: string, { checkReadable = true } = {}): string | null {
+  if (isDeviceOrPipePath(path)) return `${POLICY_FILE_ERROR_PREFIX}is not a regular file: ${path}`;
   let st: ReturnType<typeof statSync>;
   try {
     st = statSync(path);
