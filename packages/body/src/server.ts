@@ -642,6 +642,10 @@ export async function listen(config: BodyConfig): Promise<Server> {
   }
   const toolMeta = [...TOOL_META, ...extraTools.map(downstreamMeta)];
   const verify = createVerifier(config.jwksUrl, config.issuer, config.audience, config.jwksFile, config.jwksPin);
+  const repeatedLedgerLine = (err: unknown): string | null => {
+    const message = err instanceof Error ? err.message : "";
+    return message.startsWith("ledger-line-repeated-member:") ? message : null;
+  };
 
   const attachHandlers = (mcp: McpServer) => {
     mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolMeta }));
@@ -668,6 +672,17 @@ export async function listen(config: BodyConfig): Promise<Server> {
           const res = responseSlot.getStore();
           if (res && !res.headersSent) {
             send(res, 507, { error: "insufficient-storage" });
+            closeToTransport(res);
+          }
+          throw err;
+        }
+        const repeated = repeatedLedgerLine(err);
+        if (repeated) {
+          // The SDK would otherwise write a tool error and the status would
+          // stay 200. The name is the answer, the same way a contest answers 409.
+          const res = responseSlot.getStore();
+          if (res && !res.headersSent) {
+            send(res, 409, { error: repeated });
             closeToTransport(res);
           }
           throw err;
@@ -744,14 +759,32 @@ export async function listen(config: BodyConfig): Promise<Server> {
       let counted: LedgerCounts | Omit<LedgerCounts, "activeDecisions" | "pieces"> | null =
         services.ledger.counts();
       if (!counted) {
-        const decisions = await services.ledger.decisions();
-        const effects = await services.ledger.effects();
-        const last = decisions[decisions.length - 1];
-        counted = {
-          decisions: decisions.length,
-          effects: effects.length,
-          lastDecisionMs: last ? last.claims.timestampMs : null,
-        };
+        try {
+          const decisions = await services.ledger.decisions();
+          const effects = await services.ledger.effects();
+          const last = decisions[decisions.length - 1];
+          counted = {
+            decisions: decisions.length,
+            effects: effects.length,
+            lastDecisionMs: last ? last.claims.timestampMs : null,
+          };
+        } catch (err) {
+          const repeated = repeatedLedgerLine(err);
+          if (!repeated) throw err;
+          // /healthz has no other unhealthy status. A repeated member is not a
+          // generic fault, so this answer is 503 and names the line.
+          send(res, 503, {
+            ok: false,
+            ...nonceField,
+            ledgerUnreadable: repeated,
+            lock: services.ledger.lockStatus(),
+            heartbeat: readHeartbeat(config.stateDir),
+            witness: readWitnessPulse(config.stateDir),
+            inventory: inventoryHealth(readInventoryFile(config.inventoryFile)),
+            downstream: downstreamPublic(sessions, downstreamSpecs),
+          });
+          return;
+        }
       }
       send(res, 200, {
         ok: true,
@@ -1015,7 +1048,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
               parsed.value,
             );
           } catch (err) {
-            if (res.headersSent && res.statusCode === 507) return;
+            if (res.headersSent && (res.statusCode === 507 || res.statusCode === 409)) return;
             throw err;
           }
         });
@@ -1027,10 +1060,15 @@ export async function listen(config: BodyConfig): Promise<Server> {
           }
           return;
         }
-        if (res.headersSent && res.statusCode === 507) {
+        if (res.headersSent && (res.statusCode === 507 || res.statusCode === 409)) {
           return;
         }
         const detail = err instanceof Error ? err.message : "fault";
+        const repeated = repeatedLedgerLine(err);
+        if (repeated) {
+          if (!res.headersSent) send(res, 409, { error: repeated });
+          return;
+        }
         process.stderr.write(`verax-transport: ${terminalText(detail)}\n`);
         if (!res.headersSent) {
             send(res, 500, { error: "transport" });
@@ -1045,7 +1083,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
         send(res, 404, { error: "unknown-ref" });
         return;
       }
-      if (msg.startsWith("checkpoint-line-repeated-member:")) {
+      if (msg.startsWith("checkpoint-line-repeated-member:") || msg.startsWith("ledger-line-repeated-member:")) {
         send(res, 409, { error: msg });
         return;
       }

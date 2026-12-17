@@ -501,7 +501,12 @@ export async function openOperatorDoor(opts: {
         send(res, 400, { error: "bad-request" });
         return;
       }
-      process.stderr.write(`verax-door: ${terminalText(err instanceof Error ? err.message : "fault")}\n`);
+      const message = err instanceof Error ? err.message : "";
+      if (message.startsWith("ledger-line-repeated-member:")) {
+        send(res, 409, { error: message });
+        return;
+      }
+      process.stderr.write(`verax-door: ${terminalText(message || "fault")}\n`);
       send(res, 500, { error: "fault" });
     }
   });

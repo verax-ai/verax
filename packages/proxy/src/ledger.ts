@@ -107,13 +107,18 @@ function parseJsonl<T>(text: string): T[] {
   return rows;
 }
 
-async function readJsonl<T>(path: string): Promise<T[]> {
+async function readJsonl<T>(dir: string, path: string): Promise<T[]> {
+  let text: string;
   try {
-    return parseJsonl<T>(await ledgerFs.readFile(path, "utf8"));
+    text = await ledgerFs.readFile(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
+  // JSON.parse would keep the last value of a repeated member. The open already
+  // stopped on that line; a read while the ledger is serving stops the same way.
+  assertJsonlLines(dir, path, text);
+  return parseJsonl<T>(text);
 }
 
 /** A ledger line or ledger JSON file repeated a member name. The message is the error name. */
@@ -1765,7 +1770,7 @@ export class FileLedger implements Ledger {
     this.assertLoaded();
     const out: SignedDecisionRecord[] = [];
     for (const piece of this.pieces) {
-      out.push(...(await readJsonl<SignedDecisionRecord>(this.pieceFile(piece.decisions))));
+      out.push(...(await readJsonl<SignedDecisionRecord>(this.dir, this.pieceFile(piece.decisions))));
     }
     return out;
   }
@@ -1774,7 +1779,7 @@ export class FileLedger implements Ledger {
     this.assertLoaded();
     const out: LedgerEffect[] = [];
     for (const piece of this.pieces) {
-      out.push(...(await readJsonl<LedgerEffect>(this.pieceFile(piece.effects))));
+      out.push(...(await readJsonl<LedgerEffect>(this.dir, this.pieceFile(piece.effects))));
     }
     return out;
   }

@@ -38,7 +38,11 @@ export async function auditExplain(
   try {
     result = await explain(ledger, ref, opts);
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("checkpoint-line-repeated-member:")) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith("checkpoint-line-repeated-member:") ||
+        err.message.startsWith("ledger-line-repeated-member:"))
+    ) {
       // The answer is this error. The proxy signs it as the ordinary effect.
       // Findings are not built.
       return {
