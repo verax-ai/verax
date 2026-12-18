@@ -27,6 +27,11 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { globSync } from "node:fs";
 import { availableParallelism } from "node:os";
 
+// Node 22 names the flag --experimental-test-isolation; Node 23 and later
+// accept --test-isolation. CI runs the suite on both.
+const nodeMajor = Number(process.versions.node.split(".")[0]);
+const isolationNone = nodeMajor >= 23 ? "--test-isolation=none" : "--experimental-test-isolation=none";
+
 const DEFAULT_TEST_TIMEOUT_MS = 120_000;
 const DEFAULT_EXIT_GRACE_MS = 120_000;
 const SILENCE_MS = 360_000;
@@ -96,7 +101,7 @@ function runFile(
         "--import",
         guard,
         "--test",
-        "--test-isolation=none",
+        isolationNone,
         "--test-force-exit",
         `--test-timeout=${testTimeoutMs}`,
         ...extra,
