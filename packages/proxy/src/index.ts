@@ -48,8 +48,10 @@ export { tenantKey } from "./tenant.ts";
 // this repository: a published body would have imported a file that is not there.
 // The disk seam is public for the same reason: a caller that drives the body
 // through this package must be able to inject a full disk into the very
-// instance the proxy uses. Deep imports are not in the exports map.
+// instance the proxy uses. The append open is public for the same reason.
+// Deep imports are not in the exports map.
 export { diskProbe } from "./disk.ts";
+export { ledgerOpen } from "./ledger.ts";
 export { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 export { signEffectAttestation } from "./ledger.ts";
 export { spokenReason } from "./spoken-reason.ts";

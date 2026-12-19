@@ -29,7 +29,7 @@ import { asAssertion } from "./approval-signature.ts";
 import { readBearer } from "./auth.ts";
 import type { OperatorDoorConfig } from "./config.ts";
 import { heldSpend } from "./held-spend.ts";
-import { contentLengthOverLimit, readJsonBody, send } from "./http-io.ts";
+import { contentLengthOverLimit, readJsonBody, send, trackDoorRequest } from "./http-io.ts";
 import {
   DEFAULT_OPERATOR_SUB,
   everEnrolled,
@@ -264,7 +264,8 @@ export async function openOperatorDoor(opts: {
     return row;
   };
 
-  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    trackDoorRequest(server, (async () => {
     try {
       // What the door says names payees and amounts; no cache keeps a copy.
       res.setHeader("cache-control", "no-store");
@@ -509,6 +510,7 @@ export async function openOperatorDoor(opts: {
       process.stderr.write(`verax-door: ${terminalText(message || "fault")}\n`);
       send(res, 500, { error: "fault" });
     }
+    })());
   });
   // An Expect the server does not know never reaches the handler above: Node
   // answers 417 itself and keeps the line. The door gives that answer instead,

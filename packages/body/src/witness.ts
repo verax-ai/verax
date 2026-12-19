@@ -631,6 +631,11 @@ function signWindowCheckpoint(
   return signed;
 }
 
+/** Whole checkpoint round trip, headers and body. A body that never ends is aborted. */
+export const WITNESS_CHECKPOINT_BUDGET_MS = 800;
+/** Whole sign round trip, headers and body. A body that never ends is aborted. */
+export const WITNESS_SIGN_BUDGET_MS = 400;
+
 export async function requestWitnessCheckpoint(
   stateDir: string,
   window: CheckpointWindow,
@@ -639,26 +644,29 @@ export async function requestWitnessCheckpoint(
   if (!listen || !pidAlive(listen.pid)) return null;
   try {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 800);
-    const res = await fetch(`http://127.0.0.1:${listen.port}/checkpoint`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: listen.token, ...window }),
-      signal: ac.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    const body = (await res.json()) as SignedCheckpoint;
-    if (typeof body.coseHex !== "string" || !body.claims) return null;
-    if (!checkpointMatchesListenKey(body, listen.publicKeyPem)) {
-      appendStatus(stateDir, {
-        atMs: Date.now(),
-        result: "checkpoint-refused",
-        reason: "witness-key-mismatch",
+    const timer = setTimeout(() => ac.abort(), WITNESS_CHECKPOINT_BUDGET_MS);
+    try {
+      const res = await fetch(`http://127.0.0.1:${listen.port}/checkpoint`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: listen.token, ...window }),
+        signal: ac.signal,
       });
-      return null;
+      if (!res.ok) return null;
+      const body = (await res.json()) as SignedCheckpoint;
+      if (typeof body.coseHex !== "string" || !body.claims) return null;
+      if (!checkpointMatchesListenKey(body, listen.publicKeyPem)) {
+        appendStatus(stateDir, {
+          atMs: Date.now(),
+          result: "checkpoint-refused",
+          reason: "witness-key-mismatch",
+        });
+        return null;
+      }
+      return body;
+    } finally {
+      clearTimeout(timer);
     }
-    return body;
   } catch {
     return null;
   }
@@ -741,52 +749,55 @@ export async function requestWitnessSign(
   }
   try {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), 400);
-    const res = await fetch(`http://127.0.0.1:${listen.port}/sign`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: listen.token, row, resultHash: resultHash ?? null }),
-      signal: ac.signal,
-    });
-    clearTimeout(timer);
-    if (!res.ok) {
-      appendStatus(stateDir, {
-        atMs: Date.now(),
-        ref: row.ref,
-        result: "self-fallback",
-        reason: "unreachable",
+    const timer = setTimeout(() => ac.abort(), WITNESS_SIGN_BUDGET_MS);
+    try {
+      const res = await fetch(`http://127.0.0.1:${listen.port}/sign`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: listen.token, row, resultHash: resultHash ?? null }),
+        signal: ac.signal,
       });
-      return null;
+      if (!res.ok) {
+        appendStatus(stateDir, {
+          atMs: Date.now(),
+          ref: row.ref,
+          result: "self-fallback",
+          reason: "unreachable",
+        });
+        return null;
+      }
+      const body = (await res.json()) as {
+        witnessClass?: string;
+        receipt?: LedgerEffect["receipt"];
+        attestation?: LedgerEffect["attestation"];
+      };
+      if (body.witnessClass !== WITNESS_CLASS || !body.receipt || !body.attestation?.coseHex) {
+        appendStatus(stateDir, {
+          atMs: Date.now(),
+          ref: row.ref,
+          result: "self-fallback",
+          reason: "unreachable",
+        });
+        return null;
+      }
+      if (!answerMatchesListenKey(body, row, resultHash, listen.extractPublicKeyPem ?? listen.publicKeyPem)) {
+        appendStatus(stateDir, {
+          atMs: Date.now(),
+          ref: row.ref,
+          result: "self-fallback",
+          reason: "witness-key-mismatch",
+        });
+        return null;
+      }
+      appendStatus(stateDir, { atMs: Date.now(), ref: row.ref, result: "signed", pid: listen.pid });
+      return {
+        witnessClass: WITNESS_CLASS,
+        receipt: body.receipt,
+        attestation: body.attestation,
+      };
+    } finally {
+      clearTimeout(timer);
     }
-    const body = (await res.json()) as {
-      witnessClass?: string;
-      receipt?: LedgerEffect["receipt"];
-      attestation?: LedgerEffect["attestation"];
-    };
-    if (body.witnessClass !== WITNESS_CLASS || !body.receipt || !body.attestation?.coseHex) {
-      appendStatus(stateDir, {
-        atMs: Date.now(),
-        ref: row.ref,
-        result: "self-fallback",
-        reason: "unreachable",
-      });
-      return null;
-    }
-    if (!answerMatchesListenKey(body, row, resultHash, listen.extractPublicKeyPem ?? listen.publicKeyPem)) {
-      appendStatus(stateDir, {
-        atMs: Date.now(),
-        ref: row.ref,
-        result: "self-fallback",
-        reason: "witness-key-mismatch",
-      });
-      return null;
-    }
-    appendStatus(stateDir, { atMs: Date.now(), ref: row.ref, result: "signed", pid: listen.pid });
-    return {
-      witnessClass: WITNESS_CLASS,
-      receipt: body.receipt,
-      attestation: body.attestation,
-    };
   } catch {
     appendStatus(stateDir, {
       atMs: Date.now(),

@@ -8,7 +8,7 @@ import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { openDownstream, parseDownstreamDocument } from "../packages/body/src/downstream.ts";
-import { listen } from "../packages/body/src/server.ts";
+import { CLOSE_GRACE_MS, listen } from "../packages/body/src/server.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
 /**
@@ -84,7 +84,7 @@ async function rpc(
 
 async function withBody(
   downstream: unknown,
-  fn: (ctx: { mcp: string; stateDir: string; token: () => Promise<string> }) => Promise<void>,
+  fn: (ctx: { mcp: string; stateDir: string; token: () => Promise<string>; closeBody: () => Promise<void> }) => Promise<void>,
 ): Promise<void> {
   const stateDir = mkdtempSync(join(tmpdir(), "verax-http-down-"));
   const policyFile = join(stateDir, "policy.json");
@@ -105,16 +105,23 @@ async function withBody(
     downstreamFile,
   });
   const port = (server.address() as { port: number }).port;
+  // The body's own close, started at most once; a test may start it itself.
+  let closed: Promise<void> | undefined;
+  const closeBody = (): Promise<void> => {
+    closed ??= new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+    return closed;
+  };
   try {
     await fn({
       mcp: `http://127.0.0.1:${port}/mcp`,
       stateDir,
       token: () => issuer.sign({ scope: "verax:read" }),
+      closeBody,
     });
   } finally {
-    await new Promise<void>((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
+    await closeBody();
     await issuer.close();
   }
 }
@@ -149,6 +156,24 @@ describe("downstream over HTTP", { timeout: 60_000 }, () => {
       assert.match(decisions, /"subject":"kb\.lookup"/);
       const effects = readFileSync(join(stateDir, "effects.jsonl"), "utf8");
       assert.match(effects, /"effectClass":"kb\.lookup"/);
+    });
+  });
+
+  it("a call still waiting on the child when close starts keeps its result past the close grace", async () => {
+    const url = await cocukBaslat();
+    await withBody({ prefix: "kb", url, unauthenticated: "acknowledged" }, async ({ mcp, stateDir, token, closeBody }) => {
+      // The child answers after the close grace has ended the body's connections.
+      const call = rpc(mcp, await token(), "tools/call", {
+        name: "kb.lookup",
+        arguments: { q: "late", delayMs: CLOSE_GRACE_MS + 1_500 },
+      }).catch(() => null);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await closeBody();
+      await call;
+      const { readFileSync } = await import("node:fs");
+      const effects = readFileSync(join(stateDir, "effects.jsonl"), "utf8");
+      assert.match(effects, /"effectClass":"kb\.lookup"/);
+      assert.doesNotMatch(effects, /"effectClass":"kb\.lookup:threw"/);
     });
   });
 

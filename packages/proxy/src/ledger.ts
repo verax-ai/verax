@@ -17,14 +17,38 @@ import {
   writeSync,
 } from "node:fs";
 
+/**
+ * The open that `appendDurable` and `readLedgerTail` call. Tests that drive
+ * the body through the package replace this function; `ledgerFs.open` is the
+ * same one.
+ */
+export const ledgerOpen: { open: typeof open } = {
+  open,
+};
+
 /** I/O seam so append-cost tests can count rereads without mocking node:fs. */
-export const ledgerFs = {
+export const ledgerFs: {
+  readFile: typeof readFile;
+  readFileSync: typeof readFileSync;
+  open: typeof open;
+  writeFileAtomic: (file: string, text: string) => void;
+} = {
   readFile,
   readFileSync,
-  open,
+  get open() {
+    return ledgerOpen.open;
+  },
+  set open(value: typeof open) {
+    ledgerOpen.open = value;
+  },
+  writeFileAtomic: () => {
+    throw new Error("writeFileAtomic is not wired");
+  },
 };
 import { dirname, join, relative } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
+
+ledgerFs.writeFileAtomic = writeFileAtomic;
 import { canonical, decisionRecordHash } from "@cedulon/core";
 import { coseToHex, signCoseSign1 } from "@cedulon/cose";
 import {
@@ -71,6 +95,7 @@ import type {
 import type { DecisionKind, SignedDecisionRecord } from "@cedulon/core";
 import { sha256Canonical } from "./hash.ts";
 import { SerialQueue } from "./serial-queue.ts";
+import { admitLedgerWrites, bindLedgerWriteIdentity, ledgerWritesAdmitted } from "./write-admit.ts";
 
 export type PermissionCheck = "owner-only" | "not checked on this platform";
 
@@ -540,6 +565,10 @@ export class MemoryLedger implements Ledger {
   countsReadable = true;
   private readonly q = new SerialQueue();
 
+  constructor() {
+    bindLedgerWriteIdentity(this);
+  }
+
   lookupByRef(ref: string): DecisionIndexRow | null {
     return this.byRef.get(ref) ?? null;
   }
@@ -820,6 +849,15 @@ export class FileLedger implements Ledger {
   remoteWitness?: RemoteWitnessSign;
   /** Asked after a piece closes. A missing or failing hook does not block the close. */
   onPieceClose?: FileLedgerOpts["onPieceClose"];
+  /**
+   * Other writers that share this directory (the memory store). Close stops
+   * them and waits for what they already accepted before the lock is removed.
+   */
+  quiesce?: {
+    stop(): void;
+    pending(): number;
+    drain(): Promise<void>;
+  };
   pieceMaxRows: number;
   pieceMaxBytes: number;
   private decisionsPath: string;
@@ -833,6 +871,9 @@ export class FileLedger implements Ledger {
   private readonly lockBeatMs: number;
   private lockBeat: NodeJS.Timeout | undefined;
   private closed = false;
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
+  private released = false;
   private lost = false;
   private tailHash: string | null = null;
   private readonly effectRefs = new Set<string>();
@@ -859,6 +900,7 @@ export class FileLedger implements Ledger {
   private loaded = false;
 
   constructor(dir: string, opts?: FileLedgerOpts) {
+    bindLedgerWriteIdentity(this);
     this.dir = dir;
     this.permissionCheck = ensureLedgerDir(dir);
     this.pieceMaxRows = opts?.pieceMaxRows ?? DEFAULT_PIECE_MAX_ROWS;
@@ -1332,6 +1374,7 @@ export class FileLedger implements Ledger {
       policyHash: row.policyHash,
       ...(row.inputsHash !== undefined ? { inputsHash: row.inputsHash } : {}),
     };
+    this.assertOwned();
     await appendPlain(indexPath(this.dir), lineOf(line));
     this.applyIndexLine(line);
   }
@@ -1339,6 +1382,7 @@ export class FileLedger implements Ledger {
   private async writeIndexHasEffect(ref: string): Promise<void> {
     const line = this.indexEffectLine(ref, this.activeId);
     if (!line) return;
+    this.assertOwned();
     await appendPlain(indexPath(this.dir), lineOf(line));
     this.effectRefs.add(ref);
   }
@@ -1387,6 +1431,7 @@ export class FileLedger implements Ledger {
     await this.fsyncPath(this.decisionsPath);
     await this.fsyncPath(this.effectsPath);
     await this.fsyncPath(this.inputsPath);
+    this.assertOwned();
     // The legacy piece is not in a manifest until this close. A deny-only
     // piece never had an effects file; create only what is still missing
     // before the manifest names it. A ledger that already has a manifest is
@@ -1496,6 +1541,11 @@ export class FileLedger implements Ledger {
     }
   }
 
+  /** Re-check the lock immediately before a write this ledger did not queue itself. */
+  guardOwnedWrite(): void {
+    this.assertOwned();
+  }
+
   private lockedError(): Error {
     const existing = readLock(this.lockPath);
     const pid = existing?.pid ?? "unknown";
@@ -1531,8 +1581,96 @@ export class FileLedger implements Ledger {
     this.startLockBeat();
   }
 
-  close(): void {
-    if (this.closed) return;
+  /**
+   * Stop accepting new writes, wait for work already accepted, then drop the
+   * lock. When nothing is queued the lock is gone before this returns, so a
+   * caller can open the directory again on the next line. A second call waits
+   * for the first. The lock is removed only when this process still owns it.
+   */
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.sealWriters();
+    if (this.writersIdle()) {
+      // The lock is still released before this returns. The hook runs first so
+      // its closing mark does not outlive that lock when nothing was queued.
+      const drained = this.quiesce ? this.quiesce.drain() : Promise.resolve();
+      this.releaseLockSync();
+      this.closePromise = Promise.resolve(drained).then(() => undefined);
+      return this.closePromise;
+    }
+    this.closePromise = this.drainThenRelease();
+    return this.closePromise;
+  }
+
+  private assertAccepting(): void {
+    if (this.closing && !ledgerWritesAdmitted(this)) throw new Error("ledger-closed");
+  }
+
+  private approvalQueue(): SerialQueue | undefined {
+    const queue = (this as unknown as { [key: symbol]: unknown })[Symbol.for("verax.approvalLock")];
+    return queue instanceof SerialQueue ? queue : undefined;
+  }
+
+  private inputsWriter(): { seal(): void; pending(): number; drain(): Promise<void> } | null {
+    const log = (this as unknown as { [key: symbol]: unknown })[Symbol.for("verax.inputsLog")] as
+      | { seal?: unknown; pending?: unknown; drain?: unknown }
+      | undefined;
+    if (!log || typeof log.seal !== "function" || typeof log.pending !== "function" || typeof log.drain !== "function") {
+      return null;
+    }
+    return log as { seal(): void; pending(): number; drain(): Promise<void> };
+  }
+
+  private sealWriters(): void {
+    this.closing = true;
+    (this as unknown as { [key: symbol]: boolean })[Symbol.for("verax.writersSealed")] = true;
+    this.inputsWriter()?.seal();
+    this.quiesce?.stop();
+  }
+
+  private writersIdle(): boolean {
+    if (this.q.pending !== 0) return false;
+    const approvals = this.approvalQueue();
+    if (approvals && approvals.pending !== 0) return false;
+    const inputs = this.inputsWriter();
+    if (inputs && inputs.pending() !== 0) return false;
+    if (this.quiesce && this.quiesce.pending() !== 0) return false;
+    return true;
+  }
+
+  private async drainThenRelease(): Promise<void> {
+    const approvals = this.approvalQueue();
+    try {
+      await Promise.all([
+        approvals ? approvals.drain() : Promise.resolve(),
+        this.drainInputsNow(),
+        this.quiesce ? this.quiesce.drain() : Promise.resolve(),
+      ]);
+      await this.q.drain();
+    } finally {
+      try {
+        // A log created while the drain was already running was not in the set above.
+        await this.drainInputsNow();
+      } finally {
+        this.releaseLockSync();
+      }
+    }
+  }
+
+  /** Seal whatever inputs log is tied to this ledger now, and wait for its writes. */
+  private async drainInputsNow(): Promise<void> {
+    for (;;) {
+      const inputs = this.inputsWriter();
+      if (!inputs) return;
+      inputs.seal();
+      if (inputs.pending() === 0) return;
+      await inputs.drain();
+    }
+  }
+
+  private releaseLockSync(): void {
+    if (this.released) return;
+    this.released = true;
     this.closed = true;
     this.stopLockBeat();
     if (!this.ownsLock()) {
@@ -1547,10 +1685,12 @@ export class FileLedger implements Ledger {
   }
 
   async appendDecision(signed: SignedDecisionRecord): Promise<void> {
+    this.assertAccepting();
     return this.q.enqueue(async () => {
       this.assertOwned();
       const prepared = this.resolveSignedInputs(signed);
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
+      this.assertOwned();
       const line = lineOf(signed);
       await appendDurable(this.decisionsPath, line);
       await this.pulse("decisions.jsonl", line, "decision");
@@ -1573,6 +1713,7 @@ export class FileLedger implements Ledger {
     build: (prevRecordHash: string | null) => SignedDecisionRecord,
     inputs?: DecisionInputs | { ref: string; inputsHash: string },
   ): Promise<void> {
+    this.assertAccepting();
     return this.q.enqueue(() => this.appendDecisionChainedUnlocked(build, inputs));
   }
 
@@ -1586,6 +1727,7 @@ export class FileLedger implements Ledger {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     const signed = build(prev);
     const prepared = this.acceptPrepared(signed, hinted);
+    this.assertOwned();
     const line = lineOf(signed);
     await appendDurable(this.decisionsPath, line);
     await this.pulse("decisions.jsonl", line, "decision");
@@ -1605,11 +1747,15 @@ export class FileLedger implements Ledger {
 
   /** One turn of this ledger's queue: read a cursor and append without a second writer seeing the same cursor. */
   async exclusive<T>(fn: (writer: LedgerWriter) => Promise<T>): Promise<T> {
+    this.assertAccepting();
     return this.q.enqueue(() =>
-      fn({
-        appendDecisionChained: (build, inputs) => this.appendDecisionChainedUnlocked(build, inputs),
-        appendEffect: (row, witnessClass, resultHash, externalReceipt) => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
-      }),
+      admitLedgerWrites(this, () =>
+        fn({
+          appendDecisionChained: (build, inputs) => this.appendDecisionChainedUnlocked(build, inputs),
+          appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
+            this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
+        }),
+      ),
     );
   }
 
@@ -1723,6 +1869,7 @@ export class FileLedger implements Ledger {
   }
 
   async appendEffect(row: EffectRow, witnessClass: WitnessClass = DEFAULT_WITNESS, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void> {
+    this.assertAccepting();
     return this.q.enqueue(async () => {
       this.assertOwned();
       return this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt);
@@ -1751,16 +1898,20 @@ export class FileLedger implements Ledger {
           this.effectSigner,
         ),
       );
+      this.assertOwned();
       await appendDurable(this.effectsPath, dup);
       await this.pulse("effects.jsonl", dup, "effect");
       this.activeEffectN += 1;
       throw new Error(`duplicate-effect:${row.ref}`);
     }
-    const line = lineOf(await this.storeEffect(row, witnessClass, resultHash, externalReceipt));
+    const stored = await this.storeEffect(row, witnessClass, resultHash, externalReceipt);
+    this.assertOwned();
+    const line = lineOf(stored);
     await appendDurable(this.effectsPath, line);
     await this.pulse("effects.jsonl", line, "effect");
     this.activeEffectN += 1;
     if (row.effectClass !== "duplicate-effect") {
+      this.assertOwned();
       this.effectRefs.add(row.ref);
       await this.writeIndexHasEffect(row.ref);
     }
@@ -1842,6 +1993,7 @@ export class FileLedger implements Ledger {
     line: string,
     kind: "decision" | "effect",
   ): Promise<void> {
+    this.assertOwned();
     const dest = name === "decisions.jsonl" ? this.copyDecisionsPath : this.copyEffectsPath;
     mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
     appendFileSync(dest, line, { encoding: "utf8" });
@@ -1853,7 +2005,7 @@ export class FileLedger implements Ledger {
   /** A running body pulses even when no decision or effect is appended. */
   pulseHeartbeat(beat: "timer" | "row"): void {
     this.assertOwned();
-    writeFileAtomic(
+    ledgerFs.writeFileAtomic(
       this.heartbeatPath,
       `${JSON.stringify({
         atMs: Date.now(),

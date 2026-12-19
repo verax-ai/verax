@@ -3,6 +3,7 @@ import { sha256Canonical } from "./hash.ts";
 import { appendDurable, ledgerFs } from "./ledger.ts";
 import { readLedgerLines } from "./ledger-lines.ts";
 import type { DecisionInputs, InputsLog } from "./types.ts";
+import { ledgerWritesAdmitted } from "./write-admit.ts";
 
 type Row = { ref: string; inputs: DecisionInputs };
 
@@ -36,15 +37,38 @@ export class FileInputsLog implements InputsLog {
   private readonly dir: string;
   private readonly resolve: (() => { active: string; all: string[] }) | undefined;
   private readonly note: ((ref: string, inputs: DecisionInputs) => void) | undefined;
+  private readonly ledger: object | undefined;
+  private readonly guardOwned: (() => void) | undefined;
+  private sealed = false;
+  private readonly inflight = new Set<Promise<void>>();
 
   constructor(
     dir: string,
     resolve?: () => { active: string; all: string[] },
     note?: (ref: string, inputs: DecisionInputs) => void,
+    bound?: { ledger?: object; guardOwned?: () => void },
   ) {
     this.dir = dir;
     this.resolve = resolve;
     this.note = note;
+    this.ledger = bound?.ledger;
+    this.guardOwned = bound?.guardOwned;
+    // Close may already be in progress. A log born now is sealed, same as one
+    // that existed when close started. An admitted write can still append.
+    if (ledgerWritersSealed(this.ledger)) this.sealed = true;
+  }
+
+  /** No new append is accepted. One already running is left for `drain`. */
+  seal(): void {
+    this.sealed = true;
+  }
+
+  pending(): number {
+    return this.inflight.size;
+  }
+
+  drain(): Promise<void> {
+    return Promise.allSettled([...this.inflight]).then(() => undefined);
   }
 
   private paths(): { active: string; all: string[] } {
@@ -54,10 +78,21 @@ export class FileInputsLog implements InputsLog {
   }
 
   async append(ref: string, inputs: DecisionInputs): Promise<void> {
-    await appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`);
-    // Handed to the ledger in memory: the decision that follows needs the
-    // principal for its index line and must not read this file back.
-    this.note?.(ref, inputs);
+    if (this.sealed && !(this.ledger !== undefined && ledgerWritesAdmitted(this.ledger))) {
+      throw new Error("ledger-closed");
+    }
+    this.guardOwned?.();
+    const run = appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`).then(() => {
+      // Handed to the ledger in memory: the decision that follows needs the
+      // principal for its index line and must not read this file back.
+      this.note?.(ref, inputs);
+    });
+    this.inflight.add(run);
+    try {
+      await run;
+    } finally {
+      this.inflight.delete(run);
+    }
   }
 
   async get(ref: string): Promise<DecisionInputs | null> {
@@ -206,6 +241,12 @@ export async function inputsMatchingHash(
 }
 
 const STASH = Symbol.for("verax.inputsLog");
+const WRITERS_SEALED = Symbol.for("verax.writersSealed");
+
+function ledgerWritersSealed(ledger: object | undefined): boolean {
+  if (ledger === undefined) return false;
+  return (ledger as { [WRITERS_SEALED]?: boolean })[WRITERS_SEALED] === true;
+}
 
 export function inputsLogFor(ledger: object): InputsLog {
   const bag = ledger as {
@@ -217,7 +258,10 @@ export function inputsLogFor(ledger: object): InputsLog {
   if (bag[STASH]) return bag[STASH];
   const resolve = typeof bag.inputsPaths === "function" ? () => bag.inputsPaths!() : undefined;
   const note = typeof bag.noteInputs === "function" ? (ref: string, inputs: DecisionInputs) => bag.noteInputs!(ref, inputs) : undefined;
-  const log = typeof bag.dir === "string" ? new FileInputsLog(bag.dir, resolve, note) : new MemoryInputsLog();
+  const host = bag as { guardOwnedWrite?: () => void };
+  const guardOwned = typeof host.guardOwnedWrite === "function" ? () => host.guardOwnedWrite!() : undefined;
+  const log =
+    typeof bag.dir === "string" ? new FileInputsLog(bag.dir, resolve, note, { ledger, guardOwned }) : new MemoryInputsLog();
   bag[STASH] = log;
   return log;
 }

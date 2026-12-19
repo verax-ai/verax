@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 
@@ -35,6 +35,46 @@ export async function readJsonBody(
   } catch {
     return { ok: false, bad: true };
   }
+}
+
+const doorHandlers = new WeakMap<Server, Set<Promise<void>>>();
+
+/** Remember a request handler so shutdown can wait for it after the socket is gone. */
+export function trackRequest(bucket: Set<Promise<void>>, work: Promise<unknown>): void {
+  const tracked = Promise.resolve(work).then(
+    () => undefined,
+    () => undefined,
+  );
+  bucket.add(tracked);
+  void tracked.finally(() => {
+    bucket.delete(tracked);
+  });
+}
+
+/**
+ * Wait until every handler already in the set has finished, including one
+ * that starts while this wait is running. A handler that starts after this
+ * returns is not covered, so a caller closes the sockets and then calls again.
+ */
+export async function requestsSettled(bucket: Set<Promise<void>>): Promise<void> {
+  while (bucket.size > 0) {
+    await Promise.allSettled([...bucket]);
+  }
+}
+
+export function trackDoorRequest(server: Server, work: Promise<unknown>): void {
+  let bucket = doorHandlers.get(server);
+  if (!bucket) {
+    bucket = new Set();
+    doorHandlers.set(server, bucket);
+  }
+  trackRequest(bucket, work);
+}
+
+export function operatorDoorHandlersSettled(server: Server): Promise<void> {
+  const bucket = doorHandlers.get(server);
+  if (!bucket) return Promise.resolve();
+  return requestsSettled(bucket);
 }
 
 export function send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void {

@@ -114,17 +114,96 @@ export type MemoryHeadPayload = {
 };
 
 const stores = new Map<string, MemoryStore>();
+const openStores = new Map<string, Set<MemoryStore>>();
+const closeEpoch = new Map<string, number>();
 const lockChains = new Map<string, Promise<unknown>>();
+const closingDirs = new Set<string>();
+const pendingByDir = new Map<string, number>();
+const keysByDir = new Map<string, Set<string>>();
 
-function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+function noteMemoryPending(dir: string, delta: number): void {
+  const next = (pendingByDir.get(dir) ?? 0) + delta;
+  if (next <= 0) pendingByDir.delete(dir);
+  else pendingByDir.set(dir, next);
+}
+
+function withLock<T>(key: string, stateDir: string, fn: () => Promise<T>): Promise<T> {
+  const dir = resolve(stateDir);
+  noteMemoryPending(dir, 1);
+  let keys = keysByDir.get(dir);
+  if (!keys) {
+    keys = new Set();
+    keysByDir.set(dir, keys);
+  }
+  keys.add(key);
   const previous = lockChains.get(key) ?? Promise.resolve();
   const run = previous.then(fn, fn);
-  const settled = run.then(() => undefined, () => undefined);
+  const settled = run.then(
+    () => {
+      noteMemoryPending(dir, -1);
+    },
+    () => {
+      noteMemoryPending(dir, -1);
+    },
+  );
   lockChains.set(key, settled);
   void settled.then(() => {
     if (lockChains.get(key) === settled) lockChains.delete(key);
   });
   return run;
+}
+
+function rememberStore(store: MemoryStore): void {
+  const dir = resolve(store.stateDir);
+  let known = openStores.get(dir);
+  if (!known) {
+    known = new Set();
+    openStores.set(dir, known);
+  }
+  known.add(store);
+}
+
+/** Refuse new memory puts for this directory. A put already in a lock chain still finishes. */
+export function stopMemoryWrites(stateDir: string): void {
+  const dir = resolve(stateDir);
+  closeEpoch.set(dir, (closeEpoch.get(dir) ?? 0) + 1);
+  closingDirs.add(dir);
+  const known = openStores.get(dir);
+  if (!known) return;
+  for (const store of known) store.sealWrites();
+}
+
+export function memoryWritesPending(stateDir: string): number {
+  return pendingByDir.get(resolve(stateDir)) ?? 0;
+}
+
+function finishMemoryClose(dir: string, epoch: number): void {
+  if ((closeEpoch.get(dir) ?? 0) !== epoch) return;
+  if (epoch === 0 && !closingDirs.has(dir)) return;
+  closingDirs.delete(dir);
+  const known = openStores.get(dir);
+  if (!known) return;
+  for (const store of known) {
+    if (store.writesAreClosed()) known.delete(store);
+  }
+  if (known.size === 0) openStores.delete(dir);
+}
+
+/** Wait for the lock chains this directory has already accepted, then clear the closing mark. */
+export function drainMemoryWrites(stateDir: string): Promise<void> {
+  const dir = resolve(stateDir);
+  const epoch = closeEpoch.get(dir) ?? 0;
+  // Nothing is in a chain: the mark can drop before the caller returns, so a
+  // store opened on the next line is not refused.
+  if ((pendingByDir.get(dir) ?? 0) === 0) {
+    finishMemoryClose(dir, epoch);
+    return Promise.resolve();
+  }
+  const keys = keysByDir.get(dir);
+  const tails = !keys || keys.size === 0 ? [] : [...keys].map((key) => lockChains.get(key) ?? Promise.resolve());
+  return Promise.all(tails).then(() => {
+    finishMemoryClose(dir, epoch);
+  });
 }
 
 function tenantMemoryLockKey(stateDir: string, tenantKey: string): string {
@@ -533,6 +612,7 @@ export class MemoryStore {
   private readonly index = new Map<string, MemoryIndexEntry>();
   private lastSeq = 0;
   private lastHash: string | null = null;
+  private writesClosed = false;
 
   constructor(opts: {
     stateDir: string;
@@ -552,6 +632,16 @@ export class MemoryStore {
     this.index = opts.index;
     this.lastSeq = opts.lastSeq;
     this.lastHash = opts.lastHash;
+    rememberStore(this);
+  }
+
+  /** This instance accepts no further puts. A later store on the same directory can. */
+  sealWrites(): void {
+    this.writesClosed = true;
+  }
+
+  writesAreClosed(): boolean {
+    return this.writesClosed;
   }
 
   private async persistHead(seq: number, lastHash: string | null): Promise<void> {
@@ -568,7 +658,7 @@ export class MemoryStore {
   rememberDecisionSnapshot(_tenantKey: string, _object: MemoryObject): void {}
 
   withTenantLock<T>(tenantKey: string, fn: () => Promise<T>): Promise<T> {
-    return withLock(tenantMemoryLockKey(this.stateDir, tenantKey), fn);
+    return withLock(tenantMemoryLockKey(this.stateDir, tenantKey), this.stateDir, fn);
   }
 
   /** The signed commit tip, when the store has one. Omitted from an alarm when absent. */
@@ -673,6 +763,7 @@ export class MemoryStore {
     | { ok: true; id: string; revision: number; versionHash: string }
     | { ok: false; error: "memory-quota" | "memory-integrity-history-unavailable" }
   > {
+    if (this.writesClosed || closingDirs.has(resolve(this.stateDir))) throw new Error("ledger-closed");
     if (this.historyUnavailable) {
       return { ok: false, error: "memory-integrity-history-unavailable" };
     }
@@ -708,7 +799,7 @@ export class MemoryStore {
         return { ok: false as const, error: "memory-quota" as const };
       }
       await writeFileDurable(abs, payload);
-      await withLock(commitLock, async () => {
+      await withLock(commitLock, this.stateDir, async () => {
         if (this.historyUnavailable) return;
         const commit: MemoryCommitPayload = {
           v: 1,

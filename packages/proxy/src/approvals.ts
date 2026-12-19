@@ -30,6 +30,7 @@ import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { readLedgerLines } from "./ledger-lines.ts";
 import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
+import { admitLedgerWrites, ledgerWritesAdmitted } from "./write-admit.ts";
 import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, ModelPinEvidence, Policy, RecordSigner } from "./types.ts";
 
 export type ApprovalRow = {
@@ -201,14 +202,37 @@ export class MemoryApprovalsLog implements ApprovalsLog {
 
 export class FileApprovalsLog implements ApprovalsLog {
   private readonly path: string;
+  private readonly ledger: object | undefined;
+  private readonly guardOwned: (() => void) | undefined;
   private readonly byRef = new Map<string, ApprovalRow>();
 
-  constructor(dir: string) {
+  constructor(dir: string, ledger?: object) {
     this.path = join(dir, "approvals.jsonl");
+    this.ledger = ledger;
+    const host = ledger as { guardOwnedWrite?: () => void } | undefined;
+    this.guardOwned =
+      host !== undefined && typeof host.guardOwnedWrite === "function" ? () => host.guardOwnedWrite!() : undefined;
     for (const row of this.read()) this.byRef.set(row.ref, row);
   }
 
   async append(row: ApprovalRow): Promise<void> {
+    const ledger = this.ledger;
+    if (ledger === undefined) {
+      await this.appendNow(row);
+      return;
+    }
+    if (ledgerWritesAdmitted(ledger)) {
+      await this.appendNow(row);
+      return;
+    }
+    if (writersSealed(ledger)) throw new Error("ledger-closed");
+    return approvalLockFor(ledger).enqueue(() => this.appendNow(row));
+  }
+
+  private async appendNow(row: ApprovalRow): Promise<void> {
+    // Same ownership check as an inputs append and an index line: a lock that
+    // changed hands must not leave a row in this file.
+    this.guardOwned?.();
     await appendDurable(this.path, `${JSON.stringify(row)}\n`);
     this.byRef.set(row.ref, row);
   }
@@ -250,7 +274,7 @@ const STASH = Symbol.for("verax.approvalsLog");
 export function approvalsLogFor(ledger: object): ApprovalsLog {
   const bag = ledger as { dir?: unknown; [STASH]?: ApprovalsLog };
   if (bag[STASH]) return bag[STASH];
-  const log = typeof bag.dir === "string" ? new FileApprovalsLog(bag.dir) : new MemoryApprovalsLog();
+  const log = typeof bag.dir === "string" ? new FileApprovalsLog(bag.dir, ledger) : new MemoryApprovalsLog();
   bag[STASH] = log;
   return log;
 }
@@ -279,6 +303,11 @@ export function loadApprovalLinesFromDir(dir: string): { rows: ApprovalRow[]; un
 export type ApproveResult = { ok: true; allowRef: string } | { ok: false; reason: string; allowRef?: string };
 
 const APPROVAL_LOCK = Symbol.for("verax.approvalLock");
+const WRITERS_SEALED = Symbol.for("verax.writersSealed");
+
+function writersSealed(ledger: object): boolean {
+  return (ledger as { [WRITERS_SEALED]?: boolean })[WRITERS_SEALED] === true;
+}
 
 function approvalLockFor(ledger: object): SerialQueue {
   const bag = ledger as { [APPROVAL_LOCK]?: SerialQueue };
@@ -427,7 +456,8 @@ export async function approvePending(opts: {
   /** When the roster declares a model, a mismatch refuses this approval. */
   modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
 }): Promise<ApproveResult> {
-  return approvalLockFor(opts.ledger).enqueue(() => approvePendingUnlocked(opts));
+  if (writersSealed(opts.ledger)) throw new Error("ledger-closed");
+  return approvalLockFor(opts.ledger).enqueue(() => admitLedgerWrites(opts.ledger, () => approvePendingUnlocked(opts)));
 }
 
 function approverInputs(opts: {

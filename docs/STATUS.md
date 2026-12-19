@@ -1407,6 +1407,114 @@ signed deny, `tenant-mismatch`. That deny is deliberate.
 A left-out revocation line still refuses every token, before any record is
 written. The refusal is named `revocation-unreadable`.
 
+## Closing the ledger and stopping the body — unreleased
+
+`FileLedger.close()` in `@verax-ai/proxy` used to remove its lock at once,
+while writes it had accepted could still be in its queue, so a second
+`FileLedger` could take the directory before they had landed. It returned
+`void`; it now returns `Promise<void>`. It stops taking new decision, effect,
+approval and inputs writes, waits until the work queued when it starts
+draining has settled (decision and effect rows, approval writes, inputs logs,
+and, in the body, a memory put already inside its lock), and then removes the
+lock if it can read that this ledger still holds it; a lock it no longer
+holds, or whose holder it cannot read, is left in place. A write that fails
+still fails for its own caller (a memory put can answer `ok: false` instead
+of rejecting); close does not report it.
+
+Work the ledger accepted before close (an `exclusive()` call or an
+`approvePending()` call made before it, even one whose turn starts later, and
+async work started inside them) can still write; a new decision, effect,
+approval or inputs write from anywhere else fails with `ledger-closed`, and so
+does a new `approvePending()`
+call, and a new `exclusive()` call from outside that work. Close first waits
+for the approval queue, the inputs logs and the memory writes, then for the
+decision and effect queue as it stands at that moment, and then once more for
+inputs writes started meanwhile. It does not wait for a decision or effect
+write that such work queues after that moment, nor for a write the work starts
+without awaiting it through a turn's `writer` or as an approval append: that
+write's lock check refuses it with `ledger-lost-lock` when the check comes
+after the lock is gone, and the write can still land when the check came
+first. A `writer` kept from an earlier turn and used after close has started
+is not checked for `ledger-closed`: it can still write until the lock is gone,
+then fails with `ledger-lost-lock`.
+
+A `quiesce.drain()` that a caller sets and that throws or rejects ends the
+wait early: with writes queued, close then releases the lock without waiting
+for the rest of the queue, and rejects; with nothing queued, a throw comes out
+of the call and the lock stays. The body's memory drain does neither. When
+nothing is queued the lock is dealt with before the call returns: once it is
+removed, a caller can open the directory again on the next line; a lock left
+in place still holds the directory. An error removing the lock is thrown by
+the call, as before; when writes were queued, that error rejects the promise.
+A lock file that is already gone is not an error. A second call waits for the
+first. In the body, a memory put through a store in the same process on that
+state directory path (as resolved, so a symbolic link is a different path)
+fails with `ledger-closed` until the memory writes that close waits for have
+finished, which can be before the rest of the close is done; a store opened
+there after that can write again, and the closed store cannot. Decision and
+effect appends, and approval and inputs appends made through a `FileLedger`,
+check that this ledger still holds the lock before they open the file to
+write.
+
+Stopping the body (`server.close(callback)` on the main listener) also closes
+the operator door's listener. Once the sockets of both listeners have closed,
+it waits for every request handler they started, including one a kept-alive
+connection started while the close was running, then closes the downstream
+sessions, stops the alarms and closes the ledger, and only then calls the
+callback. A failure in that cleanup is caught (the ledger's is written to
+stderr) and is not passed to the callback, so the callback does not say that
+the cleanup succeeded. The server's `close` event can come before that
+cleanup; wait for the callback. Node stops its header and request timeouts
+once `close()` has started, so the connections still open 5 seconds later are
+closed (`CLOSE_GRACE_MS`); handlers already running still finish. During the
+close the main listener's loopback Host check compares against the port it was
+given, because `server.address()` is `null` by then. The operator door's Host
+check still reads `server.address()`, so a request that reaches the door's
+request handler after its listener has started closing is answered 400
+`bad-request` (a request with an unsupported `Expect` header gets 417 from a
+separate handler); the door used to close only when the main listener's
+`close` event came. A start that fails after the door opened closes the door
+with the same grace and handler wait. With two `close()` calls running at
+once, each runs these steps on its own, and either callback can come before
+every downstream session has finished closing. `SIGINT` and `SIGTERM` stop the
+body through `server.close()`; a body started by the unreleased desktop
+launcher still exits at once, without this wait, when its parent process goes
+away.
+
+On the main listener, a request's body is parsed only after its bearer has
+passed the checks. The body of a request refused by those checks before the
+read (a bearer that is missing, does not verify, has no `jti`, is revoked or
+is already stale, or a revocation list with a line left out), for an unknown
+path, or for an operator scope in local mode is never parsed: at most 256 KiB
+of it, plus what Node has already buffered, is read and thrown away, for at
+most 2 seconds, and then the refusal is sent with `Connection: close`, so that
+the status can reach a client that is still sending. A body larger than that,
+or one still arriving after those 2 seconds, is not read further, and the
+socket is destroyed when the response has finished, or 2 seconds after the
+read stopped if it has not. Past the budget the status is best effort: a
+client that has already filled the socket can see a reset first. On these
+routes a revocation file that cannot be read or parsed is a 500 `fault` from
+the handler's error path, without this discard; `/healthz` answers 200 then,
+as before. A bearer that is revoked or goes stale while an accepted body is
+being read is refused after that read, which takes in up to the 1 MiB body
+limit (with no declared length, the chunk that crosses it too), on `/mcp` and
+on the operator routes. The host and origin refusals, and the 413 for a POST
+whose declared length is over the limit, come before these checks and still
+call `req.resume()`, with no byte budget on what they read; the server's
+30-second request timeout applies until a close starts. Outside a close, the
+operator door's refusals are not changed.
+
+The body's calls to the witness now keep their time budget, 800 ms for
+`/checkpoint` and 400 ms for `/sign`, until a successful answer's body has
+been read. The timer used to stop when the headers arrived, so a 200 answer
+whose body never ended held the call. An answer that is not a success returns
+without its body being read, as before.
+
+`@verax-ai/proxy` also exports `ledgerOpen`, an object whose `open` is the
+file open that `appendDurable` and `readLedgerTail` use, for the reason it
+exports `diskProbe`: a caller that drives the body through the package can
+replace it in the instance the proxy uses.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a
