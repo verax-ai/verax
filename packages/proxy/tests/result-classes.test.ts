@@ -150,7 +150,7 @@ const PROCESS_MARKER = /^[A-Za-z0-9._-]+$/;
 
 type MarkedProcess = { pid: number; commandLine: string };
 
-function queryProcessesByMarker(marker: string): MarkedProcess[] {
+function queryProcessesByMarker(marker: string, timeoutMs: number): MarkedProcess[] {
   if (!PROCESS_MARKER.test(marker)) {
     throw new Error(`process marker is not a safe token: ${marker}`);
   }
@@ -166,7 +166,7 @@ function queryProcessesByMarker(marker: string): MarkedProcess[] {
       {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 20_000,
+        timeout: timeoutMs,
         maxBuffer: 20 * 1024 * 1024,
         env: { ...process.env, VERAX_STT_MARKER: marker },
       },
@@ -180,7 +180,7 @@ function queryProcessesByMarker(marker: string): MarkedProcess[] {
   // ww: no width limit, so a marker at the end of a long command line is not cut off.
   const queried = spawnSync("ps", ["-axww", "-o", "pid=", "-o", "command="], {
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: timeoutMs,
     maxBuffer: 20 * 1024 * 1024,
   });
   if (queried.error) throw new Error(`process query failed: ${queried.error.message}`);
@@ -227,12 +227,17 @@ async function stopProcessesMarked(marker: string, pidFile: string): Promise<Mar
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) killPid(pid);
   }
+  // One time budget for every query below, well under the runner's 120 s per test. On a fresh Windows CI runner the
+  // first query has taken more than 20 s (PowerShell start-up, WMI or runner load; not told apart); on a warm machine one
+  // query takes about a second. A query that runs out of time fails the test.
+  const budgetEnd = Date.now() + 60_000;
+  const remaining = () => Math.max(1_000, budgetEnd - Date.now());
   const deadline = Date.now() + 5_000;
   for (;;) {
-    const found = queryProcessesByMarker(marker);
+    const found = queryProcessesByMarker(marker, remaining());
     if (found.length === 0) return [];
     for (const proc of found) killPid(proc.pid);
-    if (Date.now() >= deadline) return queryProcessesByMarker(marker);
+    if (Date.now() >= deadline) return queryProcessesByMarker(marker, remaining());
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
