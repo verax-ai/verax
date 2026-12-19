@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
-import type { FileLedger, RecordSigner } from "@verax-ai/proxy";
+import { ledgerLineVerdict, type FileLedger, type RecordSigner } from "@verax-ai/proxy";
 import { canonical } from "@cedulon/core";
 import { readHeartbeat } from "./health-extras.ts";
 
@@ -296,6 +296,13 @@ export function readStartSummary(
     // the body does not write one, and it is read like any other line.
     if (line === "") continue;
     const n = i + 1;
+    // A repeated member name is named as `verify` names it in the other
+    // ledger files. The line is not read, so it is no start row either.
+    if (ledgerLineVerdict(line) === "leave-out") {
+      result.problems.push(`json-duplicate-key: ${join(stateDir, "starts.jsonl")} line ${n}`);
+      prevLine = line;
+      continue;
+    }
     let row: StartRow | SignedStartRow;
     let parsed: unknown;
     try {

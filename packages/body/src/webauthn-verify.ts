@@ -9,6 +9,33 @@ import { constants, createHash, createPublicKey, verify as cryptoVerify, type Ke
 import { cborMap, decodeCbor, isCborMap, mapGet, type CborMap, type CborVal } from "@cedulon/cose";
 
 /**
+ * True when every item of `value` is a kind @cedulon/cose 0.21.0 decoded:
+ * null, a boolean, an integer, text, a byte string, an array or a map, at any
+ * depth and as a map label as well. The decoder bounds the depth.
+ */
+function plainCborOnly(value: CborVal): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "number" || typeof value === "string") return true;
+  if (value instanceof Uint8Array) return true;
+  if (Array.isArray(value)) return value.every(plainCborOnly);
+  if (isCborMap(value)) return value.$map.every(([label, item]) => plainCborOnly(label) && plainCborOnly(item));
+  return false;
+}
+
+/**
+ * `decodeCbor` as @cedulon/cose 0.21.0 answered it. 0.22.0 also reads a
+ * two-byte simple value (32..255, such as simple(59), the SD-CWT
+ * redacted-claim key) as `{ $simple }`; 0.21.0 refused it as
+ * `cbor-unsupported`, and so does this. A passkey signs the operator in and
+ * signs approvals, so a credential key, an attestation object and an
+ * extensions map are read here and do not widen with the decoder.
+ */
+function decodeCredentialCbor(bytes: Uint8Array): CborVal {
+  const value = decodeCbor(bytes);
+  if (!plainCborOnly(value)) throw new Error("cbor-unsupported");
+  return value;
+}
+
+/**
  * A COSE_Key that was enrolled before @cedulon/cose 0.16 may be a valid map
  * whose keys are not in the deterministic order 0.16 requires. Refusing it
  * would lock out that operator and make every approval they already signed
@@ -145,7 +172,7 @@ export function storedCoseKeyAlgorithm(base64urlCose: string): number | null {
     if (!bytes || coseKeyToPublicKey(base64urlCose, { storedKey: true }) === null) return null;
     let decoded: CborVal;
     try {
-      decoded = decodeCbor(new Uint8Array(bytes));
+      decoded = decodeCredentialCbor(new Uint8Array(bytes));
     } catch (err) {
       if (!(err instanceof Error) || err.message !== "cbor-non-deterministic") return null;
       const stored = decodeStoredCoseKey(new Uint8Array(bytes));
@@ -165,7 +192,7 @@ export function coseKeyToPublicKey(base64urlCose: string, opts: { storedKey?: bo
     if (!bytes) return null;
     let decoded: CborVal;
     try {
-      decoded = decodeCbor(new Uint8Array(bytes));
+      decoded = decodeCredentialCbor(new Uint8Array(bytes));
     } catch (err) {
       if (!opts.storedKey || !(err instanceof Error) || err.message !== "cbor-non-deterministic") throw err;
       const stored = decodeStoredCoseKey(new Uint8Array(bytes));
@@ -301,8 +328,8 @@ const CBOR_SKIP_DEPTH = 4;
  * authenticator data the credential key may be followed by an extensions map,
  * so the key's length has to be found before it can be decoded. Integers,
  * strings, arrays, maps and the three simple values, definite lengths under
- * 2^32 only. The slice this marks out is then decoded by `decodeCbor`, which
- * is the judge of what is in it.
+ * 2^32 only. The slice this marks out is then decoded by
+ * `decodeCredentialCbor`, which is the judge of what is in it.
  */
 function cborItemEnd(bytes: Buffer, start: number, depth = 0): number | null {
   if (depth > CBOR_SKIP_DEPTH) return null;
@@ -334,7 +361,7 @@ function cborItemEnd(bytes: Buffer, start: number, depth = 0): number | null {
 
 function decoded(bytes: Uint8Array): CborVal | undefined {
   try {
-    return decodeCbor(bytes);
+    return decodeCredentialCbor(bytes);
   } catch {
     return undefined;
   }

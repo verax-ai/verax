@@ -1,9 +1,17 @@
 import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
+import { defaultElevated, defaultExec, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner, type ToolExec, type WindowsMachineRoots } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
-import { indexCoverage, listPieceFiles, loadPolicy, unlabelledDownstreamNames } from "@verax-ai/proxy";
+import {
+  anchorsPath,
+  checkpointsPath,
+  indexCoverage,
+  ledgerLineVerdict,
+  listPieceFiles,
+  loadPolicy,
+  unlabelledDownstreamNames,
+} from "@verax-ai/proxy";
 import { loadConfig, isLoopbackHost } from "./config.ts";
 import { resourceMetadataUrl } from "./auth.ts";
 import { httpCredentialFinding, httpCredentialIsLocal, parseDownstreamDocument, probeHttpDownstream, type DownstreamSpec } from "./downstream.ts";
@@ -11,7 +19,8 @@ import { lockHolderAlive, lockState } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 import { pendingAnchors } from "./anchor-cli.ts";
 import { readWitnessListen } from "./witness.ts";
-import { pathIsInsideDir, resolveKeysDir } from "./keys.ts";
+import { pathIsInsideDir, resolveHeadDir, resolveKeysDir } from "./keys.ts";
+import { MEMORY_COMMITS_FILE, memoryHeadPath } from "./memory-store.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { readModelIncidents } from "./model-incident.ts";
 import { SECRET_VALUE_RE } from "./secret-pattern.ts";
@@ -37,6 +46,12 @@ export type DoctorOptions = {
   elevated?: () => boolean;
   /** Whether this user owns the record key. Asked only when the key cannot be opened. */
   keyOwner?: (path: string) => "self" | "other" | "unknown";
+  /** Machine ProgramData and Program Files. When omitted, doctor reads HKLM. */
+  windowsMachineRoots?: WindowsMachineRoots;
+  /** Recorded HKLM read failure for this doctor run. Later checks reuse it and do not read again. */
+  windowsMachineReadError?: string;
+  /** System-tool runner for an HKLM read. Used only when roots and a recorded failure are both absent. */
+  exec?: ToolExec;
 };
 
 export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts: DoctorOptions = {}): DoctorCheck[] {
@@ -157,9 +172,17 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
         });
       }
     }
-    checks.push(...evidenceChecks(stateDir, env));
+    // Every ledger line doctor left out, once each however often it was read.
+    const leftOut: LeftOut = new Map();
+    checks.push(...evidenceChecks(stateDir, env, leftOut));
     checks.push(...modelIncidentChecks(stateDir, env.VERAX_KEYS_DIR));
-    checks.push(...anchorChecks(stateDir, env));
+    checks.push(...anchorChecks(stateDir, env, leftOut));
+    const headPath = memoryHeadPath(
+      stateDir,
+      resolveHeadDir(stateDir, env.VERAX_KEYS_DIR, env.VERAX_MEMORY_HEAD_DIR),
+    );
+    noteMemoryOpenFiles(stateDir, headPath, leftOut);
+    checks.push(...leftOutChecks(stateDir, headPath, leftOut));
     const custody = keyCustodyCheck(
       stateDir,
       env,
@@ -337,7 +360,7 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
     }
   }
 
-  checks.push(...jwksFileChecks(env, stateDir));
+  checks.push(...jwksFileChecks(env, stateDir, opts.windowsMachineRoots, opts.windowsMachineReadError, opts.exec));
 
   return checks;
 }
@@ -445,7 +468,13 @@ function fetchesUnversionedPackage(command: string, args: readonly string[]): bo
   return base === "npx" ? !npxVersioned(spec) : !uvxVersioned(spec);
 }
 
-function jwksFileChecks(env: NodeJS.ProcessEnv, stateDir: string): DoctorCheck[] {
+function jwksFileChecks(
+  env: NodeJS.ProcessEnv,
+  stateDir: string,
+  machine?: WindowsMachineRoots,
+  machineReadError?: string,
+  exec: ToolExec = defaultExec,
+): DoctorCheck[] {
   const file = env.VERAX_JWKS_FILE?.trim() ?? "";
   if (file === "") return [];
   const out: DoctorCheck[] = [];
@@ -467,7 +496,7 @@ function jwksFileChecks(env: NodeJS.ProcessEnv, stateDir: string): DoctorCheck[]
     detail: parses ? `VERAX_JWKS_FILE ${file} parses kid ${kid}` : `VERAX_JWKS_FILE ${file} does not parse`,
   });
   if (stateDir === "") return out;
-  const candidates = [agentTokenOnDisk(env), join(stateDir, "local-issuer", "agent.token")].filter(
+  const candidates = [agentTokenOnDisk(env, machine, machineReadError, exec), join(stateDir, "local-issuer", "agent.token")].filter(
     (file): file is string => file !== null,
   );
   const tokenPath = candidates.find((file) => existsSync(file));
@@ -485,12 +514,18 @@ function jwksFileChecks(env: NodeJS.ProcessEnv, stateDir: string): DoctorCheck[]
 }
 
 /** Install token: ProgramData on Windows, `~/.verax/agent.token` on Linux and macOS. */
-function agentTokenOnDisk(env: NodeJS.ProcessEnv): string | null {
+function agentTokenOnDisk(
+  env: NodeJS.ProcessEnv,
+  machine?: WindowsMachineRoots,
+  machineReadError?: string,
+  exec: ToolExec = defaultExec,
+): string | null {
   if (process.platform === "win32") {
     const sid = env.VERAX_USER_SID?.trim().replace(/^\*/, "") ?? "";
     if (!/^S-1-[0-9-]+$/i.test(sid)) return null;
     try {
-      return windowsAgentTokenPath(env, sid, readWindowsMachineRoots());
+      if (machineReadError) return null;
+      return windowsAgentTokenPath(env, sid, machine ?? readWindowsMachineRoots(exec));
     } catch (err) {
       if (err instanceof SystemToolError) return null;
       throw err;
@@ -645,14 +680,73 @@ export function doctorExit(checks: readonly DoctorCheck[]): number {
   return checks.some((c) => c.level === "fail") ? 1 : 0;
 }
 
-function countJsonl(path: string): { lines: number; corrupt: boolean } {
+/** Ledger lines left out for a repeated member name, by file and line number. */
+type LeftOut = Map<string, Set<number>>;
+
+function noteLeftOut(leftOut: LeftOut, path: string, n: number): void {
+  const seen = leftOut.get(path) ?? new Set<number>();
+  seen.add(n);
+  leftOut.set(path, seen);
+}
+
+function displayLeftOut(stateDir: string, headPath: string, path: string): string {
+  if (resolve(path) === resolve(headPath)) return `head:${basename(path)}`;
+  const rel = relative(stateDir, path);
+  if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return rel.replaceAll("\\", "/");
+  return basename(path);
+}
+
+function noteMemoryOpenFiles(stateDir: string, headPath: string, leftOut: LeftOut): void {
+  try {
+    for (const piece of listPieceFiles(stateDir)) countJsonl(piece.inputs, leftOut);
+  } catch {
+    // A manifest that cannot be read is already its own check.
+  }
+  countJsonl(join(stateDir, MEMORY_COMMITS_FILE), leftOut);
+  countJsonl(headPath, leftOut);
+}
+
+function leftOutChecks(stateDir: string, headPath: string, leftOut: LeftOut): DoctorCheck[] {
+  const rows: { file: string; line: number }[] = [];
+  for (const [path, lines] of leftOut) {
+    const file = displayLeftOut(stateDir, headPath, path);
+    for (const line of lines) rows.push({ file, line });
+  }
+  rows.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
+  if (rows.length === 0) return [];
+  const shown = rows.slice(0, 20);
+  const rest = rows.length - shown.length;
+  const list = shown.map((row) => `${row.file}:${row.line}`).join(", ");
+  const more = rest > 0 ? ` and ${rest} more` : "";
+  return [
+    {
+      id: "ledger-lines",
+      level: "fail",
+      detail:
+        `${rows.length} ledger line(s) left out: ${list}${more}; each repeats a member name, which verify names json-duplicate-key; checks above did not read them`,
+    },
+  ];
+}
+
+/**
+ * Non-empty lines, and whether one does not parse. A line with a repeated
+ * member name is still a line of the file, so the counts that compare files
+ * keep it, but it is not parsed: it goes into `leftOut`.
+ */
+function countJsonl(path: string, leftOut: LeftOut): { lines: number; corrupt: boolean } {
   if (!existsSync(path)) return { lines: 0, corrupt: false };
   try {
     const text = readFileSync(path, "utf8");
     let lines = 0;
-    for (const line of text.split("\n")) {
+    const all = text.split("\n");
+    for (let i = 0; i < all.length; i += 1) {
+      const line = all[i]!;
       if (line === "") continue;
       lines += 1;
+      if (ledgerLineVerdict(line) === "leave-out") {
+        noteLeftOut(leftOut, path, i + 1);
+        continue;
+      }
       try {
         JSON.parse(line);
       } catch {
@@ -678,7 +772,16 @@ const HEARTBEAT_FUTURE_SKEW_MS = 60_000;
  * than from this shell's environment, which can differ. Checkpoints held only
  * on this host can be removed with the ledger; that is what anchoring is for.
  */
-function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[] {
+function noteWitnessRecordFiles(stateDir: string, leftOut: LeftOut): void {
+  countJsonl(checkpointsPath(stateDir), leftOut);
+  countJsonl(anchorsPath(stateDir), leftOut);
+  countJsonl(join(stateDir, "witness-status.jsonl"), leftOut);
+}
+
+function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut): DoctorCheck[] {
+  // Named whether or not a witness is running and whether or not anything is
+  // waiting to be anchored. This read does not write.
+  noteWitnessRecordFiles(stateDir, leftOut);
   const listen = readWitnessListen(stateDir);
   const running = listen !== null && lockHolderAlive({ pid: listen.pid, startedAt: listen.startedAt });
   const service = running ? listen.anchorService : undefined;
@@ -704,7 +807,9 @@ function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[] {
       },
     ];
   }
-  const { pending, problems } = pendingAnchors(stateDir, service);
+  // verify's name for the same line, when a witness is running and the anchor
+  // check reads the files. The lines themselves are already in `leftOut`.
+  const { pending, problems } = pendingAnchors(stateDir, service, { checkLines: true });
   if (problems.length > 0) {
     return [{ id: "anchor", level: "fail", detail: `anchors at ${service} cannot be read: ${problems[0]}` }];
   }
@@ -713,18 +818,24 @@ function anchorChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[] {
       {
         id: "anchor",
         level: "warn",
-        detail: `${pending.length} checkpoint(s) not yet anchored at ${service}${lastAnchorFailure(stateDir)}`,
+        detail: `${pending.length} checkpoint(s) not yet anchored at ${service}${lastAnchorFailure(stateDir, leftOut)}`,
       },
     ];
   }
   return [{ id: "anchor", level: "ok", detail: `the witness anchors each checkpoint at ${service}` }];
 }
 
-function lastAnchorFailure(stateDir: string): string {
+function lastAnchorFailure(stateDir: string, leftOut: LeftOut): string {
   try {
-    const lines = readFileSync(join(stateDir, "witness-status.jsonl"), "utf8").split("\n");
+    const path = join(stateDir, "witness-status.jsonl");
+    const lines = readFileSync(path, "utf8").split("\n");
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       if (lines[i]!.trim() === "") continue;
+      // A line left out names nothing either; the line before it is read.
+      if (ledgerLineVerdict(lines[i]!) === "leave-out") {
+        noteLeftOut(leftOut, path, i + 1);
+        continue;
+      }
       try {
         const row = JSON.parse(lines[i]!) as { result?: unknown; reason?: unknown };
         if (row.result === "anchored") return "";
@@ -763,7 +874,7 @@ function modelIncidentChecks(stateDir: string, keysDir: string | undefined): Doc
   });
 }
 
-function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[] {
+function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
   let pieces: ReturnType<typeof listPieceFiles>;
   try {
@@ -772,12 +883,12 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[]
     checks.push({ id: "ledger-manifest", level: "fail", detail: (err as Error).message });
     return checks;
   }
-  const srcLines = pieces.reduce((s, p) => s + countJsonl(p.decisions).lines, 0);
-  const decisionN = pieces.reduce((s, p) => s + (p.closed ? p.n : countJsonl(p.decisions).lines), 0);
+  const srcLines = pieces.reduce((s, p) => s + countJsonl(p.decisions, leftOut).lines, 0);
+  const decisionN = pieces.reduce((s, p) => s + (p.closed ? p.n : countJsonl(p.decisions, leftOut).lines), 0);
   let closedOff: { id: string; lines: number; n: number } | null = null;
   for (const piece of pieces) {
     if (!piece.closed) continue;
-    const lines = countJsonl(piece.decisions).lines;
+    const lines = countJsonl(piece.decisions, leftOut).lines;
     if (lines !== piece.n) {
       closedOff = { id: piece.id, lines, n: piece.n };
       break;
@@ -792,6 +903,7 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[]
   } else if (decisionN > 0) {
     const known = new Set(pieces.map((p) => p.id));
     const cov = indexCoverage(stateDir);
+    for (const n of cov?.unreadAt ?? []) noteLeftOut(leftOut, join(stateDir, "index.jsonl"), n);
     if (cov === null) {
       checks.push({
         id: "ledger-index",
@@ -864,10 +976,10 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv): DoctorCheck[]
   let decisionLines = 0;
   let effectLines = 0;
   for (const piece of pieces) {
-    const src = countJsonl(piece.decisions);
-    const srcEffects = countJsonl(piece.effects);
-    const copy = countJsonl(piece.copyDecisions);
-    const copyEffects = countJsonl(piece.copyEffects);
+    const src = countJsonl(piece.decisions, leftOut);
+    const srcEffects = countJsonl(piece.effects, leftOut);
+    const copy = countJsonl(piece.copyDecisions, leftOut);
+    const copyEffects = countJsonl(piece.copyEffects, leftOut);
     decisionLines += src.lines;
     effectLines += srcEffects.lines;
     const pieceAnything =

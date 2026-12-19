@@ -14,6 +14,8 @@
 
 import { open as fsOpen } from "node:fs/promises";
 
+import { ledgerLineVerdict } from "./ledger-lines.ts";
+
 export type TailVisit = "take" | "skip" | "stop";
 
 export type TailOpts = {
@@ -31,6 +33,13 @@ export type TailOpts = {
    * not cross every later row.
    */
   endOffset?: number;
+  /**
+   * Unset, every line is parsed. Set, a line
+   * with a repeated member name is not parsed: `readJsonlTail` calls this
+   * once for each such line it reaches and goes on, and
+   * `seekOffsetByTimestamp` passes over it as it passes over a blank line.
+   */
+  leftOut?: (line: string) => void;
 };
 
 const NEWLINE = 0x0a;
@@ -57,6 +66,10 @@ export async function readJsonlTail<T>(
     for (let i = lines.length - 1; i >= 0 && !stopped; i -= 1) {
       const line = lines[i]!;
       if (line.trim() === "") continue;
+      if (opts.leftOut !== undefined && ledgerLineVerdict(line) === "leave-out") {
+        opts.leftOut(line);
+        continue;
+      }
       const row = JSON.parse(line) as T;
       const verdict = visit(row);
       if (verdict === "take") taken.push(row);
@@ -150,6 +163,7 @@ export async function seekOffsetByTimestamp<T>(
       end: number,
     ): { start: number; end: number; row: T } | null => {
       if (text.trim() === "") return null;
+      if (opts.leftOut !== undefined && ledgerLineVerdict(text) === "leave-out") return null;
       return { start, end, row: JSON.parse(text) as T };
     };
 
@@ -238,4 +252,24 @@ export async function seekOffsetByTimestamp<T>(
   } finally {
     await fh.close();
   }
+}
+
+/**
+ * The ledger file at `path` read from its end, as the tail reader does, with
+ * each line it reaches checked first. Rows come back in file order; `unread`
+ * counts the lines the walk reached and left out.
+ */
+export async function readLedgerTailLines<T>(
+  path: string,
+  visit: (row: T) => TailVisit,
+  opts: Omit<TailOpts, "leftOut"> = {},
+): Promise<{ rows: T[]; unread: number }> {
+  let unread = 0;
+  const rows = await readJsonlTail<T>(path, visit, {
+    ...opts,
+    leftOut: () => {
+      unread += 1;
+    },
+  });
+  return { rows, unread };
 }

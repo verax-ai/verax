@@ -4,10 +4,9 @@
  * is remembered on the server.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 
 import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
-import { listPieceFiles, operatorRemovalMark } from "@verax-ai/proxy";
+import { listPieceFiles, operatorRemovalMark, readLedgerLines, readLines, unreadLinesSegment } from "@verax-ai/proxy";
 import type { ApprovalSignature } from "@verax-ai/proxy";
 
 import {
@@ -139,6 +138,8 @@ export type ApprovalSignatureReport = {
   signedAfterRemoval: number;
   unsignedHttp: number;
   cli: number;
+  /** Ledger lines left out for a repeated member name; any makes `ok` false. */
+  unreadLines: number;
   line: string;
   trustSource: "pinned" | "in-ledger" | "none";
   trustNote: string;
@@ -149,16 +150,9 @@ const FILE_NOTE =
   "verified against the key carried in operator-credentials.json: this shows the files are internally consistent, not that the key was ever trusted. Pin a key you hold to check that.";
 const NO_KEY_NOTE = "no operator key was found in these files";
 
-export function readLines(path: string): string[] {
-  try {
-    return readFileSync(path, "utf8")
-      .split("\n")
-      .filter((line) => line !== "");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
-  }
-}
+// The ledger line reader lives in the proxy so every reader can import it;
+// it is exported here again under the same names.
+export { readLedgerLines, readLines, unreadLinesSegment };
 
 type ApproverOnDisk = {
   via?: unknown;
@@ -303,15 +297,19 @@ export async function verifyApprovalSignatures(
   // only the row the allow's signed inputsHash names speaks for that allow.
   const inputsByRef = new Map<string, Map<string, ApproverOnDisk | null>>();
   const removalByRef = new Map<string, Map<string, string>>();
+  let unreadLines = 0;
   for (const piece of listPieceFiles(stateDir)) {
-    for (const line of readLines(piece.decisions)) {
+    const decisionLines = readLedgerLines(piece.decisions);
+    const inputLines = readLedgerLines(piece.inputs);
+    unreadLines += decisionLines.unread + inputLines.unread;
+    for (const line of decisionLines.lines) {
       try {
         decisions.push(JSON.parse(line) as SignedDecisionRecord);
       } catch {
         // A line that does not parse is the ledger statement's problem.
       }
     }
-    for (const line of readLines(piece.inputs)) {
+    for (const line of inputLines.lines) {
       try {
         const row = JSON.parse(line) as { ref?: unknown; inputs?: { approver?: ApproverOnDisk } };
         if (typeof row.ref !== "string" || row.inputs === undefined) continue;
@@ -390,13 +388,14 @@ export async function verifyApprovalSignatures(
 
   const originSuffix = origins.length === 0 ? "" : ` | origin ${origins.join(", ")}`;
   const report: ApprovalSignatureReport = {
-    ok: signedFailed === 0 && signedAfterRemoval === 0,
+    ok: signedFailed === 0 && signedAfterRemoval === 0 && unreadLines === 0,
     signedVerified,
     signedFailed,
     signedAfterRemoval,
     unsignedHttp,
     cli,
-    line: `approval signatures  signed-verified ${signedVerified} | signed-failed ${signedFailed} | unsigned-http ${unsignedHttp} | cli ${cli}${other > 0 ? ` | other ${other}` : ""}${originSuffix}${signedAfterRemovalSegment(signedAfterRemoval)}`,
+    unreadLines,
+    line: `approval signatures  signed-verified ${signedVerified} | signed-failed ${signedFailed} | unsigned-http ${unsignedHttp} | cli ${cli}${other > 0 ? ` | other ${other}` : ""}${originSuffix}${signedAfterRemovalSegment(signedAfterRemoval)}${unreadLinesSegment(unreadLines)}`,
     trustSource: trust.trustSource,
     trustNote: trust.trustNote,
   };

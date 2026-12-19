@@ -139,6 +139,15 @@ every allow has its row.
   Decider signs checkpoints; read that way, every valid vector that carries a
   checkpoint fails at `checkpoint-signature`. The next profile revision is to let a deployment pin
   a separate checkpoint key and require it to state which key it uses.
+- **Which key signs an effect extract.** In these ledgers the witness signs
+  its effect rows under the same key as its checkpoints, so each vector pins
+  `pins/witness-key.pem` as both `--witness-key` and `--checkpoint-key` and its
+  `same-org` rows carry `extract-root-shares-decider-key`. Verax's witness now
+  holds a second key for extracts. The witness signs checkpoints under one key
+  and effect extracts under another. Both are held by the Decider's operator: a
+  second key, not a second trust domain. A same-org row's guarantee is
+  therefore conditional (decision profile -04, MUST-DP-9). The vectors are not
+  changed by this.
 - **`fail-allow-while-halted`.** The forged allow has no effect row and sits
   30 ms after the halt's extract window, inside the core's five-minute
   clock-skew allowance. A verifier that applies no allowance, departing from
@@ -221,6 +230,35 @@ is `decision-without-effect`, and one within five minutes of the newest record
 is reported as `boundary-deferred`, a warning, since its row may not be
 written yet. They report the forged allow in `fail-allow-while-halted` that
 way and still fail the vector at `control`.
+
+Verax signs one Effect Extract per effect row, with the window
+`[timestampMs, timestampMs + 1)`: single-row extracts, in the terms of
+decision profile -04 section 6.1. Under -04 a reader learns which allows should
+have a row from window extracts, each covering a period. These ledgers carry
+none, and Verax does not write them. So nothing signed says which allows should
+have a row: Verax holds every attested allow to a row by a rule of its own, the
+five-minute allowance after the newest record described above, and the
+unsigned `index.jsonl` is not that statement. `verax verify` says so on its
+`effect completeness` line and, when the ledger holds an attested allow, raises
+the condition `single-row-extracts-only`. It prints the comparison of
+`index.jsonl` with the bound rows as `index cross-check`. Until the reader
+passes `--decider`, `--channel` and `--window`, the same ledgers also carry
+`unstated-audit-scope` and `unstated-audit-window`. A stated window does not
+show that the 126 ms of `valid-full` is covered: the five 1 ms rows stay
+`single-row-extracts-only`. A condition changes
+neither `ok`, the exit code nor the first failing stage of any vector here;
+the human verdict line names it, as in `VERIFIED (conditional: ...)`.
+
+Builds after this change also read checkpoint epochs. Every vector here holds
+one checkpoint at epoch 0, so no result above changes. Where the verified
+checkpoints do not count 0, 1, 2, … in chain order, each place is
+`checkpoint-epoch-gap: checkpoint N`. Two verified checkpoints for one epoch
+with different hashes are `checkpoint-epoch-equivocation: epoch E`; both lines
+are the `checkpoint-signature` stage. `--legacy-epochs-until <endMs>` states
+that a leading run of linked epoch-0 checkpoints, each ending at most at that
+bound, was written before the witness counted epochs. Such a run is then the
+condition `legacy-checkpoint-epochs`, a compatibility exception the reader
+vouches for, since `endMs` does not prove which writer made a checkpoint.
 
 ## Independent runs
 

@@ -17,15 +17,15 @@ import {
   approvalDispatchArgs,
   explain,
   LedgerDenyUnrecorded,
-  loadApprovalsFromDir,
+  loadApprovalLinesFromDir,
   terminalText,
   type ApprovalRow,
   type LedgerCounts,
 } from "@verax-ai/proxy";
 import { createVerifier, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
 import { bumpMetric, bumpUnauthenticated } from "./metrics.ts";
-import { isRevokedJti } from "./revoke.ts";
-import { loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
+import { isRevokedJti, revocationRefusal } from "./revoke.ts";
+import { canonicalizeDirPath, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
 import { matchingInputs } from "./inputs-read.ts";
 import { readPolicySnapshots } from "./policy-store.ts";
 import { readHeartbeat, readInstallHealthNonce, readWitnessPulse } from "./health-extras.ts";
@@ -233,29 +233,36 @@ const HEADERS_TIMEOUT_MS = 20_000;
  * those arguments still hash to the signed request on the defer. Otherwise
  * the copies are left off and the row is marked unbound.
  */
-function approvalsForLedger(stateDir: string): Array<Omit<ApprovalRow, "amount" | "currency" | "payee"> & {
-  bound: boolean;
-  amount?: unknown;
-  currency?: unknown;
-  payee?: unknown;
-}> {
+function approvalsForLedger(stateDir: string): {
+  rows: Array<Omit<ApprovalRow, "amount" | "currency" | "payee"> & {
+    bound: boolean;
+    amount?: unknown;
+    currency?: unknown;
+    payee?: unknown;
+  }>;
+  unreadLines: number;
+} {
   const isBound = boundOnDisk(stateDir);
-  return loadApprovalsFromDir(stateDir).map((row) => {
-    const bound = isBound(row);
-    const shown = approvalDispatchArgs(row);
-    if (!bound) {
-      const { amount: _amount, currency: _currency, payee: _payee, ...rest } = row;
-      return { ...rest, bound: false, args: shown };
-    }
-    return {
-      ...row,
-      bound: true,
-      args: shown,
-      amount: shown.amountMinor,
-      currency: shown.currency,
-      payee: shown.payee,
-    };
-  });
+  const read = loadApprovalLinesFromDir(stateDir);
+  return {
+    unreadLines: read.unread,
+    rows: read.rows.map((row) => {
+      const bound = isBound(row);
+      const shown = approvalDispatchArgs(row);
+      if (!bound) {
+        const { amount: _amount, currency: _currency, payee: _payee, ...rest } = row;
+        return { ...rest, bound: false, args: shown };
+      }
+      return {
+        ...row,
+        bound: true,
+        args: shown,
+        amount: shown.amountMinor,
+        currency: shown.currency,
+        payee: shown.payee,
+      };
+    }),
+  };
 }
 
 // Unbounded GET /api/ledger stringified ~690 MB at 200k rows and threw Invalid string length (HTTP 500).
@@ -508,6 +515,28 @@ function downstreamLabelArgs(
   return Object.keys(downstreamLabels).length > 0 ? { downstreamLabels } : {};
 }
 
+/**
+ * The witness keys a downstream signer must not hold: the checkpoint key and
+ * the extract key. The witness writes them under `<stateDir>/keys`; a body
+ * with `keysDir` elsewhere reads both places, the same directory once. A file
+ * that is not there is skipped.
+ */
+function witnessPublicKeysFor(stateDir: string, keysDir: string): string[] {
+  const own = join(stateDir, "keys");
+  const dirs = canonicalizeDirPath(own) === canonicalizeDirPath(keysDir) ? [own] : [own, keysDir];
+  const found: string[] = [];
+  for (const dir of dirs) {
+    for (const name of ["witness.public.pem", "witness-extract.public.pem"]) {
+      try {
+        found.push(readFileSync(join(dir, name), "utf8"));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+    }
+  }
+  return found;
+}
+
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
   // Keys first: a weights mismatch signs its incident with the record key
@@ -533,13 +562,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
     await modelGate.assertStart();
   }
   const bodyPublicKeyPems = [signers.recordSigner.publicKeyPem, signers.effectSigner.publicKeyPem];
-  if (config.downstreamFile) {
-    try {
-      bodyPublicKeyPems.push(readFileSync(join(keysDir, "witness.public.pem"), "utf8"));
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-  }
+  if (config.downstreamFile) bodyPublicKeyPems.push(...witnessPublicKeysFor(config.stateDir, keysDir));
   // Signer independence is configuration of the downstream document. It is
   // decided before the policy file is opened. The one snapshot taken after
   // that check is the version the attach decision and the recorded policy share.
@@ -619,6 +642,10 @@ export async function listen(config: BodyConfig): Promise<Server> {
   }
   const toolMeta = [...TOOL_META, ...extraTools.map(downstreamMeta)];
   const verify = createVerifier(config.jwksUrl, config.issuer, config.audience, config.jwksFile, config.jwksPin);
+  const repeatedLedgerLine = (err: unknown): string | null => {
+    const message = err instanceof Error ? err.message : "";
+    return message.startsWith("ledger-line-repeated-member:") ? message : null;
+  };
 
   const attachHandlers = (mcp: McpServer) => {
     mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolMeta }));
@@ -645,6 +672,17 @@ export async function listen(config: BodyConfig): Promise<Server> {
           const res = responseSlot.getStore();
           if (res && !res.headersSent) {
             send(res, 507, { error: "insufficient-storage" });
+            closeToTransport(res);
+          }
+          throw err;
+        }
+        const repeated = repeatedLedgerLine(err);
+        if (repeated) {
+          // The SDK would otherwise write a tool error and the status would
+          // stay 200. The name is the answer, the same way a contest answers 409.
+          const res = responseSlot.getStore();
+          if (res && !res.headersSent) {
+            send(res, 409, { error: repeated });
             closeToTransport(res);
           }
           throw err;
@@ -721,14 +759,32 @@ export async function listen(config: BodyConfig): Promise<Server> {
       let counted: LedgerCounts | Omit<LedgerCounts, "activeDecisions" | "pieces"> | null =
         services.ledger.counts();
       if (!counted) {
-        const decisions = await services.ledger.decisions();
-        const effects = await services.ledger.effects();
-        const last = decisions[decisions.length - 1];
-        counted = {
-          decisions: decisions.length,
-          effects: effects.length,
-          lastDecisionMs: last ? last.claims.timestampMs : null,
-        };
+        try {
+          const decisions = await services.ledger.decisions();
+          const effects = await services.ledger.effects();
+          const last = decisions[decisions.length - 1];
+          counted = {
+            decisions: decisions.length,
+            effects: effects.length,
+            lastDecisionMs: last ? last.claims.timestampMs : null,
+          };
+        } catch (err) {
+          const repeated = repeatedLedgerLine(err);
+          if (!repeated) throw err;
+          // /healthz has no other unhealthy status. A repeated member is not a
+          // generic fault, so this answer is 503 and names the line.
+          send(res, 503, {
+            ok: false,
+            ...nonceField,
+            ledgerUnreadable: repeated,
+            lock: services.ledger.lockStatus(),
+            heartbeat: readHeartbeat(config.stateDir),
+            witness: readWitnessPulse(config.stateDir),
+            inventory: inventoryHealth(readInventoryFile(config.inventoryFile)),
+            downstream: downstreamPublic(sessions, downstreamSpecs),
+          });
+          return;
+        }
       }
       send(res, 200, {
         ok: true,
@@ -800,7 +856,14 @@ export async function listen(config: BodyConfig): Promise<Server> {
       return;
     }
     const jti = typeof verified.payload.jti === "string" ? verified.payload.jti : "";
-    if (jti === "" || isRevokedJti(config.stateDir, jti)) {
+    const refusal = revocationRefusal(config.stateDir, jti);
+    if (refusal === "revocation-unreadable") {
+      process.stderr.write("verax: revocation-unreadable\n");
+      await bumpUnauthenticated(config.stateDir);
+      send(res, 401, { error: "revocation-unreadable" }, { "www-authenticate": wwwAuthenticate(config.audience) });
+      return;
+    }
+    if (jti === "" || refusal === "revoked") {
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
@@ -915,13 +978,15 @@ export async function listen(config: BodyConfig): Promise<Server> {
           const effectsFrom = more && decisions.length > 0 ? decisions[0]!.claims.timestampMs : from;
           const effects = await services.ledger.effectsWindow(effectsFrom, to);
           const hashes = [...new Set(decisions.map((d) => d.claims.policyHash))];
+          const approvals = approvalsForLedger(config.stateDir);
           send(res, 200, {
             decisions,
             effects,
             policy: { hash: services.policyHash, document: services.policyDocument },
             policies: readPolicySnapshots(config.stateDir, hashes),
             inputs: await matchingInputs(config.stateDir, decisions),
-            approvals: approvalsForLedger(config.stateDir),
+            approvals: approvals.rows,
+            ...(approvals.unreadLines > 0 ? { unreadLines: approvals.unreadLines } : {}),
             more,
             piecesTouched,
             limit,
@@ -983,7 +1048,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
               parsed.value,
             );
           } catch (err) {
-            if (res.headersSent && res.statusCode === 507) return;
+            if (res.headersSent && (res.statusCode === 507 || res.statusCode === 409)) return;
             throw err;
           }
         });
@@ -995,10 +1060,15 @@ export async function listen(config: BodyConfig): Promise<Server> {
           }
           return;
         }
-        if (res.headersSent && res.statusCode === 507) {
+        if (res.headersSent && (res.statusCode === 507 || res.statusCode === 409)) {
           return;
         }
         const detail = err instanceof Error ? err.message : "fault";
+        const repeated = repeatedLedgerLine(err);
+        if (repeated) {
+          if (!res.headersSent) send(res, 409, { error: repeated });
+          return;
+        }
         process.stderr.write(`verax-transport: ${terminalText(detail)}\n`);
         if (!res.headersSent) {
             send(res, 500, { error: "transport" });
@@ -1011,6 +1081,10 @@ export async function listen(config: BodyConfig): Promise<Server> {
       const msg = err instanceof Error ? err.message : "";
       if (msg.startsWith("explain-unknown-ref:")) {
         send(res, 404, { error: "unknown-ref" });
+        return;
+      }
+      if (msg.startsWith("checkpoint-line-repeated-member:") || msg.startsWith("ledger-line-repeated-member:")) {
+        send(res, 409, { error: msg });
         return;
       }
       if (err instanceof URIError) {

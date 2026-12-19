@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { ledgerLineVerdict } from "@verax-ai/proxy";
+
 /** Written by `verax install` before the service starts. `/healthz` echoes it. */
 export const INSTALL_HEALTH_NONCE = "install-health-nonce";
 
@@ -68,6 +70,10 @@ export function readWitnessPulse(stateDir: string): HealthWitness | null {
     // Checkpoint and anchor rows say nothing about the class of the last
     // effect; the row before them does.
     for (let i = lines.length - 1; i >= 0; i -= 1) {
+      // A line with a repeated member name is not read. It may be the row
+      // that says the class, so the class is not known: no pulse is named
+      // rather than an older one.
+      if (ledgerLineVerdict(lines[i]!) === "leave-out") return null;
       const row = JSON.parse(lines[i]!) as { atMs?: unknown; result?: unknown; class?: unknown };
       if (typeof row.result === "string" && NOT_A_CLASS.has(row.result) && row.class === undefined) continue;
       if (typeof row.atMs !== "number" || !Number.isFinite(row.atMs)) return null;

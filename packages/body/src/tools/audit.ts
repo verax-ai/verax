@@ -8,7 +8,7 @@ import {
   type ToolCall,
   type ToolResult,
 } from "@verax-ai/proxy";
-import { inputsPrincipal } from "../inputs-read.ts";
+import { inputsOwner } from "../inputs-read.ts";
 
 export async function auditExplain(
   call: ToolCall,
@@ -24,8 +24,10 @@ export async function auditExplain(
     };
   }
   if (caller) {
-    const owner = await inputsPrincipal(caller.stateDir, ref);
-    if (owner !== null && tenantKey(owner) !== tenantKey(caller.principal)) {
+    // A left-out inputs line may be the row that names another owner: the
+    // read is refused as a mismatch is, never let through.
+    const { owner, unreadLines } = await inputsOwner(caller.stateDir, ref);
+    if (unreadLines > 0 || (owner !== null && tenantKey(owner) !== tenantKey(caller.principal))) {
       return {
         content: [{ type: "text", text: JSON.stringify({ error: spokenReason("tenant-mismatch") }) }],
         isError: true,
@@ -36,6 +38,18 @@ export async function auditExplain(
   try {
     result = await explain(ledger, ref, opts);
   } catch (err) {
+    if (
+      err instanceof Error &&
+      (err.message.startsWith("checkpoint-line-repeated-member:") ||
+        err.message.startsWith("ledger-line-repeated-member:"))
+    ) {
+      // The answer is this error. The proxy signs it as the ordinary effect.
+      // Findings are not built.
+      return {
+        content: [{ type: "text", text: JSON.stringify({ error: err.message }) }],
+        isError: true,
+      };
+    }
     if (err instanceof Error && err.message.startsWith("explain-unknown-ref:")) {
       // Spoken the same as a tenant-mismatch refuse so the two calls look alike.
       // The operator HTTP contest path still names unknown-ref.

@@ -674,10 +674,13 @@ describe("result classes: the ledger", () => {
   it("when the result record cannot be written, the result is not delivered", async () => {
     class SecondRecordFails extends MemoryLedger {
       private n = 0;
-      override async appendDecisionChained(build: (prev: string | null) => SignedDecisionRecord): Promise<void> {
+      override async appendDecisionChained(
+        build: (prev: string | null) => SignedDecisionRecord,
+        inputs?: Parameters<MemoryLedger["appendDecisionChained"]>[1],
+      ): Promise<void> {
         this.n += 1;
         if (this.n === 2) throw new Error("disk-full");
-        return super.appendDecisionChained(build);
+        return super.appendDecisionChained(build, inputs);
       }
     }
     const { proxy } = harness(

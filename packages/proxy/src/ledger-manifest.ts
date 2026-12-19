@@ -15,6 +15,7 @@ import {
 import { join, posix, relative, resolve, win32 } from "node:path";
 
 import { writeFileAtomic } from "./atomic-write.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 
 export const LEGACY_PIECE_ID = "legacy";
 export const DEFAULT_PIECE_MAX_ROWS = 50_000;
@@ -345,7 +346,12 @@ function readManifestAll(fd: number): string {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-export function readLedgerManifest(dir: string, maxManifestBytes?: number, identity?: ManifestIdentity): LedgerManifest | null {
+export function readLedgerManifest(
+  dir: string,
+  maxManifestBytes?: number,
+  identity?: ManifestIdentity,
+  onText?: (text: string) => void,
+): LedgerManifest | null {
   let text: string;
   try {
     text = readManifestText(manifestPath(dir), maxManifestBytes, identity);
@@ -354,6 +360,10 @@ export function readLedgerManifest(dir: string, maxManifestBytes?: number, ident
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new Error("ledger-manifest-unreadable: " + (err as Error).message);
   }
+  // The bytes just read. A caller that must refuse a repeated member does it
+  // here, on this read, and the device and inode check above stays the one
+  // the open already made.
+  onText?.(text);
   let raw: Partial<LedgerManifest>;
   try {
     raw = JSON.parse(text) as Partial<LedgerManifest>;
@@ -450,8 +460,13 @@ export function requireLedgerPiecePath(dir: string, rel: string): string {
   return resolve(dir, rel);
 }
 
-export function listPieceFiles(dir: string, maxManifestBytes?: number, identity?: ManifestIdentity): PieceFiles[] {
-  const manifest = readLedgerManifest(dir, maxManifestBytes, identity);
+export function listPieceFiles(
+  dir: string,
+  maxManifestBytes?: number,
+  identity?: ManifestIdentity,
+  onText?: (text: string) => void,
+): PieceFiles[] {
+  const manifest = readLedgerManifest(dir, maxManifestBytes, identity, onText);
   const pieces = manifest?.pieces ?? [legacyPieceRow()];
   return pieces.map((p) => ({
     id: p.id,
@@ -539,12 +554,29 @@ export function decisionIndexCount(lines: readonly LedgerIndexLine[]): number {
  * compares this to the pieces; a short index is rebuilt on the next open
  * but a running body does not see the missing refs until then.
  */
-export function indexCoverage(dir: string): { refs: number; pieces: Set<string> } | null {
+export function indexCoverage(dir: string): { refs: number; pieces: Set<string>; unreadAt: number[] } | null {
   if (!existsSync(indexPath(dir))) return null;
-  const lines = readLedgerIndex(dir);
+  // A report's own read: a line with a repeated member name is left out and
+  // its line number returned. The writer reads the index through
+  // `parseIndexText` as before.
+  let text = "";
+  try {
+    text = readFileSync(indexPath(dir), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const all = text.split("\n");
+  const unreadAt: number[] = [];
+  for (let i = 0; i < all.length; i += 1) {
+    if (all[i] !== "" && ledgerLineVerdict(all[i]!) === "leave-out") {
+      unreadAt.push(i + 1);
+      all[i] = "";
+    }
+  }
+  const lines = parseIndexText(unreadAt.length === 0 ? text : all.join("\n"));
   const pieces = new Set<string>();
   for (const line of lines) pieces.add(line.piece);
-  return { refs: decisionIndexCount(lines), pieces };
+  return { refs: decisionIndexCount(lines), pieces, unreadAt };
 }
 
 export function manifestExists(dir: string): boolean {

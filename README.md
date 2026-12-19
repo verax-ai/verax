@@ -242,8 +242,16 @@ anything able to write the ledger could write that key too. Pass
 the answer says `a key you supplied` instead. Effects are signed with a
 separate key. A `self` row is checked under the effect key: `--effect-key <public.pem>`
 when you pin it, otherwise one key taken from the first `self` row. A `same-org`
-row is checked under the witness key: `--witness-key <public.pem>` when you pin it,
-otherwise one key taken from the first `same-org` row. Pinning `--effect-key` while
+row is checked under a witness key: `--witness-key <public.pem>` when you pin it,
+otherwise one key taken from the first `same-org` row. `--witness-key` is
+repeatable, and each `same-org` row must verify under one of the keys you pin:
+the witness signs effect extracts under `keys/witness-extract.public.pem` and
+checkpoints under `keys/witness.public.pem`, so a ledger it wrote before and after
+it held the extract key needs both. Unpinned, two keys are taken only when the
+rows switch once from the key of a checkpoint that verified to a key no other
+role holds, and the line says so. In `--json`, `witnessTrust.publicKeyPem` is the
+first witness key, and `witnessTrust.keys` lists each key with the rows it
+answered (`rows`, `refs`) when there is more than one. Pinning `--effect-key` while
 a `same-org` row is present requires `--witness-key` as well, and pinning
 `--witness-key` while a `self` row is present requires `--effect-key` as well;
 otherwise the result is not verified. Each of those lines says the

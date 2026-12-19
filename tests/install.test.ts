@@ -2087,8 +2087,10 @@ describe("verax install plan", () => {
         liveInstalledChecks("win32", { ...winEnv, ProgramData: programData, ProgramFiles: programFiles }, (argv, stdin) => {
           const cmd = argv.join("\n");
           if (cmd.includes("Get-LocalUser")) return { status: 0, stdout: `${liveSid}\n`, stderr: "" };
-          if (cmd.includes("ProgramFilesDir")) {
-            return { status: 0, stdout: `SystemDrive=C:\nProgramFilesDir=${programFiles}\nProgramData=${programData}\n`, stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "reg") {
+            const value = argv.includes("/v") ? argv[argv.indexOf("/v") + 1] ?? "" : "";
+            const data = value === "ProgramFilesDir" ? programFiles : value === "ProgramData" ? programData : "C:\\Windows";
+            return { status: 0, stdout: `    ${value}    REG_SZ    ${data}\n`, stderr: "" };
           }
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };

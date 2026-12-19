@@ -43,6 +43,9 @@ const ALLOWED = new Set([
   "createApprovalBudgetGuard",
   "enqueueApprovalCommand",
   "loadApprovalsFromDir",
+  // The agents list, the ledger API and the operator door count a line left
+  // out. The write path stays on loadApprovalsFromDir.
+  "loadApprovalLinesFromDir",
   "loadEffectsFromDir",
   "parseChannelJsonl",
   "parseCardCsv",
@@ -137,6 +140,21 @@ const ALLOWED = new Set([
   // not grow a second copy of the label table or the clear file.
   "unlabelledDownstreamNames",
   "appendTaintClearLine",
+  // One reader for ledger lines: the body's reports and the proxy's leave out
+  // a line with a repeated member name the same way and count it. The memory
+  // store uses the same reader on a line and on one JSON file, and stops.
+  "ledgerLineVerdict",
+  "readLedgerLines",
+  "readLines",
+  "repeatedMemberDocument",
+  "repeatedMemberLine",
+  "unreadLinesSegment",
+  "readLedgerTailLines",
+  // The memory commands hold the ledger lock, check every file the open
+  // would read, and only then create keys and load.
+  "assertLedgerOpen",
+  "loadReconcileLedgerFromDir",
+  "CheckedInputsLog",
 ]);
 
 describe("B1 exports map", () => {

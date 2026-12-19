@@ -498,6 +498,7 @@ async function writeDecision(
       opts.recordSigner.privateKeyPem,
       opts.recordSigner.publicKeyPem,
     ),
+    inputs,
   );
   return ref;
 }

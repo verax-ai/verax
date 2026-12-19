@@ -157,11 +157,11 @@ describe("parent module directories", () => {
     const parent = "D:\\Apps\\node_modules";
     const reads: string[] = [];
     const reason = installedServiceModuleRefusal("D:\\Apps\\Verax\\node_modules\\@verax-ai\\body\\dist\\cli.js", "win32", {
-      exec: () => ({
-        status: 0,
-        stdout: "ProgramFilesDir=D:\\Apps\nProgramData=E:\\ServiceData\nSystemDrive=C:\n",
-        stderr: "",
-      }),
+      exec: (argv) => {
+        const value = argv.includes("/v") ? argv[argv.indexOf("/v") + 1] ?? "" : "";
+        const data = value === "ProgramFilesDir" ? "D:\\Apps" : value === "ProgramData" ? "E:\\ServiceData" : "C:\\Windows";
+        return { status: 0, stdout: `    ${value}    REG_SZ    ${data}\n`, stderr: "" };
+      },
       exists: (dir) => dir === parent,
       sddl: (dir) => {
         reads.push(dir);
@@ -187,7 +187,7 @@ describe("parent module directories", () => {
         status: 0,
         stdout: "\n",
         stderr: "",
-        pattern: /SystemDrive is empty/,
+        pattern: /ProgramFilesDir is empty/,
       },
       {
         name: "ProgramData missing",
@@ -206,6 +206,13 @@ describe("parent module directories", () => {
         exec: (argv) => {
           if (systemToolName(argv[0] ?? "") === "whoami") {
             return { status: 0, stdout: "desktop\\verax-svc\n", stderr: "" };
+          }
+          if (item.name === "ProgramData missing") {
+            const value = argv.includes("/v") ? argv[argv.indexOf("/v") + 1] ?? "" : "";
+            if (value === "ProgramFilesDir") {
+              return { status: 0, stdout: "    ProgramFilesDir    REG_SZ    D:\\Apps\n", stderr: "" };
+            }
+            return { status: 0, stdout: "\n", stderr: "" };
           }
           return { status: item.status, stdout: item.stdout, stderr: item.stderr };
         },

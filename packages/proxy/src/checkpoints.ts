@@ -1,18 +1,67 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, resolve } from "node:path";
 import type { SignedCheckpoint } from "@cedulon/checkpoint";
+import { jsonDuplicateMemberName } from "@cedulon/core";
+
+import { ledgerLineVerdict, repeatedMemberLine } from "./ledger-lines.ts";
 
 export function checkpointsPath(dir: string): string {
   return join(dir, "checkpoints.jsonl");
 }
 
-export function loadCheckpoints(dir: string): SignedCheckpoint[] {
+/**
+ * The checkpoint rows, for a reader that only collects them. A line with a
+ * repeated member name is left out, as a torn line is, and `unread` counts
+ * those so the caller can say so.
+ */
+export function loadCheckpoints(dir: string): SignedCheckpoint[] & { unread: number } {
   let text: string;
   try {
     text = readFileSync(checkpointsPath(dir), "utf8");
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return Object.assign([], { unread: 0 });
+    throw err;
+  }
+  const out: SignedCheckpoint[] = [];
+  let unread = 0;
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") {
+      unread += 1;
+      continue;
+    }
+    try {
+      const row = JSON.parse(line) as SignedCheckpoint;
+      if (row && typeof row === "object" && row.claims && typeof row.coseHex === "string") {
+        out.push(row);
+      }
+    } catch {
+      // skip a truncated line; the next honest row still loads
+    }
+  }
+  return Object.assign(out, { unread });
+}
+
+/**
+ * The checkpoint rows for a signed explain answer. A line with a repeated
+ * member name stops that answer before any finding is built. The thrown
+ * message is `checkpoint-line-repeated-member:<file>:<line>`. The reporting
+ * reader is `loadCheckpoints`, which leaves that line out.
+ */
+export function loadParsedCheckpoints(dir: string): SignedCheckpoint[] {
+  const path = checkpointsPath(dir);
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
+  }
+  const found = repeatedMemberLine(text);
+  if (found !== null) {
+    const rel = relative(resolve(dir), resolve(path));
+    const name = rel === "" ? path : rel.replaceAll("\\", "/");
+    throw new Error(`checkpoint-line-repeated-member:${name}:${found}`);
   }
   const out: SignedCheckpoint[] = [];
   for (const line of text.split("\n")) {
@@ -54,6 +103,10 @@ export function readCheckpointFile(dir: string): { rows: SignedCheckpoint[]; pro
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
     if (line === "") continue;
+    if (jsonDuplicateMemberName(line) !== null) {
+      problems.push(`json-duplicate-key: ${checkpointsPath(dir)} line ${i + 1}`);
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);

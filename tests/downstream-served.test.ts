@@ -63,6 +63,26 @@ type ServedCtx = {
   trace: () => TraceEvent[];
 };
 
+type Closable = {
+  closeAllConnections?: () => void;
+  close: (cb: (err?: Error | null) => void) => void;
+};
+
+/**
+ * `close` on its own returned in a couple of milliseconds while the idle
+ * `fetch` socket was still a ref'd TCPSocketWrap. Drop the sockets first so
+ * the process is not left waiting on them.
+ */
+function closeListening(server: Closable, tolerateError = false): Promise<void> {
+  server.closeAllConnections?.();
+  return new Promise((resolve, reject) => {
+    server.close((err) => {
+      if (err && !tolerateError) reject(err);
+      else resolve();
+    });
+  });
+}
+
 /** Waits for a pid to disappear; the close is asynchronous on both platforms. */
 async function waitForExit(pid: number, ms = 5000): Promise<void> {
   const until = Date.now() + ms;
@@ -124,9 +144,7 @@ async function withServedBody(
         trace: readTrace,
       });
     } finally {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
-      });
+      await closeListening(server);
     }
   } finally {
     await issuer.close();
@@ -275,9 +293,7 @@ describe("downstream on the served path", { timeout: 60_000 }, () => {
       }, /downstream-attach-failed:echo:/);
     } finally {
       if (started !== null) {
-        await new Promise<void>((resolve) => {
-          (started as unknown as { close: (cb: () => void) => void }).close(() => resolve());
-        });
+        await closeListening(started, true);
       }
       await issuer.close();
     }
@@ -366,9 +382,7 @@ describe("downstream on the served path", { timeout: 60_000 }, () => {
       const names = ((listed.json?.result as { tools?: { name: string }[] })?.tools ?? []).map((t) => t.name);
       assert.ok(names.includes("echo.ping"), `VERAX_DOWNSTREAM did not reach the door: ${names.join(",")}`);
     } finally {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
-      });
+      await closeListening(server);
       await issuer.close();
     }
   });

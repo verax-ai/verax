@@ -14,14 +14,23 @@ import {
   writeSync,
 } from "node:fs";
 import { chmod, mkdir, open, rename, stat, unlink } from "node:fs/promises";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
+import { repeatedMemberDocument, repeatedMemberLine } from "@verax-ai/proxy";
 import { canonicalizeDirPath, resolveHeadDir } from "./keys.ts";
 
 class UncertainAppendError extends Error {
   constructor() {
     super("memory-append-uncertain");
     this.name = "UncertainAppendError";
+  }
+}
+
+/** A memory line or memory JSON file repeated a member name. The message is the error name. */
+export class MemoryRepeatedMemberError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MemoryRepeatedMemberError";
   }
 }
 
@@ -163,10 +172,24 @@ export function memoryHeadPath(stateDir: string, headDir: string): string {
 /** Algorithm argument of the memory-head `sign` call. Null selects the record key type. */
 export const MEMORY_HEAD_SIGN_ALG: null = null;
 
-function signPayload(payload: unknown, privateKeyPem: string): string {
+function rawSign(payload: unknown, privateKeyPem: string): string {
   const key = createPrivateKey(privateKeyPem);
   return sign(MEMORY_HEAD_SIGN_ALG, Buffer.from(canonical(payload), "utf8"), key).toString("base64");
 }
+
+/** Commit signatures. Tests count calls by replacing `sign`. */
+export const recordSigner = {
+  sign(payload: unknown, privateKeyPem: string): string {
+    return rawSign(payload, privateKeyPem);
+  },
+};
+
+/** Head signatures. Tests count calls by replacing `sign`. */
+export const memorySigner = {
+  sign(payload: unknown, privateKeyPem: string): string {
+    return rawSign(payload, privateKeyPem);
+  },
+};
 
 function verifyPayload(payload: unknown, sig: string, publicKeyPem: string): boolean {
   try {
@@ -382,7 +405,7 @@ function writeFileDurableSync(finalPath: string, payload: string): void {
 }
 
 function encodeHeadLine(payload: MemoryHeadPayload, privateKeyPem: string): string {
-  return `${JSON.stringify({ payload, sig: signPayload(payload, privateKeyPem) })}\n`;
+  return `${JSON.stringify({ payload, sig: memorySigner.sign(payload, privateKeyPem) })}\n`;
 }
 
 function persistHeadSync(opts: {
@@ -699,7 +722,7 @@ export class MemoryStore {
           prevCommitHash: this.lastHash,
           ts: Date.now(),
         };
-        const line = `${JSON.stringify({ payload: commit, sig: signPayload(commit, this.privateKeyPem) })}\n`;
+        const line = `${JSON.stringify({ payload: commit, sig: recordSigner.sign(commit, this.privateKeyPem) })}\n`;
         try {
           await appendLineDurable(join(this.stateDir, MEMORY_COMMITS_FILE), line);
         } catch (err) {
@@ -841,6 +864,7 @@ function bindHead(
   if (loaded.historyUnavailable) return unavailableStore(opts);
   const stateDir = resolve(opts.stateDir);
   const headPath = memoryHeadPath(stateDir, opts.headDir);
+  assertMemoryNamedDocument(`head:${basename(headPath)}`, headPath);
   const expectedHash = memoryStateDirHash(stateDir);
   const head = readVerifiedHead(headPath, opts.publicKeyPem, expectedHash);
   if (head.kind === "invalid") return unavailableStore(opts);
@@ -915,6 +939,7 @@ function loadCommitChain(
   hashBySeq: Map<number, string>;
 } {
   const path = join(stateDir, MEMORY_COMMITS_FILE);
+  assertMemoryJsonl(stateDir, path);
   const unavailable = {
     historyUnavailable: true,
     index: new Map<string, MemoryIndexEntry>(),
@@ -963,7 +988,8 @@ function loadCommitChain(
       });
     }
     return { historyUnavailable: false, index, lastSeq, lastHash, hashBySeq };
-  } catch {
+  } catch (err) {
+    if (err instanceof MemoryRepeatedMemberError) throw err;
     return unavailable;
   }
 }
@@ -974,17 +1000,66 @@ export function reheadMemoryFromChain(opts: {
   privateKeyPem: string;
   headDir?: string;
 }): { ok: true; seq: number; lastHash: string | null } | { ok: false } {
+  const stateDir = resolve(opts.stateDir);
+  const headDir = resolveHeadDir(stateDir, undefined, opts.headDir);
+  assertMemoryStoreOpen(stateDir, headDir);
   const loaded = loadCommitChain(opts.stateDir, opts.publicKeyPem);
   if (loaded.historyUnavailable) return { ok: false };
-  const stateDir = resolve(opts.stateDir);
   persistHeadSync({
     stateDir,
-    headDir: resolveHeadDir(stateDir, undefined, opts.headDir),
+    headDir,
     privateKeyPem: opts.privateKeyPem,
     seq: loaded.lastSeq,
     lastHash: loaded.lastHash,
   });
   return { ok: true, seq: loaded.lastSeq, lastHash: loaded.lastHash };
+}
+
+function memoryDisplay(stateDir: string, path: string): string {
+  return relative(resolve(stateDir), path).replaceAll("\\", "/");
+}
+
+function readText(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function assertMemoryJsonl(stateDir: string, path: string): void {
+  const text = readText(path);
+  if (text === undefined) return;
+  const line = repeatedMemberLine(text);
+  if (line !== null) {
+    throw new MemoryRepeatedMemberError(`memory-line-repeated-member:${memoryDisplay(stateDir, path)}:${line}`);
+  }
+}
+
+function assertMemoryNamedDocument(display: string, path: string): void {
+  const text = readText(path);
+  if (text === undefined) return;
+  if (repeatedMemberDocument(text)) {
+    throw new MemoryRepeatedMemberError(`memory-file-repeated-member:${display}`);
+  }
+}
+
+export function assertMemoryDocument(stateDir: string, path: string): void {
+  assertMemoryNamedDocument(memoryDisplay(stateDir, path), path);
+}
+
+/** The commits file and the head file, before a memory open writes or signs. */
+export function assertMemoryStoreOpen(stateDir: string, headDir: string): void {
+  assertMemoryJsonl(stateDir, join(stateDir, MEMORY_COMMITS_FILE));
+  const head = memoryHeadPath(resolve(stateDir), headDir);
+  assertMemoryNamedDocument(`head:${basename(head)}`, head);
+}
+
+/** Memory open, plus each legacy file when `legacy` is set. Read only. */
+export function assertMemoryCommandFiles(stateDir: string, headDir: string, legacy: boolean): void {
+  assertMemoryStoreOpen(stateDir, headDir);
+  if (!legacy) return;
+  for (const file of listLegacyMemoryFiles(stateDir)) assertMemoryDocument(stateDir, file.path);
 }
 
 export function openMemoryStoreSync(opts: {
@@ -993,9 +1068,11 @@ export function openMemoryStoreSync(opts: {
   privateKeyPem: string;
   headDir?: string;
 }): MemoryStore {
+  const headDir = resolveHeadDir(opts.stateDir, undefined, opts.headDir);
+  assertMemoryStoreOpen(opts.stateDir, headDir);
   const bound = {
     stateDir: opts.stateDir,
-    headDir: resolveHeadDir(opts.stateDir, undefined, opts.headDir),
+    headDir,
     publicKeyPem: opts.publicKeyPem,
     privateKeyPem: opts.privateKeyPem,
   };

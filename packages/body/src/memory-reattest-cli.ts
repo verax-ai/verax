@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { FileLedger } from "@verax-ai/proxy";
+import { assertLedgerOpen, FileLedger } from "@verax-ai/proxy";
 import { EX_CONFIG } from "./config.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
-import { listLegacyMemoryFiles, openMemoryStoreSync } from "./memory-store.ts";
+import { assertMemoryCommandFiles, listLegacyMemoryFiles, openMemoryStoreSync } from "./memory-store.ts";
 
 function usage(): string {
   return "verax memory reattest <stateDir>\n";
@@ -51,7 +51,7 @@ export async function runMemoryReattest(
   }
   let ledger: FileLedger;
   try {
-    ledger = new FileLedger(stateDir);
+    ledger = FileLedger.hold(stateDir);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.startsWith("ledger-locked")) {
@@ -63,17 +63,21 @@ export async function runMemoryReattest(
   }
   try {
     const keysDir = env.VERAX_KEYS_DIR;
+    const headDir = resolveHeadDir(stateDir, keysDir, env.VERAX_MEMORY_HEAD_DIR);
+    assertLedgerOpen(stateDir);
+    assertMemoryCommandFiles(stateDir, headDir, true);
     const signers = loadOrCreateSigners(stateDir, keysDir);
     const publicKeyPem = assertRecordKeyTrust({
       stateDir,
       keysDir,
       recordSigner: signers.recordSigner,
     });
+    ledger.load();
     const store = openMemoryStoreSync({
       stateDir,
       publicKeyPem,
       privateKeyPem: signers.recordSigner.privateKeyPem,
-      headDir: resolveHeadDir(stateDir, keysDir, env.VERAX_MEMORY_HEAD_DIR),
+      headDir,
     });
     if (store.historyUnavailable) {
       stderr.write("memory-reattest-history-unavailable\n");

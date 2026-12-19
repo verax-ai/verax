@@ -27,6 +27,7 @@ import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { readLedgerLines } from "./ledger-lines.ts";
 import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
 import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, ModelPinEvidence, Policy, RecordSigner } from "./types.ts";
@@ -262,6 +263,17 @@ export function loadApprovalsFromDir(dir: string): ApprovalRow[] {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
   }
+}
+
+/**
+ * `loadApprovalsFromDir` for a report: a line with a repeated member name is
+ * left out and counted, so it can only take an approval away, never add one.
+ * The approval write path keeps `loadApprovalsFromDir` and `FileApprovalsLog`.
+ */
+export function loadApprovalLinesFromDir(dir: string): { rows: ApprovalRow[]; unread: number } {
+  const read = readLedgerLines(join(dir, "approvals.jsonl"));
+  const rows = read.lines.map((line) => JSON.parse(line) as ApprovalRow);
+  return { rows: [...lastByRef(rows).values()], unread: read.unread };
 }
 
 export type ApproveResult = { ok: true; allowRef: string } | { ok: false; reason: string; allowRef?: string };
@@ -537,6 +549,7 @@ async function approvePendingUnlocked(opts: {
         opts.recordSigner.privateKeyPem,
         opts.recordSigner.publicKeyPem,
       ),
+      inputs,
     );
     noteResolution(opts.ledger, opts.ref, { ref: expireRef, kind: "expired" });
     await opts.approvals.updateStatus(opts.ref, "expired");
@@ -595,6 +608,7 @@ async function approvePendingUnlocked(opts: {
         opts.recordSigner.privateKeyPem,
         opts.recordSigner.publicKeyPem,
       ),
+      refused,
     );
     return { ok: false, reason: refusal };
   }
@@ -644,6 +658,7 @@ async function approvePendingUnlocked(opts: {
       opts.recordSigner.privateKeyPem,
       opts.recordSigner.publicKeyPem,
     ),
+    inputs,
   );
   noteResolution(opts.ledger, opts.ref, { ref: allowRef, kind: "allow" });
   // The allow is on the ledger. Mark the snapshot approved before the effect

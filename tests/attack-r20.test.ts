@@ -14,13 +14,19 @@ import {
   ipv6LoopbackAvailable,
   runDesktop,
 } from "../packages/body/src/desktop.ts";
+import { runCli } from "../packages/body/src/cli.ts";
 import {
   adoptWindowsInstallRoots,
   defaultExec,
+  doctorStateTarget,
+  liveInstalledChecks,
   planInstall,
   readWindowsMachineRoots,
   runUninstall,
   successText,
+  windowsProgramDataRefusal,
+  type ToolExec,
+  type WindowsMachineRoots,
 } from "../packages/body/src/install.ts";
 
 function ownerDir(prefix: string): string {
@@ -42,6 +48,32 @@ function ownerDirectoryHooks(): {
     restrictOwner,
     windowsDirectoryOwner: () => ({ ownerSid: sid, invokingSid: sid }),
     windowsDirectoryDacl: () => `O:${sid}D:(A;;FA;;;${sid})`,
+  };
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Answers `reg query` for ProgramFilesDir, ProgramData, and SystemRoot. */
+function machineRootsExec(current: () => WindowsMachineRoots | null): ToolExec {
+  return (argv) => {
+    const machine = current();
+    if (machine === null) return { status: 1, stdout: "", stderr: "registry failed\n" };
+    const systemRoot = "C:\\Windows";
+    const value = argv.includes("/v") ? argv[argv.indexOf("/v") + 1] ?? "" : "";
+    const data =
+      value === "ProgramFilesDir" ? machine.programFiles
+        : value === "ProgramData" ? machine.programData
+          : value === "SystemRoot" ? systemRoot
+            : "";
+    if (data === "") return { status: 1, stdout: "", stderr: "missing value\n" };
+    const type = value === "ProgramData" ? "REG_EXPAND_SZ" : "REG_SZ";
+    return {
+      status: 0,
+      stdout: `\r\nHKEY_LOCAL_MACHINE\\mock\r\n    ${value}    ${type}    ${data}\r\n`,
+      stderr: "",
+    };
   };
 }
 
@@ -210,20 +242,18 @@ describe("attack R20", () => {
       );
     }
 
-    const expanded = readWindowsMachineRoots(() => ({
-      status: 0,
-      stdout: "ProgramFilesDir=C:\\Program Files\nProgramData=%SystemDrive%\\ProgramData\nSystemDrive=C:\n",
-      stderr: "",
-    }));
+    const expanded = readWindowsMachineRoots(machineRootsExec(() => ({
+      programData: "%SystemDrive%\\ProgramData",
+      programFiles: "C:\\Program Files",
+    })));
     assert.equal(expanded.programData, "C:\\ProgramData");
     assert.equal(expanded.programFiles, "C:\\Program Files");
     assert.throws(
       () =>
-        readWindowsMachineRoots(() => ({
-          status: 0,
-          stdout: "ProgramFilesDir=C:\\Program Files\nProgramData=%SystemRoot%\\ProgramData\nSystemDrive=C:\n",
-          stderr: "",
-        })),
+        readWindowsMachineRoots(machineRootsExec(() => ({
+          programData: "%SystemRoot%\\ProgramData",
+          programFiles: "C:\\Program Files",
+        }))),
       /unexpanded variable/,
     );
 
@@ -310,24 +340,135 @@ describe("attack R20", () => {
   });
 
   it("R20-2 an empty or non-drive SystemDrive line is refused", () => {
+    const roots = { programData: "C:\\ProgramData", programFiles: "C:\\Program Files" };
     assert.throws(
       () =>
-        readWindowsMachineRoots(() => ({
-          status: 0,
-          stdout: "ProgramFilesDir=C:\\Program Files\nProgramData=C:\\ProgramData\nSystemDrive=\n",
-          stderr: "",
-        })),
+        readWindowsMachineRoots((argv) => {
+          if ((argv[argv.indexOf("/v") + 1] ?? "") === "SystemRoot") {
+            return { status: 0, stdout: "    SystemRoot    REG_SZ    \n", stderr: "" };
+          }
+          return machineRootsExec(() => roots)(argv);
+        }),
       /the machine SystemDrive is empty/,
     );
     assert.throws(
       () =>
-        readWindowsMachineRoots(() => ({
-          status: 0,
-          stdout: "ProgramFilesDir=C:\\Program Files\nProgramData=C:\\ProgramData\nSystemDrive=not-a-drive\n",
-          stderr: "",
-        })),
+        readWindowsMachineRoots((argv) => {
+          if ((argv[argv.indexOf("/v") + 1] ?? "") === "SystemRoot") {
+            return { status: 0, stdout: "    SystemRoot    REG_SZ    not-a-drive\n", stderr: "" };
+          }
+          return machineRootsExec(() => roots)(argv);
+        }),
       /the machine SystemDrive is not-a-drive/,
     );
+  });
+
+  it("an independent product call after a change to the machine roots sees the new roots", (t) => {
+    if (process.platform !== "win32") {
+      t.skip("Windows machine roots");
+      return;
+    }
+    const root = ownerDir("verax-r20-roots-");
+    const filesA = join(root, "files-a");
+    const dataA = join(root, "data-a");
+    const filesB = join(root, "files-b");
+    const dataB = join(root, "data-b");
+    try {
+      mkdirSync(join(filesA, "Verax"), { recursive: true });
+      mkdirSync(join(dataA, "Verax", "state"), { recursive: true });
+      mkdirSync(filesB, { recursive: true });
+      mkdirSync(join(dataB, "Verax", "state"), { recursive: true });
+      let machine: WindowsMachineRoots = { programData: dataA, programFiles: filesA };
+      const exec = machineRootsExec(() => machine);
+      assert.equal(doctorStateTarget({}, "win32", undefined, exec), join(dataA, "Verax", "state"));
+      machine = { programData: dataB, programFiles: filesB };
+      assert.equal(doctorStateTarget({}, "win32", undefined, exec), join(dataB, "Verax", "state"));
+      assert.deepEqual(liveInstalledChecks("win32", {}, exec), []);
+      const refusal = windowsProgramDataRefusal({ ProgramData: dataA, ProgramFiles: filesA }, exec);
+      assert.match(refusal ?? "", /the machine says/);
+      assert.match(refusal ?? "", new RegExp(escapeRegExp(dataB)));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("a read failure after a successful machine-roots read is reported, not hidden", (t) => {
+    if (process.platform !== "win32") {
+      t.skip("Windows machine roots");
+      return;
+    }
+    const root = ownerDir("verax-r20-roots-fail-");
+    const files = join(root, "files");
+    const data = join(root, "data");
+    try {
+      mkdirSync(join(files, "Verax"), { recursive: true });
+      mkdirSync(join(data, "Verax", "state"), { recursive: true });
+      let fail = false;
+      const exec = machineRootsExec(() => {
+        if (fail) return null;
+        return { programData: data, programFiles: files };
+      });
+      assert.equal(doctorStateTarget({}, "win32", undefined, exec), join(data, "Verax", "state"));
+      fail = true;
+      assert.equal(doctorStateTarget({}, "win32", undefined, exec), null);
+      const live = liveInstalledChecks("win32", {}, exec);
+      assert.equal(live.length, 1);
+      assert.equal(live[0]?.id, "install-root");
+      assert.equal(live[0]?.level, "fail");
+      assert.match(live[0]?.detail ?? "", /could not be read/);
+      assert.match(windowsProgramDataRefusal({}, exec) ?? "", /could not be read/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("a failed first machine-roots read in a doctor run is reported even if a later read would succeed", async (t) => {
+    if (process.platform !== "win32") {
+      t.skip("Windows machine roots");
+      return;
+    }
+    const root = ownerDir("verax-r20-doctor-roots-");
+    const files = join(root, "files");
+    const data = join(root, "data");
+    const state = join(root, "state");
+    try {
+      mkdirSync(join(files, "Verax"), { recursive: true });
+      mkdirSync(join(data, "Verax", "state"), { recursive: true });
+      mkdirSync(state, { recursive: true });
+      const succeed = machineRootsExec(() => ({ programData: data, programFiles: files }));
+      let reads = 0;
+      const exec: ToolExec = (argv, stdin, env, cwd) => {
+        const value = argv.includes("/v") ? argv[argv.indexOf("/v") + 1] ?? "" : "";
+        if (value === "ProgramFilesDir" || value === "ProgramData" || value === "SystemRoot") {
+          reads += 1;
+          // The first query fails and stops that read. A later read in the same
+          // doctor run would succeed.
+          if (reads === 1) return { status: 1, stdout: "", stderr: "registry failed\n" };
+          return succeed(argv, stdin, env, cwd);
+        }
+        return { status: 1, stdout: "", stderr: "" };
+      };
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(["doctor"], {
+        elevated: () => false,
+        env: {
+          VERAX_STATE_DIR: state,
+          ProgramData: data,
+          ProgramFiles: files,
+        },
+        exec,
+        stdout: { write: (s) => out.push(String(s)) },
+        stderr: { write: (s) => err.push(String(s)) },
+      });
+      const text = `${out.join("")}${err.join("")}`;
+      assert.notEqual(code, 0, text);
+      assert.match(text, /fail\tinstall-root\t/);
+      assert.match(text, /could not be read/);
+      assert.equal(reads, 1, "a later read in the same doctor run must reuse the recorded failure");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("R20-3 success text escapes a quote inside the token path", () => {

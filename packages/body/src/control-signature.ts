@@ -21,9 +21,10 @@ import {
   indexRemovalMark,
   noteChainRemoval,
   passkeyRemovedAt,
-  readLines,
+  readLedgerLines,
   signedAfterRemovalSegment,
   trustOf,
+  unreadLinesSegment,
 } from "./approval-signature.ts";
 import { historyTail } from "./halt.ts";
 import { INCIDENT_BY } from "./incidents.ts";
@@ -125,6 +126,8 @@ export type ControlSignatureReport = {
   cli: number;
   file: number;
   integrity: number;
+  /** Ledger lines left out for a repeated member name; any makes `ok` false. */
+  unreadLines: number;
   line: string;
   trustSource: "pinned" | "in-ledger" | "none";
   trustNote: string;
@@ -173,15 +176,19 @@ export async function verifyControlSignatures(
   const decisions: SignedDecisionRecord[] = [];
   const inputsByRef = new Map<string, Map<string, ControlOnDisk | null>>();
   const removalByRef = new Map<string, Map<string, string>>();
+  let unreadLines = 0;
   for (const piece of listPieceFiles(stateDir)) {
-    for (const line of readLines(piece.decisions)) {
+    const decisionLines = readLedgerLines(piece.decisions);
+    const inputLines = readLedgerLines(piece.inputs);
+    unreadLines += decisionLines.unread + inputLines.unread;
+    for (const line of decisionLines.lines) {
       try {
         decisions.push(JSON.parse(line) as SignedDecisionRecord);
       } catch {
         // The ledger statement names a line that does not parse.
       }
     }
-    for (const line of readLines(piece.inputs)) {
+    for (const line of inputLines.lines) {
       try {
         const row = JSON.parse(line) as { ref?: unknown; inputs?: { control?: ControlOnDisk } };
         if (typeof row.ref !== "string" || row.inputs === undefined) continue;
@@ -246,7 +253,7 @@ export async function verifyControlSignatures(
   }
 
   return {
-    ok: signedFailed === 0 && signedAfterRemoval === 0,
+    ok: signedFailed === 0 && signedAfterRemoval === 0 && unreadLines === 0,
     signedVerified,
     signedFailed,
     signedAfterRemoval,
@@ -254,7 +261,8 @@ export async function verifyControlSignatures(
     cli,
     file,
     integrity,
-    line: `control signatures   signed-verified ${signedVerified} | signed-failed ${signedFailed} | unsigned-http ${unsignedHttp} | cli ${cli} | file ${file} | integrity ${integrity}${signedAfterRemovalSegment(signedAfterRemoval)}`,
+    unreadLines,
+    line: `control signatures   signed-verified ${signedVerified} | signed-failed ${signedFailed} | unsigned-http ${unsignedHttp} | cli ${cli} | file ${file} | integrity ${integrity}${signedAfterRemovalSegment(signedAfterRemoval)}${unreadLinesSegment(unreadLines)}`,
     trustSource: trust.trustSource,
     trustNote: trust.trustNote,
   };

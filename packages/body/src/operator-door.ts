@@ -22,7 +22,7 @@ import { rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { approvalDispatchArgs, loadApprovalsFromDir, terminalText } from "@verax-ai/proxy";
+import { approvalDispatchArgs, loadApprovalLinesFromDir, terminalText } from "@verax-ai/proxy";
 
 import { boundOnDisk } from "./approval-bound.ts";
 import { asAssertion } from "./approval-signature.ts";
@@ -446,7 +446,8 @@ export async function openOperatorDoor(opts: {
         // A row edited on disk is not listed: what the phone shows is what
         // the signed defer names, and that is what an approval sends.
         const isBound = boundOnDisk(stateDir);
-        const waiting = loadApprovalsFromDir(stateDir)
+        const read = loadApprovalLinesFromDir(stateDir);
+        const waiting = read.rows
           .filter((row) => row.status === "pending" && row.expiresAtMs > at && isBound(row))
           .map((row) => {
             const spend = heldSpend(row);
@@ -463,7 +464,7 @@ export async function openOperatorDoor(opts: {
               ...(spend ? { spend } : {}),
             };
           });
-        send(res, 200, { waiting });
+        send(res, 200, { waiting, ...(read.unread > 0 ? { unreadLines: read.unread } : {}) });
         return;
       }
 
@@ -500,7 +501,12 @@ export async function openOperatorDoor(opts: {
         send(res, 400, { error: "bad-request" });
         return;
       }
-      process.stderr.write(`verax-door: ${terminalText(err instanceof Error ? err.message : "fault")}\n`);
+      const message = err instanceof Error ? err.message : "";
+      if (message.startsWith("ledger-line-repeated-member:")) {
+        send(res, 409, { error: message });
+        return;
+      }
+      process.stderr.write(`verax-door: ${terminalText(message || "fault")}\n`);
       send(res, 500, { error: "fault" });
     }
   });
