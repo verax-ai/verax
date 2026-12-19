@@ -166,7 +166,9 @@ function queryProcessesByMarker(marker: string): MarkedProcess[] {
       {
         encoding: "utf8",
         windowsHide: true,
-        timeout: 20_000,
+        // The first Get-CimInstance on a fresh CI runner has taken more than 20 s (WMI starting up); one query on a warm
+        // machine takes about a second. A query that runs out of time still fails the test below.
+        timeout: 120_000,
         maxBuffer: 20 * 1024 * 1024,
         env: { ...process.env, VERAX_STT_MARKER: marker },
       },
