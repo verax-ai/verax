@@ -25,7 +25,15 @@ import { completeMemoryIntegrityIncident, raiseMemoryIntegrityIncident } from ".
 import { persistPolicySnapshot } from "./policy-store.ts";
 import { inputsPrincipal } from "./inputs-read.ts";
 import { assertRecordKeyTrust, resolveHeadDir } from "./keys.ts";
-import { openMemoryStoreSync, publishMemoryStore, type IntegrityReason, type MemoryStore } from "./memory-store.ts";
+import {
+  drainMemoryWrites,
+  memoryWritesPending,
+  openMemoryStoreSync,
+  publishMemoryStore,
+  stopMemoryWrites,
+  type IntegrityReason,
+  type MemoryStore,
+} from "./memory-store.ts";
 import {
   memoryBelongsToOtherTenant,
   memoryExistsForTenant,
@@ -159,6 +167,13 @@ export function createBodyServices(opts: {
       startMs: window.startMs,
       endMs: window.endMs,
     });
+  };
+  // Set before the open below can fail and close the ledger. Close stops new
+  // puts and waits for one already inside a lock before it drops the lock.
+  ledger.quiesce = {
+    stop: () => stopMemoryWrites(opts.stateDir),
+    pending: () => memoryWritesPending(opts.stateDir),
+    drain: () => drainMemoryWrites(opts.stateDir),
   };
   let store: MemoryStore;
   const now = opts.now ?? (() => Date.now());

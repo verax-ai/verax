@@ -9,7 +9,16 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { bodyVersion } from "./body-version.ts";
 import { assertAlarmWebhookUrl } from "./alarm-webhook.ts";
 import { isLoopbackHost, type BodyConfig } from "./config.ts";
-import { contentLengthOverLimit, MAX_BODY_BYTES, readJsonBody, send } from "./http-io.ts";
+import { stopBufferingBody } from "./refusal.ts";
+import {
+  contentLengthOverLimit,
+  MAX_BODY_BYTES,
+  operatorDoorHandlersSettled,
+  readJsonBody,
+  requestsSettled,
+  send,
+  trackRequest,
+} from "./http-io.ts";
 import { openOperatorDoor } from "./operator-door.ts";
 import { handleApprove, handleApproveChallenge, handleControl, type OperatorRequest } from "./operator-handlers.ts";
 import { boundOnDisk } from "./approval-bound.ts";
@@ -537,6 +546,55 @@ function witnessPublicKeysFor(stateDir: string, keysDir: string): string[] {
   return found;
 }
 
+/**
+ * Node stops its header and request timeouts once `close()` has started, so a
+ * client that sends its headers or its body a line at a time could hold the
+ * close for as long as it keeps sending. After this grace the remaining
+ * connections of both listeners are closed. Handlers that are already running
+ * still finish, and the ledger still waits for them before it closes.
+ */
+export const CLOSE_GRACE_MS = 5_000;
+
+type JsonBody =
+  | { ok: true; value: unknown }
+  | { ok: false; tooLarge: true }
+  | { ok: false; bad: true };
+
+/**
+ * What an aborted message already holds. `read` does not ask the socket for
+ * more, so a bearer that has not passed cannot be used to pull the rest.
+ */
+function takeBuffered(req: IncomingMessage): Buffer | "too-large" | undefined {
+  const parts: Buffer[] = [];
+  let seen = 0;
+  try {
+    for (;;) {
+      const chunk = req.read() as Buffer | string | null;
+      if (chunk === null) break;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      seen += buf.length;
+      if (seen > MAX_BODY_BYTES) return "too-large";
+      parts.push(buf);
+    }
+  } catch {
+    return undefined;
+  }
+  if (parts.length === 0) return undefined;
+  const only = parts[0];
+  if (parts.length === 1 && only !== undefined) return only;
+  return Buffer.concat(parts, seen);
+}
+
+function jsonFromBytes(buf: Buffer | undefined): JsonBody {
+  if (buf === undefined || buf.length === 0) return { ok: true, value: undefined };
+  if (buf.length > MAX_BODY_BYTES) return { ok: false, tooLarge: true };
+  try {
+    return { ok: true, value: JSON.parse(buf.toString("utf8")) };
+  } catch {
+    return { ok: false, bad: true };
+  }
+}
+
 export async function listen(config: BodyConfig): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
   // Keys first: a weights mismatch signs its incident with the record key
@@ -628,7 +686,13 @@ export async function listen(config: BodyConfig): Promise<Server> {
     );
   } catch (err) {
     await Promise.resolve(services.stopAlarms()).catch(() => undefined);
-    services.ledger.close();
+    try {
+      await services.ledger.close();
+    } catch (closeErr) {
+      process.stderr.write(
+        `verax: ledger close: ${terminalText(closeErr instanceof Error ? closeErr.message : "fault")}\n`,
+      );
+    }
     await closeAll(sessions);
     throw err;
   }
@@ -692,11 +756,17 @@ export async function listen(config: BodyConfig): Promise<Server> {
     });
   };
 
-  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const inflight = new Set<Promise<void>>();
+  // The port from listen. server.address() is null once close has started.
+  let boundPort = 0;
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    trackRequest(inflight, (async () => {
     try {
       if (isLoopbackHost(config.bindHost)) {
         const hostHeader = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
-        const listenPort = (server.address() as AddressInfo).port;
+        // close() clears server.address() while a connection can still deliver
+        // one more request. The host check keeps the port from listen.
+        const listenPort = boundPort;
         const hostDecision = loopbackHostDecision(hostHeader, listenPort);
         if (hostDecision === "deny") {
           send(res, 400, { error: "host-not-allowed" });
@@ -719,6 +789,13 @@ export async function listen(config: BodyConfig): Promise<Server> {
         req.resume();
         return;
       }
+      // Bytes a POST /mcp client had already delivered if it dropped the socket
+      // while the bearer was being checked. The socket is not read until
+      // verify, the revocation check and the stale check have passed.
+      // No token, no read.
+      let carried: Buffer | undefined;
+      let carriedTooLarge = false;
+      let retainCarried = false;
       if (req.method === "GET" && url.pathname === "/healthz") {
       // Local mode reads VERAX_JWKS_FILE. Any process that can read that key
       // file can mint verax:audit, so counts are not a door here: liveness only.
@@ -838,19 +915,38 @@ export async function listen(config: BodyConfig): Promise<Server> {
       !apiResume &&
       !apiControlChallenge
     ) {
+      await stopBufferingBody(req, res);
       send(res, 404, { error: "not-found" });
       return;
     }
     const token = readBearer(req.headers.authorization);
     if (!token) {
+      await stopBufferingBody(req, res);
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
+    }
+    if (req.method === "POST" && url.pathname === "/mcp") {
+      retainCarried = true;
+      req.once("aborted", () => {
+        if (!retainCarried) return;
+        const taken = takeBuffered(req);
+        if (taken === "too-large") {
+          carriedTooLarge = true;
+          carried = undefined;
+          return;
+        }
+        carried = taken;
+      });
     }
     let verified: Awaited<ReturnType<typeof verify>>;
     try {
       verified = await verify(token);
     } catch {
+      retainCarried = false;
+      carried = undefined;
+      carriedTooLarge = false;
+      await stopBufferingBody(req, res);
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
@@ -858,18 +954,33 @@ export async function listen(config: BodyConfig): Promise<Server> {
     const jti = typeof verified.payload.jti === "string" ? verified.payload.jti : "";
     const refusal = revocationRefusal(config.stateDir, jti);
     if (refusal === "revocation-unreadable") {
+      retainCarried = false;
+      carried = undefined;
+      carriedTooLarge = false;
+      await stopBufferingBody(req, res);
       process.stderr.write("verax: revocation-unreadable\n");
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "revocation-unreadable" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
     }
     if (jti === "" || refusal === "revoked") {
+      retainCarried = false;
+      carried = undefined;
+      carriedTooLarge = false;
+      await stopBufferingBody(req, res);
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
     }
+    const dropCarried = (): void => {
+      retainCarried = false;
+      carried = undefined;
+      carriedTooLarge = false;
+    };
     const refuseStaleBearer = async (): Promise<boolean> => {
       if (bearerStillLive(verified.payload, config.stateDir)) return false;
+      dropCarried();
+      await stopBufferingBody(req, res);
       await bumpUnauthenticated(config.stateDir);
       send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return true;
@@ -881,10 +992,13 @@ export async function listen(config: BodyConfig): Promise<Server> {
       config.jwksFile &&
       (verified.principal.scopes.has("verax:approve") || verified.principal.scopes.has("verax:audit"))
     ) {
+      dropCarried();
+      await stopBufferingBody(req, res);
       send(res, 403, { error: "local-mode-operator-scope" });
       return;
     }
     try {
+      if (await refuseStaleBearer()) return;
       const operatorRequest: OperatorRequest = {
         req,
         res,
@@ -1015,7 +1129,22 @@ export async function listen(config: BodyConfig): Promise<Server> {
         enableJsonResponse: true,
       });
       await mcp.connect(transport);
-      const parsed = req.method === "POST" ? await readJsonBody(req, MAX_BODY_BYTES) : { ok: true as const, value: undefined };
+      if (await refuseStaleBearer()) return;
+      // This handler is already in the in-flight set. The read starts only
+      // after verify, revocation and the stale check, so a close that is
+      // waiting stays on the same handler and still sees this read.
+      // A client that dropped during the check left its already-received
+      // bytes on the message; those are parsed here and the socket is not read.
+      let parsed: JsonBody;
+      if (req.method !== "POST") {
+        parsed = { ok: true, value: undefined };
+      } else if (carriedTooLarge) {
+        parsed = { ok: false, tooLarge: true };
+      } else if (req.aborted) {
+        parsed = jsonFromBytes(carried);
+      } else {
+        parsed = await readJsonBody(req, MAX_BODY_BYTES);
+      }
       if (await refuseStaleBearer()) return;
       if (parsed.ok === false && "tooLarge" in parsed) {
         send(res, 413, { error: "payload-too-large" });
@@ -1105,6 +1234,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
     } finally {
       // Swallow so a bad Host cannot reject the request listener.
     }
+    })());
   });
 
   server.requestTimeout = REQUEST_TIMEOUT_MS;
@@ -1121,37 +1251,73 @@ export async function listen(config: BodyConfig): Promise<Server> {
       // A stuck retry timer must not hide the ledger close.
     }
   };
-  const closeLedger = (): void => {
+  const closeLedger = async (): Promise<void> => {
     try {
-      services.ledger.close();
+      await services.ledger.close();
     } catch (err) {
       process.stderr.write(`verax: ledger close: ${terminalText(err instanceof Error ? err.message : "fault")}\n`);
     }
   };
+  // The door is opened below. Close reads it when shutdown runs, which is
+  // after that assignment. A connection still on the door holds the ledger
+  // lock: the callback is not called until the door, the alarms, and the
+  // accepted ledger writes have finished.
+  let door: Server | null = null;
+  const closeListener = (http: Server): Promise<void> =>
+    new Promise((resolve) => {
+      try {
+        http.close(() => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  // The handler wait used to start here, beside the socket close. A keep-alive
+  // connection can deliver a request after that wait has seen an empty set and
+  // before the socket is gone. The ledger stays open until both listeners'
+  // sockets have closed and the handlers those sockets started have finished.
+  let doorSockets: Promise<void> | undefined;
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
+    if (!doorSockets) {
+      doorSockets = door ? closeListener(door) : Promise.resolve();
+    }
+    const grace = setTimeout(() => {
+      server.closeAllConnections();
+      door?.closeAllConnections();
+    }, CLOSE_GRACE_MS);
+    grace.unref();
     return rawClose((err?: Error) => {
-      void stopAlarms()
-        .catch(() => undefined)
-        .then(() => {
-          closeLedger();
-          if (callback) callback(err);
-        });
+      void doorSockets!.then(async () => {
+        clearTimeout(grace);
+        await requestsSettled(inflight);
+        if (door) await operatorDoorHandlersSettled(door);
+        // Downstream sessions close after the handlers that use them, not on
+        // the server close event: the grace above can end the connections while
+        // a handler still waits on a downstream call.
+        await closeAll(sessions);
+        await stopAlarms();
+        await closeLedger();
+      }).finally(() => {
+        callback?.(err);
+      });
     });
   }) as Server["close"];
-  server.on("close", () => {
-    void closeAll(sessions);
-  });
   const stopStart = async (): Promise<void> => {
+    if (door) {
+      const doorGrace = setTimeout(() => door?.closeAllConnections(), CLOSE_GRACE_MS);
+      doorGrace.unref();
+      await closeListener(door);
+      clearTimeout(doorGrace);
+      await operatorDoorHandlersSettled(door);
+    }
     await stopAlarms();
-    closeLedger();
+    await closeLedger();
     await closeAll(sessions);
   };
   // A door that was asked for and cannot open stops the start: an operator
   // who expects to approve from away must not find that out with a call held.
   // It opens before the main listener answers anything, so a body whose
   // /healthz answers has its door, and the port is not someone else's.
-  let door: Server | null = null;
   if (config.operatorDoor) {
     try {
       door = await openOperatorDoor({ door: config.operatorDoor, stateDir: config.stateDir, services });
@@ -1159,9 +1325,6 @@ export async function listen(config: BodyConfig): Promise<Server> {
       await stopStart();
       throw err;
     }
-    const opened = door;
-    // First among the close listeners: the door shuts even when closing the ledger throws.
-    server.prependOnceListener("close", () => opened.close());
   }
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1169,7 +1332,6 @@ export async function listen(config: BodyConfig): Promise<Server> {
       server.listen(config.bindPort, config.bindHost, () => resolve());
     });
   } catch (err) {
-    door?.close();
     await stopStart();
     throw err;
   }
@@ -1178,6 +1340,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     throw new Error("listen-port");
   }
+  boundPort = bound.port;
   try {
     services.ledger.recordListenPort(bound.port);
     const stopHeartbeat = startHeartbeat(services.ledger);

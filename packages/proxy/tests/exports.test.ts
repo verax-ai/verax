@@ -64,6 +64,9 @@ const ALLOWED = new Set([
   "checkpointsPath",
   "signEffectAttestation",
   "diskProbe",
+  // The body's shutdown test holds an append open on the running server.
+  // The ledger calls this same function.
+  "ledgerOpen",
   // The body reads inputs.jsonl from its end for a ledger window; the reader
   // goes through the ledgerFs seam, so it has to be this package's.
   "readLedgerTail",

@@ -26,7 +26,10 @@ function yeniSunucu() {
         inputSchema: {
           type: "object",
           additionalProperties: false,
-          properties: { q: { type: "string", description: "The query echoed back." } },
+          properties: {
+            q: { type: "string", description: "The query echoed back." },
+            delayMs: { type: "number", description: "Milliseconds to wait before answering." },
+          },
           required: ["q"],
         },
       },
@@ -35,6 +38,9 @@ function yeniSunucu() {
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     if (request.params.name !== "lookup") throw new Error(`unknown-tool:${request.params.name}`);
     const args = request.params.arguments ?? {};
+    if (typeof args.delayMs === "number" && args.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, args.delayMs));
+    }
     return { content: [{ type: "text", text: JSON.stringify({ found: true, q: args.q ?? null }) }] };
   });
   return server;
