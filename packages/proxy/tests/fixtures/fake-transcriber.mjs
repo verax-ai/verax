@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Stand-in for a local speech-to-text command (tests only).
-// argv: <file> <mode> [<report.json>]
+// argv: <file> <mode> [<report.json> [<marker>]]
 //   ok    prints the transcript in transcript-tr.txt (a real large-v3-turbo transcript
 //         of a synthetic Turkish recording that carries test values only)
 //   empty prints nothing; fail exits 1; slow waits 10 s, then prints
@@ -10,31 +10,44 @@
 //         for 30 s, then waits like slow
 // With a report path it writes what it was given, so a test can check the file
 // it read, its size, and that the file is gone after the call.
+// With a marker it puts that token on the child's command line (after the file
+// in tree mode, so the child still opens the same file) and writes the child
+// pid beside the report as soon as spawn returns.
 
 import { spawn } from "node:child_process";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [file, mode = "ok", report] = process.argv.slice(2);
+const [file, mode = "ok", report, marker] = process.argv.slice(2);
 const here = dirname(fileURLToPath(import.meta.url));
+
+function recordHolderPid(pid) {
+  if (report && pid !== undefined) writeFileSync(`${report}.holder.pid`, String(pid), "utf8");
+}
 
 let holderPid;
 if (mode === "tree") {
-  const holder = spawn(
-    process.execPath,
-    ["-e", "require('node:fs').openSync(process.argv[1], 'r'); setTimeout(() => {}, 30000)", file],
-    { stdio: "ignore" },
-  );
+  const holderArgs = [
+    "-e",
+    "require('node:fs').openSync(process.argv[1], 'r'); setTimeout(() => {}, 30000)",
+    file,
+  ];
+  if (marker) holderArgs.push(marker);
+  const holder = spawn(process.execPath, holderArgs, { stdio: "ignore" });
   holderPid = holder.pid;
+  recordHolderPid(holderPid);
 }
 if (mode === "escape") {
-  const escaped = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+  const escapedArgs = ["-e", "setTimeout(() => {}, 30000)"];
+  if (marker) escapedArgs.push(marker);
+  const escaped = spawn(process.execPath, escapedArgs, {
     detached: true,
     stdio: ["ignore", "inherit", "ignore"],
   });
   escaped.unref();
   holderPid = escaped.pid;
+  recordHolderPid(holderPid);
 }
 
 if (report) {

@@ -1,4 +1,6 @@
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -60,9 +62,21 @@ function policy(doc: Record<string, unknown> = {}, ruleExtra: Record<string, unk
   );
 }
 
-function transcriber(mode: "ok" | "fail" | "empty" | "slow" | "tree" | "escape", report?: string, timeoutMs = 20_000) {
+function transcriber(
+  mode: "ok" | "fail" | "empty" | "slow" | "tree" | "escape",
+  report?: string,
+  timeoutMs = 20_000,
+  marker?: string,
+) {
   return {
-    command: [process.execPath, FAKE_TRANSCRIBER, "{file}", mode, ...(report ? [report] : [])],
+    command: [
+      process.execPath,
+      FAKE_TRANSCRIBER,
+      "{file}",
+      mode,
+      ...(report ? [report] : []),
+      ...(marker ? [marker] : []),
+    ],
     timeoutMs,
   };
 }
@@ -119,7 +133,112 @@ function textOf(res: ToolResult): string {
 }
 
 function readReport(path: string): { file: string; size: number; base64: string; dirMode: number } {
-  return JSON.parse(readFileSync(path, "utf8")) as { file: string; size: number; base64: string; dirMode: number };
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (err) {
+    const code = err && typeof err === "object" && "code" in err ? (err as { code?: string }).code : undefined;
+    if (code === "ENOENT") {
+      throw new Error("the stand-in was stopped before it wrote its report");
+    }
+    throw err;
+  }
+  return JSON.parse(raw) as { file: string; size: number; base64: string; dirMode: number };
+}
+
+const PROCESS_MARKER = /^[A-Za-z0-9._-]+$/;
+
+type MarkedProcess = { pid: number; commandLine: string };
+
+function queryProcessesByMarker(marker: string): MarkedProcess[] {
+  if (!PROCESS_MARKER.test(marker)) {
+    throw new Error(`process marker is not a safe token: ${marker}`);
+  }
+  if (process.platform === "win32") {
+    const queried = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $m = [Environment]::GetEnvironmentVariable('VERAX_STT_MARKER'); if ([string]::IsNullOrEmpty($m)) { throw 'VERAX_STT_MARKER is empty' }; Get-CimInstance -ClassName Win32_Process | ForEach-Object { if ($_.CommandLine -and $_.CommandLine.Contains($m)) { Write-Output ($_.ProcessId.ToString() + [char]9 + $_.CommandLine) } }",
+      ],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 20_000,
+        maxBuffer: 20 * 1024 * 1024,
+        env: { ...process.env, VERAX_STT_MARKER: marker },
+      },
+    );
+    if (queried.error) throw new Error(`process query failed: ${queried.error.message}`);
+    if (queried.status !== 0) {
+      throw new Error(`process query failed: ${(queried.stderr || queried.stdout || `exit ${queried.status}`).trim()}`);
+    }
+    return parseMarkedProcesses(queried.stdout ?? "", marker);
+  }
+  // ww: no width limit, so a marker at the end of a long command line is not cut off.
+  const queried = spawnSync("ps", ["-axww", "-o", "pid=", "-o", "command="], {
+    encoding: "utf8",
+    timeout: 20_000,
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (queried.error) throw new Error(`process query failed: ${queried.error.message}`);
+  if (queried.status !== 0) {
+    throw new Error(`process query failed: ${(queried.stderr || queried.stdout || `exit ${queried.status}`).trim()}`);
+  }
+  return parseMarkedProcesses(queried.stdout ?? "", marker);
+}
+
+function parseMarkedProcesses(stdout: string, marker: string): MarkedProcess[] {
+  const found: MarkedProcess[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const tab = line.indexOf("\t");
+    let pidText: string;
+    let commandLine: string;
+    if (tab >= 0) {
+      pidText = line.slice(0, tab).trim();
+      commandLine = line.slice(tab + 1);
+    } else {
+      const matched = line.trim().match(/^(\d+)\s+(.*)$/);
+      if (!matched) continue;
+      pidText = matched[1]!;
+      commandLine = matched[2]!;
+    }
+    const pid = Number(pidText);
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    if (!commandLine.includes(marker)) continue;
+    found.push({ pid, commandLine });
+  }
+  return found;
+}
+
+function killPid(pid: number): void {
+  try {
+    process.kill(pid);
+  } catch {
+    // Already gone.
+  }
+}
+
+async function stopProcessesMarked(marker: string, pidFile: string): Promise<MarkedProcess[]> {
+  if (existsSync(pidFile)) {
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) killPid(pid);
+  }
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const found = queryProcessesByMarker(marker);
+    if (found.length === 0) return [];
+    for (const proc of found) killPid(proc.pid);
+    if (Date.now() >= deadline) return queryProcessesByMarker(marker);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+function newProcessMarker(): string {
+  return `verax-stt-${randomUUID()}`;
 }
 
 describe("result classes: the policy document", () => {
@@ -583,47 +702,68 @@ describe("result classes: audio", () => {
 
   it("a timed-out transcriber is stopped with every process it started, and no file is left", async () => {
     const report = join(mkdtempSync(join(tmpdir(), "verax-stt-")), "report.json");
+    const marker = newProcessMarker();
     const { proxy } = harness(
-      policy({ resultClasses: ALL_MASK, media: { audio: "transcribe", transcriber: transcriber("tree", report, 1_000) } }),
+      policy({
+        resultClasses: ALL_MASK,
+        media: { audio: "transcribe", transcriber: transcriber("tree", report, 3_000, marker) },
+      }),
       result([AUDIO_BLOCK]),
     );
-    const res = await proxy.call(CALL, P);
-    assert.equal(textOf(res), "[audio withheld: transcriber-failed]");
-    const seen = readReport(report) as ReturnType<typeof readReport> & { holderPid?: number };
-    assert.equal(typeof seen.holderPid, "number", "the stand-in did not start its child");
-    let holderAlive = true;
-    for (let i = 0; i < 30 && holderAlive; i += 1) {
-      try {
-        process.kill(seen.holderPid!, 0);
-        await new Promise((r) => setTimeout(r, 100));
-      } catch {
-        holderAlive = false;
+    try {
+      const res = await proxy.call(CALL, P);
+      assert.equal(textOf(res), "[audio withheld: transcriber-failed]");
+      const seen = readReport(report) as ReturnType<typeof readReport> & { holderPid?: number };
+      assert.equal(typeof seen.holderPid, "number", "the stand-in did not start its child");
+      let holderAlive = true;
+      for (let i = 0; i < 30 && holderAlive; i += 1) {
+        try {
+          process.kill(seen.holderPid!, 0);
+          await new Promise((r) => setTimeout(r, 100));
+        } catch {
+          holderAlive = false;
+        }
       }
+      assert.equal(holderAlive, false, "the transcriber's child still runs and holds the recording");
+      assert.equal(existsSync(dirname(seen.file)), false, "the temporary directory is still on disk");
+    } finally {
+      const left = await stopProcessesMarked(marker, `${report}.holder.pid`);
+      assert.equal(
+        left.length,
+        0,
+        `a process this test started is still running: ${left.map((p) => `${p.pid} ${p.commandLine}`).join(" | ")}`,
+      );
     }
-    if (holderAlive) process.kill(seen.holderPid!);
-    assert.equal(holderAlive, false, "the transcriber's child still runs and holds the recording");
-    assert.equal(existsSync(dirname(seen.file)), false, "the temporary directory is still on disk");
   });
 
   it("a timed-out transcriber whose child escaped with stdout open does not hold the call past the timeout", async () => {
     const report = join(mkdtempSync(join(tmpdir(), "verax-stt-")), "report.json");
+    const marker = newProcessMarker();
     const { proxy } = harness(
-      policy({ resultClasses: ALL_MASK, media: { audio: "transcribe", transcriber: transcriber("escape", report, 1_000) } }),
+      policy({
+        resultClasses: ALL_MASK,
+        media: { audio: "transcribe", transcriber: transcriber("escape", report, 3_000, marker) },
+      }),
       result([AUDIO_BLOCK]),
     );
     const started = Date.now();
     let res: ToolResult | undefined;
+    let elapsed = -1;
     try {
       res = await proxy.call(CALL, P);
-    } finally {
+      elapsed = Date.now() - started;
+      // Without this the test would pass when the stand-in was stopped before it started the child that holds stdout.
       const seen = readReport(report) as ReturnType<typeof readReport> & { holderPid?: number };
-      try {
-        if (seen.holderPid !== undefined) process.kill(seen.holderPid);
-      } catch {
-        // Already gone.
-      }
+      assert.equal(typeof seen.holderPid, "number", "the stand-in did not start its child");
+    } finally {
+      const left = await stopProcessesMarked(marker, `${report}.holder.pid`);
+      assert.equal(
+        left.length,
+        0,
+        `a process this test started is still running: ${left.map((p) => `${p.pid} ${p.commandLine}`).join(" | ")}`,
+      );
     }
-    assert.ok(Date.now() - started < 8_000, `the call waited ${Date.now() - started} ms for a timeout of 1000 ms`);
+    assert.ok(elapsed < 8_000, `the call waited ${elapsed} ms for a timeout of 3000 ms`);
     assert.equal(textOf(res), "[audio withheld: transcriber-failed]");
   });
 
