@@ -79,7 +79,7 @@ const DARWIN_STATE = "/Library/Application Support/Verax/state";
 const DARWIN_MARKER = "/Library/Verax/install.json";
 const DARWIN_PLIST = "/Library/LaunchDaemons/com.verax-ai.body.plist";
 
-const WIN32_TOOLS = ["whoami", "icacls", "schtasks", "net", "fsutil", "powershell", "netstat"] as const;
+const WIN32_TOOLS = ["whoami", "icacls", "schtasks", "net", "fsutil", "powershell", "netstat", "reg"] as const;
 const LINUX_TOOLS = ["useradd", "userdel", "groupdel", "chown", "chmod", "id", "getent", "stat", "find", "systemctl", "journalctl", "getenforce", "ps", "ausearch"] as const;
 const DARWIN_TOOLS = ["dscl", "launchctl", "chown", "chmod", "id", "stat", "plutil", "lsof"] as const;
 const LINUX_TOOL_DIRS = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"] as const;
@@ -250,37 +250,46 @@ function expandMachineRoot(raw: string, drive: string, label: string): string {
   return expanded;
 }
 
-const MACHINE_ROOTS_SCRIPT = [
-  "$ErrorActionPreference = 'Stop'",
-  psModuleImports(["Microsoft.PowerShell.Management"]),
-  "$files = (Get-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion').GetValue('ProgramFilesDir', $null, 'DoNotExpandEnvironmentNames')",
-  "$data = (Get-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList').GetValue('ProgramData', $null, 'DoNotExpandEnvironmentNames')",
-  "$root = (Get-Item -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion').GetValue('SystemRoot', $null, 'DoNotExpandEnvironmentNames')",
-  "if ($root -notmatch '^[A-Za-z]:\\\\') { throw 'SystemRoot does not name a drive' }",
-  "$drive = $root.Substring(0, 2)",
-  "Write-Output ('ProgramFilesDir=' + $files)",
-  "Write-Output ('ProgramData=' + $data)",
-  "Write-Output ('SystemDrive=' + $drive)",
-].join("; ");
+const MACHINE_ROOT_QUERIES = [
+  { key: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion", name: "ProgramFilesDir" },
+  { key: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", name: "ProgramData" },
+  { key: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", name: "SystemRoot" },
+] as const;
 
-/** HKLM ProgramFilesDir and ProfileList ProgramData, read without expansion. The drive is the drive of SystemRoot. */
-export function readWindowsMachineRoots(exec: ToolExec = defaultExec): WindowsMachineRoots {
-  const ran = exec(toolArgv("powershell", ["-NoProfile", "-NonInteractive", "-Command", MACHINE_ROOTS_SCRIPT], "win32"));
+/** `reg query` prints the value name, type, and unexpanded data. */
+function parseRegQuerySz(stdout: string, name: string): string {
+  const line = stdout
+    .split(/\r?\n/)
+    .map((item) => item.trim())
+    .find((item) => item.startsWith(`${name} `) || item.startsWith(`${name}\t`));
+  if (line === undefined) return "";
+  const match = line.match(new RegExp(`^${name}\\s+REG_(?:EXPAND_)?SZ\\s+(.*)$`, "i"));
+  return match?.[1]?.trim() ?? "";
+}
+
+function readHklmSz(exec: ToolExec, key: string, name: string): string {
+  const view = process.arch === "ia32" ? [] : ["/reg:64"];
+  const ran = exec(toolArgv("reg", ["query", key, "/v", name, ...view], "win32"));
   if ((ran.status ?? 1) !== 0) {
     throw new SystemToolError("refusing: the machine ProgramData and ProgramFiles could not be read");
   }
-  const lines = `${ran.stdout ?? ""}`.split(/\r?\n/).map((line) => line.trim());
-  const pick = (key: string): string => {
-    const line = lines.find((item) => item.startsWith(`${key}=`));
-    const value = line?.slice(key.length + 1).trim() ?? "";
-    if (value === "") throw new SystemToolError(`refusing: the machine ${key} is empty`);
-    return value;
-  };
-  const drive = pick("SystemDrive");
+  return parseRegQuerySz(`${ran.stdout ?? ""}`, name);
+}
+
+/** HKLM ProgramFilesDir and ProfileList ProgramData, read without expansion. The drive is the drive of SystemRoot. */
+export function readWindowsMachineRoots(exec: ToolExec = defaultExec): WindowsMachineRoots {
+  const files = readHklmSz(exec, MACHINE_ROOT_QUERIES[0].key, MACHINE_ROOT_QUERIES[0].name);
+  const data = readHklmSz(exec, MACHINE_ROOT_QUERIES[1].key, MACHINE_ROOT_QUERIES[1].name);
+  const root = readHklmSz(exec, MACHINE_ROOT_QUERIES[2].key, MACHINE_ROOT_QUERIES[2].name);
+  if (files === "") throw new SystemToolError("refusing: the machine ProgramFilesDir is empty");
+  if (data === "") throw new SystemToolError("refusing: the machine ProgramData is empty");
+  if (root === "") throw new SystemToolError("refusing: the machine SystemDrive is empty");
+  if (!/^[A-Za-z]:\\/.test(root)) throw new SystemToolError(`refusing: the machine SystemDrive is ${root}`);
+  const drive = root.slice(0, 2);
   if (!/^[A-Za-z]:$/.test(drive)) throw new SystemToolError(`refusing: the machine SystemDrive is ${drive}`);
   return {
-    programFiles: expandMachineRoot(pick("ProgramFilesDir"), drive, "ProgramFiles"),
-    programData: expandMachineRoot(pick("ProgramData"), drive, "ProgramData"),
+    programFiles: expandMachineRoot(files, drive, "ProgramFiles"),
+    programData: expandMachineRoot(data, drive, "ProgramData"),
   };
 }
 
@@ -2612,7 +2621,7 @@ export type WindowsPowerShellScript = { id: string; script: string };
 
 /**
  * Every PowerShell -Command install.ts runs, with sample paths.
- * Call sites: readWindowsMachineRoots, windowsSddlArgv, windowsSddlBatchArgv,
+ * Call sites: windowsSddlArgv, windowsSddlBatchArgv,
  * windowsPowerShellArgv (accounts, task registration and start, parent module create and confirm), ownerModeLine,
  * the service SID lookup in execute, directoryOwnerSid, the ProfileImagePath lookup,
  * and windowsServiceSid. desktop.ts local account SIDs are a separate command.
@@ -2620,7 +2629,6 @@ export type WindowsPowerShellScript = { id: string; script: string };
 export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
   const temp = "C:\\ProgramData\\Verax\\install-tmp";
   return [
-    { id: "machine-roots", script: MACHINE_ROOTS_SCRIPT },
     { id: "sddl", script: windowsSddlArgv("C:\\ProgramData\\Verax").at(-1) ?? "" },
     { id: "sddl-batch", script: windowsSddlBatchArgv(["C:\\ProgramData\\Verax"]).at(-1) ?? "" },
     { id: "acl-owner", script: aclOwnerCommand("C:\\ProgramData\\Verax") },
@@ -7357,13 +7365,16 @@ export function liveInstalledChecks(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
   exec: ToolExec = defaultExec,
+  machine?: WindowsMachineRoots,
+  machineReadError?: string,
 ): BoundaryCheck[] {
   let codeDir: string;
   let stateDir: string;
   try {
-    const machine = platform === "win32" ? readWindowsMachineRoots(exec) : undefined;
-    codeDir = codeDirFor(platform, env, undefined, machine);
-    stateDir = stateDirFor(platform, env, undefined, machine);
+    if (platform === "win32" && machineReadError) throw new SystemToolError(machineReadError);
+    const roots = platform === "win32" ? (machine ?? readWindowsMachineRoots(exec)) : undefined;
+    codeDir = codeDirFor(platform, env, undefined, roots);
+    stateDir = stateDirFor(platform, env, undefined, roots);
   } catch (err) {
     if (err instanceof SystemToolError) {
       return [{ id: "install-root", level: "fail", detail: err.message.trim() }];
@@ -7462,12 +7473,19 @@ export function liveInstalledChecks(
   });
 }
 
-export function doctorStateTarget(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): string | null {
+export function doctorStateTarget(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+  machine?: WindowsMachineRoots,
+  exec: ToolExec = defaultExec,
+  machineReadError?: string,
+): string | null {
   const named = env.VERAX_STATE_DIR?.trim() ?? "";
   if (named !== "") return named;
   try {
-    const machine = platform === "win32" ? readWindowsMachineRoots() : undefined;
-    const installed = stateDirFor(platform, env, undefined, machine);
+    if (platform === "win32" && machineReadError) return null;
+    const roots = platform === "win32" ? (machine ?? readWindowsMachineRoots(exec)) : undefined;
+    const installed = stateDirFor(platform, env, undefined, roots);
     return directoryAccess(installed) === "missing" ? null : installed;
   } catch (err) {
     if (err instanceof SystemToolError) return null;

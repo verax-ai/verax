@@ -1,7 +1,7 @@
 import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { defaultElevated, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner } from "./install.ts";
+import { defaultElevated, defaultExec, readWindowsMachineRoots, SystemToolError, windowsAgentTokenPath, windowsFileOwner, type ToolExec, type WindowsMachineRoots } from "./install.ts";
 import { readLogTail } from "./body-log.ts";
 import {
   anchorsPath,
@@ -46,6 +46,12 @@ export type DoctorOptions = {
   elevated?: () => boolean;
   /** Whether this user owns the record key. Asked only when the key cannot be opened. */
   keyOwner?: (path: string) => "self" | "other" | "unknown";
+  /** Machine ProgramData and Program Files. When omitted, doctor reads HKLM. */
+  windowsMachineRoots?: WindowsMachineRoots;
+  /** Recorded HKLM read failure for this doctor run. Later checks reuse it and do not read again. */
+  windowsMachineReadError?: string;
+  /** System-tool runner for an HKLM read. Used only when roots and a recorded failure are both absent. */
+  exec?: ToolExec;
 };
 
 export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts: DoctorOptions = {}): DoctorCheck[] {
@@ -354,7 +360,7 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
     }
   }
 
-  checks.push(...jwksFileChecks(env, stateDir));
+  checks.push(...jwksFileChecks(env, stateDir, opts.windowsMachineRoots, opts.windowsMachineReadError, opts.exec));
 
   return checks;
 }
@@ -462,7 +468,13 @@ function fetchesUnversionedPackage(command: string, args: readonly string[]): bo
   return base === "npx" ? !npxVersioned(spec) : !uvxVersioned(spec);
 }
 
-function jwksFileChecks(env: NodeJS.ProcessEnv, stateDir: string): DoctorCheck[] {
+function jwksFileChecks(
+  env: NodeJS.ProcessEnv,
+  stateDir: string,
+  machine?: WindowsMachineRoots,
+  machineReadError?: string,
+  exec: ToolExec = defaultExec,
+): DoctorCheck[] {
   const file = env.VERAX_JWKS_FILE?.trim() ?? "";
   if (file === "") return [];
   const out: DoctorCheck[] = [];
@@ -484,7 +496,7 @@ function jwksFileChecks(env: NodeJS.ProcessEnv, stateDir: string): DoctorCheck[]
     detail: parses ? `VERAX_JWKS_FILE ${file} parses kid ${kid}` : `VERAX_JWKS_FILE ${file} does not parse`,
   });
   if (stateDir === "") return out;
-  const candidates = [agentTokenOnDisk(env), join(stateDir, "local-issuer", "agent.token")].filter(
+  const candidates = [agentTokenOnDisk(env, machine, machineReadError, exec), join(stateDir, "local-issuer", "agent.token")].filter(
     (file): file is string => file !== null,
   );
   const tokenPath = candidates.find((file) => existsSync(file));
@@ -502,12 +514,18 @@ function jwksFileChecks(env: NodeJS.ProcessEnv, stateDir: string): DoctorCheck[]
 }
 
 /** Install token: ProgramData on Windows, `~/.verax/agent.token` on Linux and macOS. */
-function agentTokenOnDisk(env: NodeJS.ProcessEnv): string | null {
+function agentTokenOnDisk(
+  env: NodeJS.ProcessEnv,
+  machine?: WindowsMachineRoots,
+  machineReadError?: string,
+  exec: ToolExec = defaultExec,
+): string | null {
   if (process.platform === "win32") {
     const sid = env.VERAX_USER_SID?.trim().replace(/^\*/, "") ?? "";
     if (!/^S-1-[0-9-]+$/i.test(sid)) return null;
     try {
-      return windowsAgentTokenPath(env, sid, readWindowsMachineRoots());
+      if (machineReadError) return null;
+      return windowsAgentTokenPath(env, sid, machine ?? readWindowsMachineRoots(exec));
     } catch (err) {
       if (err instanceof SystemToolError) return null;
       throw err;

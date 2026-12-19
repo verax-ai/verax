@@ -12,9 +12,12 @@
 // Every file still runs, and neither guard is relaxed; only the schedule
 // changes.
 //
-// --test-timeout fails a test body that does not return. It does not end a
-// process that stays up afterwards: a server left listening, or a hook that
-// has already timed out and still holds a timer. The summary then never
+// --test-timeout fails a test body that does not return. On Node 24 it also
+// ends a hook that does not settle. Node 22 leaves that hook pending unless
+// the hook is given the same timeout; exit-guard.mjs copies the CLI value
+// onto Node 22 before/after hooks. --test-timeout does not end a process
+// that stays up afterwards: a server left listening, or a hook that has
+// already timed out and still holds a timer. The summary then never
 // arrives and the run waits. --test-force-exit would end that process and
 // still exit 0 when the tests themselves passed, so the open handle would
 // not be a failure. Each file is force-exited only so the handles that were

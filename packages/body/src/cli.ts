@@ -13,7 +13,7 @@ import { runDownstreamPin } from "./downstream-pin.ts";
 import { runExplain } from "./explain-cli.ts";
 import { runModelPin } from "./model-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
-import { clearCliCodeCheckPassed, defaultElevated, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, installedServiceModuleRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, runInstall, runUninstall, SystemToolError, unreadableSentence } from "./install.ts";
+import { clearCliCodeCheckPassed, defaultElevated, defaultExec, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, installedServiceModuleRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, readWindowsMachineRoots, runInstall, runUninstall, SystemToolError, unreadableSentence, type ToolExec, type WindowsMachineRoots } from "./install.ts";
 import { runHalt, runResume } from "./halt.ts";
 import { runTaint } from "./taint-cli.ts";
 import { main } from "./main.ts";
@@ -150,6 +150,8 @@ export type CliHooks = {
   execArgv?: readonly string[];
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
+  /** System-tool runner. Doctor uses it for the machine-roots read. */
+  exec?: ToolExec;
   stdout?: { write(s: string): unknown };
   stderr?: { write(s: string): unknown };
   /**
@@ -255,7 +257,7 @@ export async function runCli(argv: string[], hooks: CliHooks = {}): Promise<numb
       );
       return 78;
     }
-    return await dispatchCli(argv, stdout, stderr, env, hooks.serviceParentModules);
+    return await dispatchCli(argv, stdout, stderr, env, hooks.serviceParentModules, hooks.exec);
   } finally {
     clearCliCodeCheckPassed();
   }
@@ -338,6 +340,7 @@ async function dispatchCli(
   stderr: { write(s: string): unknown },
   env: NodeJS.ProcessEnv,
   serviceParentModules?: () => string | null,
+  exec: ToolExec = defaultExec,
 ): Promise<number> {
   if (argv[0] === "demo") {
     return runDemo(argv, env, {
@@ -465,16 +468,31 @@ async function dispatchCli(
       }
     }
     const json = argv.includes("--json");
-    const target = doctorStateTarget(env);
+    let windowsMachine: WindowsMachineRoots | undefined;
+    let windowsMachineReadError: string | undefined;
+    if (process.platform === "win32") {
+      try {
+        windowsMachine = readWindowsMachineRoots(exec);
+      } catch (err) {
+        if (!(err instanceof SystemToolError)) throw err;
+        windowsMachineReadError = err.message.trim();
+      }
+    }
+    const target = doctorStateTarget(env, process.platform, windowsMachine, exec, windowsMachineReadError);
     if (target && directoryAccess(target) === "unreadable") {
       stderr.write(`${terminalText(unreadableSentence(target, "doctor"))}\n`);
       return 77;
     }
     const nodeLabel = process.platform === "linux" ? linuxNodeLabelCheck() : null;
+    const doctorOpts = {
+      ...(windowsMachine ? { windowsMachineRoots: windowsMachine } : {}),
+      ...(windowsMachineReadError ? { windowsMachineReadError } : {}),
+      exec,
+    };
     const checks = [
-      ...runDoctor(env, process.argv),
+      ...runDoctor(env, process.argv, doctorOpts),
       ...(await downstreamCredentialChecks(env)),
-      ...liveInstalledChecks(),
+      ...liveInstalledChecks(undefined, undefined, exec, windowsMachine, windowsMachineReadError),
       ...(process.platform === "linux" ? [linuxSelinuxCheck()] : []),
       ...(nodeLabel ? [nodeLabel] : []),
     ];

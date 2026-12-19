@@ -5,6 +5,7 @@
 import { strict as assert } from "node:assert";
 import {
   appendFileSync,
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -137,9 +138,22 @@ function sameSnapshot(before: Map<string, Buffer>, after: Map<string, Buffer>, l
   for (const [name, bytes] of before) assert.ok(after.get(name)!.equals(bytes), `${label} ${name}`);
 }
 
+/** Node 22 `cpSync` without a filter creates POSIX directories with the umask default, so a 0700 ledger copy comes out 0755. */
+function restoreCopiedModes(src: string, dest: string): void {
+  if (process.platform === "win32") return;
+  const st = statSync(src);
+  chmodSync(dest, st.mode & 0o777);
+  if (!st.isDirectory()) return;
+  for (const name of readdirSync(src)) restoreCopiedModes(join(src, name), join(dest, name));
+}
+
 function copyTree(src: Tree): Tree {
   const root = mkdtempSync(join(tmpdir(), "verax-mem-case-"));
   cpSync(src.root, root, { recursive: true });
+  restoreCopiedModes(src.root, root);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(join(root, "state")).mode & 0o777, 0o700);
+  }
   return { root, state: join(root, "state"), keys: join(root, "keys"), head: join(root, "head") };
 }
 

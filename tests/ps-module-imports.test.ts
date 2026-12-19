@@ -76,7 +76,6 @@ const PS_VERBS = [
 const VERB_NOUN = new RegExp(`\\b(?:${PS_VERBS.join("|")})-[A-Z][A-Za-z0-9]*\\b`, "g");
 
 const EXPECT_CMDLET: Record<string, string | null> = {
-  "machine-roots": "Get-Item",
   sddl: "Get-Acl",
   "sddl-batch": "ConvertFrom-Json",
   "acl-owner": "Get-Acl",
@@ -256,11 +255,11 @@ describe("PowerShell module imports", () => {
     const root = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "body", "src");
     const install = readFileSync(join(root, "install.ts"), "utf8");
     const desktop = readFileSync(join(root, "desktop.ts"), "utf8");
-    // readWindowsMachineRoots, windowsSddlArgv, windowsSddlBatchArgv, windowsPowerShellArgv,
+    // windowsSddlArgv, windowsSddlBatchArgv, windowsPowerShellArgv,
     // ownerModeLine, execute service SID, directoryOwnerSid, ProfileImagePath, windowsServiceSid,
     // windowsTaskLookup, windowsFileOwner, and desktop localAccountSids.
     // A new call site has to join windowsPowerShellScripts.
-    assert.equal(powershellToolCalls(install), 11, install);
+    assert.equal(powershellToolCalls(install), 10, install);
     assert.equal(powershellToolCalls(desktop), 1, desktop);
   });
 });
