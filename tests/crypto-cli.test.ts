@@ -14,6 +14,7 @@ import { runCrypto } from "../packages/body/src/crypto-cli.ts";
 import { CRYPTO_JSON_LIMIT, type CryptoInventoryReport, type CryptoInventoryRow, type CryptoOutputFormat } from "../packages/body/src/crypto-inventory.ts";
 import { cryptoFileRead } from "../packages/body/src/crypto-state-file.ts";
 import { defaultElevated } from "../packages/body/src/install.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 // An elevated test process (the Windows CI runner) runs the built CLI elevated, and an elevated
 // run refuses code the user can change (R14-9). That refusal is what such a run checks; the
@@ -37,7 +38,7 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
   }
-  return { ...env, ...extra };
+  return keepSigningObserveEnv({ ...env, ...extra });
 }
 
 function tempDir(): string {
@@ -545,10 +546,13 @@ describe("verax crypto", () => {
     assert.equal(alarm?.class, null);
     assert.equal(probed.rows.some((row) => row.id.endsWith(".peer-key")), false);
     assert.equal(probed.rows.find((row) => row.id === "inbound-tls")?.reason, "external-termination-unobserved");
-    const textRows = text.stdout
-      .trimEnd()
-      .split("\n")
-      .slice(1)
+    const textLines = text.stdout.trimEnd().split("\n");
+    const coverageAt = textLines.indexOf("signing-coverage");
+    assert.ok(coverageAt > 0);
+    assert.ok(probed.signingCoverage.length > 0);
+    assert.equal(textLines.length, coverageAt + 1 + probed.signingCoverage.length);
+    const textRows = textLines
+      .slice(1, coverageAt)
       .map((line) => {
         const field = (name: string) => line.split(" ").find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
         return { id: field("id"), status: field("status"), algorithm: field("algorithm"), class: field("class"), reason: field("reason") };

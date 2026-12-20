@@ -34,6 +34,7 @@ import {
   thirdPartyAcceptsKeyType,
 } from "@verax-ai/proxy";
 
+import { signingCoverageMatrix, type SigningCoverageRow } from "./signing-coverage.ts";
 import { serviceUrl } from "./anchor-cli.ts";
 import { APPROVAL_CHALLENGE_HASH } from "./approval-signature.ts";
 import { AGENT_TOKEN_ALGS } from "./auth.ts";
@@ -136,7 +137,9 @@ export type CryptoInventoryReport = {
   observedAt: string;
   observer: CryptoObserver;
   rows: CryptoInventoryRow[];
+  signingCoverage: SigningCoverageRow[];
 };
+export type { SigningCoverageRow };
 export type CryptoOutputFormat = "text" | "json" | "cbom";
 export type ProbeOutcome = "ok" | "unsupported" | "error";
 export type CryptoProbes = { sign?: ProbeOutcome; verify?: ProbeOutcome };
@@ -1191,6 +1194,7 @@ function observeCryptoInventory(options: CollectCryptoOptions): {
         bodyVersion: bodyVersion(),
       },
       rows: combined,
+      signingCoverage: signingCoverageMatrix(),
     },
     tlsTargets: targets,
   };
@@ -1264,9 +1268,50 @@ function uniqueIds(rows: readonly CryptoInventoryRow[]): boolean {
   return true;
 }
 
+const COVERAGE_STATUS = new Set<string>(["classic only", "hybrid optional", "hybrid required", "PQ-only probe", "not covered"]);
+const COVERAGE_PATH = /^packages\/[A-Za-z0-9._-]+\/src\/[A-Za-z0-9._/-]+\.ts$/;
+const COVERAGE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$|^N\/A$|^<anonymous>$/;
+
+function coverageSiteSafe(site: { path: string; line: number; column: number; function: string }): boolean {
+  return (
+    COVERAGE_PATH.test(site.path) &&
+    Number.isInteger(site.line) &&
+    site.line >= 1 &&
+    Number.isInteger(site.column) &&
+    site.column >= 1 &&
+    COVERAGE_NAME.test(site.function)
+  );
+}
+
+function coverageRowSafe(row: SigningCoverageRow): boolean {
+  if (!safeToken(row.recordType, REASON_TOKEN) || !safeToken(row.algorithm) || !safeToken(row.policy, REASON_TOKEN)) return false;
+  if (!COVERAGE_STATUS.has(row.status)) return false;
+  if (row.reason !== null && !safeToken(row.reason, REASON_TOKEN)) return false;
+  if (row.verifierReason !== null && !safeToken(row.verifierReason, REASON_TOKEN)) return false;
+  if (!Array.isArray(row.verifiers)) return false;
+  if (row.verifiers.length === 0 && row.verifierReason === null) return false;
+  if (row.verifiers.length > 0 && row.verifierReason !== null) return false;
+  for (const verifier of row.verifiers) {
+    if (!COVERAGE_PATH.test(verifier.module) || !COVERAGE_NAME.test(verifier.function)) return false;
+  }
+  if (row.status === "not covered" && row.reason === null) return false;
+  return row.sites.length > 0 && row.sites.every(coverageSiteSafe);
+}
+
+function coverageSafe(rows: readonly SigningCoverageRow[] | undefined): boolean {
+  if (!rows) return false;
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.recordType) || !coverageRowSafe(row)) return false;
+    seen.add(row.recordType);
+  }
+  return true;
+}
+
 /** True when every field the renderers print is a fixed token and ids are unique. */
 export function cryptoReportSafe(report: CryptoInventoryReport): boolean {
   if (!uniqueIds(report.rows) || !report.rows.every(rowSafe)) return false;
+  if (!coverageSafe(report.signingCoverage)) return false;
   if (report.observer.process !== "verax crypto" || report.schemaVersion !== 1) return false;
   return safeToken(report.observedAt) && safeToken(report.observer.node) && safeToken(report.observer.openssl) && safeToken(report.observer.bodyVersion);
 }
@@ -1294,7 +1339,23 @@ export function renderCryptoText(report: CryptoInventoryReport): string | null {
       `details=${details}`,
     ].join(" ");
   });
-  const text = `${[header, ...lines].join("\n")}\n`;
+  const coverage = report.signingCoverage.map((row) => {
+    const sites = row.sites.map((site) => `${site.path}:${site.line}:${site.column}:${site.function}`).join(",");
+    const verifier =
+      row.verifiers.length === 0
+        ? `N/A:${row.verifierReason}`
+        : row.verifiers.map((item) => `${item.module}:${item.function}`).join(",");
+    return [
+      `recordType=${row.recordType}`,
+      `algorithm=${row.algorithm}`,
+      `status="${row.status}"`,
+      `reason=${row.reason ?? "-"}`,
+      `policy=${row.policy}`,
+      `verifier=${verifier}`,
+      `sites=${sites}`,
+    ].join(" ");
+  });
+  const text = `${[header, ...lines, "signing-coverage", ...coverage].join("\n")}\n`;
   if (!cryptoOutputAcceptable(text)) return null;
   return text;
 }

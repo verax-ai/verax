@@ -22,6 +22,7 @@ import * as cliModule from "../packages/body/src/cli.ts";
 import { runDemo } from "../packages/body/src/demo.ts";
 import { runInitLocal } from "../packages/body/src/init-local.ts";
 import { skipIfElevated } from "./elevated-refusal.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "packages", "body", "src", "cli.ts");
@@ -153,6 +154,7 @@ function envFromFile(stateDir: string): NodeJS.ProcessEnv {
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith("VERAX_")) delete env[key];
   }
+  keepSigningObserveEnv(env);
   for (const line of readFileSync(join(stateDir, "verax.env"), "utf8").split(/\r?\n/)) {
     const match = /^([A-Z0-9_]+)=(.*)$/.exec(line);
     if (match?.[1] && match[2] !== undefined) env[match[1]] = match[2];

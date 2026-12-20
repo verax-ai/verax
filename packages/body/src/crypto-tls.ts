@@ -547,6 +547,7 @@ export async function applyTlsProbes(
       observedAt: report.observedAt,
       observer: report.observer,
       rows: [...rows.values(), ...extra].sort(byId),
+      signingCoverage: report.signingCoverage,
     };
   } finally {
     restoreWarnings();

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -56,5 +56,28 @@ describe("a test file that does not exit", { timeout: 180_000 }, () => {
     const failure = out.split("\n").find((line) => line.includes("did not exit") && line.includes(afterNever));
     assert.ok(failure, out.slice(-2000));
     assert.match(failure ?? "", /Timeout/);
+  });
+
+  it("does not wipe an observe directory the parent run already owns", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-observe-keep-"));
+    mkdirSync(dir, { recursive: true });
+    const marker = join(dir, "keep.jsonl");
+    writeFileSync(marker, "{}\n");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      VERAX_SIGNING_OBSERVE_DIR: dir,
+      VERAX_SIGNING_OBSERVE_NESTED: "1",
+    };
+    delete env.NODE_TEST_CONTEXT;
+    const clean = join(dir, "clean.fixture.ts");
+    writeFileSync(clean, `import { it } from "node:test";\nit("runner-clean-file-passes", () => {});\n`);
+    const ran = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", runner, "--exit-grace-ms=5000", "--test-timeout-ms=8000", clean],
+      { encoding: "utf8", env, timeout: 90_000, windowsHide: true },
+    );
+    const out = `${ran.stdout}${ran.stderr}`;
+    assert.equal(ran.error, undefined, out.slice(-1500));
+    assert.equal(existsSync(marker), true, out.slice(-1500));
   });
 });

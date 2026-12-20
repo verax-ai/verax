@@ -13,6 +13,7 @@ import { renderCryptoCbom } from "../packages/body/src/crypto-cbom.ts";
 import { collectCryptoInventory, type CryptoInventoryReport, type CryptoInventoryRow } from "../packages/body/src/crypto-inventory.ts";
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { defaultElevated } from "../packages/body/src/install.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 // An elevated test process (the Windows CI runner) runs the built CLI elevated, and an elevated
 // run refuses code the user can change (R14-9). That refusal is what such a run checks; the
@@ -191,7 +192,7 @@ function cleanEnv(): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
   }
-  return env;
+  return keepSigningObserveEnv(env);
 }
 
 function assertParity(report: CryptoInventoryReport, bom: Bom): void {
@@ -276,6 +277,7 @@ describe("cyclonedx cbom", () => {
       schemaVersion: 1,
       observedAt: "2026-12-04T00:00:00.000Z",
       observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      signingCoverage: [],
       rows: [
         {
           id: "runtime-node",
@@ -389,6 +391,7 @@ describe("cyclonedx cbom", () => {
     for (const [key, value] of Object.entries(process.env)) {
       if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
     }
+    keepSigningObserveEnv(env);
     env.VERAX_ANCHOR_TOKEN = TOKEN;
     env.VERAX_ANCHOR_SERVICE = `https://${HOST}/anchor`;
     const dir = mkdtempSync(join(tmpdir(), "verax-cbom-"));
@@ -474,6 +477,7 @@ describe("cyclonedx cbom", () => {
       schemaVersion: 1,
       observedAt: "2026-12-04T00:00:00.000Z",
       observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      signingCoverage: [],
       rows,
     };
     const text = renderCryptoCbom(report);
@@ -523,6 +527,7 @@ describe("cyclonedx cbom", () => {
       schemaVersion: 1,
       observedAt: "2026-12-04T00:00:00.000Z",
       observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      signingCoverage: [],
       rows: [row],
     };
     const text = renderCryptoCbom(report);

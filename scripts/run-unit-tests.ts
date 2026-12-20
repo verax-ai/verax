@@ -27,8 +27,12 @@
 // longest test timeout in the tree (five minutes).
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { globSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { globSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { ensureObserveMaps } from "../tests/signing-observe-maps.ts";
 
 // Node 22 names the flag --experimental-test-isolation; Node 23 and later
 // accept --test-isolation. CI runs the suite on both.
@@ -75,6 +79,22 @@ function guardUrl(): string {
   return new URL("./exit-guard.mjs", import.meta.url).href;
 }
 
+function observePreloadUrl(): string {
+  return new URL("../tests/signing-observe-preload.mjs", import.meta.url).href;
+}
+
+function withObserveEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const preload = observePreloadUrl();
+  const extra = `--experimental-strip-types --enable-source-maps --import ${preload}`;
+  const current = env.NODE_OPTIONS?.trim() ?? "";
+  const dir = env.VERAX_SIGNING_OBSERVE_DIR ?? "";
+  return {
+    ...env,
+    VERAX_SIGNING_OBSERVE_DIR: dir === "" ? dir : isAbsolute(dir) ? dir : resolve(dir),
+    NODE_OPTIONS: current === "" ? extra : `${current} ${extra}`,
+  };
+}
+
 function stopTree(child: ChildProcess): void {
   const pid = child.pid;
   if (pid === undefined) return;
@@ -93,7 +113,7 @@ function runFile(
   guard: string,
 ): Promise<number> {
   return new Promise((resolve) => {
-    const env = { ...process.env };
+    const env = withObserveEnv({ ...process.env });
     delete env.NODE_TEST_CONTEXT;
     env.VERAX_UNIT_FILE = file;
     env.VERAX_UNIT_EXIT_GRACE_MS = String(graceMs);
@@ -101,8 +121,11 @@ function runFile(
       process.execPath,
       [
         "--experimental-strip-types",
+        "--enable-source-maps",
         "--import",
         guard,
+        "--import",
+        observePreloadUrl(),
         "--test",
         isolationNone,
         "--test-force-exit",
@@ -182,15 +205,55 @@ const rest = files.filter((file) => !isPerf(file));
 const guard = guardUrl();
 const concurrency = Math.max(1, availableParallelism() - 1);
 
-const restStatus = await runBatch(rest, "suites", [], concurrency, graceMs, testTimeoutMs, guard);
-const perfStatus = await runBatch(
-  perf,
-  "cost suites, alone",
-  ["--test-concurrency=1"],
-  1,
-  graceMs,
-  testTimeoutMs,
-  guard,
-);
+const nestedObserve = process.env.VERAX_SIGNING_OBSERVE_NESTED === "1";
+const keepObserve = process.env.VERAX_SIGNING_OBSERVE_KEEP === "1";
+const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
+let observeDirOwned = false;
+if (nestedObserve) {
+  const inherited = process.env.VERAX_SIGNING_OBSERVE_DIR;
+  if (inherited) {
+    const dir = isAbsolute(inherited) ? inherited : resolve(inherited);
+    mkdirSync(dir, { recursive: true });
+    process.env.VERAX_SIGNING_OBSERVE_DIR = dir;
+    if (!process.env.VERAX_SIGNING_OBSERVE_RUN_DIR) process.env.VERAX_SIGNING_OBSERVE_RUN_DIR = dir;
+  }
+} else {
+  const dir = mkdtempSync(join(tmpdir(), "verax-signing-observe-"));
+  process.env.VERAX_SIGNING_OBSERVE_DIR = dir;
+  process.env.VERAX_SIGNING_OBSERVE_RUN_DIR = dir;
+  observeDirOwned = true;
+}
+process.env.VERAX_SIGNING_OBSERVE_NESTED = "1";
 
-process.exit(restStatus || perfStatus);
+let restStatus = 1;
+let perfStatus = 1;
+let observeStatus = 0;
+try {
+  ensureObserveMaps(repoRoot);
+
+  restStatus = await runBatch(rest, "suites", [], concurrency, graceMs, testTimeoutMs, guard);
+  perfStatus = await runBatch(
+    perf,
+    "cost suites, alone",
+    ["--test-concurrency=1"],
+    1,
+    graceMs,
+    testTimeoutMs,
+    guard,
+  );
+
+  if (requested.length === 0) {
+    const finalCheck = spawnSync(
+      process.execPath,
+      ["--experimental-strip-types", "tests/signing-observe-final.ts"],
+      { env: withObserveEnv({ ...process.env }), stdio: "inherit", windowsHide: true },
+    );
+    observeStatus = finalCheck.status === 0 ? 0 : 1;
+  }
+} finally {
+  if (observeDirOwned && !keepObserve && process.env.VERAX_SIGNING_OBSERVE_DIR) {
+    rmSync(process.env.VERAX_SIGNING_OBSERVE_DIR, { recursive: true, force: true });
+  }
+}
+
+process.exit(restStatus || perfStatus || observeStatus);

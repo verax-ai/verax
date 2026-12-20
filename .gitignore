@@ -12,6 +12,8 @@ packages/proxy/perf/last-*.json
 .shots/
 coverage/
 .codex-logs/
+tests/.signing-maps/
+tests/.signing-cov-probe/
 # Key material stays out. The exceptions are the .pem files under the fixture
 # and test-vector directories. A key file of another kind there, or a fixture
 # directory somewhere else, needs its own line here or is silently left out.

@@ -12,6 +12,7 @@ import { loadConfig } from "../packages/body/src/config.ts";
 import { loadEnvFile } from "../packages/body/src/init-local.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { refusedAsElevated } from "./elevated-refusal.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "packages", "body", "src", "cli.ts");
@@ -169,6 +170,7 @@ describe("VERAX_JWKS_FILE", () => {
       for (const [k, v] of Object.entries(process.env)) {
         if (typeof v === "string" && !k.startsWith("VERAX_")) clean[k] = v;
       }
+      keepSigningObserveEnv(clean);
       child = spawn(process.execPath, ["--experimental-strip-types", cli, "serve", "--env-file", envPath], {
         env: clean,
         stdio: ["ignore", "pipe", "pipe"],

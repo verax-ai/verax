@@ -32,6 +32,7 @@ import {
   peerKeyFromCertificate,
   type TlsProbeSocket,
 } from "../packages/body/src/crypto-tls.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 const require = createRequire(import.meta.url);
 type Validator = ((data: unknown) => boolean) & { errors?: unknown };
@@ -60,7 +61,7 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
   }
-  return { ...env, ...extra };
+  return keepSigningObserveEnv({ ...env, ...extra });
 }
 
 function derLen(length: number): Buffer {
@@ -235,6 +236,7 @@ function blankReport(rows: CryptoInventoryRow[]): CryptoInventoryReport {
     observedAt: "2026-12-04T00:00:00.000Z",
     observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
     rows,
+    signingCoverage: [],
   };
 }
 
@@ -687,7 +689,8 @@ describe("verax crypto TLS probe", () => {
       assert.equal(byId(remote.report, "outbound-tls.alarm.alarm-1").reason, "plaintext-http");
       assert.equal(JSON.stringify(remote.report).includes(HOST), false);
       assert.equal(JSON.stringify(remote.report).includes(PASS), false);
-      assert.deepEqual(Object.keys(remote.report).sort(), ["observedAt", "observer", "rows", "schemaVersion"]);
+      assert.deepEqual(Object.keys(remote.report).sort(), ["observedAt", "observer", "rows", "schemaVersion", "signingCoverage"]);
+      assert.ok(remote.report.signingCoverage.length > 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -727,6 +730,8 @@ describe("verax crypto TLS probe", () => {
       assert.ok(server.connections >= 1);
       assert.equal(server.sni.includes("localhost"), true);
       const report = JSON.parse(stdout) as CryptoInventoryReport;
+      assert.ok(report.signingCoverage.length > 0);
+      assert.ok(report.signingCoverage.some((item) => item.recordType === "tool-decision"));
       const row = byId(report, "outbound-tls.anchor.anchor-1");
       assert.equal(row.status, "measured");
       assert.equal(row.source, "tls-handshake");
@@ -761,10 +766,34 @@ describe("verax crypto TLS probe", () => {
       const json = renderCryptoJson(report);
       const cbom = renderCryptoCbom(report);
       assert.ok(text && json && cbom);
-      const textRows = text
-        .trimEnd()
-        .split("\n")
-        .slice(1)
+      const textLines = text.trimEnd().split("\n");
+      const coverageAt = textLines.indexOf("signing-coverage");
+      assert.ok(coverageAt > 0);
+      const probedJson = JSON.parse(json) as CryptoInventoryReport;
+      assert.ok(probedJson.signingCoverage.length > 0);
+      assert.equal(textLines.length, coverageAt + 1 + probedJson.signingCoverage.length);
+      const coverageLines = textLines.slice(coverageAt + 1);
+      assert.deepEqual(
+        coverageLines,
+        probedJson.signingCoverage.map((row) => {
+          const sites = row.sites.map((site) => `${site.path}:${site.line}:${site.column}:${site.function}`).join(",");
+          const verifier =
+            row.verifiers.length === 0
+              ? `N/A:${row.verifierReason}`
+              : row.verifiers.map((item) => `${item.module}:${item.function}`).join(",");
+          return [
+            `recordType=${row.recordType}`,
+            `algorithm=${row.algorithm}`,
+            `status="${row.status}"`,
+            `reason=${row.reason ?? "-"}`,
+            `policy=${row.policy}`,
+            `verifier=${verifier}`,
+            `sites=${sites}`,
+          ].join(" ");
+        }),
+      );
+      const textRows = textLines
+        .slice(1, coverageAt)
         .map((line) => {
           const field = (name: string) => line.split(" ").find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
           return [field("id"), field("status"), field("algorithm"), field("class"), field("reason")];
@@ -1139,7 +1168,11 @@ describe("verax crypto TLS probe", () => {
       process.stdout.write(stdout);
       process.exitCode = status;
     `;
-    const env = { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: "0", NODE_OPTIONS: "--trace-warnings" };
+    const env = {
+      ...process.env,
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      NODE_OPTIONS: [process.env.NODE_OPTIONS, "--trace-warnings"].filter((item) => item && item.trim() !== "").join(" "),
+    };
     try {
       const ran = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
         const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", "--trace-warnings", "--input-type=module", "-e", script], {

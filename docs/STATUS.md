@@ -1515,6 +1515,167 @@ file open that `appendDurable` and `readLedgerTail` use, for the reason it
 exports `diskProbe`: a caller that drives the body through the package can
 replace it in the instance the proxy uses.
 
+## Signing coverage matrix — unreleased
+
+`verax crypto` prints a signing coverage matrix beside the inventory rows.
+Each row is one record type Verax signs. The row names the observed
+direct signing call sites as `path:line:column` plus the enclosing
+function, the product functions that successfully verified that record
+type, the algorithm in use today, a status, and the policy or flag that
+controls the signature. `--json` carries the same matrix on
+`signingCoverage`. `--probe-tls` keeps the matrix on the rebuilt report.
+The JSON field `verifiers[]` is unreleased; `schemaVersion` stays 1.
+
+Status is `classic only` for Ed25519 and ES256 record signatures,
+`PQ-only probe` for the ML-DSA-87 self-test signature, and `not covered`
+with a reason for the development-issuer JWTs from `verax init --local`
+and `verax demo`. No row is `hybrid optional` or `hybrid required` in
+this tree: those statuses are reserved for a later hybrid signature.
+
+The committed matrix is the Node 24 observation. The unit runner
+preloads `tests/signing-observe-preload.mjs` in every test process and
+passes that preload to child processes through `NODE_OPTIONS`. The
+preload wraps `node:crypto` `sign` and `verify`, `Sign.prototype.sign`,
+`Verify.prototype.verify`, and `crypto.subtle.sign` / `verify`. Each
+call records the algorithm, SHA-256 digests of the bytes and the
+signature, and the product stack, with `dist` frames mapped back to
+`packages/*/src`. jose signs through `crypto.subtle` after an await, so
+the preload records the repository call into jose with
+`AsyncLocalStorage` at the jose entry, and that record names the owner
+after the await. The owner frame is the innermost repository frame
+(`packages/*/src`, tests, scripts). A signature is a product signature
+when that owner is product source. A product owner must sit inside the
+span of a scanned direct call.
+
+The record type comes from the bytes that were signed: COSE in CBOR,
+COSE over JSON, COSE carrying a raw hash, canonical JSON, JSON with the
+`verax-start-v2\n` prefix, the JWT signing input, and the fixed ML-DSA
+self-test message. A `verax-proxy` decision is inventory, result, a
+control family, or a tool decision only when every signed field that
+family's writing site fixes matches. An absent field, `null`, and a
+value of the wrong type are three different readings: `effectClass`
+may be `null` only on the inventory record. A tool name is free text,
+so a call named `verax.halt` is a tool decision when `effectClass`
+equals the tool name. Result decisions are told apart by `reasonCode`
+because `resultOf` is not in the signed DecisionRecord. A reason that
+starts with `result-class` is never a tool decision. That covers
+`result-classes`, `result-class-error`, and `result-class-block:`
+followed by anything, including a line break (`\n`, `\r`, `\r\n`,
+U+2028, U+2029). Such a record is a result decision only in one of
+the exact result combinations; otherwise it is unclassified. The
+result family accepts `result-class-block:<class>` only when `<class>`
+is one of `SPAN_CLASSES`. The same rule holds for a reason that starts
+with `halt-history-mismatch`: it is never a tool decision, it is
+control only in the exact control combination, and otherwise
+unclassified.
+A programmatic `Policy.evaluate` that returns a result or control
+reason makes a tool decision indistinguishable only when every other
+fixed field also matches that family. Measured examples: a tool named
+`tool` with `deny` and `result-class-error` classifies as a result
+decision; `tool` with `deny` and `halt-history-mismatch` is
+unclassified; a tool named `verax.control` with `deny` and
+`halt-history-mismatch` classifies as halt-resume control. Tool and
+result decisions share the signing site `proxy.ts:334:22` and the same
+verifiers, so a tool decision classified as a result passes silently.
+The `halt-resume-control` family signs at `control-sync.ts:482:5`, so a
+record made in the proxy and classified as halt-resume control fails
+the matrix. A new kind of decision written through `writeRecord` with
+the tool family's fields cannot be told apart by its fields. A one-effect
+window of 1 ms can match a single receipt; that case uses the observed
+writer (`signedEffectFields` or `signWindow`). Inventory self-test rows
+use the `crypto-inventory.ts` site. A product signature the classifier
+cannot place fails the check.
+
+The unit runner writes observations only to the directory named by
+`VERAX_SIGNING_OBSERVE_DIR`. A capture test may point that variable at
+a directory of its own; product records from that test are also written
+to `VERAX_SIGNING_OBSERVE_RUN_DIR`, the unit run's directory. A process
+that loads the preload without `VERAX_SIGNING_OBSERVE_DIR` stops. If
+product code later clears `VERAX_*` from the process environment, the
+preload keeps the directory it was started with.
+
+The verifier list names every product function that successfully
+verified those bytes, matched by message and signature digests. When
+one digest belongs to two or more record types, the type is taken from
+the verification's own classified bytes, not from the signer's frames
+and not from a type copied off the matching signatures. The
+real start-row call is inside `signedVerifies` at `heartbeat.ts:253`.
+Five rows keep an `N/A` verifier reason:
+`inventory-synthetic-checkpoint`, `inventory-synthetic-decision`, and
+`inventory-synthetic-outcome-attestation`
+(`inventory-reads-cose-header-algorithm-only`), `pq-mldsa-self-test`
+(`ephemeral-probe-signature-is-not-kept`), and `window-extract`
+(`exported-window-extract-not-verified-in-product`).
+`approval-model-refusal` and `taint-clear-decision` are verified by
+`verifyLedgerUnchecked` in `tests/signing-observe-verify-e2e.test.ts`.
+
+The static scanner in `tests/signing-coverage-scan.ts` still lists
+direct signing sites, and its 17-form fixtures still run. Every scanned
+direct site must be observed in the unit run, or appear in
+`tests/signing-observe-unreached.ts` with the reason no test reaches it.
+The current Node 24 run observed all 23 scanned direct sites. Transitive
+CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
+`packages/body/src/desktop.ts` removes `NODE_OPTIONS` from desktop
+children on purpose, so the observation preload does not run there.
+`static-site-unobserved` catches a new signing site that the static
+scan knows and that runs nowhere else. It does not catch further runs
+of an already observed site inside a desktop child, and it does not
+catch a signing call that the static scan does not know and that runs
+only in a process without the preload.
+
+After the unit files finish, `tests/signing-observe-final.ts` compares
+the matrix with the observations both ways. Node 22 stops the ML-DSA
+probe at key generation, so `crypto-inventory.ts:314` is not observed
+there; that difference is listed in `tests/signing-observe-runtime.ts`.
+Any other difference fails. `hybrid required` still needs a named
+refusal of a classic-only record.
+
+The separate proxy run in `tests/signing-observe-proxy-policy.test.ts`
+writes its observations to a child directory and checks them there for
+count, owner, signing path, signed fields and classification; those
+observations stay outside the main unit run directory that
+`tests/signing-observe-final.ts` reads for the final check.
+
+A second test reads each installed `@cedulon/*` export table with the
+TypeScript checker and compares it with the reviewed inventory in
+`tests/signing-coverage-cedulon-inventory.ts`, pinned to Cedulon 0.24.0.
+A new or unclassified signer, or a version change, fails until that
+inventory is updated. A moved call changes its line or column, so the
+matrix in `packages/body/src/signing-coverage.ts` is updated in the same
+change.
+
+| Record type | Algorithm | Status | Policy |
+| --- | --- | --- | --- |
+| tool-decision | Ed25519 | classic only | record-key-always-on |
+| result-decision | Ed25519 | classic only | result-classes |
+| approval-expired-deny | Ed25519 | classic only | operator-approval |
+| approval-model-refusal | Ed25519 | classic only | operator-approval |
+| approval-allow | Ed25519 | classic only | operator-approval |
+| halt-resume-control | Ed25519 | classic only | halt-resume-control-sync |
+| revoke-control | Ed25519 | classic only | revoke-jti-sync |
+| taint-clear-decision | Ed25519 | classic only | session-taint-clear |
+| operator-removal-decision | Ed25519 | classic only | operator-passkey-removal |
+| effect-extract-receipt | Ed25519 | classic only | effect-signer-or-witness-extract-key |
+| outcome-attestation | Ed25519 | classic only | effect-signer-or-witness-extract-key |
+| window-extract | Ed25519 | classic only | ledger-export-extract |
+| witness-checkpoint | Ed25519 | classic only | witness-process |
+| memory-chain-head | Ed25519 | classic only | memory-store-record-key |
+| memory-commit | Ed25519 | classic only | memory-store-record-key |
+| start-row | Ed25519 | classic only | signed-starts-when-record-key-present |
+| memory-integrity-incident | Ed25519 | classic only | memory-integrity-halt |
+| model-incident | Ed25519 | classic only | model-pin |
+| scitt-signed-statement | Ed25519 | classic only | scrapi-issuer-chain |
+| anchor-receipt | Ed25519 | classic only | anchor-service-or-scrapi |
+| inventory-synthetic-decision | Ed25519 | classic only | inventory-self-test |
+| inventory-synthetic-checkpoint | Ed25519 | classic only | inventory-self-test |
+| inventory-synthetic-effect-extract | Ed25519 | classic only | inventory-self-test |
+| inventory-synthetic-outcome-attestation | Ed25519 | classic only | inventory-self-test |
+| init-local-agent-jwt | ES256 | not covered | init-local-issuer |
+| demo-agent-jwt | ES256 | not covered | demo-issuer |
+| pq-mldsa-self-test | ML-DSA-87 | PQ-only probe | crypto-runtime-probe |
+
+Guards: `crypto-inventory`, `crypto-tls`, `signing-coverage`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a
