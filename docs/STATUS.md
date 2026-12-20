@@ -1644,6 +1644,13 @@ inventory is updated. A moved call changes its line or column, so the
 matrix in `packages/body/src/signing-coverage.ts` is updated in the same
 change.
 
+A site includes its line and column, so a change that moves a signing
+call fails the final check until the matrix is rewritten. Rewrite it
+from a full Node 24 run with `VERAX_SIGNING_OBSERVE_KEEP=1`, then
+`node --experimental-strip-types tests/signing-observe-write-matrix.ts`
+with `VERAX_SIGNING_OBSERVE_DIR` set to the kept directory, and the
+diff should show only positions.
+
 | Record type | Algorithm | Status | Policy |
 | --- | --- | --- | --- |
 | tool-decision | Ed25519 | classic only | record-key-always-on |

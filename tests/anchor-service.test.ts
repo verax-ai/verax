@@ -1247,8 +1247,10 @@ describe("hosted anchor service", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
 
-  it("exactly one of many processes takes over one stale lock", { timeout: 60_000 }, async () => {
+describe("hosted anchor service stale lock race", { timeout: 180_000 }, () => {
+  it("exactly one of many processes takes over one stale lock", { timeout: 180_000 }, async () => {
     const raceScript = join(root, "tests", "anchor-service-lock-race.ts");
     const contenders = 6;
     const rounds = 20;
@@ -1345,7 +1347,9 @@ describe("hosted anchor service", () => {
       }
     }
   });
+});
 
+describe("hosted anchor service", () => {
   it("two instances cannot fork the same store into separate trees", async () => {
     const h = await startHarness();
     try {

@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { SigningCoverageRow, SigningCoverageStatus, SigningCoverageVerifier } from "../packages/body/src/signing-coverage.ts";
+import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import type { Observation } from "./signing-observe-capture.ts";
 import {
   HYBRID_REQUIRED_REFUSAL,
@@ -12,7 +14,7 @@ import {
   type ReviewedVerifierAmbiguity,
 } from "./signing-observe-policy.ts";
 import { allowedMissingRecordTypes } from "./signing-observe-runtime.ts";
-import { ownerKindOf, siteCoord, siteKey, type ObservedSite, type OwnerKind } from "./signing-observe-site.ts";
+import { ownerKindOf, siteCoord, siteKey, slashPath, type ObservedSite, type OwnerKind } from "./signing-observe-site.ts";
 import { scannedSiteForOwner } from "./signing-observe-span.ts";
 import { UNREACHED_DIRECT_SITES, type UnreachedSite } from "./signing-observe-unreached.ts";
 import { findDirectSigningCalls, type SigningSite } from "./signing-coverage-scan.ts";
@@ -312,6 +314,41 @@ function seenWhere(observation: Observation): string {
   return "unknown-site";
 }
 
+function sha256Hex(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function mlDsaSelfTestDigests(): { messages: ReadonlySet<string>; signature: string } {
+  const message = Buffer.from(ML_DSA_MESSAGE_UTF8);
+  const flipped = Buffer.from(message);
+  flipped[0] = flipped[0]! ^ 0xff;
+  return {
+    messages: new Set([sha256Hex(message), sha256Hex(flipped)]),
+    signature: sha256Hex(Buffer.from(ML_DSA_SIGNATURE_BASE64, "base64")),
+  };
+}
+
+const ML_DSA_SELF_TEST_DIGESTS = mlDsaSelfTestDigests();
+
+function isMlDsaSelfTestUnknownAlgorithmOwner(observation: Observation): boolean {
+  const owner = ownerOf(observation).owner;
+  if (!owner) return false;
+  const path = slashPath(owner.path);
+  if (path === "packages/body/src/crypto-inventory.ts" && owner.function === "probeVerify") return true;
+  return path === "tests/crypto-inventory.test.ts" && owner.function === "verifyMlDsaFixedSelfTestVector";
+}
+
+function allowsUnknownMlDsaSelfTestVerify(
+  observation: Observation,
+  allowedMissing: ReadonlySet<string>,
+): boolean {
+  if (!allowedMissing.has("pq-mldsa-self-test")) return false;
+  if (observation.kind !== "verify" || observation.primitive !== "crypto.verify") return false;
+  if (!ML_DSA_SELF_TEST_DIGESTS.messages.has(observation.messageDigest)) return false;
+  if (observation.signatureDigest !== ML_DSA_SELF_TEST_DIGESTS.signature) return false;
+  return isMlDsaSelfTestUnknownAlgorithmOwner(observation);
+}
+
 export function checkObservedCoverage(
   root: string,
   matrix: readonly SigningCoverageRow[],
@@ -319,12 +356,13 @@ export function checkObservedCoverage(
   unreached: readonly UnreachedSite[] = UNREACHED_DIRECT_SITES,
   reviewed: readonly ReviewedVerifierAmbiguity[] = REVIEWED_VERIFIER_AMBIGUITIES,
   lookup: ProductSignLookup = "index",
+  runtimeVersion: string = process.versions.node,
 ): CoverageResult {
   const failures: CoverageFailure[] = [];
   const scanned = findDirectSigningCalls(root);
   const scannedIds = new Set(scanned.map(siteKey));
   const unreachedIds = new Set(unreached.map((site) => `${site.path}:${site.line}:${site.column}`));
-  const allowedMissing = allowedMissingRecordTypes();
+  const allowedMissing = allowedMissingRecordTypes(runtimeVersion);
 
   const productSigns = productSignsOf(root, observations);
   const fixtureSigns = fixtureSignsOf(observations);
@@ -342,6 +380,7 @@ export function checkObservedCoverage(
 
   for (const item of observations) {
     if (item.algorithm === "unknown" || item.algorithm === "") {
+      if (allowsUnknownMlDsaSelfTestVerify(item, allowedMissing)) continue;
       failures.push({
         site: seenWhere(item),
         missingRecordTypes: item.recordType ? [item.recordType] : [],

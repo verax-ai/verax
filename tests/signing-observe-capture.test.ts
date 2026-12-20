@@ -12,11 +12,13 @@
  *   $env:VERAX_SIGNING_OBSERVE_RUN_DIR = $dir
  *   node --experimental-strip-types --import ./tests/signing-observe-preload.mjs --test tests/signing-observe-capture.test.ts
  *
- * This file never writes or deletes VERAX_SIGNING_OBSERVE_RUN_DIR on the
- * test process. Only the runner sets that value. Capture tests may point
- * VERAX_SIGNING_OBSERVE_DIR at a directory of their own; product signatures
- * still dual-write to the run directory named by
- * VERAX_SIGNING_OBSERVE_RUN_DIR.
+ * Capture tests in this file do not write or delete
+ * VERAX_SIGNING_OBSERVE_RUN_DIR on the test process. The two watcher
+ * regression tests do write or delete that variable on purpose and restore
+ * it, including the original spelling of the name. Only the runner sets
+ * that value. Capture tests may point VERAX_SIGNING_OBSERVE_DIR at a
+ * directory of their own; product signatures still dual-write to the run
+ * directory named by VERAX_SIGNING_OBSERVE_RUN_DIR.
  */
 import { strict as assert } from "node:assert";
 import { createHash, generateKeyPairSync, sign as signImportedBeforePatch, verify as verifyImportedBeforePatch } from "node:crypto";
@@ -1062,6 +1064,8 @@ describe("signing observe run directory", () => {
     }
     const started = process.env[RUN_DIR_KEY];
     assert.ok(started, "VERAX_SIGNING_OBSERVE_RUN_DIR is required");
+    const originalName =
+      Object.keys({ ...process.env }).find((name) => name.toLowerCase() === RUN_DIR_KEY.toLowerCase()) ?? RUN_DIR_KEY;
     const lower = RUN_DIR_KEY.toLowerCase();
     try {
       delete process.env[lower];
@@ -1071,9 +1075,18 @@ describe("signing observe run directory", () => {
       assert.equal(runDirOps.includes("delete"), true, JSON.stringify(runDirOps));
       assert.equal(runDirOps.includes("set"), true, JSON.stringify(runDirOps));
     } finally {
-      if (process.env[RUN_DIR_KEY] !== started) process.env[RUN_DIR_KEY] = started;
+      for (const name of Object.keys(process.env)) {
+        if (name !== originalName && name.toLowerCase() === originalName.toLowerCase()) {
+          delete process.env[name];
+        }
+      }
+      process.env[originalName] = started;
       runDirOps.length = 0;
     }
+    const restored = { ...process.env };
+    assert.equal(restored[originalName], started);
+    assert.equal(Object.keys(restored).includes(originalName), true);
+    if (originalName !== lower) assert.equal(Object.keys(restored).includes(lower), false);
   });
 
   it("reports a change and restore of the run directory through Object.defineProperty", () => {

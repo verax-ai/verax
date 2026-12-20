@@ -167,6 +167,15 @@ function p256Pem(): string {
   return publicKey.export({ type: "spki", format: "pem" }).toString();
 }
 
+function verifyMlDsaFixedSelfTestVector(
+  publicKey: ReturnType<typeof createPublicKey>,
+  message: Buffer,
+  signature: Buffer,
+  flipped: Buffer,
+): boolean {
+  return verify(null, message, publicKey, signature) === true && verify(null, flipped, publicKey, signature) === false;
+}
+
 function byId(report: CryptoInventoryReport, id: string): CryptoInventoryRow {
   const found = report.rows.find((row) => row.id === id);
   assert.ok(found, id);
@@ -641,7 +650,7 @@ describe("crypto inventory", () => {
         const signature = Buffer.from(ML_DSA_SIGNATURE_BASE64, "base64");
         const flipped = Buffer.from(message);
         flipped[0] = flipped[0]! ^ 0xff;
-        vector = verify(null, message, publicKey, signature) === true && verify(null, flipped, publicKey, signature) === false;
+        vector = verifyMlDsaFixedSelfTestVector(publicKey, message, signature, flipped);
       } catch {
         vector = false;
       }
