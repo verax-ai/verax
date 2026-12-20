@@ -1,10 +1,11 @@
 /**
  * The paths that write or sign keep reading a line with a repeated member
  * name as they did: `JSON.parse` keeps the last value, and what they write
- * from it is unchanged here. The witness's anchor read is the exception: it
- * stops. The report paths read the same files through their own checked
- * readers. Each test uses a line whose last value changes what the path
- * would write if the line were left out, and pins what it reads or writes.
+ * from it is unchanged here. The witness's anchor read, the approvals write
+ * path and the inputs log are the exceptions: they stop. The report paths
+ * read the same files through their own checked readers. Each test uses a
+ * line whose last value changes what the path would write if the line were
+ * left out, and pins what it reads or writes.
  */
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
@@ -99,14 +100,19 @@ describe("write and sign paths read a repeated-member line as before", () => {
     assert.equal(existsSync(join(dir, "ledger.lock")), false);
   });
 
-  it("the inputs log the proxy, the syncs and the taint rebuild read keeps the last value", async () => {
+  it("the inputs log the proxy, the syncs and the taint rebuild read stops on a repeated member", async () => {
     const dir = goldenCopy("inputs-log");
-    const own = repeatInputsOnFirstLine(dir);
+    repeatInputsOnFirstLine(dir);
     const log = new FileInputsLog(dir);
-    assert.deepEqual(await log.get(own.ref), own.inputs);
-    const hash = sha256(canonical(own.inputs));
-    assert.deepEqual(await log.getMatching(own.ref, hash), own.inputs);
-    assert.deepEqual((await log.readIndex()).get(`${hash}:${own.ref}`), own.inputs);
+    await assert.rejects(
+      () => log.get("x"),
+      (err: unknown) => {
+        const error = err as Error;
+        assert.equal(error.name, "LedgerRepeatedMemberError");
+        assert.equal(error.message, "inputs-line-repeated-member:inputs.jsonl:1");
+        return true;
+      },
+    );
   });
 
   it("the approval path's decision and inputs loaders keep the last value", () => {

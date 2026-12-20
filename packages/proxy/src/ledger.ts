@@ -241,7 +241,7 @@ function readJsonlSync<T>(dir: string, path: string): T[] {
 export function readLedgerTail<T>(
   path: string,
   visit: (row: T) => TailVisit,
-  chunkBytesOrOpts?: number | { chunkBytes?: number; endOffset?: number },
+  chunkBytesOrOpts?: number | { chunkBytes?: number; endOffset?: number; leftOut?: (line: string) => void },
 ): Promise<T[]> {
   const opts =
     chunkBytesOrOpts === undefined
@@ -259,14 +259,24 @@ async function readPieceWindow<T>(
   toMs: number,
   tsOf: (row: T) => number,
   visit: (row: T) => TailVisit,
-): Promise<T[]> {
+): Promise<{ rows: T[]; unread: number }> {
   const path = requireLedgerPiecePath(dir, fileRel);
   const seekTarget = toMs + WINDOW_SLACK_MS;
+  let unread = 0;
+  const leftOut = (): void => {
+    unread += 1;
+  };
+  const passOver = (): void => undefined;
   if (piece.lastMs !== null && seekTarget < piece.lastMs) {
-    const endOffset = await seekOffsetByTimestamp(path, seekTarget, tsOf, { open: ledgerFs.open });
-    return readLedgerTail(path, visit, { endOffset });
+    const endOffset = await seekOffsetByTimestamp(path, seekTarget, tsOf, {
+      open: ledgerFs.open,
+      leftOut: passOver,
+    });
+    const rows = await readLedgerTail(path, visit, { endOffset, leftOut });
+    return { rows, unread };
   }
-  return readLedgerTail(path, visit);
+  const rows = await readLedgerTail(path, visit, { leftOut });
+  return { rows, unread };
 }
 
 /**
@@ -1822,6 +1832,19 @@ export class FileLedger implements Ledger {
     toMs: number,
     limit?: number,
   ): Promise<{ rows: SignedDecisionRecord[]; more: boolean; piecesTouched: string[] }> {
+    const window = await this.decisionsWindowUnread(fromMs, toMs, limit);
+    return { rows: window.rows, more: window.more, piecesTouched: window.piecesTouched };
+  }
+
+  /**
+   * The same decision window as `decisionsWindow`, with the count of lines
+   * the walk left out for a repeated member name.
+   */
+  async decisionsWindowUnread(
+    fromMs: number,
+    toMs: number,
+    limit?: number,
+  ): Promise<{ rows: SignedDecisionRecord[]; more: boolean; piecesTouched: string[]; unread: number }> {
     this.assertLoaded();
     const max = limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(limit));
     const overlapping = this.pieces.filter((p) => pieceOverlaps(p, fromMs, toMs));
@@ -1829,6 +1852,7 @@ export class FileLedger implements Ledger {
     let taken = 0;
     let more = false;
     let stopOld = false;
+    let unread = 0;
     const newestFirst = [...overlapping].reverse();
     const collected: SignedDecisionRecord[] = [];
     for (let i = 0; i < newestFirst.length; i += 1) {
@@ -1858,22 +1882,35 @@ export class FileLedger implements Ledger {
           return "take";
         },
       );
-      collected.unshift(...part);
+      collected.unshift(...part.rows);
+      unread += part.unread;
       if (more || stopOld) break;
       if (taken >= max && i + 1 < newestFirst.length) {
         more = true;
         break;
       }
     }
-    return { rows: collected, more, piecesTouched };
+    return { rows: collected, more, piecesTouched, unread };
   }
 
   /** Effects stamped in [fromMs, toMs), read from the end of each overlapping piece. */
   async effectsWindow(fromMs: number, toMs: number): Promise<LedgerEffect[]> {
+    return (await this.effectsWindowUnread(fromMs, toMs)).rows;
+  }
+
+  /**
+   * The same effect window as `effectsWindow`, with the count of lines the
+   * walk left out for a repeated member name.
+   */
+  async effectsWindowUnread(
+    fromMs: number,
+    toMs: number,
+  ): Promise<{ rows: LedgerEffect[]; unread: number }> {
     this.assertLoaded();
     const overlapping = this.pieces.filter((p) => pieceOverlaps(p, fromMs, toMs));
     const newestFirst = [...overlapping].reverse();
     const collected: LedgerEffect[] = [];
+    let unread = 0;
     let stopOld = false;
     for (const piece of newestFirst) {
       if (stopOld) break;
@@ -1896,9 +1933,10 @@ export class FileLedger implements Ledger {
           return "take";
         },
       );
-      collected.unshift(...part);
+      collected.unshift(...part.rows);
+      unread += part.unread;
     }
-    return collected;
+    return { rows: collected, unread };
   }
 
   async appendEffect(row: EffectRow, witnessClass: WitnessClass = DEFAULT_WITNESS, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void> {

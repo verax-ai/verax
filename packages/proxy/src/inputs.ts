@@ -1,7 +1,7 @@
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { sha256Canonical } from "./hash.ts";
-import { appendDurable, ledgerFs } from "./ledger.ts";
-import { readLedgerLines } from "./ledger-lines.ts";
+import { appendDurable, LedgerRepeatedMemberError, ledgerFs } from "./ledger.ts";
+import { readLedgerLines, repeatedMemberLine } from "./ledger-lines.ts";
 import type { DecisionInputs, InputsLog } from "./types.ts";
 import { ledgerWritesAdmitted } from "./write-admit.ts";
 
@@ -105,9 +105,7 @@ export class FileInputsLog implements InputsLog {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw err;
       }
-      for (const line of text.split("\n")) {
-        if (line === "") continue;
-        const row = JSON.parse(line) as Row;
+      for (const row of rowsOfInputsFile(this.dir, path, text)) {
         if (row.ref === ref) found = row.inputs;
       }
     }
@@ -124,9 +122,7 @@ export class FileInputsLog implements InputsLog {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw err;
       }
-      for (const line of text.split("\n")) {
-        if (line === "") continue;
-        const row = JSON.parse(line) as Row;
+      for (const row of rowsOfInputsFile(this.dir, path, text)) {
         if (row.ref !== ref) continue;
         if (sha256Canonical(row.inputs) === hash) found = row.inputs;
       }
@@ -145,15 +141,32 @@ export class FileInputsLog implements InputsLog {
         if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
         throw err;
       }
-      for (const line of text.split("\n")) {
-        if (line === "") continue;
-        const row = JSON.parse(line) as Row;
+      for (const row of rowsOfInputsFile(this.dir, path, text)) {
         if (typeof row.ref !== "string") continue;
         map.set(`${sha256Canonical(row.inputs)}:${row.ref}`, row.inputs);
       }
     }
     return map;
   }
+}
+
+function inputsRel(dir: string, path: string): string {
+  const rel = relative(dir, path).replaceAll("\\", "/");
+  return rel === "" ? "inputs.jsonl" : rel;
+}
+
+/** A repeated member name stops the read before any caller is given a row. */
+function rowsOfInputsFile(dir: string, path: string, text: string): Row[] {
+  const repeated = repeatedMemberLine(text);
+  if (repeated !== null) {
+    throw new LedgerRepeatedMemberError(`inputs-line-repeated-member:${inputsRel(dir, path)}:${repeated}`);
+  }
+  const rows: Row[] = [];
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    rows.push(JSON.parse(line) as Row);
+  }
+  return rows;
 }
 
 /**
