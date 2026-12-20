@@ -8,6 +8,7 @@ import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
 import { inputsMatchingHash, readInputsIndex } from "./inputs.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { tenantKey } from "./tenant.ts";
 import type { DecisionInputs, InputsLog, Ledger, RecordSigner } from "./types.ts";
 
@@ -151,6 +152,14 @@ function readClearLines(stateDir: string, warned: Set<string>): ParsedClearLine[
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
     if (line === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") {
+      const warnKey = `${i + 1}:${line}`;
+      if (!warned.has(warnKey)) {
+        warned.add(warnKey);
+        process.stderr.write(`verax-proxy: taint-clear skipped ${TAINT_CLEAR_FILE}:${i + 1}\n`);
+      }
+      continue;
+    }
     try {
       const row = JSON.parse(line) as { session?: unknown; by?: unknown; atMs?: unknown };
       const atMs = clearAtMs(row.atMs);

@@ -7,6 +7,7 @@ import { canonical } from "@cedulon/core";
 import {
   clearProcessHalted,
   isProcessHalted,
+  ledgerLineVerdict,
   markProcessHalted,
   persistHaltedSwitch,
   type ControlSignature,
@@ -176,8 +177,10 @@ function lastHalt(stateDir: string): HaltEvent | undefined {
   }
   const lines = raw.split("\n").filter((line) => line.trim() !== "");
   for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? "";
+    if (ledgerLineVerdict(line) === "leave-out") continue;
     try {
-      const row = JSON.parse(lines[i] ?? "") as Partial<HaltEvent>;
+      const row = JSON.parse(line) as Partial<HaltEvent>;
       if (row.action === "halt" && typeof row.atMs === "number" && typeof row.by === "string") {
         const event: HaltEvent = { action: "halt", atMs: row.atMs, by: row.by, via: haltVia(row.via) };
         if (typeof row.eventId === "string" && row.eventId !== "") event.eventId = row.eventId;

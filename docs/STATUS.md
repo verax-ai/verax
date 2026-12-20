@@ -32,7 +32,7 @@ what that test covers, not a wider claim.
 | Rate and daily bounds | 0.1.0; parallel-safe 0.1.2 | Rate and daily counters are taken inside the admission lock, so eight parallel calls under a limit of one write one allow. A counter that cannot be read fails closed. | Bound anything across processes or bodies. The counters are this body's. | `bounds`, `admission` (a), `concurrency-audit` (V-01) |
 | Spend authorization | 0.1.0; budget re-check 0.1.2; scoped statement ref 0.4.5; raw statement ref 0.4.6; card amounts bound to the signed request 0.6.1 | `spend` is capped by payee, amount, currency and a daily limit, always defers, and re-checks the daily budget at approval time against today's approved total. Since 0.13.0 an approved spend keeps counting after its approval TTL; only a pending row expires. The day is UTC unless the spend rule sets `dayOffsetMinutes` (integer, −720..840; 180 is UTC+3). Card CSV reconcile names matched, ghost and authorized-but-unpaid rows. Card amounts come only from a queue row bound to the signed request. Since 0.4.5 a statement `verax:` ref in the scoped form `<tenantKey>:<_ref>`, which a hold gets when the agent supplies its own `_ref` under a token with an issuer, tenant or org, is read whole; before, it was cut at the colon and the payment read as ghost. Since 0.4.6 a statement that carries the agent's own `_ref` (the form the agent is answered with) reaches that scoped hold when exactly one tenant holds the ref with an authorization; two or more are ghost `ref-ambiguous`. Before, such a row read as ghost and its payment stayed authorized-but-unpaid, while the same row with no ref matched. | Move money. The body records an authorization; a human or another system pays. | `spend`, `reconcile`, `reconcile-tenant-ref`, `concurrency-audit` (V-03) |
 | Witness | 0.1.0; automatic anchoring 0.5.0; separate extract key unreleased | `verax witness` is a second process holding its own keys: `keys/witness.private.pem` / `keys/witness.public.pem` sign checkpoints and are the key the anchoring path registers, and `keys/witness-extract.private.pem` / `keys/witness-extract.public.pem` sign every effect extract it answers (the per-row Effect Extract and the COSE attestation). The witness signs checkpoints under one key and effect extracts under another. Both are held by the Decider's operator: a second key, not a second trust domain. A same-org row's guarantee is therefore conditional (decision profile -04, MUST-DP-9). A start with only one of the two extract files is refused (`witness-extract-keys-partial`), and so is an extract key equal to the checkpoint key or to a body record or effect key the witness can read in `<stateDir>/keys` or in `VERAX_KEYS_DIR` when it is set for the witness (`witness-extract-key-not-separate`); a body key it cannot read is not compared and does not stop the start. The listen file names the extract key as `extractPublicKeyPem`, and the body checks each answer under it; a listen file without it, from an older witness, is checked under `publicKeyPem`. When it answers, the effect row is `same-org` and a durable checkpoint is signed. When it does not, the class stays `self` and the fallback is recorded. Since 0.5.0, with `VERAX_ANCHOR_SERVICE` set, it registers each checkpoint with that transparency service after answering; a failed registration is an `anchor-failed` row, is retried with the next checkpoint, and does not delay the body. | Be a third-party witness. The second process runs on the same host under the same operator, so its two keys are separate keys, not a separate trust domain. `third-party` and `regulated` are type values nothing writes. | `witness-process`, `witness-extract-key`, `auto-anchor` |
-| Halt and revoke | 0.1.0; resume 0.4.1; signed control records 0.4.2; operator-signed resume and revocation records 0.4.4 | `verax halt` turns every further call into a signed deny. A revoked token id is refused before any record is written. Since 0.4.1 `verax resume` lifts a halt, and the panel's stop switch calls `POST /api/halt` (any operator session, `verax:audit` or `verax:approve`) and `POST /api/resume` (`verax:approve` only; the agent token carries neither). `GET /api/halt` answers whether the body is halted and who halted it. Who and when go to `halt-history.jsonl` beside the switch; the resume line is written before the halt is lifted, so a resume that cannot be recorded leaves the body halted. Since 0.4.2 each history line is also copied into the ledger as a control record (subject `verax.halt` or `verax.resume`, effect class `verax.control`) signed by the body's record key, when the body opens, after `POST /api/halt` or `POST /api/resume`, or on the next call. `verax verify` then reports each halt window and fails on any allow inside one other than these control records. The "who" in that record is what the history line names: the operator session over HTTP, the OS user for the CLI, `unknown` for a switch file made or removed by hand; a halt or resume that lands while the body is reading the switch and the history can also leave one such `via: "file"` record next to its own. Before 0.4.4 the operator does not sign it. A CLI halt is absent from the ledger until the body opens or the next call. The panel reaches an installed body only through `verax desktop`, which is not released, so on an install the switch is the CLI and these doors; since 0.6.0 the operator door, when an origin is named for it, serves the same halt and resume routes to a signed-in passkey (row *Operator door*). Since 0.4.4 a halt or resume over HTTP can carry the operator's passkey assertion. The challenge is the SHA-256 of a canonical document naming the action and the SHA-256 of the newest history line (`GET /api/halt/challenge`, `GET /api/resume/challenge`), so the assertion fits only the line appended after that tail. Once an operator is registered, `POST /api/resume` without a valid assertion is refused (`resume-signature-required`, `control-signature-invalid`) and nothing is written; the panel's resume button asks for the passkey. A halt is never refused for its signature: with none it stops unsigned, and with one that does not verify it stops unsigned and answers `signatureRefused`. The assertion is kept on the history line and copied into the control record, and `verax verify` checks it against the operator public key, requiring that its tail is the line hash of the control record before it and that each challenge is used once (`control signatures signed-verified · signed-failed · unsigned-http · cli · file`; `signed-failed` above zero is not verified). Also since 0.4.4, each change to `revoked-jti.jsonl` is copied into the ledger as a signed deny with subject `verax.revoke` and effect class `verax.control`: `token-revoked` for a jti that appeared, `revoke-removed` for one that is gone from the file, which lets that token in again. The development issuer's `POST /revoke` writes the revoking session's subject and the time on the line; a line without them is recorded as `unknown`, `via: "file"`. These records are denies, so a halt window is unchanged and a verifier from 0.4.3 reads them as ordinary denies. Like a CLI halt, a revocation reaches the ledger when the body opens, after the halt doors, or on the next call that reaches the proxy. | Reach a body it cannot see. Halt is a file on this state directory. Interrupt a tool call that is already running when the switch is pressed. Record a CLI halt or resume in the ledger at the instant the command returns, or carry the operator's own signature on it; `halt-history.jsonl` itself stays a plain append-only file. Make a halt wait for a passkey. Stop someone who can write the state directory from appending an unsigned line or removing a signed one; `verify` names lines as unsigned, it does not say one was required. Halt or resume over the main listener in local mode, where operator scopes are refused; the CLI does it there, and the operator door does when one is named. Record a revocation at the instant `POST /revoke` returns; a call made with the revoked token is refused before the proxy and does not sync. | `halt-cli`, `signed-halt`, `revoke-jti`, `signed-control`, `revoke-sync` |
+| Halt and revoke | 0.1.0; resume 0.4.1; signed control records 0.4.2; operator-signed resume and revocation records 0.4.4 | `verax halt` turns every further call into a signed deny. A revoked token id is refused before any record is written. Since 0.4.1 `verax resume` lifts a halt, and the panel's stop switch calls `POST /api/halt` (any operator session, `verax:audit` or `verax:approve`) and `POST /api/resume` (`verax:approve` only; the agent token carries neither). `GET /api/halt` answers whether the body is halted and who halted it. Who and when go to `halt-history.jsonl` beside the switch; the resume line is written before the halt is lifted, so a resume that cannot be recorded leaves the body halted. Since 0.4.2 a history line that names a valid action, time and actor is also copied into the ledger as a control record (subject `verax.halt` or `verax.resume`, effect class `verax.control`) signed by the body's record key, when the body opens, after `POST /api/halt` or `POST /api/resume`, or on the next call. `verax verify` then reports each halt window and fails on any allow inside one other than these control records. The "who" in that record is what the history line names: the operator session over HTTP, the OS user for the CLI, `unknown` for a switch file made or removed by hand; a halt or resume that lands while the body is reading the switch and the history can also leave one such `via: "file"` record next to its own. Before 0.4.4 the operator does not sign it. A CLI halt is absent from the ledger until the body opens or the next call. The panel reaches an installed body only through `verax desktop`, which is not released, so on an install the switch is the CLI and these doors; since 0.6.0 the operator door, when an origin is named for it, serves the same halt and resume routes to a signed-in passkey (row *Operator door*). Since 0.4.4 a halt or resume over HTTP can carry the operator's passkey assertion. The challenge is the SHA-256 of a canonical document naming the action and the SHA-256 of the newest history line (`GET /api/halt/challenge`, `GET /api/resume/challenge`), so the assertion fits only the line appended after that tail. Once an operator is registered, `POST /api/resume` without a valid assertion is refused (`resume-signature-required`, `control-signature-invalid`) and nothing is written; the panel's resume button asks for the passkey. A halt is never refused for its signature: with none it stops unsigned, and with one that does not verify it stops unsigned and answers `signatureRefused`. The assertion is kept on the history line and copied into the control record, and `verax verify` checks it against the operator public key, requiring that its tail is the line hash of the control record before it and that each challenge is used once (`control signatures signed-verified · signed-failed · unsigned-http · cli · file`; `signed-failed` above zero is not verified). Also since 0.4.4, each change to `revoked-jti.jsonl` is copied into the ledger as a signed deny with subject `verax.revoke` and effect class `verax.control`: `token-revoked` for a jti that appeared, `revoke-removed` for one that is gone from the file, which lets that token in again. The development issuer's `POST /revoke` writes the revoking session's subject and the time on the line; a line without them is recorded as `unknown`, `via: "file"`. These records are denies, so a halt window is unchanged and a verifier from 0.4.3 reads them as ordinary denies. Like a CLI halt, a revocation reaches the ledger when the body opens, after the halt doors, or on the next call that reaches the proxy. | Reach a body it cannot see. Halt is a file on this state directory. Interrupt a tool call that is already running when the switch is pressed. Record a CLI halt or resume in the ledger at the instant the command returns, or carry the operator's own signature on it; `halt-history.jsonl` itself stays a plain append-only file. Make a halt wait for a passkey. Stop someone who can write the state directory from appending an unsigned line or removing a signed one; `verify` names lines as unsigned, it does not say one was required. Halt or resume over the main listener in local mode, where operator scopes are refused; the CLI does it there, and the operator door does when one is named. Record a revocation at the instant `POST /revoke` returns; a call made with the revoked token is refused before the proxy and does not sync. | `halt-cli`, `signed-halt`, `revoke-jti`, `signed-control`, `revoke-sync` |
 | Egress allow-list | 0.1.0; mark required 0.5.0 | Under a rule marked `egress: true`, `message.send` reaches only hosts the policy names; an unlisted host is `egress-blocked` and a missing host is `egress-host-missing`. Up to 0.4.8 a `message.send` rule without the mark loads and its host is not checked; since 0.5.0 such a rule does not load, and neither does a host list no rule is marked for. | Restrict what a downstream tool server does once a call is allowed. | `egress`, `attack-r26-egress-unused` |
 | Inputs document | 0.1.0 | A `_inputs` declaration is bound into the record by `inputsHash`, on deny as well as allow. `policy.requireInputs` makes a call with no declaration a signed `deny inputs-required`. | Require declarations by default: the flag is off on the shipped policy, so a call with no `_inputs` stores `inputs: []`. | `inputs-binding`, `require-inputs` |
 | Ledger rotation | 0.1.2; append-only repair of an older index 0.13.1 | The ledger closes into pieces with a chain handoff, a persistent ref index rebuilt from the pieces when it falls short, and lifetime `/healthz` counts. A window that starts inside a piece seeks by timestamp. `/api/ledger` answers at most 5,000 rows, 1,000 when no limit is asked. Since 0.13.1 an open appends an effect line for each primary effect whose decision the index holds but does not mark; that repair rewrites no line, while a missing or short index is still rebuilt. A stamp, `index-format.json`, records the index length, the SHA-256 of those bytes and the newest closed piece read. While the index still starts with those bytes, an open reads the effects of only the closed pieces after that one; otherwise it reads every closed piece's effects. A closed piece the open reads whose effects cannot be read, or are missing while the manifest counts them, fails the open as `ledger-effects-unreadable`. | Answer an unbounded read. A reader that wants more pages back with `from` / `to`. `inputs.jsonl` rows carry no stamp, so a past window's inputs are still read from the end of a piece. | `ledger-rotation`, `ledger-window`, `jsonl-tail`, `index-format` |
@@ -516,8 +516,8 @@ user data other than an id, tokens, or file paths.
 
 Pending deliveries live in `<stateDir>/alarm-outbox/<eventId>.json` (temp,
 fsync, rename). A 2xx first appends a durable `alarm-history.jsonl` line
-(fsync) and only then deletes the outbox file; an eventId already in
-that history is not sent again. The body retries the same `eventId`
+(fsync) and only then deletes the outbox file; a readable delivery line
+for that eventId stops a second send. The body retries the same `eventId`
 every `alarmRetryMs` and resumes pending files on open. A filesystem or
 network error inside the sender is written as one stderr line; the
 pending file stays and the next tick retries. Closing the body aborts
@@ -1400,9 +1400,12 @@ built. The error is `checkpoint-line-repeated-member:<file>:<line>`. The tool
 returns that error, and the effect row signs it. The contest answers 409
 with the same error.
 
-The tenant gate on `audit.explain` is the exception. A left-out inputs line is
-not copied into the record. The owner cannot be named, and the call is a
-signed deny, `tenant-mismatch`. That deny is deliberate.
+The tenant gate on `audit.explain` is the exception. A left-out inputs
+line that the gate reads before the call is written makes the owner
+unnameable, and the call is a signed deny, `tenant-mismatch`. The caller
+is answered `not-found`. That deny is deliberate. A left-out line that
+only the tool's later ownership check reads is answered `not-found`
+after the call's `allow` is written.
 
 A left-out revocation line still refuses every token, before any record is
 written. The refusal is named `revocation-unreadable`.
@@ -1579,7 +1582,7 @@ unclassified; a tool named `verax.control` with `deny` and
 `halt-history-mismatch` classifies as halt-resume control. Tool and
 result decisions share the signing site `proxy.ts:334:22` and the same
 verifiers, so a tool decision classified as a result passes silently.
-The `halt-resume-control` family signs at `control-sync.ts:482:5`, so a
+The `halt-resume-control` family signs at `control-sync.ts:498:5`, so a
 record made in the proxy and classified as halt-resume control fails
 the matrix. A new kind of decision written through `writeRecord` with
 the tool family's fields cannot be told apart by its fields. A one-effect
@@ -1708,7 +1711,11 @@ In the approval command queue the drain renames
 repeats a member name is written to `approval-commands.poison.jsonl`
 with the error
 `approval-commands-line-repeated-member:approval-commands.jsonl:<line>`
-and is not applied. The next valid command is applied.
+and is not applied. When that poison write succeeds, the next valid
+command is applied. When writing the poison file fails, the drain stops
+and its `finally` removes the work file, including the commands after
+the bad line; those commands are not applied and are not written to the
+poison file.
 
 `verax approve` exits 1. On the first read it prints
 `approve-failed:approvals-line-repeated-member:approvals.jsonl:<line>`
@@ -1738,9 +1745,12 @@ that arrives after `write` returns does not replace the open error and
 does not end the process; that late failure is shown on `finishLoad`
 and on the `createProxy` stop.
 
-What this change does not cover yet: other state logs still keep the
-last value of a repeated member name on the reads that write or sync:
-`halt-history.jsonl`, `alarm-history.jsonl`, and `taint-clear.jsonl`.
+What this change does not cover yet: `halt-history.jsonl`,
+`alarm-history.jsonl` and `taint-clear.jsonl` are covered in the later
+section for those state logs. The approval path's loaders in
+`reconcile.ts`, the ledger lock document, the canary store and lock, the
+`message.read` inbox, and the syncs that stop at an inputs-log error
+are named there as well.
 
 ## Inputs log and the window readers — unreleased
 
@@ -1756,21 +1766,33 @@ After the ownership checks, `audit.explain` answers that name as a
 tool error and the proxy signs it as the ordinary effect. Findings
 are not built. `POST /api/contest/{ref}` answers 409 with
 `{"error":"inputs-line-repeated-member:<file>:<line>"}`.
-`verax approve` exits 1 and prints
+When `verax approve` opens the ledger itself, an inputs line that
+repeats a member name makes it exit 1 and print
 `approve-failed:inputs-line-repeated-member:<file>:<line>` on stderr;
-with `--from-script` it writes nothing on stdout.
+with `--from-script` it writes nothing on stdout. When the ledger is
+locked, a command that passes the row and confirmation checks is
+queued, prints `approve-queued` and exits 0. The queue then writes a
+command that stops on that name to `approval-commands.poison.jsonl`.
 
-The tenant guard of `audit.explain` still answers the caller
-`not-found` and writes a signed decision with `tenant-mismatch` for a
-line the ownership checks read. That answer does not carry the
-`inputs-line-repeated-member` name.
+The first ownership check of `audit.explain` reads the inputs files
+before the call is written. A left-out line makes the owner unnameable.
+When a decision for that ref is already in the ledger, the call is a
+signed deny, `tenant-mismatch`, and the caller is answered `not-found`.
+That answer does not carry the `inputs-line-repeated-member` name. The
+tool's later ownership check also answers `not-found` when it reads a
+left-out line. That later check runs after the call's `allow` is
+written.
 
 `verax explain` leaves that inputs line out, prints `unread-lines: <n>`
 and exits 1. It does not print the `inputs-line-repeated-member` name.
 
 In the approval command queue, an inputs read that stops on a repeated
 member name writes the command to `approval-commands.poison.jsonl`
-with that error and does not apply it. A later call still runs.
+with that error and does not apply it. When that poison write succeeds,
+a later call still runs. When writing the poison file fails, the drain
+stops and its `finally` removes the work file, including the commands
+after the bad line; those commands are not applied and are not written
+to the poison file.
 
 `FileLedger.decisionsWindow` and `FileLedger.effectsWindow` leave a
 decision or effect line that repeats a member name out of the window.
@@ -1787,14 +1809,76 @@ readers did.
 The field is absent when that count is zero. `unreadLines` stays the
 approval count and is separate from `ledgerUnreadLines`.
 
-What this change does not cover yet: other state logs still keep the
-last value of a repeated member name on the reads that write or sync:
-`halt-history.jsonl`, `alarm-history.jsonl`, and `taint-clear.jsonl`.
-The older `reconcile.ts` loaders `loadSignedForwardedHashesFromDir`,
+What this change does not cover yet: `halt-history.jsonl`,
+`alarm-history.jsonl` and `taint-clear.jsonl` are covered in the next
+section. The older `reconcile.ts` loaders `loadSignedForwardedHashesFromDir`,
 `loadDecisionRefsFromDir`, `loadDecisionRequestHashesFromDir` and
 `loadEffectsFromDir` still parse with `JSON.parse`.
 `loadReconcileLedgerFromDir` already leaves such a line out and counts
 it. Those remaining readers come later.
+
+## Halt history, the revocation list, the taint-clear file and the alarm files — unreleased
+
+A JSON line in `halt-history.jsonl` that repeats a member name is not
+copied into a signed control record. The control sync writes
+`verax-proxy: halt-history skipped halt-history.jsonl:<line>` on stderr
+once for that line. A later clean halt or resume is still copied.
+`lastAction` passes over that line, so a switch that is still present
+does not write a `via: "file"` halt when the last clean action is
+already a halt. The body's `lastHalt` passes over that line as well:
+`GET /api/halt` still answers `halted` from the switch file, and `since`
+names the newest clean halt line when no clean resume comes after it;
+otherwise it is left out.
+`historyTail` still hashes the raw newest line, so a signed halt or resume
+written right after a left-out line binds that line, which has no
+control record; `verax verify` counts that signature as `signed-failed`.
+The stderr skip line is
+not written when the sync takes the history-mismatch path first and
+sets its cursor to the end of the history.
+
+A JSON line in `revoked-jti.jsonl` that repeats a member name is left
+out of the revoke sync. The sync writes
+`verax-proxy: revoke skipped revoked-jti.jsonl:<line>` on stderr once
+for that line. A jti named only on a clean line is still recorded as
+`token-revoked`. While any line is left out, the sync writes no
+`unrevoke`. The body already refuses every token while such a line is in
+the file: a token that verifies gets 401 `revocation-unreadable`. The
+development issuer's `POST /revoke` answers 401 to every bearer with a
+non-empty string jti. An escaped repeated `jti` is left out the same
+way. After the left-out line is gone, a jti that is no longer in the
+file is recorded as `unrevoke`.
+
+A JSON line in `taint-clear.jsonl` that repeats a member name clears
+nothing. The clear sync writes
+`verax-proxy: taint-clear skipped taint-clear.jsonl:<line>` on stderr
+once for that line. A later clean line still clears the session it
+names.
+
+A JSON line in `alarm-history.jsonl` that repeats a member name is not
+a delivery. The alarm it names is sent again if a readable envelope for
+it is still in the outbox or is written again, unless a readable
+delivery line names
+the same `eventId`. An envelope whose document repeats a member name
+reads as unreadable and is not sent from that file. With a webhook
+configured, `raiseMemoryIntegrityIncident` and `finishClosedPending` can
+write a fresh envelope for that `eventId`; `closeIncidentsOnResume` can
+write one without a webhook when the keys are present. The sender POSTs
+a readable fresh envelope. No test covers these paths for an envelope
+that repeats a member name.
+
+What this change does not cover yet: the approval path's loaders
+`loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
+`loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` still parse
+with `JSON.parse`. The ledger lock document is still read with
+`JSON.parse` in `readLock`. The canary store is still read with
+`JSON.parse` in `parseFile`, and the canary lock in `readCanaryLock`.
+The `message.read` inbox still parses each line with `JSON.parse`. The
+halt sync's `readRecorded`, the revoke sync's `replay`, the operator
+removal sync's `replay`, and the session taint rebuild
+`loadTaintFromLedger` still read the inputs log through `FileInputsLog`,
+which stops at a repeated member name. Stored incident records are still
+parsed with `JSON.parse` in `parseStoredIncident`, and model incident
+files in `readModelIncidents`.
 
 ## Historical record
 
