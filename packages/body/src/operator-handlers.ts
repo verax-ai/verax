@@ -182,7 +182,17 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
     send(res, 400, { error: "ref-and-requestHash-required" });
     return;
   }
-  const waiting = loadApprovalsFromDir(stateDir).find((row) => row.ref === ref);
+  let waiting: ReturnType<typeof loadApprovalsFromDir>[number] | undefined;
+  try {
+    waiting = loadApprovalsFromDir(stateDir).find((row) => row.ref === ref);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    if (message.startsWith("approvals-line-repeated-member:")) {
+      send(res, 409, { error: message });
+      return;
+    }
+    throw err;
+  }
   if (!waiting) {
     send(res, 404, { error: "unknown-ref" });
     return;

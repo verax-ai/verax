@@ -58,7 +58,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/approvals.ts",
-        "line": 670,
+        "line": 674,
         "column": 5,
         "function": "approvePendingUnlocked"
       }
@@ -84,7 +84,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/approvals.ts",
-        "line": 561,
+        "line": 565,
         "column": 7,
         "function": "expireHeld"
       }
@@ -110,7 +110,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/approvals.ts",
-        "line": 622,
+        "line": 626,
         "column": 7,
         "function": "approvePendingUnlocked"
       }
@@ -154,7 +154,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 414,
+        "line": 447,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -258,7 +258,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 414,
+        "line": 447,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -280,7 +280,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 436,
+        "line": 469,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -407,7 +407,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 436,
+        "line": 469,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -590,7 +590,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2178,
+        "line": 2211,
         "column": 10,
         "function": "signWindow"
       }

@@ -124,11 +124,18 @@ describe("write and sign paths read a repeated-member line as before", () => {
     assert.equal(loadSignedForwardedHashesFromDir(dir).has(own.ref), false);
   });
 
-  it("the approval write path's approvals read keeps the last value", () => {
+  it("the approval write path's approvals read stops on a repeated member", () => {
     const dir = tempDir("approvals");
     const row = { ref: "a1", status: "pending", tool: "t", requestHash: "h", createdAtMs: 1 };
     writeLines(join(dir, "approvals.jsonl"), [`{"status":"expired",${JSON.stringify(row).slice(1)}`]);
-    assert.deepEqual(loadApprovalsFromDir(dir).map((r) => r.status), ["pending"]);
+    assert.throws(
+      () => loadApprovalsFromDir(dir),
+      (err: unknown) => {
+        const error = err as Error;
+        assert.equal(error.message, "approvals-line-repeated-member:approvals.jsonl:1");
+        return true;
+      },
+    );
   });
 
   it("the witness's anchor read stops on a repeated member instead of keeping the last value", () => {

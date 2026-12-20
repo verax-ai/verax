@@ -503,7 +503,10 @@ export async function openOperatorDoor(opts: {
         return;
       }
       const message = err instanceof Error ? err.message : "";
-      if (message.startsWith("ledger-line-repeated-member:")) {
+      if (
+        message.startsWith("ledger-line-repeated-member:") ||
+        message.startsWith("approvals-line-repeated-member:")
+      ) {
         send(res, 409, { error: message });
         return;
       }

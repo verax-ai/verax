@@ -22,12 +22,12 @@ export const approvalFs = {
 export const drainMetrics = { renameBusy: 0 };
 import { join } from "node:path";
 import { signDecisionRecord } from "@cedulon/core";
-import { appendDurable, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
+import { appendDurable, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
-import { readLedgerLines } from "./ledger-lines.ts";
+import { ledgerLineVerdict, readLedgerLines, repeatedMemberLine } from "./ledger-lines.ts";
 import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
 import { admitLedgerWrites, ledgerWritesAdmitted } from "./write-admit.ts";
@@ -160,6 +160,10 @@ function lastByRef(rows: ApprovalRow[]): Map<string, ApprovalRow> {
 }
 
 function parseLines(text: string): ApprovalRow[] {
+  const repeated = repeatedMemberLine(text);
+  if (repeated !== null) {
+    throw new LedgerRepeatedMemberError(`approvals-line-repeated-member:approvals.jsonl:${repeated}`);
+  }
   const rows: ApprovalRow[] = [];
   for (const line of text.split("\n")) {
     if (line === "") continue;
@@ -812,9 +816,16 @@ export async function drainApprovalCommands(
       continue;
     }
     try {
-      for (const line of text.split("\n")) {
+      const lines = text.split("\n");
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]!;
         if (line === "") continue;
         try {
+          if (ledgerLineVerdict(line) === "leave-out") {
+            throw new LedgerRepeatedMemberError(
+              `approval-commands-line-repeated-member:approval-commands.jsonl:${i + 1}`,
+            );
+          }
           const cmd = JSON.parse(line) as ApprovalCommand;
           await apply(cmd);
           appendFileSync(donePath, `${line}\n`, { encoding: "utf8", mode: 0o600 });
