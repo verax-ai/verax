@@ -709,7 +709,8 @@ export async function listen(config: BodyConfig): Promise<Server> {
   const repeatedLedgerLine = (err: unknown): string | null => {
     const message = err instanceof Error ? err.message : "";
     return message.startsWith("ledger-line-repeated-member:") ||
-      message.startsWith("approvals-line-repeated-member:")
+      message.startsWith("approvals-line-repeated-member:") ||
+      message.startsWith("inputs-line-repeated-member:")
       ? message
       : null;
   };
@@ -1089,13 +1090,14 @@ export async function listen(config: BodyConfig): Promise<Server> {
           // The window is read from the end of the files, so a day costs a
           // day whatever the ledger's age. With a limit, the newest rows of
           // the window come back and `more` says the rest is there to ask for.
-          const { rows: decisions, more, piecesTouched } = await services.ledger.decisionsWindow(from, to, limit);
+          const { rows: decisions, more, piecesTouched, unread: decisionsUnread } = await services.ledger.decisionsWindowUnread(from, to, limit);
           // Effects belong to the decisions returned. When the limit cut the
           // window, the oldest decision returned is where their window starts.
           const effectsFrom = more && decisions.length > 0 ? decisions[0]!.claims.timestampMs : from;
-          const effects = await services.ledger.effectsWindow(effectsFrom, to);
+          const { rows: effects, unread: effectsUnread } = await services.ledger.effectsWindowUnread(effectsFrom, to);
           const hashes = [...new Set(decisions.map((d) => d.claims.policyHash))];
           const approvals = approvalsForLedger(config.stateDir);
+          const ledgerUnreadLines = decisionsUnread + effectsUnread;
           send(res, 200, {
             decisions,
             effects,
@@ -1104,6 +1106,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
             inputs: await matchingInputs(config.stateDir, decisions),
             approvals: approvals.rows,
             ...(approvals.unreadLines > 0 ? { unreadLines: approvals.unreadLines } : {}),
+            ...(ledgerUnreadLines > 0 ? { ledgerUnreadLines } : {}),
             more,
             piecesTouched,
             limit,
@@ -1218,7 +1221,8 @@ export async function listen(config: BodyConfig): Promise<Server> {
       if (
         msg.startsWith("checkpoint-line-repeated-member:") ||
         msg.startsWith("ledger-line-repeated-member:") ||
-        msg.startsWith("approvals-line-repeated-member:")
+        msg.startsWith("approvals-line-repeated-member:") ||
+        msg.startsWith("inputs-line-repeated-member:")
       ) {
         send(res, 409, { error: msg });
         return;

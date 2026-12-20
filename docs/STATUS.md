@@ -1738,13 +1738,63 @@ that arrives after `write` returns does not replace the open error and
 does not end the process; that late failure is shown on `finishLoad`
 and on the `createProxy` stop.
 
-What this change does not cover yet: the window readers
-(`FileLedger.decisionsWindow` and `FileLedger.effectsWindow`, through
-`readPieceWindow`, `readLedgerTail` and the timestamp seek) still parse
-a line with `JSON.parse`, which keeps the last value of a repeated
-member name. Other state logs still keep that last value on the reads
-that write or sync: `halt-history.jsonl`, `alarm-history.jsonl`,
-`taint-clear.jsonl`, and `FileInputsLog`.
+What this change does not cover yet: other state logs still keep the
+last value of a repeated member name on the reads that write or sync:
+`halt-history.jsonl`, `alarm-history.jsonl`, and `taint-clear.jsonl`.
+
+## Inputs log and the window readers — unreleased
+
+A JSON line in an inputs file that repeats a member name stops
+`FileInputsLog.get`, `FileInputsLog.getMatching` and
+`FileInputsLog.readIndex`. They throw
+`inputs-line-repeated-member:<file>:<line>` before a caller gets a
+value. A clean file still reads as today. A repeated name that is
+escaped (`\u0072ef`) or nested is the same stop. The report reader
+`CheckedInputsLog` still leaves that line out and counts it.
+
+After the ownership checks, `audit.explain` answers that name as a
+tool error and the proxy signs it as the ordinary effect. Findings
+are not built. `POST /api/contest/{ref}` answers 409 with
+`{"error":"inputs-line-repeated-member:<file>:<line>"}`.
+`verax approve` exits 1 and prints
+`approve-failed:inputs-line-repeated-member:<file>:<line>` on stderr;
+with `--from-script` it writes nothing on stdout.
+
+The tenant guard of `audit.explain` still answers the caller
+`not-found` and writes a signed decision with `tenant-mismatch` for a
+line the ownership checks read. That answer does not carry the
+`inputs-line-repeated-member` name.
+
+`verax explain` leaves that inputs line out, prints `unread-lines: <n>`
+and exits 1. It does not print the `inputs-line-repeated-member` name.
+
+In the approval command queue, an inputs read that stops on a repeated
+member name writes the command to `approval-commands.poison.jsonl`
+with that error and does not apply it. A later call still runs.
+
+`FileLedger.decisionsWindow` and `FileLedger.effectsWindow` leave a
+decision or effect line that repeats a member name out of the window.
+They keep their return shape: a decision window still answers
+`{ rows, more, piecesTouched }`, and an effect window still answers an
+array. `decisionsWindowUnread` and `effectsWindowUnread` return the
+same rows with `unread`. A window that seeks by timestamp passes over
+such a line. A clean ledger still answers as the earlier window
+readers did.
+
+`GET /api/ledger` answers 200. When the window left a line out it sets
+`ledgerUnreadLines` to the decision count plus the effect count.
+`GET /api/agents` sets `ledgerUnreadLines` to the decision count only.
+The field is absent when that count is zero. `unreadLines` stays the
+approval count and is separate from `ledgerUnreadLines`.
+
+What this change does not cover yet: other state logs still keep the
+last value of a repeated member name on the reads that write or sync:
+`halt-history.jsonl`, `alarm-history.jsonl`, and `taint-clear.jsonl`.
+The older `reconcile.ts` loaders `loadSignedForwardedHashesFromDir`,
+`loadDecisionRefsFromDir`, `loadDecisionRequestHashesFromDir` and
+`loadEffectsFromDir` still parse with `JSON.parse`.
+`loadReconcileLedgerFromDir` already leaves such a line out and counts
+it. Those remaining readers come later.
 
 ## Historical record
 

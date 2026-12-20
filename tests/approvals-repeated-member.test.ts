@@ -628,7 +628,7 @@ describe("the approvals log and the approval command queue stop on a repeated me
     const reconcile = loadReconcileLedgerFromDir(dir, { approvals: true });
     assert.equal(reconcile.unreadLines >= 1, true);
     const agents = await agentsWindow({
-      ledger: { decisionsWindow: async () => ({ rows: [] }) } as never,
+      ledger: { decisionsWindowUnread: async () => ({ rows: [], unread: 0 }) } as never,
       stateDir: dir,
       inventoryFile: null,
       fromMs: 0,

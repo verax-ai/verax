@@ -293,7 +293,7 @@ describe("ledger readers: signed paths, views, large files", () => {
     const agentsDir = tempDir("agents-view");
     writeLines(join(agentsDir, "approvals.jsonl"), [pair.pending, pair.repeated]);
     const agents = await agentsWindow({
-      ledger: { decisionsWindow: async () => ({ rows: [] }) } as never,
+      ledger: { decisionsWindowUnread: async () => ({ rows: [], unread: 0 }) } as never,
       stateDir: agentsDir,
       inventoryFile: null,
       fromMs: 0,

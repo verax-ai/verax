@@ -33,6 +33,8 @@ export type AgentsAnswer = {
   unattributed: number;
   /** Approval lines left out for a repeated member name. Absent when none were. */
   unreadLines?: number;
+  /** Decision lines left out of the window for a repeated member name. Absent when none were. */
+  ledgerUnreadLines?: number;
 };
 
 export async function agentsWindow(opts: {
@@ -42,7 +44,7 @@ export async function agentsWindow(opts: {
   fromMs: number;
   toMs: number;
 }): Promise<AgentsAnswer> {
-  const { rows } = await opts.ledger.decisionsWindow(opts.fromMs, opts.toMs);
+  const { rows, unread: ledgerUnread } = await opts.ledger.decisionsWindowUnread(opts.fromMs, opts.toMs);
   const inputs = (await matchingInputs(opts.stateDir, rows)) as Record<string, { principal?: { brain?: unknown } } | undefined>;
   const byBrain = new Map<string, AgentRow>();
   const rowFor = (brain: string): AgentRow => {
@@ -93,5 +95,6 @@ export async function agentsWindow(opts: {
     agents,
     unattributed,
     ...(approvals.unread > 0 ? { unreadLines: approvals.unread } : {}),
+    ...(ledgerUnread > 0 ? { ledgerUnreadLines: ledgerUnread } : {}),
   };
 }
