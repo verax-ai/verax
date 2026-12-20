@@ -13,6 +13,11 @@ import {
   REVIEWED_VERIFIER_AMBIGUITIES,
   type ReviewedVerifierAmbiguity,
 } from "./signing-observe-policy.ts";
+import { elevatedRunner } from "./elevated-refusal.ts";
+import {
+  allowedMissingElevatedVerifiers,
+  elevatedReasonRecordTypes,
+} from "./signing-observe-environment.ts";
 import { allowedMissingRecordTypes } from "./signing-observe-runtime.ts";
 import { ownerKindOf, siteCoord, siteKey, slashPath, type ObservedSite, type OwnerKind } from "./signing-observe-site.ts";
 import { scannedSiteForOwner } from "./signing-observe-span.ts";
@@ -357,12 +362,15 @@ export function checkObservedCoverage(
   reviewed: readonly ReviewedVerifierAmbiguity[] = REVIEWED_VERIFIER_AMBIGUITIES,
   lookup: ProductSignLookup = "index",
   runtimeVersion: string = process.versions.node,
+  elevated: boolean = elevatedRunner,
 ): CoverageResult {
   const failures: CoverageFailure[] = [];
   const scanned = findDirectSigningCalls(root);
   const scannedIds = new Set(scanned.map(siteKey));
   const unreachedIds = new Set(unreached.map((site) => `${site.path}:${site.line}:${site.column}`));
   const allowedMissing = allowedMissingRecordTypes(runtimeVersion);
+  const allowedElevatedVerifiers = allowedMissingElevatedVerifiers(elevated);
+  const elevatedReasonTypes = elevatedReasonRecordTypes(elevated);
 
   const productSigns = productSignsOf(root, observations);
   const fixtureSigns = fixtureSignsOf(observations);
@@ -501,7 +509,14 @@ export function checkObservedCoverage(
       failures.push({ site: row.recordType, missingRecordTypes: [row.recordType], reason: "policy-mismatch" });
     }
     if ((row.verifierReason ?? null) !== (seen.verifierReason ?? null)) {
-      failures.push({ site: row.recordType, missingRecordTypes: [row.recordType], reason: "verifier-reason-mismatch" });
+      const elevatedReasonAllowed =
+        elevatedReasonTypes.has(row.recordType) &&
+        seen.verifiers.length === 0 &&
+        (row.verifierReason ?? null) === null &&
+        (seen.verifierReason ?? null) === "no-successful-product-verify-observed";
+      if (!elevatedReasonAllowed) {
+        failures.push({ site: row.recordType, missingRecordTypes: [row.recordType], reason: "verifier-reason-mismatch" });
+      }
     }
     const expectedNa = NA_VERIFIER_REASONS[row.recordType];
     if (expectedNa && seen.verifiers.length > 0) {
@@ -534,6 +549,7 @@ export function checkObservedCoverage(
     }
     for (const verifier of row.verifiers) {
       if (!observedVerifiers.has(verifierKey(verifier))) {
+        if (allowedElevatedVerifiers.has(`${row.recordType}:${verifierKey(verifier)}`)) continue;
         failures.push({
           site: `${row.recordType}:${verifierKey(verifier)}`,
           missingRecordTypes: [row.recordType],

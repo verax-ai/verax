@@ -1627,6 +1627,9 @@ After the unit files finish, `tests/signing-observe-final.ts` compares
 the matrix with the observations both ways. Node 22 stops the ML-DSA
 probe at key generation, so `crypto-inventory.ts:314` is not observed
 there; that difference is listed in `tests/signing-observe-runtime.ts`.
+On an elevated runner the CLI refuses this checkout's code, so the tests
+that reach the `witness-checkpoint` and `init-local-agent-jwt` verifiers
+skip; that difference is listed in `tests/signing-observe-environment.ts`.
 Any other difference fails. `hybrid required` still needs a named
 refusal of a classic-only record.
 
@@ -1646,10 +1649,12 @@ change.
 
 A site includes its line and column, so a change that moves a signing
 call fails the final check until the matrix is rewritten. Rewrite it
-from a full Node 24 run with `VERAX_SIGNING_OBSERVE_KEEP=1`, then
+from a full Node 24 run that is not elevated, with `VERAX_SIGNING_OBSERVE_KEEP=1`, then
 `node --experimental-strip-types tests/signing-observe-write-matrix.ts`
 with `VERAX_SIGNING_OBSERVE_DIR` set to the kept directory, and the
-diff should show only positions.
+diff should show only positions. An elevated run misses the
+`witness-checkpoint` and `init-local-agent-jwt` verifiers and would
+write them out of the matrix.
 
 | Record type | Algorithm | Status | Policy |
 | --- | --- | --- | --- |
