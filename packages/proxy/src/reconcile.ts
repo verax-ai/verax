@@ -18,6 +18,11 @@ import { ledgerLineVerdict, readLedgerLines, repeatedMemberLine } from "./ledger
 import { readLedgerManifest, requireLedgerPiecePath } from "./ledger-manifest.ts";
 import type { LedgerEffect } from "./types.ts";
 
+/** I/O seam so one approval can count the binding reads of each file. */
+export const reconcileFs = {
+  readFileSync,
+};
+
 export type ChannelRow = {
   channel: string;
   externalId: string;
@@ -337,6 +342,105 @@ export function approvalRowBoundOnDisk(stateDir: string, row: ApprovalRow): bool
   const forwardedHashes = loadSignedForwardedHashesFromDir(stateDir);
   const signed = requestHashes.get(row.ref);
   return typeof signed === "string" && signed !== "" && approvalArgsBound(row, signed, forwardedHashes.get(row.ref));
+}
+
+function readBindingText(path: string): string | null {
+  try {
+    return reconcileFs.readFileSync(path, "utf8") as string;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+export type ApprovalDiskBinding = {
+  bound: boolean;
+  signed: { hash: string; inputs: DecisionInputs | null } | null;
+};
+
+/**
+ * Disk binding for one `approvePending` call. Each decision file and each
+ * inputs file is read once. A repeated member name anywhere in those files
+ * still stops the approval. Hashes are taken only for `row.ref`.
+ */
+function walkBindingLines(text: string, onLine: (line: string, lineNo: number) => void): number | null {
+  let start = 0;
+  let lineNo = 0;
+  for (let i = 0; i <= text.length; i += 1) {
+    if (i !== text.length && text.charCodeAt(i) !== 10) continue;
+    lineNo += 1;
+    if (i > start) {
+      const line = text.slice(start, i);
+      if (ledgerLineVerdict(line) === "leave-out") return lineNo;
+      onLine(line, lineNo);
+    }
+    start = i + 1;
+  }
+  return null;
+}
+
+export function approvalDiskBinding(
+  stateDir: string,
+  row: ApprovalRow,
+  defer: { requestHash: string; inputsHash?: string },
+): ApprovalDiskBinding {
+  let requestHash: string | undefined;
+  let inputsHash: string | undefined;
+  for (const path of decisionPaths(stateDir)) {
+    const text = readBindingText(path);
+    if (text === null) continue;
+    const repeated = walkBindingLines(text, (line) => {
+      if (!line.includes(row.ref)) return;
+      const claims = (JSON.parse(line) as { claims?: DecisionClaims }).claims ?? {};
+      if (claims.ref !== row.ref) return;
+      if (typeof claims.requestHash === "string" && claims.requestHash !== "") requestHash = claims.requestHash;
+      if (typeof claims.inputsHash === "string") inputsHash = claims.inputsHash;
+    });
+    if (repeated !== null) {
+      throw new LedgerRepeatedMemberError(`ledger-line-repeated-member:${ledgerRel(stateDir, path)}:${repeated}`);
+    }
+  }
+  let matched: DecisionInputs | undefined;
+  let found = false;
+  for (const path of inputPaths(stateDir)) {
+    const text = readBindingText(path);
+    if (text === null) continue;
+    const repeated = walkBindingLines(text, (line) => {
+      if (inputsHash === undefined || found) return;
+      if (!line.includes(row.ref)) return;
+      const parsed = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
+      if (parsed.ref !== row.ref || parsed.inputs === undefined) return;
+      if (sha256Canonical(parsed.inputs) !== inputsHash) return;
+      found = true;
+      matched = parsed.inputs;
+    });
+    if (repeated !== null) {
+      const rel = ledgerRel(stateDir, path);
+      throw new LedgerRepeatedMemberError(`inputs-line-repeated-member:${rel === "" ? "inputs.jsonl" : rel}:${repeated}`);
+    }
+  }
+  let forwarded: string | null | undefined;
+  if (inputsHash !== undefined) {
+    if (!found) forwarded = null;
+    else {
+      const hash = matched?.dataClasses?.forwardedHash;
+      forwarded = typeof hash === "string" && hash !== "" ? hash : undefined;
+    }
+  }
+  const bound =
+    typeof requestHash === "string" && requestHash !== "" && approvalArgsBound(row, requestHash, forwarded);
+  let signed: ApprovalDiskBinding["signed"] = null;
+  const deferInputsHash = defer.inputsHash ?? inputsHash;
+  if (deferInputsHash === undefined) {
+    signed = { hash: defer.requestHash, inputs: null };
+  } else if (deferInputsHash === inputsHash && found && matched) {
+    signed = { hash: matched.dataClasses?.forwardedHash ?? defer.requestHash, inputs: matched };
+  }
+  return { bound, signed };
+}
+
+export function approvalBindingOnDisk(stateDir: string, row: ApprovalRow): boolean {
+  return approvalDiskBinding(stateDir, row, { requestHash: row.requestHash }).bound;
 }
 
 export function assertApprovalBindingLines(stateDir: string): void {

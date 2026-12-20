@@ -27,6 +27,7 @@ import {
   countedWork,
   hasPrimaryEffect,
   indexedHoldAmbiguous,
+  FileLedger,
   lookupDecisionByRef,
   lookupReauthByHash,
   lookupResolvedBy,
@@ -854,26 +855,31 @@ export function createProxy(deps: ProxyDeps) {
       if (stateDir) {
         // Halt (file or process flag) is checked before the queue can authorize
         // a spend or any other pending tool. approvePending uses the same gate.
-        if (!isProxyHalted(stateDir)) {
-          await drainApprovalCommands(stateDir, async (cmd) => {
-            const defer = await lookupDecisionByRef(deps.ledger, cmd.ref);
-            if (!defer || defer.decision !== "defer") return;
-            await approvePending({
-              ledger: deps.ledger,
-              recordSigner: deps.recordSigner,
-              now: deps.now,
-              nonce: deps.nonce,
-              ref: cmd.ref,
-              approverId: cmd.approverId,
-              // A command with no `via` is an old queue file; treat it as a script, not a person.
-              via: cmd.via === "cli" ? "cli" : "cli-script",
-              policyHash: defer.policyHash,
-              approvals,
-              inputsLog,
-              budgetGuard,
-              ...(deps.modelIdentity ? { modelIdentity: deps.modelIdentity } : {}),
-            });
-          });
+        if (!isProxyHalted(stateDir) && deps.ledger instanceof FileLedger) {
+          await drainApprovalCommands(
+            stateDir,
+            async (cmd) => {
+              const defer = await lookupDecisionByRef(deps.ledger, cmd.ref);
+              if (!defer || defer.decision !== "defer") return { ok: false, reason: "unknown-ref" };
+              return await approvePending({
+                ledger: deps.ledger,
+                recordSigner: deps.recordSigner,
+                now: deps.now,
+                nonce: deps.nonce,
+                ref: cmd.ref,
+                approverId: cmd.approverId,
+                // A command with no `via` is an old queue file; treat it as a script, not a person.
+                via: cmd.via === "cli" ? "cli" : "cli-script",
+                policyHash: defer.policyHash,
+                approvals,
+                inputsLog,
+                budgetGuard,
+                ...(deps.modelIdentity ? { modelIdentity: deps.modelIdentity } : {}),
+                ...(cmd.id ? { commandId: cmd.id } : {}),
+              });
+            },
+            deps.ledger,
+          );
         }
         await syncControlRecords();
       }

@@ -123,6 +123,18 @@ function unusedPid(): number {
   throw new Error("no-unused-pid");
 }
 
+async function drainHeld(
+  dir: string,
+  apply: (cmd: ApprovalCommand) => Promise<void>,
+): Promise<void> {
+  const ledger = new FileLedger(dir);
+  try {
+    await drainApprovalCommands(dir, apply, ledger);
+  } finally {
+    await ledger.close();
+  }
+}
+
 function drainFiles(dir: string): string[] {
   return readdirSync(dir).filter((name) => name.startsWith("approval-commands.drain-") && !name.endsWith(".owner"));
 }
@@ -530,7 +542,7 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     mkdirSync(join(dir, "approval-commands.poison.jsonl"));
     const applied: string[] = [];
     await assert.rejects(() =>
-      drainApprovalCommands(dir, async (cmd) => {
+      drainHeld(dir, async (cmd) => {
         applied.push(cmd.ref);
       }),
     );
@@ -545,11 +557,14 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     const rest = readFileSync(join(dir, left[0]!), "utf8")
       .split("\n")
       .filter((line) => line !== "");
-    assert.deepEqual(rest, [bad, JSON.stringify(later)]);
+    assert.equal(rest[0], bad);
+    const laterRow = JSON.parse(rest[1]!) as ApprovalCommand;
+    assert.equal(laterRow.ref, later.ref);
+    assert.equal(laterRow.approverId, later.approverId);
 
     rmSync(join(dir, "approval-commands.poison.jsonl"), { recursive: true, force: true });
     const appliedAgain: string[] = [];
-    await drainApprovalCommands(dir, async (cmd) => {
+    await drainHeld(dir, async (cmd) => {
       appliedAgain.push(cmd.ref);
     });
     assert.deepEqual(appliedAgain, ["b"]);
@@ -576,7 +591,12 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
       applied.push(cmd.ref);
       await new Promise((resolve) => setTimeout(resolve, 30));
     };
-    await Promise.all([drainApprovalCommands(dir, apply), drainApprovalCommands(dir, apply)]);
+    const ledger = new FileLedger(dir);
+    try {
+      await Promise.all([drainApprovalCommands(dir, apply, ledger), drainApprovalCommands(dir, apply, ledger)]);
+    } finally {
+      await ledger.close();
+    }
     assert.deepEqual([...applied].sort(), ["one", "two"]);
     assert.equal(applied.filter((ref) => ref === "one").length, 1);
     assert.equal(applied.filter((ref) => ref === "two").length, 1);
@@ -591,7 +611,7 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
       `${JSON.stringify(one)}\n${JSON.stringify(two)}\n`,
     );
     const applied: string[] = [];
-    await drainApprovalCommands(dir, async (cmd) => {
+    await drainHeld(dir, async (cmd) => {
       applied.push(cmd.ref);
     });
     assert.deepEqual(applied, ["one", "two"]);
@@ -607,7 +627,7 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     const name = `approval-commands.drain-${process.pid}-cafebabecafebabe`;
     writeFileSync(join(dir, name), `${JSON.stringify(one)}\n`);
     const applied: string[] = [];
-    await drainApprovalCommands(dir, async (cmd) => {
+    await drainHeld(dir, async (cmd) => {
       applied.push(cmd.ref);
     });
     assert.deepEqual(applied, []);
@@ -641,11 +661,16 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
       return true;
     }) as typeof process.stderr.write;
     const applied: string[] = [];
+    const ledger = new FileLedger(dir);
     try {
       await assert.rejects(() =>
-        drainApprovalCommands(dir, async (cmd) => {
-          applied.push(cmd.ref);
-        }),
+        drainApprovalCommands(
+          dir,
+          async (cmd) => {
+            applied.push(cmd.ref);
+          },
+          ledger,
+        ),
       );
     } finally {
       approvalFs.renameSync = origRename;
@@ -662,13 +687,30 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     const rest = readFileSync(join(dir, kept[0]!), "utf8")
       .split("\n")
       .filter((line) => line !== "");
-    assert.equal(rest.includes(JSON.stringify(later)), true);
+    assert.equal(
+      rest.some((line) => {
+        try {
+          return (JSON.parse(line) as ApprovalCommand).ref === later.ref;
+        } catch {
+          return false;
+        }
+      }),
+      true,
+    );
+    rmSync(join(dir, "approval-commands.poison.jsonl"), { recursive: true, force: true });
     const appliedAgain: string[] = [];
-    await drainApprovalCommands(dir, async (cmd) => {
-      appliedAgain.push(cmd.ref);
-    });
-    assert.deepEqual(appliedAgain, []);
-    assert.equal(existsSync(join(dir, kept[0]!)), true);
+    try {
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          appliedAgain.push(cmd.ref);
+        },
+        ledger,
+      );
+    } finally {
+      await ledger.close();
+    }
+    assert.equal(appliedAgain.includes("b"), true);
   });
 
   it("a remainder write that fails keeps the original work file", async () => {
@@ -680,13 +722,16 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     writeFileSync(join(dir, "approval-commands.processing-1-1"), original);
     mkdirSync(join(dir, "approval-commands.poison.jsonl"));
     const origWriteAtomic = approvalFs.writeFileAtomic;
-    approvalFs.writeFileAtomic = () => {
+    let writes = 0;
+    approvalFs.writeFileAtomic = ((path: string, text: string) => {
+      writes += 1;
+      if (writes === 1) return origWriteAtomic(path, text);
       throw new Error("remainder-write");
-    };
+    }) as typeof approvalFs.writeFileAtomic;
     const applied: string[] = [];
     try {
       await assert.rejects(() =>
-        drainApprovalCommands(dir, async (cmd) => {
+        drainHeld(dir, async (cmd) => {
           applied.push(cmd.ref);
         }),
       );
@@ -696,7 +741,10 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     assert.deepEqual(applied, ["a"]);
     const left = processingFiles(dir);
     assert.equal(left.length, 1, readdirSync(dir).join(","));
-    assert.equal(readFileSync(join(dir, left[0]!), "utf8"), original);
+    const keptText = readFileSync(join(dir, left[0]!), "utf8");
+    assert.equal(keptText.includes('"ref":"a"'), true);
+    assert.equal(keptText.includes(bad), true);
+    assert.equal(keptText.includes('"ref":"b"'), true);
   });
 
   it("with the body running, a decision line rewritten after --from-script queued is poisoned and a clean queue still approves", async () => {

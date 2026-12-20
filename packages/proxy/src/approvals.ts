@@ -12,7 +12,6 @@ import {
   readFileSync,
   renameSync,
   unlinkSync,
-  writeFileSync,
   writeSync,
 } from "node:fs";
 
@@ -26,7 +25,7 @@ export const drainMetrics = { renameBusy: 0 };
 import { join } from "node:path";
 import { signDecisionRecord } from "@cedulon/core";
 import { writeFileAtomic } from "./atomic-write.ts";
-import { appendDurable, currentBootId, LedgerRepeatedMemberError, lockHolderAlive, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
+import { appendDurable, FileLedger, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
@@ -463,6 +462,8 @@ export async function approvePending(opts: {
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
   /** When the roster declares a model, a mismatch refuses this approval. */
   modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
+  /** Durable id of the queued command this approval applies, when it came from the drain. */
+  commandId?: string;
 }): Promise<ApproveResult> {
   if (writersSealed(opts.ledger)) throw new Error("ledger-closed");
   return approvalLockFor(opts.ledger).enqueue(() => admitLedgerWrites(opts.ledger, () => approvePendingUnlocked(opts)));
@@ -513,11 +514,37 @@ async function approvePendingUnlocked(opts: {
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
   modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
+  commandId?: string;
 }): Promise<ApproveResult> {
   if (approvalsHalted(opts.ledger)) return { ok: false, reason: "halted" };
   const inputsLog = opts.inputsLog ?? inputsLogFor(opts.ledger);
   const defer = await lookupDecisionByRef(opts.ledger, opts.ref);
   if (!defer || defer.decision !== "defer") return { ok: false, reason: "unknown-ref" };
+  const commandRef = commandDecisionRef(opts.commandId);
+  if (commandRef) {
+    const existing = await lookupDecisionByRef(opts.ledger, commandRef);
+    if (existing) {
+      const prior = await inputsLog.get(commandRef);
+      if (prior?.approver?.resolves === opts.ref) {
+        if (existing.decision === "allow") {
+          const snapNow = await opts.approvals.get(opts.ref);
+          if (snapNow?.status === "pending") {
+            await opts.approvals.updateStatus(opts.ref, "approved", {
+              allowRef: commandRef,
+              approvedAtMs: existing.timestampMs,
+            });
+          }
+          return { ok: true, allowRef: commandRef };
+        }
+        if (existing.reasonCode === "expired") {
+          const snapNow = await opts.approvals.get(opts.ref);
+          if (snapNow?.status === "pending") await opts.approvals.updateStatus(opts.ref, "expired");
+          return { ok: false, reason: "expired" };
+        }
+        return { ok: false, reason: existing.reasonCode };
+      }
+    }
+  }
   const snap = await opts.approvals.get(opts.ref);
   if (snap && snap.status !== "pending") {
     const hit = lookupResolvedBy(opts.ledger, opts.ref);
@@ -538,15 +565,17 @@ async function approvePendingUnlocked(opts: {
   }
   if (!snap) return { ok: false, reason: "snapshot-missing" };
   const stateDir = (opts.ledger as { dir?: unknown }).dir;
+  let signed: { hash: string; inputs: DecisionInputs | null } | null = null;
   if (typeof stateDir === "string") {
     const binding = await import("./reconcile.ts");
-    binding.assertApprovalBindingLines(stateDir);
-    if (!binding.approvalRowBoundOnDisk(stateDir, snap)) {
+    const disk = binding.approvalDiskBinding(stateDir, snap, defer);
+    if (!disk.bound) {
       return { ok: false, reason: "hash-mismatch" };
     }
+    signed = disk.signed;
   }
   const dispatchHash = approvalDispatchHash(snap);
-  const signed = await signedApprovalDispatch(opts.ledger, inputsLog, opts.ref, defer);
+  if (signed === null) signed = await signedApprovalDispatch(opts.ledger, inputsLog, opts.ref, defer);
   if (signed === null || dispatchHash !== signed.hash || snap.requestHash !== defer.requestHash) {
     return { ok: false, reason: "hash-mismatch" };
   }
@@ -558,7 +587,7 @@ async function approvePendingUnlocked(opts: {
   const heldDefer = defer;
   const heldSigned = signed;
   async function expireHeld(atMs: number): Promise<void> {
-    const expireRef = opts.nonce();
+    const expireRef = commandRef ?? opts.nonce();
     // The gate is not asked. The model is the signed defer's, never the
     // ref's last inputs line, and it is not signed as measured.
     const prior = heldSigned.inputs;
@@ -624,7 +653,7 @@ async function approvePendingUnlocked(opts: {
   if (refusal) {
     // The roster can be repaired and the same request considered again.
     if (refusal.startsWith("model-roster-invalid:")) return { ok: false, reason: refusal };
-    const denyRef = opts.nonce();
+    const denyRef = commandRef ?? opts.nonce();
     const refusedModel = modelForDecision(view);
     const refused: DecisionInputs = {
       principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
@@ -668,7 +697,7 @@ async function approvePendingUnlocked(opts: {
     : prior?.model
       ? { id: prior.model.id, digest: null, source: "declared" }
       : undefined;
-  const allowRef = opts.nonce();
+  const allowRef = commandRef ?? opts.nonce();
   const inputs: DecisionInputs = {
     principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
     inputs: prior?.inputs ?? [],
@@ -740,11 +769,50 @@ export type ApprovalCommand = {
   atMs: number;
   /** Absent on a command written before this field existed; drain applies that as `cli-script`. */
   via?: "cli" | "cli-script";
+  /** Durable id written with the command. Absent on a line written before this field existed. */
+  id?: string;
 };
+
+const COMMAND_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function newApprovalCommandId(): string {
+  return randomBytes(16).toString("hex");
+}
+
+export function commandDecisionRef(commandId: string | undefined): string | null {
+  if (typeof commandId !== "string" || commandId === "") return null;
+  if (COMMAND_REF.test(commandId)) return commandId;
+  return null;
+}
+
+function commandWithId(cmd: ApprovalCommand): ApprovalCommand {
+  if (typeof cmd.id === "string" && cmd.id !== "") return cmd;
+  return { ...cmd, id: newApprovalCommandId() };
+}
+
+function assignCommandIds(text: string): { text: string; changed: boolean } {
+  const lines = text.split("\n");
+  let changed = false;
+  const next = lines.map((line) => {
+    if (line === "") return line;
+    if (ledgerLineVerdict(line) === "leave-out") return line;
+    let parsed: ApprovalCommand;
+    try {
+      parsed = JSON.parse(line) as ApprovalCommand;
+    } catch {
+      return line;
+    }
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return line;
+    if (typeof parsed.id === "string" && parsed.id !== "") return line;
+    changed = true;
+    return JSON.stringify({ ...parsed, id: newApprovalCommandId() });
+  });
+  return { text: next.join("\n"), changed };
+}
 
 export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void {
   const file = join(dir, "approval-commands.jsonl");
-  const payload = Buffer.from(`${JSON.stringify(cmd)}\n`, "utf8");
+  const payload = Buffer.from(`${JSON.stringify(commandWithId(cmd))}\n`, "utf8");
   const dirStat = lstatSync(dir);
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new Error(`refusing: ${dir} is a link`);
@@ -791,68 +859,73 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function drainOwnerPath(file: string): string {
-  return `${file}.owner`;
+/** Names this process itself writes for a claimed or waiting work file. */
+const PROCESSING_WORK = /^approval-commands\.processing-\d+-\d+$/;
+const OWNER_DRAIN_WORK = /^approval-commands\.drain-([0-9a-f]{16})-([0-9a-f]{16})$/;
+const LEGACY_DRAIN_WORK = /^approval-commands\.drain-(\d+)-([0-9a-f]{16})$/;
+
+const drainingNow = new Set<string>();
+const legacyDrainNamed = new Set<string>();
+
+class DrainLockLost extends Error {
+  constructor() {
+    super("drain-lock-lost");
+  }
 }
 
-function writeDrainOwner(file: string): void {
-  const bootId = currentBootId();
-  const owner = {
-    pid: process.pid,
-    startedAt: Date.now(),
-    ...(bootId !== null ? { bootId } : {}),
-  };
-  writeFileSync(drainOwnerPath(file), `${JSON.stringify(owner)}\n`, { encoding: "utf8", mode: 0o600 });
+function drainHoldsLock(ledger: FileLedger, dir: string): boolean {
+  return ledger.dir === dir && ledger.lockStatus() === "held";
 }
 
-function dropDrainOwner(file: string): void {
+function requireDrainLock(ledger: FileLedger, dir: string): void {
+  if (!drainHoldsLock(ledger, dir)) throw new DrainLockLost();
+}
+
+function isLostLockError(err: unknown): boolean {
+  if (err instanceof DrainLockLost) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return message === "ledger-lost-lock" || message === "ledger-closed";
+}
+
+function processingName(dir: string): string {
+  return join(dir, `approval-commands.processing-${Date.now()}-${process.pid}`);
+}
+
+function claimedName(dir: string, owner: string): string {
+  return join(dir, `approval-commands.drain-${owner}-${randomBytes(8).toString("hex")}`);
+}
+
+function dropLegacyOwner(file: string): void {
   try {
-    unlinkSync(drainOwnerPath(file));
+    unlinkSync(`${file}.owner`);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
 }
 
-/**
- * A drain file is gone when the ledger lock would call its holder stale.
- * The sidecar records pid, start time and boot id, so a reused pid is not
- * treated as the crashed drain. A name that only carries a pid, from a
- * drain that wrote no sidecar, is gone only when that pid is not alive.
- */
-function drainOwnerGone(dir: string, name: string): boolean {
-  const side = join(dir, `${name}.owner`);
-  if (existsSync(side)) {
-    try {
-      const raw = JSON.parse(readFileSync(side, "utf8")) as {
-        pid?: unknown;
-        startedAt?: unknown;
-        bootId?: unknown;
-      };
-      if (typeof raw.pid === "number") {
-        return !lockHolderAlive({
-          pid: raw.pid,
-          startedAt: typeof raw.startedAt === "number" ? raw.startedAt : Number.NaN,
-          ...(typeof raw.bootId === "string" ? { bootId: raw.bootId } : {}),
-        });
-      }
-    } catch {
-      // Fall through to the pid in the name.
-    }
-  }
-  const pidText = /^approval-commands\.drain-(\d+)-/.exec(name)?.[1];
-  if (pidText === undefined) return true;
-  const pid = Number(pidText);
-  if (pid === process.pid) return false;
-  return !pidAlive(pid);
+function noteLegacyLiveDrain(dir: string, name: string): void {
+  const key = join(dir, name);
+  if (legacyDrainNamed.has(key)) return;
+  legacyDrainNamed.add(key);
+  process.stderr.write(`verax-drain: left ${terminalText(name)}\n`);
 }
 
 export async function drainApprovalCommands(
   dir: string,
-  apply: (cmd: ApprovalCommand) => Promise<void>,
+  apply: (cmd: ApprovalCommand) => Promise<ApproveResult | void>,
+  ledger?: FileLedger,
 ): Promise<void> {
+  if (ledger === undefined || !drainHoldsLock(ledger, dir)) return;
+  const owner = ledger.lockOwnerDigest();
   const live = join(dir, "approval-commands.jsonl");
   if (existsSync(live)) {
-    const processing = join(dir, `approval-commands.processing-${Date.now()}-${process.pid}`);
+    try {
+      requireDrainLock(ledger, dir);
+    } catch (err) {
+      if (err instanceof DrainLockLost) return;
+      throw err;
+    }
+    const processing = processingName(dir);
     try {
       approvalFs.renameSync(live, processing);
     } catch (err) {
@@ -868,12 +941,22 @@ export async function drainApprovalCommands(
   let names: string[];
   try {
     names = readdirSync(dir)
-      .filter(
-        (n) =>
-          !n.endsWith(".owner") &&
-          (n.startsWith("approval-commands.processing-") ||
-            (n.startsWith("approval-commands.drain-") && drainOwnerGone(dir, n))),
-      )
+      .filter((n) => {
+        if (PROCESSING_WORK.test(n)) return true;
+        const owned = OWNER_DRAIN_WORK.exec(n);
+        if (owned) {
+          if (owned[1] !== owner) return true;
+          return !drainingNow.has(join(dir, n));
+        }
+        const legacy = LEGACY_DRAIN_WORK.exec(n);
+        if (!legacy) return false;
+        const pid = Number(legacy[1]);
+        if (pidAlive(pid)) {
+          noteLegacyLiveDrain(dir, n);
+          return false;
+        }
+        return true;
+      })
       .sort();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -882,10 +965,16 @@ export async function drainApprovalCommands(
   const donePath = join(dir, "approval-commands.applied.jsonl");
   const poisonPath = join(dir, "approval-commands.poison.jsonl");
   for (const name of names) {
+    try {
+      requireDrainLock(ledger, dir);
+    } catch (err) {
+      if (err instanceof DrainLockLost) return;
+      throw err;
+    }
     const listed = join(dir, name);
-    // A claimed name does not start with approval-commands.processing-, so a
-    // second drain's listing does not pick the file this drain is handling.
-    const claimed = join(dir, `approval-commands.drain-${process.pid}-${randomBytes(8).toString("hex")}`);
+    // The rename is the claim. The owner digest is in the name, so a work
+    // file never exists without a known holder of the ledger lock.
+    const claimed = claimedName(dir, owner);
     try {
       approvalFs.renameSync(listed, claimed);
     } catch (err) {
@@ -893,22 +982,15 @@ export async function drainApprovalCommands(
       if (code === "ENOENT") continue;
       throw err;
     }
-    writeDrainOwner(claimed);
-    if (name.startsWith("approval-commands.drain-")) dropDrainOwner(listed);
+    drainingNow.add(claimed);
+    if (LEGACY_DRAIN_WORK.test(name)) dropLegacyOwner(listed);
     const file = claimed;
     const putBack = (): void => {
       try {
-        approvalFs.renameSync(file, listed);
-        if (listed.includes("approval-commands.drain-")) {
-          try {
-            approvalFs.renameSync(drainOwnerPath(file), drainOwnerPath(listed));
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-          }
-        } else {
-          dropDrainOwner(file);
-        }
+        requireDrainLock(ledger, dir);
+        approvalFs.renameSync(file, processingName(dir));
       } catch (err) {
+        if (err instanceof DrainLockLost) return;
         const message = err instanceof Error ? err.message : String(err);
         process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(message)}\n`);
       }
@@ -918,17 +1000,36 @@ export async function drainApprovalCommands(
       text = readFileSync(file, "utf8");
     } catch (err) {
       const kept = join(dir, `approval-commands.unreadable-${Date.now()}`);
+      let keptAt = kept;
       try {
+        requireDrainLock(ledger, dir);
         renameSync(file, kept);
-        dropDrainOwner(file);
       } catch {
         putBack();
+        keptAt = existsSync(file) ? file : listed;
       }
       const message = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`verax-drain: unreadable ${terminalText(file)}: ${terminalText(message)}\n`);
+      process.stderr.write(
+        `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(message)}\n`,
+      );
+      drainingNow.delete(claimed);
       continue;
     }
+    try {
+      requireDrainLock(ledger, dir);
+      const assigned = assignCommandIds(text);
+      if (assigned.changed) {
+        approvalFs.writeFileAtomic(file, assigned.text);
+        text = assigned.text;
+      }
+    } catch (err) {
+      drainingNow.delete(claimed);
+      if (isLostLockError(err) || !drainHoldsLock(ledger, dir)) return;
+      putBack();
+      throw err;
+    }
     let finished = false;
+    let stopped = false;
     try {
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i += 1) {
@@ -941,42 +1042,70 @@ export async function drainApprovalCommands(
             );
           }
           const cmd = JSON.parse(line) as ApprovalCommand;
-          await apply(cmd);
-          appendFileSync(donePath, `${line}\n`, { encoding: "utf8", mode: 0o600 });
+          requireDrainLock(ledger, dir);
+          const outcome = await apply(cmd);
+          requireDrainLock(ledger, dir);
+          const refused =
+            outcome !== undefined &&
+            outcome.ok === false &&
+            (outcome.reason === "hash-mismatch" || outcome.reason === "unknown-ref");
+          const recorded = refused ? JSON.stringify({ ...cmd, result: outcome.reason }) : line;
+          appendFileSync(donePath, `${recorded}\n`, { encoding: "utf8", mode: 0o600 });
+          if (refused) {
+            process.stderr.write(`verax-drain: ${terminalText(cmd.ref)} ${terminalText(outcome.reason)}\n`);
+          }
         } catch (err) {
+          if (isLostLockError(err) || !drainHoldsLock(ledger, dir)) {
+            stopped = true;
+            return;
+          }
           const error = err instanceof Error ? err.message : String(err);
           try {
+            requireDrainLock(ledger, dir);
             appendFileSync(
               poisonPath,
               `${JSON.stringify({ line, error, atMs: Date.now() })}\n`,
               { encoding: "utf8", mode: 0o600 },
             );
           } catch (poisonErr) {
+            if (isLostLockError(poisonErr) || !drainHoldsLock(ledger, dir)) {
+              stopped = true;
+              return;
+            }
             try {
+              requireDrainLock(ledger, dir);
               approvalFs.writeFileAtomic(file, lines.slice(i).join("\n"));
               putBack();
             } catch {
-              // Keep the claimed work file as it was, and put that name back
-              // so the next drain finds it. A command applied before the
-              // failure can be applied again.
               putBack();
             }
             throw poisonErr;
           }
         }
         try {
+          requireDrainLock(ledger, dir);
           approvalFs.writeFileAtomic(file, lines.slice(i + 1).join("\n"));
         } catch (persistErr) {
+          if (isLostLockError(persistErr) || !drainHoldsLock(ledger, dir)) {
+            stopped = true;
+            return;
+          }
           putBack();
           throw persistErr;
         }
       }
       finished = true;
     } finally {
-      if (finished) {
-        unlinkSync(file);
-        dropDrainOwner(file);
+      drainingNow.delete(claimed);
+      if (finished && !stopped) {
+        try {
+          requireDrainLock(ledger, dir);
+          unlinkSync(file);
+        } catch (err) {
+          if (!(err instanceof DrainLockLost) && drainHoldsLock(ledger, dir)) throw err;
+        }
       }
     }
+    if (stopped) return;
   }
 }

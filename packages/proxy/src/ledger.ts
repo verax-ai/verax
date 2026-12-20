@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import {
   appendFileSync,
@@ -1539,6 +1539,15 @@ export class FileLedger implements Ledger {
   /** Lock file on disk, not a process counter. */
   lockStatus(): "held" | "free" {
     return this.ownsLock() ? "held" : "free";
+  }
+
+  /**
+   * Short digest of this instance's lock token. The command drain puts it in
+   * a work-file name so a later holder can tell a leftover file from one this
+   * instance is still draining.
+   */
+  lockOwnerDigest(): string {
+    return createHash("sha256").update(this.token).digest("hex").slice(0, 16);
   }
 
   /**
