@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
@@ -22,6 +23,7 @@ export const approvalFs = {
 export const drainMetrics = { renameBusy: 0 };
 import { join } from "node:path";
 import { signDecisionRecord } from "@cedulon/core";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { appendDurable, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
@@ -800,7 +802,25 @@ export async function drainApprovalCommands(
   const donePath = join(dir, "approval-commands.applied.jsonl");
   const poisonPath = join(dir, "approval-commands.poison.jsonl");
   for (const name of names) {
-    const file = join(dir, name);
+    const listed = join(dir, name);
+    // A claimed name does not start with approval-commands.processing-, so a
+    // second drain's listing does not pick the file this drain is handling.
+    const claimed = join(dir, `approval-commands.drain-${process.pid}-${randomBytes(8).toString("hex")}`);
+    try {
+      approvalFs.renameSync(listed, claimed);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") continue;
+      throw err;
+    }
+    const file = claimed;
+    const putBack = (): void => {
+      try {
+        approvalFs.renameSync(file, listed);
+      } catch {
+        // The claimed bytes stay. A later drain looks for processing-*.
+      }
+    };
     let text: string;
     try {
       text = readFileSync(file, "utf8");
@@ -809,12 +829,13 @@ export async function drainApprovalCommands(
       try {
         renameSync(file, kept);
       } catch {
-        // Leave the processing name in place. The bytes stay either way.
+        putBack();
       }
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`verax-drain: unreadable ${terminalText(file)}: ${terminalText(message)}\n`);
       continue;
     }
+    let finished = false;
     try {
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i += 1) {
@@ -831,15 +852,29 @@ export async function drainApprovalCommands(
           appendFileSync(donePath, `${line}\n`, { encoding: "utf8", mode: 0o600 });
         } catch (err) {
           const error = err instanceof Error ? err.message : String(err);
-          appendFileSync(
-            poisonPath,
-            `${JSON.stringify({ line, error, atMs: Date.now() })}\n`,
-            { encoding: "utf8", mode: 0o600 },
-          );
+          try {
+            appendFileSync(
+              poisonPath,
+              `${JSON.stringify({ line, error, atMs: Date.now() })}\n`,
+              { encoding: "utf8", mode: 0o600 },
+            );
+          } catch (poisonErr) {
+            try {
+              writeFileAtomic(file, lines.slice(i).join("\n"));
+              putBack();
+            } catch {
+              // Keep the claimed work file as it was, and put that name back
+              // so the next drain finds it. A command applied before the
+              // failure can be applied again.
+              putBack();
+            }
+            throw poisonErr;
+          }
         }
       }
+      finished = true;
     } finally {
-      unlinkSync(file);
+      if (finished) unlinkSync(file);
     }
   }
 }

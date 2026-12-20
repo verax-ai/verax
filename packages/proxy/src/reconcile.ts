@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 
 import type { EffectRow } from "@cedulon/effect-extract";
 
@@ -13,7 +13,8 @@ import {
 } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
 import type { DecisionInputs } from "./types.ts";
-import { readLedgerLines } from "./ledger-lines.ts";
+import { LedgerRepeatedMemberError } from "./ledger.ts";
+import { ledgerLineVerdict, readLedgerLines, repeatedMemberLine } from "./ledger-lines.ts";
 import { readLedgerManifest, requireLedgerPiecePath } from "./ledger-manifest.ts";
 import type { LedgerEffect } from "./types.ts";
 
@@ -302,8 +303,8 @@ function decisionPaths(dir: string): string[] {
 
 type DecisionClaims = { ref?: unknown; requestHash?: unknown; inputsHash?: unknown };
 
-function fileLines(text: string): string[] {
-  return text.split("\n").filter((line) => line !== "");
+function ledgerRel(dir: string, path: string): string {
+  return relative(dir, path).replaceAll("\\", "/");
 }
 
 function claimsOfLines(lines: readonly string[]): DecisionClaims[] {
@@ -318,6 +319,21 @@ function claimsOfLines(lines: readonly string[]): DecisionClaims[] {
 function readDecisionLines(stateDir: string): DecisionClaims[] {
   const claims: DecisionClaims[] = [];
   for (const path of decisionPaths(stateDir)) {
+    const read = readLedgerLines(path);
+    // A file can hold more lines than the piece limit. Spreading them into
+    // push throws once the argument list passes the engine's limit.
+    for (const claim of claimsOfLines(read.lines)) claims.push(claim);
+  }
+  return claims;
+}
+
+/**
+ * Approving reads the same decision and inputs files as the loaders below.
+ * A repeated member name stops that read: leaving the line out would still
+ * bind a later clean line for the same ref. Listing keeps the loaders.
+ */
+export function assertApprovalBindingLines(stateDir: string): void {
+  for (const path of decisionPaths(stateDir)) {
     let text = "";
     try {
       text = readFileSync(path, "utf8");
@@ -325,11 +341,25 @@ function readDecisionLines(stateDir: string): DecisionClaims[] {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw err;
     }
-    // A file can hold more lines than the piece limit. Spreading them into
-    // push throws once the argument list passes the engine's limit.
-    for (const claim of claimsOfLines(fileLines(text))) claims.push(claim);
+    const line = repeatedMemberLine(text);
+    if (line !== null) {
+      throw new LedgerRepeatedMemberError(`ledger-line-repeated-member:${ledgerRel(stateDir, path)}:${line}`);
+    }
   }
-  return claims;
+  for (const path of inputPaths(stateDir)) {
+    let text = "";
+    try {
+      text = readFileSync(path, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    const line = repeatedMemberLine(text);
+    if (line !== null) {
+      const rel = ledgerRel(stateDir, path);
+      throw new LedgerRepeatedMemberError(`inputs-line-repeated-member:${rel === "" ? "inputs.jsonl" : rel}:${line}`);
+    }
+  }
 }
 
 function inputPaths(dir: string): string[] {
@@ -358,6 +388,7 @@ function forwardedHashesOf(
   const found = new Set<string>();
   for (const lines of inputFiles()) {
     for (const line of lines) {
+      if (ledgerLineVerdict(line) === "leave-out") continue;
       const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
       if (typeof row.ref !== "string" || found.has(row.ref)) continue;
       const expected = wanted.get(row.ref);
@@ -391,7 +422,12 @@ function requestHashesOf(claimsList: readonly DecisionClaims[]): Map<string, str
 }
 
 function effectsOfLines(lines: readonly string[]): LedgerEffect[] {
-  return lines.map((line) => JSON.parse(line) as LedgerEffect);
+  const effects: LedgerEffect[] = [];
+  for (const line of lines) {
+    if (ledgerLineVerdict(line) === "leave-out") continue;
+    effects.push(JSON.parse(line) as LedgerEffect);
+  }
+  return effects;
 }
 
 /**
@@ -403,14 +439,7 @@ function effectsOfLines(lines: readonly string[]): LedgerEffect[] {
 export function loadSignedForwardedHashesFromDir(stateDir: string): Map<string, string | null> {
   return forwardedHashesOf(readDecisionLines(stateDir), function* () {
     for (const path of inputPaths(stateDir)) {
-      let text = "";
-      try {
-        text = readFileSync(path, "utf8");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw err;
-      }
-      yield fileLines(text);
+      yield readLedgerLines(path).lines;
     }
   });
 }
@@ -430,7 +459,7 @@ export function loadDecisionRequestHashesFromDir(stateDir: string): Map<string, 
 
 export function loadEffectsFromDir(stateDir: string): LedgerEffect[] {
   try {
-    return effectsOfLines(fileLines(readFileSync(join(stateDir, "effects.jsonl"), "utf8")));
+    return effectsOfLines(readLedgerLines(join(stateDir, "effects.jsonl")).lines);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
@@ -452,8 +481,9 @@ export type ReconcileLedger = {
 /**
  * The loaders above for a report, with each file read once. A line with a
  * repeated member name is left out and counted once, however many of the
- * maps it would have fed. The loaders above stay as they are: the approval
- * path reads the same files through them.
+ * maps it would have fed. The loaders above leave the same lines out; the
+ * approval path reads those loaders for listing, and stops on the line
+ * before it approves.
  */
 export function loadReconcileLedgerFromDir(stateDir: string, opts: { approvals?: boolean } = {}): ReconcileLedger {
   let unreadLines = 0;
