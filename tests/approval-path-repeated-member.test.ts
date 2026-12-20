@@ -6,7 +6,7 @@
  * processing file. Clean files answer as they did.
  */
 import { strict as assert } from "node:assert";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -15,10 +15,15 @@ import { runApprove } from "../packages/body/src/approve-cli.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { listen } from "../packages/body/src/server.ts";
 import {
+  approvalFs,
+  approvalsLogFor,
+  approvePending,
   drainApprovalCommands,
+  loadApprovalsFromDir,
   type ApprovalCommand,
 } from "../packages/proxy/src/approvals.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
+import { boundOnDisk } from "../packages/body/src/approval-bound.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import {
@@ -54,6 +59,22 @@ const putCall = {
 
 const memoryPrincipal = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
 
+const FORWARD_POLICY = {
+  version: 2,
+  default: "deny",
+  approvalTtlMs: 86_400_000,
+  dataClasses: { email: "mask" },
+  rules: [
+    {
+      id: "memory-put-approve",
+      tool: "memory.put",
+      requires: ["verax:memory"],
+      mode: "approve",
+      text: "Writes need operator approval.",
+    },
+  ],
+} as const;
+
 function tempDir(label: string): string {
   return mkdtempSync(join(tmpdir(), `verax-b3b2b-${label}-`));
 }
@@ -72,12 +93,12 @@ function writeKeepingNewlines(path: string, lines: readonly string[]): void {
   writeFileSync(path, lines.join("\n"));
 }
 
-async function holdPut(dir: string, ref: string): Promise<void> {
+async function holdPut(dir: string, ref: string, policy: unknown = APPROVE_POLICY): Promise<void> {
   const signers = loadOrCreateSigners(dir);
   const ledger = new FileLedger(dir);
   try {
     const proxy = createProxy({
-      policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
+      policy: loadPolicy(JSON.stringify(policy)),
       recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
@@ -89,6 +110,42 @@ async function holdPut(dir: string, ref: string): Promise<void> {
   } finally {
     ledger.close();
   }
+}
+
+function unusedPid(): number {
+  for (let pid = 900_000; pid < 950_000; pid += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return pid;
+    }
+  }
+  throw new Error("no-unused-pid");
+}
+
+function drainFiles(dir: string): string[] {
+  return readdirSync(dir).filter((name) => name.startsWith("approval-commands.drain-") && !name.endsWith(".owner"));
+}
+
+function workFiles(dir: string): string[] {
+  return readdirSync(dir).filter(
+    (name) =>
+      !name.endsWith(".owner") &&
+      (name.startsWith("approval-commands.processing-") || name.startsWith("approval-commands.drain-")),
+  );
+}
+
+function pendingStatus(dir: string, ref: string): string | undefined {
+  return loadApprovalsFromDir(dir).find((row) => row.ref === ref)?.status;
+}
+
+async function triggerDrain(port: number, token: string): Promise<void> {
+  await postJson(port, "/mcp", token, {
+    jsonrpc: "2.0",
+    id: 99,
+    method: "tools/call",
+    params: { name: "memory.get", arguments: { id: "n1" } },
+  });
 }
 
 function poisonDecisionRequestHash(dir: string): { line: number; ref: string; clean: string } {
@@ -250,7 +307,7 @@ async function doorToken(door: Awaited<ReturnType<typeof openBody>>, passkey: Re
 }
 
 function processingFiles(dir: string): string[] {
-  return readdirSync(dir).filter((name) => name.startsWith("approval-commands.processing-"));
+  return readdirSync(dir).filter((name) => name.startsWith("approval-commands.processing-") && !name.endsWith(".owner"));
 }
 
 function jsonl(path: string): unknown[] {
@@ -264,10 +321,19 @@ function jsonl(path: string): unknown[] {
 describe("the approval path at a repeated member name", { concurrency: 1 }, () => {
   it("a clean decision still binds, and the loaders keep today's maps", async () => {
     const dir = tempDir("clean-loaders");
-    await holdPut(dir, "d-clean");
+    await holdPut(dir, "d-clean", FORWARD_POLICY);
     const hashes = loadDecisionRequestHashesFromDir(dir);
     assert.equal(typeof hashes.get("d-clean"), "string");
-    loadSignedForwardedHashesFromDir(dir);
+    const forwarded = loadSignedForwardedHashesFromDir(dir);
+    const forwardedHash = forwarded.get("d-clean");
+    assert.equal(typeof forwardedHash, "string");
+    assert.notEqual(forwardedHash, "");
+    const inputs = readFileSync(join(dir, "inputs.jsonl"), "utf8");
+    assert.match(inputs, new RegExp(`"forwardedHash":"${forwardedHash}"`));
+    const row = loadApprovalsFromDir(dir).find((item) => item.ref === "d-clean");
+    assert.ok(row);
+    assert.equal(row.dataClasses?.forwardedHash, forwardedHash);
+    assert.equal(boundOnDisk(dir)(row), true);
   });
 
   it("a decision line whose requestHash repeats is left out of the loaders", async () => {
@@ -514,6 +580,290 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     assert.deepEqual([...applied].sort(), ["one", "two"]);
     assert.equal(applied.filter((ref) => ref === "one").length, 1);
     assert.equal(applied.filter((ref) => ref === "two").length, 1);
+  });
+
+  it("a drain file named for a dead process is handled once by the next drain", async () => {
+    const dir = tempDir("drain-dead");
+    const one: ApprovalCommand = { ref: "one", approverId: "op", atMs: 1 };
+    const two: ApprovalCommand = { ref: "two", approverId: "op", atMs: 2 };
+    writeFileSync(
+      join(dir, `approval-commands.drain-${unusedPid()}-deadbeefdeadbeef`),
+      `${JSON.stringify(one)}\n${JSON.stringify(two)}\n`,
+    );
+    const applied: string[] = [];
+    await drainApprovalCommands(dir, async (cmd) => {
+      applied.push(cmd.ref);
+    });
+    assert.deepEqual(applied, ["one", "two"]);
+    assert.equal(applied.filter((ref) => ref === "one").length, 1);
+    assert.equal(applied.filter((ref) => ref === "two").length, 1);
+    assert.equal(drainFiles(dir).length, 0);
+    assert.equal(processingFiles(dir).length, 0);
+  });
+
+  it("a drain file named for the running test process is not taken", async () => {
+    const dir = tempDir("drain-live");
+    const one: ApprovalCommand = { ref: "held", approverId: "op", atMs: 1 };
+    const name = `approval-commands.drain-${process.pid}-cafebabecafebabe`;
+    writeFileSync(join(dir, name), `${JSON.stringify(one)}\n`);
+    const applied: string[] = [];
+    await drainApprovalCommands(dir, async (cmd) => {
+      applied.push(cmd.ref);
+    });
+    assert.deepEqual(applied, []);
+    assert.equal(existsSync(join(dir, name)), true);
+    assert.equal(readFileSync(join(dir, name), "utf8"), `${JSON.stringify(one)}\n`);
+  });
+
+  it("a putBack that fails writes one stderr line and keeps the file", async () => {
+    const dir = tempDir("drain-putback");
+    const first: ApprovalCommand = { ref: "a", approverId: "op", atMs: 1, via: "cli" };
+    const bad = `{"ref":"x","ref":"y"}`;
+    const later: ApprovalCommand = { ref: "b", approverId: "op", atMs: 2, via: "cli" };
+    writeFileSync(
+      join(dir, "approval-commands.processing-1-1"),
+      `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`,
+    );
+    mkdirSync(join(dir, "approval-commands.poison.jsonl"));
+    const origRename = approvalFs.renameSync;
+    approvalFs.renameSync = ((from: Parameters<typeof renameSync>[0], to: Parameters<typeof renameSync>[1]) => {
+      if (String(from).includes("approval-commands.drain-") && String(to).includes("approval-commands.processing-")) {
+        const err = new Error("put-back-blocked") as NodeJS.ErrnoException;
+        err.code = "EPERM";
+        throw err;
+      }
+      return origRename(from, to);
+    }) as typeof approvalFs.renameSync;
+    const chunks: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      chunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    const applied: string[] = [];
+    try {
+      await assert.rejects(() =>
+        drainApprovalCommands(dir, async (cmd) => {
+          applied.push(cmd.ref);
+        }),
+      );
+    } finally {
+      approvalFs.renameSync = origRename;
+      process.stderr.write = origWrite;
+    }
+    assert.deepEqual(applied, ["a"]);
+    const lines = chunks
+      .join("")
+      .split("\n")
+      .filter((line) => line.includes("verax-drain:") && line.includes("put-back"));
+    assert.equal(lines.length, 1, chunks.join(""));
+    const kept = workFiles(dir);
+    assert.equal(kept.length, 1, kept.join(","));
+    const rest = readFileSync(join(dir, kept[0]!), "utf8")
+      .split("\n")
+      .filter((line) => line !== "");
+    assert.equal(rest.includes(JSON.stringify(later)), true);
+    const appliedAgain: string[] = [];
+    await drainApprovalCommands(dir, async (cmd) => {
+      appliedAgain.push(cmd.ref);
+    });
+    assert.deepEqual(appliedAgain, []);
+    assert.equal(existsSync(join(dir, kept[0]!)), true);
+  });
+
+  it("a remainder write that fails keeps the original work file", async () => {
+    const dir = tempDir("drain-keep");
+    const first: ApprovalCommand = { ref: "a", approverId: "op", atMs: 1, via: "cli" };
+    const bad = `{"ref":"x","ref":"y"}`;
+    const later: ApprovalCommand = { ref: "b", approverId: "op", atMs: 2, via: "cli" };
+    const original = `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`;
+    writeFileSync(join(dir, "approval-commands.processing-1-1"), original);
+    mkdirSync(join(dir, "approval-commands.poison.jsonl"));
+    const origWriteAtomic = approvalFs.writeFileAtomic;
+    approvalFs.writeFileAtomic = () => {
+      throw new Error("remainder-write");
+    };
+    const applied: string[] = [];
+    try {
+      await assert.rejects(() =>
+        drainApprovalCommands(dir, async (cmd) => {
+          applied.push(cmd.ref);
+        }),
+      );
+    } finally {
+      approvalFs.writeFileAtomic = origWriteAtomic;
+    }
+    assert.deepEqual(applied, ["a"]);
+    const left = processingFiles(dir);
+    assert.equal(left.length, 1, readdirSync(dir).join(","));
+    assert.equal(readFileSync(join(dir, left[0]!), "utf8"), original);
+  });
+
+  it("with the body running, a decision line rewritten after --from-script queued is poisoned and a clean queue still approves", async () => {
+    const approveFile = writeApprovePolicy(tempDir("policy-drain-script"));
+    const dir = tempDir("drain-script");
+    await withBody(dir, approveFile, async (port, issuer) => {
+      const brain = await issuer.sign({ scope: "verax:memory" });
+      const heldBad = await postJson(port, "/mcp", brain, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory.put", arguments: putCall.arguments },
+      });
+      assert.equal(heldBad.status, 200, heldBad.text);
+      const badRow = lastApproval(dir);
+      const heldClean = await postJson(port, "/mcp", brain, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "memory.put", arguments: { ...putCall.arguments, id: "n2" } },
+      });
+      assert.equal(heldClean.status, 200, heldClean.text);
+      const cleanRow = loadApprovalsFromDir(dir).find((row) => row.ref !== badRow.ref);
+      assert.ok(cleanRow);
+      let queuedClean = "";
+      const cleanCode = await runApprove(
+        ["approve", "--from-script", dir, cleanRow.ref],
+        () => undefined,
+        (s) => {
+          queuedClean += s;
+        },
+        undefined,
+        { elevated: () => false },
+      );
+      assert.equal(cleanCode, 0, queuedClean);
+      await triggerDrain(port, brain);
+      assert.equal(pendingStatus(dir, cleanRow.ref), "approved");
+      let queued = "";
+      const queuedCode = await runApprove(
+        ["approve", "--from-script", dir, badRow.ref],
+        () => undefined,
+        (s) => {
+          queued += s;
+        },
+        undefined,
+        { elevated: () => false },
+      );
+      assert.equal(queuedCode, 0, queued);
+      assert.match(queued, /approve-queued/);
+      const poisoned = poisonDecisionRequestHash(dir);
+      await triggerDrain(port, brain);
+      const poison = jsonl(join(dir, "approval-commands.poison.jsonl")) as Array<{ error: string }>;
+      assert.equal(poison.some((row) => row.error.includes(decisionName(poisoned.line))), true, JSON.stringify(poison));
+      assert.equal(pendingStatus(dir, badRow.ref), "pending");
+      assert.equal(pendingStatus(dir, cleanRow.ref), "approved");
+    });
+  });
+
+  it("with the body running, a decision line rewritten after a locked-ledger queue is poisoned", async () => {
+    const approveFile = writeApprovePolicy(tempDir("policy-drain-lock"));
+    const dir = tempDir("drain-lock");
+    await withBody(dir, approveFile, async (port, issuer) => {
+      const brain = await issuer.sign({ scope: "verax:memory" });
+      const held = await postJson(port, "/mcp", brain, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory.put", arguments: putCall.arguments },
+      });
+      assert.equal(held.status, 200, held.text);
+      const row = lastApproval(dir);
+      let queued = "";
+      const queuedCode = await runApprove(
+        ["approve", dir, row.ref],
+        () => undefined,
+        (s) => {
+          queued += s;
+        },
+        { isTTY: true, ask: async () => "yes" },
+        { elevated: () => false },
+      );
+      assert.equal(queuedCode, 0, queued);
+      assert.match(queued, /approve-queued/);
+      const poisoned = poisonDecisionRequestHash(dir);
+      await triggerDrain(port, brain);
+      const poison = jsonl(join(dir, "approval-commands.poison.jsonl")) as Array<{ error: string }>;
+      assert.equal(poison.some((item) => item.error.includes(decisionName(poisoned.line))), true, JSON.stringify(poison));
+      assert.equal(pendingStatus(dir, row.ref), "pending");
+    });
+  });
+
+  it("with the body running, an inputs line rewritten after the command is queued is poisoned", async () => {
+    const approveFile = writeApprovePolicy(tempDir("policy-drain-in"));
+    const dir = tempDir("drain-in");
+    await withBody(dir, approveFile, async (port, issuer) => {
+      const brain = await issuer.sign({ scope: "verax:memory" });
+      const held = await postJson(port, "/mcp", brain, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "memory.put", arguments: putCall.arguments },
+      });
+      assert.equal(held.status, 200, held.text);
+      const row = lastApproval(dir);
+      let queued = "";
+      const queuedCode = await runApprove(
+        ["approve", "--from-script", dir, row.ref],
+        () => undefined,
+        (s) => {
+          queued += s;
+        },
+        undefined,
+        { elevated: () => false },
+      );
+      assert.equal(queuedCode, 0, queued);
+      const line = poisonInputsLastValue(dir, row.ref);
+      await triggerDrain(port, brain);
+      const poison = jsonl(join(dir, "approval-commands.poison.jsonl")) as Array<{ error: string }>;
+      assert.equal(poison.some((item) => item.error.includes(inputsName(line))), true, JSON.stringify(poison));
+      assert.equal(pendingStatus(dir, row.ref), "pending");
+    });
+  });
+
+  it("unlocked --from-script and an open-ledger approvePending stop on a repeated decision member", async () => {
+    const scriptDir = tempDir("script-open");
+    await holdPut(scriptDir, "d-script");
+    const poisoned = poisonDecisionRequestHash(scriptDir);
+    let err = "";
+    const code = await runApprove(
+      ["approve", "--from-script", scriptDir, "d-script"],
+      (s) => {
+        err += s;
+      },
+      () => undefined,
+      undefined,
+      { elevated: () => false },
+    );
+    assert.equal(code, 1, err);
+    assert.match(err, new RegExp(`approve-failed:${decisionName(poisoned.line)}`));
+
+    const dir = tempDir("pending-open");
+    await holdPut(dir, "d-pending");
+    const ledger = new FileLedger(dir);
+    try {
+      const defer = (await ledger.decisions()).find((row) => row.claims.ref === "d-pending" && row.claims.decision === "defer");
+      assert.ok(defer);
+      poisonDecisionRequestHash(dir);
+      const signers = loadOrCreateSigners(dir);
+      await assert.rejects(
+        () =>
+          approvePending({
+            ledger,
+            recordSigner: signers.recordSigner,
+            now: () => Date.now(),
+            nonce: () => "allow-pending",
+            ref: "d-pending",
+            approverId: "op",
+            via: "cli",
+            policyHash: defer.claims.policyHash,
+            approvals: approvalsLogFor(ledger),
+          }),
+        (thrown: unknown) => thrown instanceof Error && thrown.message.startsWith("ledger-line-repeated-member:decisions.jsonl:"),
+      );
+      assert.equal(pendingStatus(dir, "d-pending"), "pending");
+    } finally {
+      ledger.close();
+    }
   });
 });
 

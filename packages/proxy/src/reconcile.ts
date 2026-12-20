@@ -328,10 +328,17 @@ function readDecisionLines(stateDir: string): DecisionClaims[] {
 }
 
 /**
- * Approving reads the same decision and inputs files as the loaders below.
- * A repeated member name stops that read: leaving the line out would still
- * bind a later clean line for the same ref. Listing keeps the loaders.
+ * The same disk binding interactive `verax approve` and `POST /api/approve`
+ * read through `boundOnDisk`. A repeated member name is not this check:
+ * approving stops on that name before the loaders run.
  */
+export function approvalRowBoundOnDisk(stateDir: string, row: ApprovalRow): boolean {
+  const requestHashes = loadDecisionRequestHashesFromDir(stateDir);
+  const forwardedHashes = loadSignedForwardedHashesFromDir(stateDir);
+  const signed = requestHashes.get(row.ref);
+  return typeof signed === "string" && signed !== "" && approvalArgsBound(row, signed, forwardedHashes.get(row.ref));
+}
+
 export function assertApprovalBindingLines(stateDir: string): void {
   for (const path of decisionPaths(stateDir)) {
     let text = "";

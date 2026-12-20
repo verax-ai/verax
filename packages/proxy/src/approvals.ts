@@ -12,19 +12,21 @@ import {
   readFileSync,
   renameSync,
   unlinkSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 
 /** I/O seam so drain-busy tests can inject rename failures. */
 export const approvalFs = {
   renameSync,
+  writeFileAtomic,
 };
 
 export const drainMetrics = { renameBusy: 0 };
 import { join } from "node:path";
 import { signDecisionRecord } from "@cedulon/core";
 import { writeFileAtomic } from "./atomic-write.ts";
-import { appendDurable, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
+import { appendDurable, currentBootId, LedgerRepeatedMemberError, lockHolderAlive, lookupDecisionByRef, lookupResolvedBy, noteResolution } from "./ledger.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
@@ -535,6 +537,14 @@ async function approvePendingUnlocked(opts: {
     return alreadyResolved(hit?.kind === "allow" ? hit.ref : approvalAllowRef(snap));
   }
   if (!snap) return { ok: false, reason: "snapshot-missing" };
+  const stateDir = (opts.ledger as { dir?: unknown }).dir;
+  if (typeof stateDir === "string") {
+    const binding = await import("./reconcile.ts");
+    binding.assertApprovalBindingLines(stateDir);
+    if (!binding.approvalRowBoundOnDisk(stateDir, snap)) {
+      return { ok: false, reason: "hash-mismatch" };
+    }
+  }
   const dispatchHash = approvalDispatchHash(snap);
   const signed = await signedApprovalDispatch(opts.ledger, inputsLog, opts.ref, defer);
   if (signed === null || dispatchHash !== signed.hash || snap.requestHash !== defer.requestHash) {
@@ -771,6 +781,71 @@ export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void 
   }
 }
 
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function drainOwnerPath(file: string): string {
+  return `${file}.owner`;
+}
+
+function writeDrainOwner(file: string): void {
+  const bootId = currentBootId();
+  const owner = {
+    pid: process.pid,
+    startedAt: Date.now(),
+    ...(bootId !== null ? { bootId } : {}),
+  };
+  writeFileSync(drainOwnerPath(file), `${JSON.stringify(owner)}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+function dropDrainOwner(file: string): void {
+  try {
+    unlinkSync(drainOwnerPath(file));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+}
+
+/**
+ * A drain file is gone when the ledger lock would call its holder stale.
+ * The sidecar records pid, start time and boot id, so a reused pid is not
+ * treated as the crashed drain. A name that only carries a pid, from a
+ * drain that wrote no sidecar, is gone only when that pid is not alive.
+ */
+function drainOwnerGone(dir: string, name: string): boolean {
+  const side = join(dir, `${name}.owner`);
+  if (existsSync(side)) {
+    try {
+      const raw = JSON.parse(readFileSync(side, "utf8")) as {
+        pid?: unknown;
+        startedAt?: unknown;
+        bootId?: unknown;
+      };
+      if (typeof raw.pid === "number") {
+        return !lockHolderAlive({
+          pid: raw.pid,
+          startedAt: typeof raw.startedAt === "number" ? raw.startedAt : Number.NaN,
+          ...(typeof raw.bootId === "string" ? { bootId: raw.bootId } : {}),
+        });
+      }
+    } catch {
+      // Fall through to the pid in the name.
+    }
+  }
+  const pidText = /^approval-commands\.drain-(\d+)-/.exec(name)?.[1];
+  if (pidText === undefined) return true;
+  const pid = Number(pidText);
+  if (pid === process.pid) return false;
+  return !pidAlive(pid);
+}
+
 export async function drainApprovalCommands(
   dir: string,
   apply: (cmd: ApprovalCommand) => Promise<void>,
@@ -793,7 +868,12 @@ export async function drainApprovalCommands(
   let names: string[];
   try {
     names = readdirSync(dir)
-      .filter((n) => n.startsWith("approval-commands.processing-"))
+      .filter(
+        (n) =>
+          !n.endsWith(".owner") &&
+          (n.startsWith("approval-commands.processing-") ||
+            (n.startsWith("approval-commands.drain-") && drainOwnerGone(dir, n))),
+      )
       .sort();
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -813,12 +893,24 @@ export async function drainApprovalCommands(
       if (code === "ENOENT") continue;
       throw err;
     }
+    writeDrainOwner(claimed);
+    if (name.startsWith("approval-commands.drain-")) dropDrainOwner(listed);
     const file = claimed;
     const putBack = (): void => {
       try {
         approvalFs.renameSync(file, listed);
-      } catch {
-        // The claimed bytes stay. A later drain looks for processing-*.
+        if (listed.includes("approval-commands.drain-")) {
+          try {
+            approvalFs.renameSync(drainOwnerPath(file), drainOwnerPath(listed));
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+          }
+        } else {
+          dropDrainOwner(file);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(message)}\n`);
       }
     };
     let text: string;
@@ -828,6 +920,7 @@ export async function drainApprovalCommands(
       const kept = join(dir, `approval-commands.unreadable-${Date.now()}`);
       try {
         renameSync(file, kept);
+        dropDrainOwner(file);
       } catch {
         putBack();
       }
@@ -860,7 +953,7 @@ export async function drainApprovalCommands(
             );
           } catch (poisonErr) {
             try {
-              writeFileAtomic(file, lines.slice(i).join("\n"));
+              approvalFs.writeFileAtomic(file, lines.slice(i).join("\n"));
               putBack();
             } catch {
               // Keep the claimed work file as it was, and put that name back
@@ -871,10 +964,19 @@ export async function drainApprovalCommands(
             throw poisonErr;
           }
         }
+        try {
+          approvalFs.writeFileAtomic(file, lines.slice(i + 1).join("\n"));
+        } catch (persistErr) {
+          putBack();
+          throw persistErr;
+        }
       }
       finished = true;
     } finally {
-      if (finished) unlinkSync(file);
+      if (finished) {
+        unlinkSync(file);
+        dropDrainOwner(file);
+      }
     }
   }
 }
