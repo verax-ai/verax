@@ -1,7 +1,13 @@
 import { audit, DECISION_PROFILE, type Finding, type IssuerTrustPin } from "@cedulon/audit";
 import { findDecisionRecordChainBreak } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
-import { approvalHasAllow, approvalsLogFor, type ApprovalsLog } from "./approvals.ts";
+import {
+  approvalHasAllow,
+  approvalsLogFor,
+  loadApprovalLinesFromDir,
+  MemoryApprovalsLog,
+  type ApprovalsLog,
+} from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
 import { CheckedInputsLog, inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { taintOnInputs } from "./session-taint.ts";
@@ -346,7 +352,17 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const issuerMismatch = applicable.concat(applicableWarnings).some(
     (f) => f.code === "issuer-key-mismatch" || (pinned && f.code === "unauthenticated-issuer"),
   );
-  const approvals = approvalsLogFor(ledger);
+  let approvalsUnread = 0;
+  let approvals: ApprovalsLog;
+  if (reportLeftOut && typeof dir === "string") {
+    const read = loadApprovalLinesFromDir(dir);
+    approvalsUnread = read.unread;
+    const memory = new MemoryApprovalsLog();
+    for (const row of read.rows) await memory.append(row);
+    approvals = memory;
+  } else {
+    approvals = approvalsLogFor(ledger);
+  }
   const inputsMismatch = Boolean(
     inputsDoc &&
       typeof record.claims.inputsHash === "string" &&
@@ -437,7 +453,9 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     });
   }
   const unreadLines =
-    checkpointUnread + (reportLeftOut && inputsLog instanceof CheckedInputsLog ? inputsLog.unreadLines() : 0);
+    checkpointUnread +
+    approvalsUnread +
+    (reportLeftOut && inputsLog instanceof CheckedInputsLog ? inputsLog.unreadLines() : 0);
   return {
     record,
     ...(unreadLines > 0 ? { unreadLines } : {}),

@@ -708,7 +708,10 @@ export async function listen(config: BodyConfig): Promise<Server> {
   const verify = createVerifier(config.jwksUrl, config.issuer, config.audience, config.jwksFile, config.jwksPin);
   const repeatedLedgerLine = (err: unknown): string | null => {
     const message = err instanceof Error ? err.message : "";
-    return message.startsWith("ledger-line-repeated-member:") ? message : null;
+    return message.startsWith("ledger-line-repeated-member:") ||
+      message.startsWith("approvals-line-repeated-member:")
+      ? message
+      : null;
   };
 
   const attachHandlers = (mcp: McpServer) => {
@@ -1212,7 +1215,11 @@ export async function listen(config: BodyConfig): Promise<Server> {
         send(res, 404, { error: "unknown-ref" });
         return;
       }
-      if (msg.startsWith("checkpoint-line-repeated-member:") || msg.startsWith("ledger-line-repeated-member:")) {
+      if (
+        msg.startsWith("checkpoint-line-repeated-member:") ||
+        msg.startsWith("ledger-line-repeated-member:") ||
+        msg.startsWith("approvals-line-repeated-member:")
+      ) {
         send(res, 409, { error: msg });
         return;
       }

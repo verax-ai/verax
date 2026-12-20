@@ -3,6 +3,7 @@ import {
   FileLedger,
   loadPolicy,
   tenantKey,
+  terminalText,
   type EffectSigner,
   type ExplainOpts,
   type Policy,
@@ -89,6 +90,39 @@ export type BodyServices = {
 
 function isLegacyExplainPin(value: string): boolean {
   return value.includes("BEGIN") && value.includes("PUBLIC KEY");
+}
+
+function cleanupFailureText(err: unknown): string {
+  try {
+    const code =
+      err !== null && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+    const message = err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+    if (typeof code === "string" && code !== "" && !message.includes(code)) return `${code} ${message}`;
+    return message === "" ? "fault" : message;
+  } catch {
+    return "fault";
+  }
+}
+
+function noteCleanupFailure(what: string, err: unknown): void {
+  try {
+    // console.error drops a failed stderr write, including an 'error' that
+    // arrives after write() returns. The open error stays the one thrown.
+    console.error(`verax: cleanup failed ${terminalText(what)}: ${terminalText(cleanupFailureText(err))}`);
+  } catch {
+    // A failed note must not replace the open error.
+  }
+}
+
+/** Catch a throw and a rejected promise. The caller still throws the open error. */
+function guardCleanup(what: string, run: () => unknown): void {
+  try {
+    void Promise.resolve(run()).catch((err: unknown) => {
+      noteCleanupFailure(what, err);
+    });
+  } catch (err) {
+    noteCleanupFailure(what, err);
+  }
 }
 
 type BodyPolicySnapshot = { policy: Policy; policyDocument: unknown };
@@ -196,7 +230,7 @@ export function createBodyServices(opts: {
       ...(alarmUrl !== "" ? { alarmWebhookUrl: alarmUrl } : {}),
     });
   } catch (err) {
-    ledger.close();
+    guardCleanup(`ledger lock ${join(opts.stateDir, "ledger.lock")}`, () => ledger.close());
     throw err;
   }
   const finishPending = (): void => {
@@ -271,56 +305,62 @@ export function createBodyServices(opts: {
   // Halt and resume lines are copied into the ledger when the body opens
   // (`listen` awaits `proxy.syncControlRecords` before the socket accepts)
   // and again before each call. A CLI halt waits for one of those.
-  const proxy = createProxy({
-    policy,
-    recordSigner: opts.recordSigner,
-    effectSigner: opts.effectSigner,
-    ledger,
-    now,
-    nonce,
-    inner,
-    resolveInput: (id, principal) => readMemoryMeta(opts.stateDir, id, principal, store, onIntegrity),
-    ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
-    ...(extraNames.length > 0 ? { downstreamTools: new Set(extraNames) } : {}),
-    ...(opts.downstreamLabels !== undefined ? { downstreamLabels: opts.downstreamLabels } : {}),
-    checkTenantMismatch: async (call, principal) => {
-      if (call.name === "memory.get") {
-        if (memoryHistoryUnavailable(opts.stateDir, store)) return false;
-        const id = call.arguments.id;
-        if (typeof id !== "string") return false;
-        if (memoryExistsForTenant(opts.stateDir, id, principal, store)) return false;
-        return memoryBelongsToOtherTenant(opts.stateDir, id, tenantKey(principal), store);
-      }
-      if (call.name === "audit.explain") {
-        // A left-out inputs line is not copied into the record. The owner
-        // cannot be named, so the call is a signed deny (`tenant-mismatch`).
-        // That is deliberate: see docs/STATUS.md, "Ledger lines with a
-        // repeated member name". The explain answer itself stays the parsed
-        // one, because that answer is hashed and signed.
-        const ref = call.arguments.ref;
-        if (typeof ref !== "string" || ref === "") return false;
-        const decisions = await ledger.decisions();
-        if (!decisions.some((d) => d.claims.ref === ref)) return false;
-        const owner = await inputsPrincipal(opts.stateDir, ref);
-        if (owner === null) return true;
-        return tenantKey(owner) !== tenantKey(principal);
-      }
-      return false;
-    },
-  });
+  try {
+    const proxy = createProxy({
+      policy,
+      recordSigner: opts.recordSigner,
+      effectSigner: opts.effectSigner,
+      ledger,
+      now,
+      nonce,
+      inner,
+      resolveInput: (id, principal) => readMemoryMeta(opts.stateDir, id, principal, store, onIntegrity),
+      ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
+      ...(extraNames.length > 0 ? { downstreamTools: new Set(extraNames) } : {}),
+      ...(opts.downstreamLabels !== undefined ? { downstreamLabels: opts.downstreamLabels } : {}),
+      checkTenantMismatch: async (call, principal) => {
+        if (call.name === "memory.get") {
+          if (memoryHistoryUnavailable(opts.stateDir, store)) return false;
+          const id = call.arguments.id;
+          if (typeof id !== "string") return false;
+          if (memoryExistsForTenant(opts.stateDir, id, principal, store)) return false;
+          return memoryBelongsToOtherTenant(opts.stateDir, id, tenantKey(principal), store);
+        }
+        if (call.name === "audit.explain") {
+          // A left-out inputs line is not copied into the record. The owner
+          // cannot be named, so the call is a signed deny (`tenant-mismatch`).
+          // That is deliberate: see docs/STATUS.md, "Ledger lines with a
+          // repeated member name". The explain answer itself stays the parsed
+          // one, because that answer is hashed and signed.
+          const ref = call.arguments.ref;
+          if (typeof ref !== "string" || ref === "") return false;
+          const decisions = await ledger.decisions();
+          if (!decisions.some((d) => d.claims.ref === ref)) return false;
+          const owner = await inputsPrincipal(opts.stateDir, ref);
+          if (owner === null) return true;
+          return tenantKey(owner) !== tenantKey(principal);
+        }
+        return false;
+      },
+    });
 
-  return {
-    proxy,
-    ledger,
-    policy,
-    policyHash: policy.hash,
-    policyDocument,
-    listTools: () => (extraNames.length === 0 ? TOOL_NAMES : [...TOOL_NAMES, ...extraNames]),
-    explainOpts,
-    recordSigner: opts.recordSigner,
-    memoryStore: store,
-    stopAlarms,
-    ...(opts.keysDir ? { keysDir: opts.keysDir } : {}),
-    ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
-  };
+    return {
+      proxy,
+      ledger,
+      policy,
+      policyHash: policy.hash,
+      policyDocument,
+      listTools: () => (extraNames.length === 0 ? TOOL_NAMES : [...TOOL_NAMES, ...extraNames]),
+      explainOpts,
+      recordSigner: opts.recordSigner,
+      memoryStore: store,
+      stopAlarms,
+      ...(opts.keysDir ? { keysDir: opts.keysDir } : {}),
+      ...(opts.modelGate ? { modelIdentity: (brain: string, evidence?: { source?: "measured" | "declared"; digest?: string | null }) => opts.modelGate!.identity(brain, evidence) } : {}),
+    };
+  } catch (err) {
+    guardCleanup("stopAlarms", () => stopAlarms());
+    guardCleanup(`ledger lock ${join(opts.stateDir, "ledger.lock")}`, () => ledger.close());
+    throw err;
+  }
 }

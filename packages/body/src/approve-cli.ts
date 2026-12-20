@@ -261,7 +261,17 @@ export async function runApprove(
     writeErr(NEEDS_TERMINAL);
     return 78;
   }
-  const rows = loadApprovalsFromDir(stateDir);
+  let rows: ApprovalRow[];
+  try {
+    rows = loadApprovalsFromDir(stateDir);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (msg.startsWith("approvals-line-repeated-member:")) {
+      writeErr(`approve-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
+      return 1;
+    }
+    throw err;
+  }
   const resolved = resolveApproveRef(rows, given);
   if (!resolved.ok) {
     if (resolved.reason === "ambiguous-ref") {

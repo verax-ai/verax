@@ -123,6 +123,39 @@ function warnLedger(what: "index stamp not written" | "index repair unreadable",
   process.stderr.write(`verax-ledger: ${what} ${terminalText(path)}: ${terminalText(errorCode(err))}\n`);
 }
 
+function cleanupFailureText(err: unknown): string {
+  try {
+    const code =
+      err !== null && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+    const message = err instanceof Error ? err.message : typeof err === "string" ? err : String(err);
+    if (typeof code === "string" && code !== "" && !message.includes(code)) return `${code} ${message}`;
+    return message === "" ? "fault" : message;
+  } catch {
+    return "fault";
+  }
+}
+
+function noteCleanupFailure(what: string, err: unknown): void {
+  try {
+    // console.error drops a failed stderr write, including an 'error' that
+    // arrives after write() returns. The load error stays the one thrown.
+    console.error(`verax: cleanup failed ${terminalText(what)}: ${terminalText(cleanupFailureText(err))}`);
+  } catch {
+    // A failed note must not replace the load error.
+  }
+}
+
+/** Catch a throw and a rejected promise. The caller still throws the load error. */
+function guardCleanup(what: string, run: () => unknown): void {
+  try {
+    void Promise.resolve(run()).catch((err: unknown) => {
+      noteCleanupFailure(what, err);
+    });
+  } catch (err) {
+    noteCleanupFailure(what, err);
+  }
+}
+
 function parseJsonl<T>(text: string): T[] {
   const rows: T[] = [];
   for (const line of text.split("\n")) {
@@ -941,7 +974,7 @@ export class FileLedger implements Ledger {
     } catch (err) {
       // A ledger that cannot be read is not held: the lock goes back so the
       // operator's next attempt is not refused as "locked" by a dead open.
-      this.close();
+      guardCleanup(`ledger lock ${this.lockPath}`, () => this.close());
       throw err;
     }
   }

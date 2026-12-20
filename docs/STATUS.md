@@ -1502,7 +1502,9 @@ on the operator routes. The host and origin refusals, and the 413 for a POST
 whose declared length is over the limit, come before these checks and still
 call `req.resume()`, with no byte budget on what they read; the server's
 30-second request timeout applies until a close starts. Outside a close, the
-operator door's refusals are not changed.
+operator door's refusals for those body-read checks are not changed. A
+`POST /api/approve` whose `approvals.jsonl` repeats a member name answers
+409 (section *Approvals log, the command queue and the open-time stop*).
 
 The body's calls to the witness now keep their time budget, 800 ms for
 `/checkpoint` and 400 ms for `/sign`, until a successful answer's body has
@@ -1687,6 +1689,62 @@ write them out of the matrix.
 | pq-mldsa-self-test | ML-DSA-87 | PQ-only probe | crypto-runtime-probe |
 
 Guards: `crypto-inventory`, `crypto-tls`, `signing-coverage`.
+
+## Approvals log, the command queue and the open-time stop — unreleased
+
+A JSON line in `approvals.jsonl` that repeats a member name stops the
+open. `FileApprovalsLog` and `loadApprovalsFromDir` throw
+`approvals-line-repeated-member:approvals.jsonl:<line>` before a caller
+gets a value. The body start reads that file through `createProxy`, and
+the open throws that name. When its cleanup succeeds, the refused open
+releases `ledger.lock` and stops alarm delivery, and the same directory
+opens again after the line is fixed. If removing `ledger.lock` fails,
+for example with `EBUSY`, the lock stays, alarm delivery still stops,
+and stderr names the lock. A clean file still parses. A repeated name that
+is escaped (`\u0072ef`) or nested is the same stop.
+
+In the approval command queue the drain renames
+`approval-commands.jsonl` and then reads the lines. A command line that
+repeats a member name is written to `approval-commands.poison.jsonl`
+with the error
+`approval-commands-line-repeated-member:approval-commands.jsonl:<line>`
+and is not applied. The next valid command is applied.
+
+`verax approve` exits 1. On the first read it prints
+`approve-failed:approvals-line-repeated-member:approvals.jsonl:<line>`
+on stderr and writes nothing on stdout. The same exit holds when the
+line appears between the command's two reads of the file. On the main listener and on the operator door,
+`POST /api/approve` answers 409 with
+`{"error":"approvals-line-repeated-member:approvals.jsonl:<line>"}`.
+Nothing is approved.
+
+`verax explain` leaves that approval line out, prints `unread-lines: <n>`
+and exits 1. It does not print the `approvals-line-repeated-member`
+name. While the body is already running, the operator door's waiting
+list, `/api/ledger` and the agents window still leave that line out and
+count it, and so does `verax reconcile --channel card`; reconcile reads
+the approvals file only for that channel.
+
+When an open or a ledger load stops and a cleanup step then fails, the
+error that stopped the open is the one thrown. Stderr names the cleanup
+failure as `verax: cleanup failed <what>: <text>`. This holds on
+`finishLoad` (closing the ledger lock), on the memory integrity check
+(closing the ledger lock), and on the `createProxy` stop (`stopAlarms`,
+then closing the ledger lock). A cleanup throw and a rejected cleanup
+promise are both caught. If `stopAlarms` fails, `ledger.close` still
+runs. A stop whose cleanup succeeds writes nothing extra to stderr. A
+stderr write that throws still yields the open error. A stderr error
+that arrives after `write` returns does not replace the open error and
+does not end the process; that late failure is shown on `finishLoad`
+and on the `createProxy` stop.
+
+What this change does not cover yet: the window readers
+(`FileLedger.decisionsWindow` and `FileLedger.effectsWindow`, through
+`readPieceWindow`, `readLedgerTail` and the timestamp seek) still parse
+a line with `JSON.parse`, which keeps the last value of a repeated
+member name. Other state logs still keep that last value on the reads
+that write or sync: `halt-history.jsonl`, `alarm-history.jsonl`,
+`taint-clear.jsonl`, and `FileInputsLog`.
 
 ## Historical record
 
