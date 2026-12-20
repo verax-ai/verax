@@ -23,6 +23,7 @@ import { loadApprovalsFromDir } from "../packages/proxy/src/approvals.ts";
 import { signEffectAttestation, FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 import { verifyLedger } from "../packages/proxy/src/verify-ledger.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 import { elevatedRunner, refusedAsElevated, skipIfElevated } from "./elevated-refusal.ts";
@@ -95,6 +96,7 @@ function envFromFile(stateDir: string): NodeJS.ProcessEnv {
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith("VERAX_")) delete env[key];
   }
+  keepSigningObserveEnv(env);
   for (const line of readFileSync(join(stateDir, "verax.env"), "utf8").split(/\r?\n/)) {
     const match = /^([A-Z0-9_]+)=(.*)$/.exec(line);
     if (match?.[1] && match[2] !== undefined) env[match[1]] = match[2];
@@ -108,6 +110,7 @@ function strippedEnv(): NodeJS.ProcessEnv {
   for (const key of Object.keys(env)) {
     if (key.toUpperCase().startsWith("VERAX_")) delete env[key];
   }
+  keepSigningObserveEnv(env);
   return env;
 }
 

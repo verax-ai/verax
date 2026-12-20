@@ -1,0 +1,647 @@
+/**
+ * Signing coverage matrix for the cryptographic inventory.
+ * One row per record type Verax signs. sites[] names every observed direct
+ * signing call as path:line:column plus the enclosing function. verifiers[]
+ * names every product function that successfully verified that record type.
+ * Line and column numbers are 1-based.
+ */
+export type SigningCoverageStatus = "classic only" | "hybrid optional" | "hybrid required" | "PQ-only probe" | "not covered";
+
+export type SigningCoverageSite = {
+  path: string;
+  line: number;
+  column: number;
+  function: string;
+};
+
+export type SigningCoverageVerifier = {
+  module: string;
+  function: string;
+};
+
+export type SigningCoverageRow = {
+  recordType: string;
+  sites: SigningCoverageSite[];
+  verifiers: SigningCoverageVerifier[];
+  verifierReason: string | null;
+  algorithm: string;
+  status: SigningCoverageStatus;
+  reason: string | null;
+  policy: string;
+};
+
+export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
+  {
+    "recordType": "anchor-receipt",
+    "sites": [
+      {
+        "path": "packages/anchor-service/src/receipt.ts",
+        "line": 37,
+        "column": 21,
+        "function": "issueReceipt"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/transparency-receipt.ts",
+        "function": "verifyCoseSignature"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "anchor-service-or-scrapi"
+  },
+  {
+    "recordType": "approval-allow",
+    "sites": [
+      {
+        "path": "packages/proxy/src/approvals.ts",
+        "line": 670,
+        "column": 5,
+        "function": "approvePendingUnlocked"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "explain"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "operator-approval"
+  },
+  {
+    "recordType": "approval-expired-deny",
+    "sites": [
+      {
+        "path": "packages/proxy/src/approvals.ts",
+        "line": 561,
+        "column": 7,
+        "function": "expireHeld"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "explain"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "operator-approval"
+  },
+  {
+    "recordType": "approval-model-refusal",
+    "sites": [
+      {
+        "path": "packages/proxy/src/approvals.ts",
+        "line": 622,
+        "column": 7,
+        "function": "approvePendingUnlocked"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "operator-approval"
+  },
+  {
+    "recordType": "demo-agent-jwt",
+    "sites": [
+      {
+        "path": "packages/body/src/demo.ts",
+        "line": 187,
+        "column": 6,
+        "function": "mintToken"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/auth.ts",
+        "function": "<anonymous>"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "ES256",
+    "status": "not covered",
+    "reason": "demo-issuer-outside-hybrid-plan",
+    "policy": "demo-issuer"
+  },
+  {
+    "recordType": "effect-extract-receipt",
+    "sites": [
+      {
+        "path": "packages/proxy/src/ledger.ts",
+        "line": 414,
+        "column": 19,
+        "function": "signedEffectFields"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/witness.ts",
+        "function": "answerMatchesListenKey"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "effectSignatureCoversRow"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "effect-signer-or-witness-extract-key"
+  },
+  {
+    "recordType": "halt-resume-control",
+    "sites": [
+      {
+        "path": "packages/proxy/src/control-sync.ts",
+        "line": 482,
+        "column": 5,
+        "function": "writeDecision"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "halt-resume-control-sync"
+  },
+  {
+    "recordType": "init-local-agent-jwt",
+    "sites": [
+      {
+        "path": "packages/body/src/init-local.ts",
+        "line": 276,
+        "column": 6,
+        "function": "runInitLocalBody"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/auth.ts",
+        "function": "<anonymous>"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "ES256",
+    "status": "not covered",
+    "reason": "development-issuer-outside-hybrid-plan",
+    "policy": "init-local-issuer"
+  },
+  {
+    "recordType": "inventory-synthetic-checkpoint",
+    "sites": [
+      {
+        "path": "packages/body/src/crypto-inventory.ts",
+        "line": 508,
+        "column": 24,
+        "function": "syntheticRows"
+      }
+    ],
+    "verifiers": [],
+    "verifierReason": "inventory-reads-cose-header-algorithm-only",
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "inventory-self-test"
+  },
+  {
+    "recordType": "inventory-synthetic-decision",
+    "sites": [
+      {
+        "path": "packages/body/src/crypto-inventory.ts",
+        "line": 507,
+        "column": 22,
+        "function": "syntheticRows"
+      }
+    ],
+    "verifiers": [],
+    "verifierReason": "inventory-reads-cose-header-algorithm-only",
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "inventory-self-test"
+  },
+  {
+    "recordType": "inventory-synthetic-effect-extract",
+    "sites": [
+      {
+        "path": "packages/proxy/src/ledger.ts",
+        "line": 414,
+        "column": 19,
+        "function": "signedEffectFields"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/crypto-inventory.ts",
+        "function": "syntheticRows"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "inventory-self-test"
+  },
+  {
+    "recordType": "inventory-synthetic-outcome-attestation",
+    "sites": [
+      {
+        "path": "packages/proxy/src/ledger.ts",
+        "line": 436,
+        "column": 24,
+        "function": "signedEffectFields"
+      }
+    ],
+    "verifiers": [],
+    "verifierReason": "inventory-reads-cose-header-algorithm-only",
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "inventory-self-test"
+  },
+  {
+    "recordType": "memory-chain-head",
+    "sites": [
+      {
+        "path": "packages/body/src/memory-store.ts",
+        "line": 256,
+        "column": 10,
+        "function": "rawSign"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/memory-store.ts",
+        "function": "verifyPayload"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "memory-store-record-key"
+  },
+  {
+    "recordType": "memory-commit",
+    "sites": [
+      {
+        "path": "packages/body/src/memory-store.ts",
+        "line": 256,
+        "column": 10,
+        "function": "rawSign"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/memory-store.ts",
+        "function": "verifyPayload"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "memory-store-record-key"
+  },
+  {
+    "recordType": "memory-integrity-incident",
+    "sites": [
+      {
+        "path": "packages/body/src/incidents.ts",
+        "line": 159,
+        "column": 15,
+        "function": "signIncident"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/incidents.ts",
+        "function": "isUsableStoredEnvelope"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "memory-integrity-halt"
+  },
+  {
+    "recordType": "model-incident",
+    "sites": [
+      {
+        "path": "packages/body/src/model-incident.ts",
+        "line": 129,
+        "column": 15,
+        "function": "raiseModelIncident"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/model-incident.ts",
+        "function": "signatureOf"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "model-pin"
+  },
+  {
+    "recordType": "operator-removal-decision",
+    "sites": [
+      {
+        "path": "packages/proxy/src/operator-removal-sync.ts",
+        "line": 188,
+        "column": 5,
+        "function": "writeRemoval"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "operator-passkey-removal"
+  },
+  {
+    "recordType": "outcome-attestation",
+    "sites": [
+      {
+        "path": "packages/proxy/src/ledger.ts",
+        "line": 436,
+        "column": 24,
+        "function": "signedEffectFields"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/witness.ts",
+        "function": "answerMatchesListenKey"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "effectSignatureCoversRow"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "effect-signer-or-witness-extract-key"
+  },
+  {
+    "recordType": "pq-mldsa-self-test",
+    "sites": [
+      {
+        "path": "packages/body/src/crypto-inventory.ts",
+        "line": 314,
+        "column": 34,
+        "function": "probeSign"
+      }
+    ],
+    "verifiers": [],
+    "verifierReason": "ephemeral-probe-signature-is-not-kept",
+    "algorithm": "ML-DSA-87",
+    "status": "PQ-only probe",
+    "reason": null,
+    "policy": "crypto-runtime-probe"
+  },
+  {
+    "recordType": "result-decision",
+    "sites": [
+      {
+        "path": "packages/proxy/src/proxy.ts",
+        "line": 334,
+        "column": 22,
+        "function": "writeRecord"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "explain"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "result-classes"
+  },
+  {
+    "recordType": "revoke-control",
+    "sites": [
+      {
+        "path": "packages/proxy/src/revoke-sync.ts",
+        "line": 191,
+        "column": 5,
+        "function": "writeRevoke"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "revoke-jti-sync"
+  },
+  {
+    "recordType": "scitt-signed-statement",
+    "sites": [
+      {
+        "path": "packages/proxy/src/signed-statement.ts",
+        "line": 104,
+        "column": 36,
+        "function": "checkpointStatement"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/signed-statement.ts",
+        "function": "readCheckpointStatement"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "scrapi-issuer-chain"
+  },
+  {
+    "recordType": "start-row",
+    "sites": [
+      {
+        "path": "packages/body/src/heartbeat.ts",
+        "line": 125,
+        "column": 17,
+        "function": "recordBodyStart"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/heartbeat.ts",
+        "function": "signedVerifies"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "signed-starts-when-record-key-present"
+  },
+  {
+    "recordType": "taint-clear-decision",
+    "sites": [
+      {
+        "path": "packages/proxy/src/session-taint.ts",
+        "line": 325,
+        "column": 9,
+        "function": "applyTaintClearFile"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "session-taint-clear"
+  },
+  {
+    "recordType": "tool-decision",
+    "sites": [
+      {
+        "path": "packages/proxy/src/proxy.ts",
+        "line": 334,
+        "column": 22,
+        "function": "writeRecord"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "explain"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "record-key-always-on"
+  },
+  {
+    "recordType": "window-extract",
+    "sites": [
+      {
+        "path": "packages/proxy/src/ledger.ts",
+        "line": 2178,
+        "column": 10,
+        "function": "signWindow"
+      }
+    ],
+    "verifiers": [],
+    "verifierReason": "exported-window-extract-not-verified-in-product",
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "ledger-export-extract"
+  },
+  {
+    "recordType": "witness-checkpoint",
+    "sites": [
+      {
+        "path": "packages/body/src/witness.ts",
+        "line": 624,
+        "column": 33,
+        "function": "signWindowCheckpoint"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/witness.ts",
+        "function": "checkpointMatchesListenKey"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "checkpointEpochStatement"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "checkpointRowVerifies"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "tailStatement"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "witness-process"
+  }
+];
+
+export function signingCoverageMatrix(): SigningCoverageRow[] {
+  return SIGNING_COVERAGE.map((row) => ({
+    ...row,
+    sites: row.sites.map((site) => ({ ...site })),
+    verifiers: row.verifiers.map((verifier) => ({ ...verifier })),
+  }));
+}

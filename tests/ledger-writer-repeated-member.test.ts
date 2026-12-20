@@ -434,10 +434,10 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
         policyHash: refused.policy.hash,
         approvals: refused.proxy.approvals,
         inputsLog: refused.proxy.inputsLog,
-        modelIdentity: async () => ({ id: "m", digest: null, source: "declared", refusal: "model-digest-missing" }),
+        modelIdentity: async () => ({ id: "m", digest: null, source: "declared", refusal: "model-pin-invalid:m" }),
       });
       assert.equal(model.ok, false);
-      if (!model.ok) assert.equal(model.reason, "model-digest-missing");
+      if (!model.ok) assert.equal(model.reason, "model-pin-invalid:m");
       assert.equal(modelSpy.seen.length, 1);
       assertInputsObject(modelSpy.seen[0]);
       assert.equal(modelSpy.reads(), 0);

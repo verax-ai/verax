@@ -121,7 +121,7 @@ function spawnVerax(args: string[], env: NodeJS.ProcessEnv): ChildProcess {
 function envFromState(stateDir: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("VERAX_")) delete env[key];
+    if (key.startsWith("VERAX_") && !key.startsWith("VERAX_SIGNING_OBSERVE_")) delete env[key];
   }
   for (const line of readFileSync(join(stateDir, "verax.env"), "utf8").split(/\r?\n/)) {
     const m = /^([A-Z0-9_]+)=(.*)$/.exec(line);

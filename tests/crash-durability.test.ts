@@ -19,6 +19,9 @@ type Running = { child: ChildProcess; port: number };
 
 function envFrom(stateDir: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  const observeDir = process.env.VERAX_SIGNING_OBSERVE_DIR;
+  const observeNested = process.env.VERAX_SIGNING_OBSERVE_NESTED;
+  const observeRun = process.env.VERAX_SIGNING_OBSERVE_RUN_DIR;
   for (const key of Object.keys(env)) {
     if (key.startsWith("VERAX_")) delete env[key];
   }
@@ -27,6 +30,9 @@ function envFrom(stateDir: string): NodeJS.ProcessEnv {
     if (m) env[m[1]] = m[2];
   }
   env.VERAX_BIND = "127.0.0.1:0";
+  if (observeDir) env.VERAX_SIGNING_OBSERVE_DIR = observeDir;
+  if (observeNested) env.VERAX_SIGNING_OBSERVE_NESTED = observeNested;
+  if (observeRun) env.VERAX_SIGNING_OBSERVE_RUN_DIR = observeRun;
   return env;
 }
 

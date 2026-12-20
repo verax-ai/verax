@@ -22,6 +22,7 @@ import { parseDownstreamJson, probeHttpDownstream } from "../packages/body/src/d
 import { runDownstreamPin } from "../packages/body/src/downstream-pin.ts";
 import { loadEnvFile, runInitLocal } from "../packages/body/src/init-local.ts";
 import { listen } from "../packages/body/src/server.ts";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 
 import { startDevIssuer, type DevIssuer } from "./issuer-helper.ts";
@@ -483,6 +484,7 @@ describe("HTTP downstream credential", () => {
     for (const key of Object.keys(doctorEnv)) {
       if (key.toUpperCase().startsWith("VERAX_")) delete doctorEnv[key];
     }
+    keepSigningObserveEnv(doctorEnv);
     const doctorCode = await runCli(["doctor", "--env-file", envPath], {
       elevated: () => false,
       env: doctorEnv,

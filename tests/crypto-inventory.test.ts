@@ -16,6 +16,7 @@ import { coseFromHex, decodeCbor, decodeCoseSign1, fixtureEd25519Pems, isCborMap
 import * as effectExtract from "@cedulon/effect-extract";
 import type { EffectRow } from "@cedulon/effect-extract";
 import { operatorRemovalMark, signEffectAttestation } from "@verax-ai/proxy";
+import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 import { leafHash, MerkleLog, MERKLE_HASH } from "../packages/anchor-service/src/merkle.ts";
 import { issueReceipt } from "../packages/anchor-service/src/receipt.ts";
@@ -146,7 +147,7 @@ function cleanEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.toUpperCase().startsWith("VERAX_") && value !== undefined) env[key] = value;
   }
-  return { ...env, ...extra };
+  return keepSigningObserveEnv({ ...env, ...extra });
 }
 
 function tempDir(): string {
@@ -164,6 +165,15 @@ function ed25519Pem(): { publicKeyPem: string; privateKeyPem: string } {
 function p256Pem(): string {
   const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   return publicKey.export({ type: "spki", format: "pem" }).toString();
+}
+
+function verifyMlDsaFixedSelfTestVector(
+  publicKey: ReturnType<typeof createPublicKey>,
+  message: Buffer,
+  signature: Buffer,
+  flipped: Buffer,
+): boolean {
+  return verify(null, message, publicKey, signature) === true && verify(null, flipped, publicKey, signature) === false;
 }
 
 function byId(report: CryptoInventoryReport, id: string): CryptoInventoryRow {
@@ -464,8 +474,36 @@ describe("crypto inventory", () => {
     assert.ok(text && json && cbom);
     assert.ok(text.endsWith("\n") && json.endsWith("\n") && cbom.endsWith("\n"));
     const parsed = JSON.parse(json) as CryptoInventoryReport;
-    const lines = text.trimEnd().split("\n").slice(1).map(parseTextRow);
+    const textLines = text.trimEnd().split("\n");
+    const coverageAt = textLines.indexOf("signing-coverage");
+    assert.ok(coverageAt > 0);
+    const lines = textLines.slice(1, coverageAt).map(parseTextRow);
     assert.equal(lines.length, parsed.rows.length);
+    assert.ok(parsed.signingCoverage.length > 0);
+    assert.equal(textLines.length, coverageAt + 1 + parsed.signingCoverage.length);
+    assert.ok(parsed.signingCoverage.some((row) => row.recordType === "tool-decision"));
+    assert.ok(parsed.signingCoverage.some((row) => row.recordType === "result-decision"));
+    assert.ok(parsed.signingCoverage.some((row) => row.recordType === "pq-mldsa-self-test" && row.status === "PQ-only probe"));
+    const coverageLines = textLines.slice(coverageAt + 1);
+    assert.deepEqual(
+      coverageLines,
+      parsed.signingCoverage.map((row) => {
+        const sites = row.sites.map((site) => `${site.path}:${site.line}:${site.column}:${site.function}`).join(",");
+        const verifier =
+          row.verifiers.length === 0
+            ? `N/A:${row.verifierReason}`
+            : row.verifiers.map((item) => `${item.module}:${item.function}`).join(",");
+        return [
+          `recordType=${row.recordType}`,
+          `algorithm=${row.algorithm}`,
+          `status="${row.status}"`,
+          `reason=${row.reason ?? "-"}`,
+          `policy=${row.policy}`,
+          `verifier=${verifier}`,
+          `sites=${sites}`,
+        ].join(" ");
+      }),
+    );
     for (let i = 0; i < parsed.rows.length; i += 1) {
       const row = parsed.rows[i]!;
       const line = lines[i]!;
@@ -493,6 +531,7 @@ describe("crypto inventory", () => {
       schemaVersion: 1,
       observedAt: "2026-12-04T00:00:00.000Z",
       observer: { process: "verax crypto", node: "24.22.1", openssl: "3.5.9", bodyVersion: "0.11.0" },
+      signingCoverage: [],
       rows: [
         {
           id: "decision-cose-alg",
@@ -541,7 +580,10 @@ describe("crypto inventory", () => {
     const cbom = renderCryptoCbom(fixed);
     assert.ok(text && json && cbom);
     const rows = JSON.parse(json).rows as CryptoInventoryRow[];
-    const lines = text.trimEnd().split("\n").slice(1).map(parseTextRow);
+    const textLines = text.trimEnd().split("\n");
+    const coverageAt = textLines.indexOf("signing-coverage");
+    assert.ok(coverageAt > 0);
+    const lines = textLines.slice(1, coverageAt).map(parseTextRow);
     assert.deepEqual(lines.map((line) => [line.id, line.algorithm, line.identifier]), [
       ["decision-cose-alg", "Ed25519", "COSE:-19"],
       ["effect-extract-alg", null, "-"],
@@ -608,7 +650,7 @@ describe("crypto inventory", () => {
         const signature = Buffer.from(ML_DSA_SIGNATURE_BASE64, "base64");
         const flipped = Buffer.from(message);
         flipped[0] = flipped[0]! ^ 0xff;
-        vector = verify(null, message, publicKey, signature) === true && verify(null, flipped, publicKey, signature) === false;
+        vector = verifyMlDsaFixedSelfTestVector(publicKey, message, signature, flipped);
       } catch {
         vector = false;
       }
