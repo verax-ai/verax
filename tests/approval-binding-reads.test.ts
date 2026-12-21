@@ -17,6 +17,22 @@ import { createProxy } from "../packages/proxy/src/proxy.ts";
 import * as reconcile from "../packages/proxy/src/reconcile.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
+/** Independent of the walker: UTF-8 bytes of each line, line ends and empty lines included. */
+function firstUtf8BatchEnd(text: string, limit: number): { end: number; bytes: number } {
+  let start = 0;
+  let bytes = 0;
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start);
+    const end = nl === -1 ? text.length : nl + 1;
+    const lineBytes = Buffer.byteLength(text.slice(start, end), "utf8");
+    if (bytes > 0 && bytes + lineBytes > limit) return { end: start, bytes };
+    bytes += lineBytes;
+    start = end;
+    if (bytes >= limit) return { end: start, bytes };
+  }
+  return { end: text.length, bytes };
+}
+
 const POLICY = {
   version: 1,
   default: "deny",
@@ -190,6 +206,66 @@ describe("approval binding reads", { concurrency: 1 }, () => {
           }),
         /ledger-line-repeated-member:decisions\.jsonl:/,
       );
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("a multibyte decision file ends the first binding batch at 256 KiB of UTF-8", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-bind-utf8-"));
+    const ledger = new FileLedger(dir);
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(JSON.stringify(POLICY)),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: () => Date.now(),
+        nonce: () => "hold-utf8",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call(
+        {
+          name: "memory.put",
+          arguments: { id: "n1", body: "x", source: { kind: "t" }, validUntilMs: 9_999 },
+        },
+        { brain: "brain-1", scopes: new Set(["verax:memory"]) },
+      );
+      const row = (await approvalsLogFor(ledger).listPending())[0];
+      assert.ok(row);
+      const defer = (await ledger.decisions()).find((item) => item.claims.ref === "hold-utf8");
+      assert.ok(defer);
+      const pad = "é".repeat(200);
+      let extra = "";
+      while (Buffer.byteLength(readFileSync(join(dir, "decisions.jsonl"), "utf8") + extra, "utf8") <= reconcile.APPROVAL_BINDING_BATCH_BYTES + 4096) {
+        extra += `{"claims":{"ref":"pad","note":"${pad}"}}\n\n`;
+      }
+      appendFileSync(join(dir, "decisions.jsonl"), extra);
+      const text = readFileSync(join(dir, "decisions.jsonl"), "utf8");
+      assert.equal(Buffer.byteLength(text, "utf8") > reconcile.APPROVAL_BINDING_BATCH_BYTES, true);
+      assert.equal(text.length < reconcile.APPROVAL_BINDING_BATCH_BYTES, true, `utf16=${text.length} utf8=${Buffer.byteLength(text, "utf8")}`);
+      const expected = firstUtf8BatchEnd(text, reconcile.APPROVAL_BINDING_BATCH_BYTES);
+      const batches: Array<{ bytes: number; end: number }> = [];
+      const seam = reconcile.reconcileFs as {
+        onBindingBatch?: ((bytes: number, end: number, walked: string) => void) | null;
+      };
+      const prior = seam.onBindingBatch;
+      seam.onBindingBatch = (bytes, end, walked) => {
+        if (walked === text) batches.push({ bytes, end });
+      };
+      try {
+        const disk = await reconcile.approvalDiskBinding(dir, row, {
+          requestHash: defer.claims.requestHash,
+          ...(typeof defer.claims.inputsHash === "string" ? { inputsHash: defer.claims.inputsHash } : {}),
+        });
+        assert.equal(disk.bound, true);
+      } finally {
+        seam.onBindingBatch = prior ?? null;
+      }
+      assert.equal(batches.length > 1, true, `batches=${batches.length}`);
+      assert.equal(batches[0]?.end, expected.end, `first batch end ${batches[0]?.end} expected ${expected.end}`);
+      assert.equal(batches[0]?.bytes, expected.bytes, `first batch bytes ${batches[0]?.bytes} expected ${expected.bytes}`);
+      assert.equal((batches[0]?.bytes ?? 0) <= reconcile.APPROVAL_BINDING_BATCH_BYTES, true);
     } finally {
       await ledger.close();
     }

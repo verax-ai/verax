@@ -305,21 +305,23 @@ const proxy = createProxy({
   inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
   ...(refuse ? { modelIdentity: async () => ({ id: "m", digest: null, source: "declared", refusal: "model-pin-invalid:m" }) } : {}),
 });
-if (crash === "before-decision") {
-  const orig = ledger.appendDecisionChained.bind(ledger);
-  ledger.appendDecisionChained = async (...args) => {
-    process.stdout.write("crash-before-decision\\n");
-    process.exit(1);
-    return orig(...args);
-  };
-}
-if (crash === "after-decision") {
-  const orig = ledger.appendDecisionChained.bind(ledger);
-  ledger.appendDecisionChained = async (...args) => {
-    await orig(...args);
-    process.stdout.write("crash-after-decision\\n");
-    process.exit(1);
-  };
+if (crash === "before-decision" || crash === "after-decision") {
+  const origExclusive = ledger.exclusive.bind(ledger);
+  ledger.exclusive = async (fn) => origExclusive(async (writer) => {
+    const origAppend = writer.appendDecisionChained.bind(writer);
+    writer.appendDecisionChained = async (...args) => {
+      if (crash === "before-decision") {
+        process.stdout.write("crash-before-decision\\n");
+        process.exit(1);
+      }
+      await origAppend(...args);
+      if (crash === "after-decision") {
+        process.stdout.write("crash-after-decision\\n");
+        process.exit(1);
+      }
+    };
+    return fn(writer);
+  });
 }
 await drainApprovalCommands(dir, async (cmd) => {
   const defer = (await ledger.decisions()).find((row) => row.claims.ref === cmd.ref);

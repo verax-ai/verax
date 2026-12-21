@@ -110,8 +110,8 @@ async function largestTimerGapMs(work: () => Promise<void>): Promise<number> {
   }
 }
 
-describe("approval event loop", { concurrency: 1 }, () => {
-  it("a memory.put approval on a few thousand decisions leaves the 5 ms timer a gap under the bound", async () => {
+describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
+  it("a memory.put approval on a few thousand decisions leaves the 5 ms timer a gap under the bound", { timeout: 300_000 }, async () => {
     const dir = tempDir("put");
     const ledger = new FileLedger(dir);
     try {
@@ -157,7 +157,7 @@ describe("approval event loop", { concurrency: 1 }, () => {
     }
   });
 
-  it("a spend approval under a daily limit on a few thousand decisions leaves the 5 ms timer a gap under the bound", async () => {
+  it("a spend approval under a daily limit on a few thousand decisions leaves the 5 ms timer a gap under the bound", { timeout: 300_000 }, async () => {
     const dir = tempDir("spend");
     const ledger = new FileLedger(dir);
     try {

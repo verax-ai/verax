@@ -229,6 +229,9 @@ describe("approval wait points", { concurrency: 1 }, () => {
       await setup.close();
     }
     enqueueApprovalCommand(dir, { ref: "hold-1", approverId: "op", atMs: 1, via: "cli", id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" });
+    const beforeInputs = readFileSync(join(dir, "inputs.jsonl"), "utf8");
+    const beforeApprovals = readFileSync(join(dir, "approvals.jsonl"), "utf8");
+    const beforeDecisions = readFileSync(join(dir, "decisions.jsonl"), "utf8");
     const ledger = new FileLedger(dir);
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
@@ -275,6 +278,9 @@ describe("approval wait points", { concurrency: 1 }, () => {
       );
       const held = leftover.map((name) => readFileSync(join(dir, name), "utf8")).join("");
       assert.equal(held.includes("hold-1"), true, leftover.join(","));
+      assert.equal(readFileSync(join(dir, "inputs.jsonl"), "utf8"), beforeInputs);
+      assert.equal(readFileSync(join(dir, "approvals.jsonl"), "utf8"), beforeApprovals);
+      assert.equal(readFileSync(join(dir, "decisions.jsonl"), "utf8"), beforeDecisions);
     } finally {
       await ledger.close();
       if (existsSync(join(dir, "ledger.lock"))) unlinkSync(join(dir, "ledger.lock"));
@@ -314,6 +320,53 @@ describe("approval wait points", { concurrency: 1 }, () => {
       assert.equal(decisionClaims(dir).filter((row) => row.decision === "allow").length, 1);
     } finally {
       await again.close();
+    }
+  });
+
+  it("a proxy resolution queued between the binding and the write leaves one resolution record", async () => {
+    const dir = tempDir("queued-resolve");
+    const ledger = new FileLedger(dir);
+    let nowMs = 10_000;
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(JSON.stringify(POLICY)),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: () => nowMs,
+        nonce: () => `n-${nowMs}`,
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call(putCall, principal);
+      const defer = (await ledger.decisions()).find((row) => row.claims.ref === "hold-1");
+      assert.ok(defer);
+      const inputsBefore = jsonl(join(dir, "inputs.jsonl")).length;
+      const result = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now: () => nowMs,
+        nonce: () => "allow-late",
+        ref: "hold-1",
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: approvalsLogFor(ledger),
+        inputsLog: proxy.inputsLog,
+        modelIdentity: async () => {
+          nowMs = 12_000;
+          await proxy.call(putCall, principal);
+          return null;
+        },
+      });
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.equal(result.reason, "already-resolved");
+      const claims = decisionClaims(dir);
+      const resolutions = claims.filter((row) => row.decision === "allow" || row.reasonCode === "expired");
+      assert.equal(resolutions.length, 1);
+      assert.equal(claims.filter((row) => row.decision === "allow").length, 0);
+      assert.equal(jsonl(join(dir, "inputs.jsonl")).length, inputsBefore + 1);
+    } finally {
+      await ledger.close();
     }
   });
 

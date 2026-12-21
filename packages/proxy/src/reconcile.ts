@@ -15,7 +15,7 @@ import {
 import { sha256Canonical } from "./hash.ts";
 import type { DecisionInputs } from "./types.ts";
 import { LedgerRepeatedMemberError } from "./ledger.ts";
-import { ledgerLineVerdict, readLedgerLines } from "./ledger-lines.ts";
+import { ledgerLineVerdict, readLedgerLines, splitLedgerLines } from "./ledger-lines.ts";
 import { readLedgerManifest, requireLedgerPiecePath } from "./ledger-manifest.ts";
 import type { LedgerEffect } from "./types.ts";
 
@@ -23,12 +23,14 @@ import type { LedgerEffect } from "./types.ts";
 export const reconcileFs = {
   readFileSync,
   readFile,
+  /** Test seam: UTF-8 bytes and the string index after each binding walk batch. */
+  onBindingBatch: null as null | ((utf8Bytes: number, endIndex: number, text: string) => void),
 };
 
 /**
- * Bytes of decision or inputs text walked before the binding returns to the
- * event loop. 256 KiB of the measured 4800-decision ledger is well under
- * 20 ms; a line longer than this is still walked in one step.
+ * UTF-8 bytes of decision or inputs text walked before the binding returns to
+ * the event loop, counting line ends and empty lines. A batch is at most
+ * 256 KiB; a line longer than this is still walked in one step.
  */
 export const APPROVAL_BINDING_BATCH_BYTES = 256 * 1024;
 
@@ -336,13 +338,25 @@ function claimsOfLines(lines: readonly string[]): DecisionClaims[] {
   return claims;
 }
 
+function noteDecisionClaim(line: string, claims: DecisionClaims[]): void {
+  if (ledgerLineVerdict(line) === "leave-out") return;
+  const row = JSON.parse(line) as { claims?: DecisionClaims };
+  claims.push(row.claims ?? {});
+}
+
 function readDecisionLines(stateDir: string): DecisionClaims[] {
   const claims: DecisionClaims[] = [];
   for (const path of decisionPaths(stateDir)) {
-    const read = readLedgerLines(path);
-    // A file can hold more lines than the piece limit. Spreading them into
-    // push throws once the argument list passes the engine's limit.
-    for (const claim of claimsOfLines(read.lines)) claims.push(claim);
+    let text: string;
+    try {
+      text = reconcileFs.readFileSync(path, "utf8") as string;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
+    walkTextLinesSync(text, (line) => {
+      noteDecisionClaim(line, claims);
+    });
   }
   return claims;
 }
@@ -353,9 +367,7 @@ async function readDecisionLinesAsync(stateDir: string): Promise<DecisionClaims[
     const text = await readBindingText(path);
     if (text === null) continue;
     await walkTextLines(text, (line) => {
-      if (ledgerLineVerdict(line) === "leave-out") return;
-      const row = JSON.parse(line) as { claims?: DecisionClaims };
-      claims.push(row.claims ?? {});
+      noteDecisionClaim(line, claims);
     });
   }
   return claims;
@@ -382,37 +394,74 @@ async function readBindingText(path: string): Promise<string | null> {
   }
 }
 
+/** True when every UTF-16 unit is one UTF-8 byte, so a span's bytes are its length. */
+function textIsAscii(text: string): boolean {
+  return Buffer.byteLength(text, "utf8") === text.length;
+}
+
+/** UTF-8 bytes of `text[from:to]`. An ASCII file costs no per-span scan. */
+function utf8SpanBytes(text: string, from: number, to: number, ascii: boolean): number {
+  if (ascii) return to - from;
+  return Buffer.byteLength(text.slice(from, to), "utf8");
+}
+
 function walkTextChunk(
   text: string,
   from: number,
   lineNo: number,
   onLine: (line: string, lineNo: number) => boolean | void,
-): { next: number; lineNo: number; done: boolean; stop: boolean } {
+  ascii: boolean,
+): { next: number; lineNo: number; done: boolean; stop: boolean; bytes: number } {
   let start = from;
   let bytes = 0;
-  for (let i = from; i <= text.length; i += 1) {
-    if (i !== text.length && text.charCodeAt(i) !== 10) continue;
-    lineNo += 1;
-    if (i > start) {
-      const stop = onLine(text.slice(start, i), lineNo) === true;
-      bytes += i - start;
-      if (stop || bytes >= APPROVAL_BINDING_BATCH_BYTES) {
-        return { next: i + 1, lineNo, done: false, stop };
-      }
+  while (start < text.length) {
+    const nl = text.indexOf("\n", start);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const next = nl === -1 ? text.length : nl + 1;
+    const lineBytes = utf8SpanBytes(text, start, next, ascii);
+    if (bytes > 0 && bytes + lineBytes > APPROVAL_BINDING_BATCH_BYTES) {
+      return { next: start, lineNo, done: false, stop: false, bytes };
     }
-    start = i + 1;
+    lineNo += 1;
+    if (lineEnd > start) {
+      const stop = onLine(text.slice(start, lineEnd), lineNo) === true;
+      bytes += lineBytes;
+      start = next;
+      if (stop) return { next: start, lineNo, done: start >= text.length, stop: true, bytes };
+    } else {
+      bytes += lineBytes;
+      start = next;
+    }
+    if (bytes >= APPROVAL_BINDING_BATCH_BYTES) {
+      return { next: start, lineNo, done: start >= text.length, stop: false, bytes };
+    }
+    if (nl === -1) break;
   }
-  return { next: text.length + 1, lineNo, done: true, stop: false };
+  return { next: text.length, lineNo, done: true, stop: false, bytes };
+}
+
+function walkTextLinesSync(text: string, onLine: (line: string, lineNo: number) => boolean | void): void {
+  const ascii = textIsAscii(text);
+  let next = 0;
+  let lineNo = 0;
+  for (;;) {
+    const step = walkTextChunk(text, next, lineNo, onLine, ascii);
+    next = step.next;
+    lineNo = step.lineNo;
+    if (step.stop || step.done) return;
+  }
 }
 
 async function walkTextLines(
   text: string,
   onLine: (line: string, lineNo: number) => boolean | void,
 ): Promise<void> {
+  const ascii = textIsAscii(text);
   let next = 0;
   let lineNo = 0;
   for (;;) {
-    const step = walkTextChunk(text, next, lineNo, onLine);
+    const step = walkTextChunk(text, next, lineNo, onLine, ascii);
+    if (step.bytes > 0 && reconcileFs.onBindingBatch) reconcileFs.onBindingBatch(step.bytes, step.next, text);
     next = step.next;
     lineNo = step.lineNo;
     if (step.stop || step.done) return;
@@ -430,56 +479,21 @@ export type ApprovalDiskBinding = {
  * inputs file is read once. A repeated member name anywhere in those files
  * still stops the approval. Hashes are taken only for `row.ref`.
  */
-function walkBindingChunk(
-  text: string,
-  from: number,
-  lineNo: number,
-  onLine: (line: string, lineNo: number) => void,
-): { next: number; lineNo: number; done: boolean; repeated: number | null } {
-  let start = from;
-  let bytes = 0;
-  for (let i = from; i <= text.length; i += 1) {
-    if (i !== text.length && text.charCodeAt(i) !== 10) continue;
-    lineNo += 1;
-    if (i > start) {
-      const line = text.slice(start, i);
-      if (ledgerLineVerdict(line) === "leave-out") {
-        return { next: i + 1, lineNo, done: false, repeated: lineNo };
-      }
-      onLine(line, lineNo);
-      bytes += i - start;
-      if (bytes >= APPROVAL_BINDING_BATCH_BYTES) {
-        return { next: i + 1, lineNo, done: false, repeated: null };
-      }
-    }
-    start = i + 1;
-  }
-  return { next: text.length + 1, lineNo, done: true, repeated: null };
-}
-
 async function walkBindingLines(text: string, onLine: (line: string, lineNo: number) => void): Promise<number | null> {
-  let next = 0;
-  let lineNo = 0;
-  for (;;) {
-    const step = walkBindingChunk(text, next, lineNo, onLine);
-    next = step.next;
-    lineNo = step.lineNo;
-    if (step.repeated !== null) return step.repeated;
-    if (step.done) return null;
-    await yieldToEventLoop();
-  }
-}
-
-async function firstRepeatedMemberLine(text: string): Promise<number | null> {
   let repeated: number | null = null;
   await walkTextLines(text, (line, lineNo) => {
     if (ledgerLineVerdict(line) === "leave-out") {
       repeated = lineNo;
       return true;
     }
+    onLine(line, lineNo);
     return false;
   });
   return repeated;
+}
+
+async function firstRepeatedMemberLine(text: string): Promise<number | null> {
+  return walkBindingLines(text, () => undefined);
 }
 
 export async function approvalDiskBinding(
@@ -615,14 +629,16 @@ function finishForwardedHashes(
 
 function forwardedHashesOf(
   claimsList: readonly DecisionClaims[],
-  inputFiles: () => Iterable<readonly string[]>,
+  inputFiles: () => Iterable<string>,
 ): Map<string, string | null> {
   const wanted = wantedInputsHashes(claimsList);
   const out = new Map<string, string | null>();
   if (wanted.size === 0) return out;
   const found = new Set<string>();
-  for (const lines of inputFiles()) {
-    for (const line of lines) noteForwardedHash(line, wanted, found, out);
+  for (const text of inputFiles()) {
+    walkTextLinesSync(text, (line) => {
+      noteForwardedHash(line, wanted, found, out);
+    });
   }
   return finishForwardedHashes(wanted, found, out);
 }
@@ -735,9 +751,16 @@ export function loadReconcileLedgerFromDir(stateDir: string, opts: { approvals?:
   const claims = claimsOfLines(decisionLines);
   const decisionForwardedHashes = forwardedHashesOf(claims, function* () {
     for (const path of inputPaths(stateDir)) {
-      const read = readLedgerLines(path);
+      let text: string;
+      try {
+        text = readFileSync(path, "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw err;
+      }
+      const read = splitLedgerLines(text);
       unreadLines += read.unread;
-      yield read.lines;
+      yield text;
     }
   });
   const effectLines = readLedgerLines(join(stateDir, "effects.jsonl"));
