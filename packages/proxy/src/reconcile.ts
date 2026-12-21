@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 
 import type { EffectRow } from "@cedulon/effect-extract";
@@ -14,14 +15,28 @@ import {
 import { sha256Canonical } from "./hash.ts";
 import type { DecisionInputs } from "./types.ts";
 import { LedgerRepeatedMemberError } from "./ledger.ts";
-import { ledgerLineVerdict, readLedgerLines, repeatedMemberLine } from "./ledger-lines.ts";
+import { ledgerLineVerdict, readLedgerLines } from "./ledger-lines.ts";
 import { readLedgerManifest, requireLedgerPiecePath } from "./ledger-manifest.ts";
 import type { LedgerEffect } from "./types.ts";
 
 /** I/O seam so one approval can count the binding reads of each file. */
 export const reconcileFs = {
   readFileSync,
+  readFile,
 };
+
+/**
+ * Bytes of decision or inputs text walked before the binding returns to the
+ * event loop. 256 KiB of the measured 4800-decision ledger is well under
+ * 20 ms; a line longer than this is still walked in one step.
+ */
+export const APPROVAL_BINDING_BATCH_BYTES = 256 * 1024;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
 
 export type ChannelRow = {
   channel: string;
@@ -332,24 +347,76 @@ function readDecisionLines(stateDir: string): DecisionClaims[] {
   return claims;
 }
 
+async function readDecisionLinesAsync(stateDir: string): Promise<DecisionClaims[]> {
+  const claims: DecisionClaims[] = [];
+  for (const path of decisionPaths(stateDir)) {
+    const text = await readBindingText(path);
+    if (text === null) continue;
+    await walkTextLines(text, (line) => {
+      if (ledgerLineVerdict(line) === "leave-out") return;
+      const row = JSON.parse(line) as { claims?: DecisionClaims };
+      claims.push(row.claims ?? {});
+    });
+  }
+  return claims;
+}
+
 /**
  * The same disk binding interactive `verax approve` and `POST /api/approve`
  * read through `boundOnDisk`. A repeated member name is not this check:
  * approving stops on that name before the loaders run.
  */
-export function approvalRowBoundOnDisk(stateDir: string, row: ApprovalRow): boolean {
-  const requestHashes = loadDecisionRequestHashesFromDir(stateDir);
-  const forwardedHashes = loadSignedForwardedHashesFromDir(stateDir);
+export async function approvalRowBoundOnDisk(stateDir: string, row: ApprovalRow): Promise<boolean> {
+  const requestHashes = await loadDecisionRequestHashesFromDir(stateDir);
+  const forwardedHashes = await loadSignedForwardedHashesFromDir(stateDir);
   const signed = requestHashes.get(row.ref);
   return typeof signed === "string" && signed !== "" && approvalArgsBound(row, signed, forwardedHashes.get(row.ref));
 }
 
-function readBindingText(path: string): string | null {
+async function readBindingText(path: string): Promise<string | null> {
   try {
-    return reconcileFs.readFileSync(path, "utf8") as string;
+    return (await reconcileFs.readFile(path, "utf8")) as string;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
+  }
+}
+
+function walkTextChunk(
+  text: string,
+  from: number,
+  lineNo: number,
+  onLine: (line: string, lineNo: number) => boolean | void,
+): { next: number; lineNo: number; done: boolean; stop: boolean } {
+  let start = from;
+  let bytes = 0;
+  for (let i = from; i <= text.length; i += 1) {
+    if (i !== text.length && text.charCodeAt(i) !== 10) continue;
+    lineNo += 1;
+    if (i > start) {
+      const stop = onLine(text.slice(start, i), lineNo) === true;
+      bytes += i - start;
+      if (stop || bytes >= APPROVAL_BINDING_BATCH_BYTES) {
+        return { next: i + 1, lineNo, done: false, stop };
+      }
+    }
+    start = i + 1;
+  }
+  return { next: text.length + 1, lineNo, done: true, stop: false };
+}
+
+async function walkTextLines(
+  text: string,
+  onLine: (line: string, lineNo: number) => boolean | void,
+): Promise<void> {
+  let next = 0;
+  let lineNo = 0;
+  for (;;) {
+    const step = walkTextChunk(text, next, lineNo, onLine);
+    next = step.next;
+    lineNo = step.lineNo;
+    if (step.stop || step.done) return;
+    await yieldToEventLoop();
   }
 }
 
@@ -363,33 +430,69 @@ export type ApprovalDiskBinding = {
  * inputs file is read once. A repeated member name anywhere in those files
  * still stops the approval. Hashes are taken only for `row.ref`.
  */
-function walkBindingLines(text: string, onLine: (line: string, lineNo: number) => void): number | null {
-  let start = 0;
-  let lineNo = 0;
-  for (let i = 0; i <= text.length; i += 1) {
+function walkBindingChunk(
+  text: string,
+  from: number,
+  lineNo: number,
+  onLine: (line: string, lineNo: number) => void,
+): { next: number; lineNo: number; done: boolean; repeated: number | null } {
+  let start = from;
+  let bytes = 0;
+  for (let i = from; i <= text.length; i += 1) {
     if (i !== text.length && text.charCodeAt(i) !== 10) continue;
     lineNo += 1;
     if (i > start) {
       const line = text.slice(start, i);
-      if (ledgerLineVerdict(line) === "leave-out") return lineNo;
+      if (ledgerLineVerdict(line) === "leave-out") {
+        return { next: i + 1, lineNo, done: false, repeated: lineNo };
+      }
       onLine(line, lineNo);
+      bytes += i - start;
+      if (bytes >= APPROVAL_BINDING_BATCH_BYTES) {
+        return { next: i + 1, lineNo, done: false, repeated: null };
+      }
     }
     start = i + 1;
   }
-  return null;
+  return { next: text.length + 1, lineNo, done: true, repeated: null };
 }
 
-export function approvalDiskBinding(
+async function walkBindingLines(text: string, onLine: (line: string, lineNo: number) => void): Promise<number | null> {
+  let next = 0;
+  let lineNo = 0;
+  for (;;) {
+    const step = walkBindingChunk(text, next, lineNo, onLine);
+    next = step.next;
+    lineNo = step.lineNo;
+    if (step.repeated !== null) return step.repeated;
+    if (step.done) return null;
+    await yieldToEventLoop();
+  }
+}
+
+async function firstRepeatedMemberLine(text: string): Promise<number | null> {
+  let repeated: number | null = null;
+  await walkTextLines(text, (line, lineNo) => {
+    if (ledgerLineVerdict(line) === "leave-out") {
+      repeated = lineNo;
+      return true;
+    }
+    return false;
+  });
+  return repeated;
+}
+
+export async function approvalDiskBinding(
   stateDir: string,
   row: ApprovalRow,
   defer: { requestHash: string; inputsHash?: string },
-): ApprovalDiskBinding {
+): Promise<ApprovalDiskBinding> {
   let requestHash: string | undefined;
   let inputsHash: string | undefined;
   for (const path of decisionPaths(stateDir)) {
-    const text = readBindingText(path);
+    const text = await readBindingText(path);
     if (text === null) continue;
-    const repeated = walkBindingLines(text, (line) => {
+    const repeated = await walkBindingLines(text, (line) => {
       if (!line.includes(row.ref)) return;
       const claims = (JSON.parse(line) as { claims?: DecisionClaims }).claims ?? {};
       if (claims.ref !== row.ref) return;
@@ -403,9 +506,9 @@ export function approvalDiskBinding(
   let matched: DecisionInputs | undefined;
   let found = false;
   for (const path of inputPaths(stateDir)) {
-    const text = readBindingText(path);
+    const text = await readBindingText(path);
     if (text === null) continue;
-    const repeated = walkBindingLines(text, (line) => {
+    const repeated = await walkBindingLines(text, (line) => {
       if (inputsHash === undefined || found) return;
       if (!line.includes(row.ref)) return;
       const parsed = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
@@ -439,33 +542,23 @@ export function approvalDiskBinding(
   return { bound, signed };
 }
 
-export function approvalBindingOnDisk(stateDir: string, row: ApprovalRow): boolean {
-  return approvalDiskBinding(stateDir, row, { requestHash: row.requestHash }).bound;
+export async function approvalBindingOnDisk(stateDir: string, row: ApprovalRow): Promise<boolean> {
+  return (await approvalDiskBinding(stateDir, row, { requestHash: row.requestHash })).bound;
 }
 
-export function assertApprovalBindingLines(stateDir: string): void {
+export async function assertApprovalBindingLines(stateDir: string): Promise<void> {
   for (const path of decisionPaths(stateDir)) {
-    let text = "";
-    try {
-      text = readFileSync(path, "utf8");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
-    }
-    const line = repeatedMemberLine(text);
+    const text = await readBindingText(path);
+    if (text === null) continue;
+    const line = await firstRepeatedMemberLine(text);
     if (line !== null) {
       throw new LedgerRepeatedMemberError(`ledger-line-repeated-member:${ledgerRel(stateDir, path)}:${line}`);
     }
   }
   for (const path of inputPaths(stateDir)) {
-    let text = "";
-    try {
-      text = readFileSync(path, "utf8");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
-    }
-    const line = repeatedMemberLine(text);
+    const text = await readBindingText(path);
+    if (text === null) continue;
+    const line = await firstRepeatedMemberLine(text);
     if (line !== null) {
       const rel = ledgerRel(stateDir, path);
       throw new LedgerRepeatedMemberError(`inputs-line-repeated-member:${rel === "" ? "inputs.jsonl" : rel}:${line}`);
@@ -485,33 +578,71 @@ function inputPaths(dir: string): string[] {
 }
 
 /** The inputs files are read only when some decision names an inputs hash. */
-function forwardedHashesOf(
-  claimsList: readonly DecisionClaims[],
-  inputFiles: () => Iterable<readonly string[]>,
-): Map<string, string | null> {
+function wantedInputsHashes(claimsList: readonly DecisionClaims[]): Map<string, string> {
   const wanted = new Map<string, string>();
   for (const claims of claimsList) {
     if (typeof claims.ref !== "string" || typeof claims.inputsHash !== "string") continue;
     wanted.set(claims.ref, claims.inputsHash);
   }
+  return wanted;
+}
+
+function noteForwardedHash(
+  line: string,
+  wanted: ReadonlyMap<string, string>,
+  found: Set<string>,
+  out: Map<string, string | null>,
+): void {
+  if (ledgerLineVerdict(line) === "leave-out") return;
+  const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
+  if (typeof row.ref !== "string" || found.has(row.ref)) return;
+  const expected = wanted.get(row.ref);
+  if (expected === undefined || row.inputs === undefined) return;
+  if (sha256Canonical(row.inputs) !== expected) return;
+  found.add(row.ref);
+  const hash = row.inputs.dataClasses?.forwardedHash;
+  if (typeof hash === "string" && hash !== "") out.set(row.ref, hash);
+}
+
+function finishForwardedHashes(
+  wanted: ReadonlyMap<string, string>,
+  found: ReadonlySet<string>,
+  out: Map<string, string | null>,
+): Map<string, string | null> {
+  for (const ref of wanted.keys()) if (!found.has(ref)) out.set(ref, null);
+  return out;
+}
+
+function forwardedHashesOf(
+  claimsList: readonly DecisionClaims[],
+  inputFiles: () => Iterable<readonly string[]>,
+): Map<string, string | null> {
+  const wanted = wantedInputsHashes(claimsList);
   const out = new Map<string, string | null>();
   if (wanted.size === 0) return out;
   const found = new Set<string>();
   for (const lines of inputFiles()) {
-    for (const line of lines) {
-      if (ledgerLineVerdict(line) === "leave-out") continue;
-      const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
-      if (typeof row.ref !== "string" || found.has(row.ref)) continue;
-      const expected = wanted.get(row.ref);
-      if (expected === undefined || row.inputs === undefined) continue;
-      if (sha256Canonical(row.inputs) !== expected) continue;
-      found.add(row.ref);
-      const hash = row.inputs.dataClasses?.forwardedHash;
-      if (typeof hash === "string" && hash !== "") out.set(row.ref, hash);
-    }
+    for (const line of lines) noteForwardedHash(line, wanted, found, out);
   }
-  for (const ref of wanted.keys()) if (!found.has(ref)) out.set(ref, null);
-  return out;
+  return finishForwardedHashes(wanted, found, out);
+}
+
+async function forwardedHashesOfAsync(
+  claimsList: readonly DecisionClaims[],
+  stateDir: string,
+): Promise<Map<string, string | null>> {
+  const wanted = wantedInputsHashes(claimsList);
+  const out = new Map<string, string | null>();
+  if (wanted.size === 0) return out;
+  const found = new Set<string>();
+  for (const path of inputPaths(stateDir)) {
+    const text = await readBindingText(path);
+    if (text === null) continue;
+    await walkTextLines(text, (line) => {
+      noteForwardedHash(line, wanted, found, out);
+    });
+  }
+  return finishForwardedHashes(wanted, found, out);
 }
 
 function refsOf(claimsList: readonly DecisionClaims[]): Set<string> {
@@ -547,12 +678,8 @@ function effectsOfLines(lines: readonly string[]): LedgerEffect[] {
  * Null when no inputs row on disk hashes to the decision: a row appended
  * after it, or an edited one, does not stand in for it.
  */
-export function loadSignedForwardedHashesFromDir(stateDir: string): Map<string, string | null> {
-  return forwardedHashesOf(readDecisionLines(stateDir), function* () {
-    for (const path of inputPaths(stateDir)) {
-      yield readLedgerLines(path).lines;
-    }
-  });
+export async function loadSignedForwardedHashesFromDir(stateDir: string): Promise<Map<string, string | null>> {
+  return forwardedHashesOfAsync(await readDecisionLinesAsync(stateDir), stateDir);
 }
 
 /** Decision refs, read the same way `verifyLedger` lists decision files. */
@@ -564,8 +691,8 @@ export function loadDecisionRefsFromDir(stateDir: string): Set<string> {
  * requestHash on each decision, keyed by that decision's ref.
  * Same files as `loadDecisionRefsFromDir`, still without the ledger lock.
  */
-export function loadDecisionRequestHashesFromDir(stateDir: string): Map<string, string> {
-  return requestHashesOf(readDecisionLines(stateDir));
+export async function loadDecisionRequestHashesFromDir(stateDir: string): Promise<Map<string, string>> {
+  return requestHashesOf(await readDecisionLinesAsync(stateDir));
 }
 
 export function loadEffectsFromDir(stateDir: string): LedgerEffect[] {

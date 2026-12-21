@@ -58,7 +58,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/approvals.ts",
-        "line": 729,
+        "line": 752,
         "column": 5,
         "function": "approvePendingUnlocked"
       }
@@ -84,7 +84,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/approvals.ts",
-        "line": 620,
+        "line": 643,
         "column": 7,
         "function": "expireHeld"
       }
@@ -110,7 +110,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/approvals.ts",
-        "line": 681,
+        "line": 704,
         "column": 7,
         "function": "approvePendingUnlocked"
       }

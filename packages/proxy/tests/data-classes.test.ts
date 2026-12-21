@@ -749,9 +749,9 @@ describe("data classes: the gate", () => {
         join(dir, "inputs.jsonl"),
         `${JSON.stringify({ ref: "dc-loader", inputs: { principal: { brain: "b", scopes: [] }, inputs: [] } })}\n`,
       );
-      const signedRequest = loadDecisionRequestHashesFromDir(dir).get("dc-loader");
+      const signedRequest = (await loadDecisionRequestHashesFromDir(dir)).get("dc-loader");
       assert.ok(signedRequest);
-      const forwarded = loadSignedForwardedHashesFromDir(dir).get("dc-loader");
+      const forwarded = (await loadSignedForwardedHashesFromDir(dir)).get("dc-loader");
       assert.equal(approvalArgsBound(edited, signedRequest, forwarded), false, "the raw arguments read as bound");
     } finally {
       ledger.close();

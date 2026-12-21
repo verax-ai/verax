@@ -116,7 +116,7 @@ describe("write and sign paths read a repeated-member line as before", () => {
     );
   });
 
-  it("the approval path's decision and inputs loaders leave a repeated member out", () => {
+  it("the approval path's decision and inputs loaders leave a repeated member out", async () => {
     const dir = goldenCopy("approval-bound");
     const own = repeatInputsOnFirstLine(dir);
     const decisions = join(dir, "decisions.jsonl");
@@ -125,8 +125,8 @@ describe("write and sign paths read a repeated-member line as before", () => {
     assert.equal(first.claims.ref, own.ref);
     lines[0] = `{"claims":{"ref":"${own.ref}","requestHash":"junk"},${lines[0]!.slice(1)}`;
     writeLines(decisions, lines);
-    assert.equal(loadDecisionRequestHashesFromDir(dir).has(own.ref), false);
-    assert.equal(loadSignedForwardedHashesFromDir(dir).has(own.ref), false);
+    assert.equal((await loadDecisionRequestHashesFromDir(dir)).has(own.ref), false);
+    assert.equal((await loadSignedForwardedHashesFromDir(dir)).has(own.ref), false);
   });
 
   it("the approval write path's approvals read stops on a repeated member", () => {

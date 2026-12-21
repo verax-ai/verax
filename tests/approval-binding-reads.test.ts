@@ -72,13 +72,20 @@ function countLedgerReads(): {
     return (origLedgerRead as (p: typeof path, ...a: unknown[]) => Promise<unknown>)(path, ...rest);
   }) as typeof ledgerFs.readFile;
 
-  const reconcileFs = (reconcile as { reconcileFs?: { readFileSync: typeof readFileSync } }).reconcileFs;
+  const reconcileFs = (reconcile as { reconcileFs?: { readFileSync: typeof readFileSync; readFile?: typeof fs.promises.readFile } }).reconcileFs;
   const origReconcile = reconcileFs?.readFileSync;
   if (reconcileFs && origReconcile) {
     reconcileFs.readFileSync = ((path: Parameters<typeof origReconcile>[0], ...rest: unknown[]) => {
       bump(path);
       return (origReconcile as (p: typeof path, ...a: unknown[]) => unknown)(path, ...rest);
     }) as typeof origReconcile;
+  }
+  const origReconcileRead = reconcileFs?.readFile;
+  if (reconcileFs && origReconcileRead) {
+    reconcileFs.readFile = (async (path: Parameters<typeof origReconcileRead>[0], ...rest: unknown[]) => {
+      bump(path);
+      return (origReconcileRead as (p: typeof path, ...a: unknown[]) => Promise<unknown>)(path, ...rest);
+    }) as typeof origReconcileRead;
   }
 
   return {
@@ -91,6 +98,7 @@ function countLedgerReads(): {
       ledgerFs.readFileSync = origLedgerSync;
       ledgerFs.readFile = origLedgerRead;
       if (reconcileFs && origReconcile) reconcileFs.readFileSync = origReconcile;
+      if (reconcileFs && origReconcileRead) reconcileFs.readFile = origReconcileRead;
     },
   };
 }

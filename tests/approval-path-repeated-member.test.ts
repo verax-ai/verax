@@ -334,9 +334,9 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
   it("a clean decision still binds, and the loaders keep today's maps", async () => {
     const dir = tempDir("clean-loaders");
     await holdPut(dir, "d-clean", FORWARD_POLICY);
-    const hashes = loadDecisionRequestHashesFromDir(dir);
+    const hashes = await loadDecisionRequestHashesFromDir(dir);
     assert.equal(typeof hashes.get("d-clean"), "string");
-    const forwarded = loadSignedForwardedHashesFromDir(dir);
+    const forwarded = await loadSignedForwardedHashesFromDir(dir);
     const forwardedHash = forwarded.get("d-clean");
     assert.equal(typeof forwardedHash, "string");
     assert.notEqual(forwardedHash, "");
@@ -345,16 +345,16 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     const row = loadApprovalsFromDir(dir).find((item) => item.ref === "d-clean");
     assert.ok(row);
     assert.equal(row.dataClasses?.forwardedHash, forwardedHash);
-    assert.equal(boundOnDisk(dir)(row), true);
+    assert.equal((await boundOnDisk(dir))(row), true);
   });
 
   it("a decision line whose requestHash repeats is left out of the loaders", async () => {
     const dir = tempDir("decision-loaders");
     await holdPut(dir, "d-dec");
     poisonDecisionRequestHash(dir);
-    assert.equal(loadDecisionRequestHashesFromDir(dir).has("d-dec"), false);
-    assert.equal(loadSignedForwardedHashesFromDir(dir).has("d-dec"), false);
-    assert.equal(loadSignedForwardedHashesFromDir(dir).get("d-dec"), undefined);
+    assert.equal((await loadDecisionRequestHashesFromDir(dir)).has("d-dec"), false);
+    assert.equal((await loadSignedForwardedHashesFromDir(dir)).has("d-dec"), false);
+    assert.equal((await loadSignedForwardedHashesFromDir(dir)).get("d-dec"), undefined);
   });
 
   it("interactive approve stops with the decision name, and a later clean line for the same ref does not let it through", async () => {

@@ -12,9 +12,9 @@ import {
 } from "@verax-ai/proxy";
 
 /** Reads the decision and inputs files once; the returned check is per row. */
-export function boundOnDisk(stateDir: string): (row: ApprovalRow) => boolean {
-  const requestHashes = loadDecisionRequestHashesFromDir(stateDir);
-  const forwardedHashes = loadSignedForwardedHashesFromDir(stateDir);
+export async function boundOnDisk(stateDir: string): Promise<(row: ApprovalRow) => boolean> {
+  const requestHashes = await loadDecisionRequestHashesFromDir(stateDir);
+  const forwardedHashes = await loadSignedForwardedHashesFromDir(stateDir);
   return (row) => {
     const signed = requestHashes.get(row.ref);
     return typeof signed === "string" && signed !== "" && approvalArgsBound(row, signed, forwardedHashes.get(row.ref));

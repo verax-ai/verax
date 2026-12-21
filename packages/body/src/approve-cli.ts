@@ -295,7 +295,7 @@ export async function runApprove(
     // The prompt shows the row on disk; a running body approves its own copy.
     // Only a row the signed defer names is shown.
     try {
-      assertApprovalBindingLines(stateDir);
+      await assertApprovalBindingLines(stateDir);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
       if (msg.startsWith("ledger-line-repeated-member:") || msg.startsWith("inputs-line-repeated-member:")) {
@@ -304,7 +304,7 @@ export async function runApprove(
       }
       throw err;
     }
-    if (!boundOnDisk(stateDir)(waiting)) {
+    if (!(await boundOnDisk(stateDir))(waiting)) {
       writeErr("approve-row-unbound\n");
       return 1;
     }

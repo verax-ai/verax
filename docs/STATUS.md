@@ -1715,7 +1715,7 @@ and is not applied. When that poison write succeeds, the next valid
 command is applied. When writing the poison file fails, the drain stops.
 The bad line and the commands after it stay in the work file; those
 commands are not applied and are not written to the poison file
-(`approvals.ts:1158-1194`).
+(`approvals.ts:1168-1206`).
 
 `verax approve` exits 1. On the first read it prints
 `approve-failed:approvals-line-repeated-member:approvals.jsonl:<line>`
@@ -1793,7 +1793,7 @@ with that error and does not apply it. When that poison write succeeds,
 a later call still runs. When writing the poison file fails, the drain
 stops. The bad line and the commands after it stay in the work file;
 those commands are not applied and are not written to the poison file
-(`approvals.ts:1158-1194`).
+(`approvals.ts:1168-1206`).
 
 `FileLedger.decisionsWindow` and `FileLedger.effectsWindow` leave a
 decision or effect line that repeats a member name out of the window.
@@ -1814,10 +1814,10 @@ What this change does not cover yet: `halt-history.jsonl`,
 `alarm-history.jsonl` and `taint-clear.jsonl` are covered in the next
 section. `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
 `loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave a line
-that repeats a member name out (`reconcile.ts:550-577`).
+that repeats a member name out (`reconcile.ts:681-705`).
 `loadReconcileLedgerFromDir` already leaves such a line out and counts
 it. `approvalDiskBinding` runs separately and throws on such a line in
-a decision or inputs file (`reconcile.ts:382-440`). It does not read
+a decision or inputs file (`reconcile.ts:485-543`). It does not read
 `effects.jsonl`, so a line there that repeats a member name is only
 left out.
 
@@ -1895,15 +1895,24 @@ named-error check and the disk binding on every approval path,
 including `--from-script`, a queued command and a direct
 `approvePending` call.
 `approvalDiskBinding` reads each decision file and each inputs file
-once (`reconcile.ts:382-440`). A repeated member name anywhere in those
+once (`reconcile.ts:485-543`). Each of those reads is one
+`fs.promises.readFile`. The lines of the returned text are walked in
+batches of 256 KiB, and the walk returns to the event loop between
+batches (`reconcile.ts:28-33,385-421,433-471`). A line longer than a batch is
+still walked in one step. The processor cost of that walk still grows
+with the ledger. A repeated member name anywhere in those
 files throws `ledger-line-repeated-member:<file>:<line>` or
 `inputs-line-repeated-member:<file>:<line>`.
-`loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
-`loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave such
-a line out (`reconcile.ts:550-577`). A list that reads those loaders
+`loadSignedForwardedHashesFromDir` and `loadDecisionRequestHashesFromDir`
+read the same way for `boundOnDisk`. `loadDecisionRefsFromDir` and
+`loadEffectsFromDir` still read synchronously. Those four loaders leave
+such a line out (`reconcile.ts:681-705`). A list that reads those loaders
 still answers. The operator door's waiting list leaves a row unbound
 by that left-out line out. `/api/ledger` still lists the approval row
-and marks it unbound.
+and marks it unbound. The HTTP approval pre-check and `verax approve`
+await `assertApprovalBindingLines` and `boundOnDisk`. After the binding
+returns, `approvePending` checks halt, the row and a resolution again
+before it writes (`approvals.ts:585-612`).
 
 The command drain runs only while this `FileLedger` holds the ledger
 lock. It claims a work file under a name that carries a digest of the
@@ -1913,26 +1922,26 @@ being drained is taken back. A drain file in the earlier
 `approval-commands.drain-<pid>-<suffix>` form is taken back only when
 that process is gone. While it runs, the file is left and
 `verax-drain: left <name>` is written on stderr once
-(`approvals.ts:1008-1015`). Only names the code creates are work
+(`approvals.ts:1031-1038`). Only names the code creates are work
 files. A lost lock stops the drain without consuming a command.
 Put-back names carry 64 random bits. Before each rename the drain
 checks that the target does not exist and draws a new name if it does.
 When no free name turns up after repeated draws it stops with
-`drain-name-exhausted` (`approvals.ts:912-946`). Right before the
+`drain-name-exhausted` (`approvals.ts:935-969`). Right before the
 rename it checks once more. A target that appears between the two
 checks stops that rename with `drain-name-exists`. When that happens
 on a put-back, the work file keeps its drain name and
 `verax-drain: put-back failed <file>: drain-name-exists` is written on
-stderr (`approvals.ts:1058-1069`). The code does not use an atomic
+stderr (`approvals.ts:1078-1092`). The code does not use an atomic
 no-replace rename. Only the process that holds the ledger lock writes
 these names.
 
 `enqueueApprovalCommand` adds an `id` of 32 lowercase hex characters to
 a command that has no `id` member. It writes an `id` the caller gives
-unchanged (`approvals.ts:810-812,835-837`). The drain gives a new id of
+unchanged (`approvals.ts:833-835,858-860`). The drain gives a new id of
 that form to a queued line that has no `id` member. A present but
 invalid id stops the command with `command-id-invalid`
-(`approvals.ts:1124-1131`). The decision
+(`approvals.ts:1147-1154`). The decision
 ref of a queued approval is derived from the id. A second application
 is skipped only when the record's signed inputs resolve the same
 pending ref for the same subject and request. Otherwise
@@ -1941,11 +1950,11 @@ pending ref for the same subject and request. Otherwise
 A `hash-mismatch`, `unknown-ref`, `command-id-invalid` or
 `command-ref-conflict` result is recorded in
 `approval-commands.applied.jsonl` with its result and named on stderr
-(`approvals.ts:1133-1144`).
+(`approvals.ts:1156-1167`).
 
 The single read per file covers the disk binding. A command for an
 already resolved ref can return before that check
-(`approvals.ts:531-593`). A queued command whose derived ref already
+(`approvals.ts:531-580`). A queued command whose derived ref already
 names a record can also return before that check. The drain checks the
 lock again after `apply` returns. When that check finds the lock lost,
 the drain stops. The command is not written to

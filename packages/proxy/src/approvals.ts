@@ -582,7 +582,30 @@ async function approvePendingUnlocked(opts: {
   let signed: { hash: string; inputs: DecisionInputs | null } | null = null;
   if (typeof stateDir === "string") {
     const binding = await import("./reconcile.ts");
-    const disk = binding.approvalDiskBinding(stateDir, snap, defer);
+    const disk = await binding.approvalDiskBinding(stateDir, snap, defer);
+    // The binding yields, so the proxy can resolve this ref, the TTL can pass,
+    // and the body can halt while it runs. Check the same states the path
+    // checked before the binding.
+    if (approvalsHalted(opts.ledger)) return { ok: false, reason: "halted" };
+    const snapAfter = await opts.approvals.get(opts.ref);
+    if (snapAfter && snapAfter.status !== "pending") {
+      const hit = lookupResolvedBy(opts.ledger, opts.ref);
+      return alreadyResolved(approvalAllowRef(snapAfter) ?? (hit?.kind === "allow" ? hit.ref : undefined));
+    }
+    const resolvedAfter = lookupResolvedBy(opts.ledger, opts.ref);
+    if (resolvedAfter || (await hasResolves(inputsLog, opts.ledger, opts.ref))) {
+      const hit = resolvedAfter ?? lookupResolvedBy(opts.ledger, opts.ref);
+      if (snapAfter?.status === "pending" && hit) {
+        if (hit.kind === "allow") {
+          const stamped = (await lookupDecisionByRef(opts.ledger, hit.ref))?.timestampMs ?? opts.now();
+          await opts.approvals.updateStatus(opts.ref, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
+        } else {
+          await opts.approvals.updateStatus(opts.ref, "expired");
+        }
+      }
+      return alreadyResolved(hit?.kind === "allow" ? hit.ref : approvalAllowRef(snapAfter));
+    }
+    if (!snapAfter) return { ok: false, reason: "snapshot-missing" };
     if (!disk.bound) {
       return { ok: false, reason: "hash-mismatch" };
     }

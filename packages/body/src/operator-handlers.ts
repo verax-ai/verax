@@ -208,7 +208,7 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
   // The row on disk is what the phone showed; the body approves its own copy.
   // A row the signed defer does not name is not approved.
   try {
-    assertApprovalBindingLines(stateDir);
+    await assertApprovalBindingLines(stateDir);
   } catch (err) {
     const message = err instanceof Error ? err.message : "";
     if (message.startsWith("ledger-line-repeated-member:") || message.startsWith("inputs-line-repeated-member:")) {
@@ -217,7 +217,7 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
     }
     throw err;
   }
-  if (!boundOnDisk(stateDir)(waiting)) {
+  if (!(await boundOnDisk(stateDir))(waiting)) {
     send(res, 409, { error: "row-unbound" });
     return;
   }

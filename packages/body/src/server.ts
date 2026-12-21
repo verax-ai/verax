@@ -242,7 +242,7 @@ const HEADERS_TIMEOUT_MS = 20_000;
  * those arguments still hash to the signed request on the defer. Otherwise
  * the copies are left off and the row is marked unbound.
  */
-function approvalsForLedger(stateDir: string): {
+async function approvalsForLedger(stateDir: string): Promise<{
   rows: Array<Omit<ApprovalRow, "amount" | "currency" | "payee"> & {
     bound: boolean;
     amount?: unknown;
@@ -250,8 +250,8 @@ function approvalsForLedger(stateDir: string): {
     payee?: unknown;
   }>;
   unreadLines: number;
-} {
-  const isBound = boundOnDisk(stateDir);
+}> {
+  const isBound = await boundOnDisk(stateDir);
   const read = loadApprovalLinesFromDir(stateDir);
   return {
     unreadLines: read.unread,
@@ -1096,7 +1096,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
           const effectsFrom = more && decisions.length > 0 ? decisions[0]!.claims.timestampMs : from;
           const { rows: effects, unread: effectsUnread } = await services.ledger.effectsWindowUnread(effectsFrom, to);
           const hashes = [...new Set(decisions.map((d) => d.claims.policyHash))];
-          const approvals = approvalsForLedger(config.stateDir);
+          const approvals = await approvalsForLedger(config.stateDir);
           const ledgerUnreadLines = decisionsUnread + effectsUnread;
           send(res, 200, {
             decisions,

@@ -446,7 +446,7 @@ export async function openOperatorDoor(opts: {
         const at = now();
         // A row edited on disk is not listed: what the phone shows is what
         // the signed defer names, and that is what an approval sends.
-        const isBound = boundOnDisk(stateDir);
+        const isBound = await boundOnDisk(stateDir);
         const read = loadApprovalLinesFromDir(stateDir);
         const waiting = read.rows
           .filter((row) => row.status === "pending" && row.expiresAtMs > at && isBound(row))
