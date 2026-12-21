@@ -1944,9 +1944,13 @@ for `memory.put` and the spend approval. Repeat a run by setting
 At fill 4800 the largest event loop delay on this tree ranged from
 18.137 ms to 31.474 ms. Three of those four samples were above 20 ms,
 so the 20 ms target is not met. Approve user CPU at fill 4800 was
-0.812 times `6449347` for `memory.put` (means 88515 and 108983.5) and
-0.896 times `6449347` for the spend approval (means 111458 and
-124453). Both ratios are at most 1.1, so that target is met. The
+0.812 times `6449347` for `memory.put` (means 88515 and 108983.5 µs;
+two runs per tree: 126353 and 50677 µs on this tree, 154530 and
+63437 µs on `6449347`) and 0.896 times `6449347` for the spend approval
+(means 111458 and 124453 µs; two runs per tree: 121143 and 101773 µs on
+this tree, 147603 and 101303 µs on `6449347`). Both ratios are at most
+1.1, so that target held on the means of those two runs per tree in one
+session, with that spread between runs. The
 event-loop test asserts a 5 ms timer gap under 40 ms
 (`tests/approval-event-loop.test.ts:29,154,207`). The 20 ms figure is
 the measured target above, not that assertion.
@@ -1954,7 +1958,7 @@ the measured target above, not that assertion.
 Synchronous work still on the approval path: `FileInputsLog.get`,
 `getMatching` and `readIndex` walk the inputs text after `readFile`
 (`inputs.ts:98-150`); `FileLedger.decisions` walks every decision line
-after `readFile` (`ledger.ts:2000-2006`); `FileApprovalsLog.read`,
+after `readFile` (`ledger.ts:2012-2018`); `FileApprovalsLog.read`,
 `loadApprovalsFromDir` and `loadApprovalLinesFromDir` read
 `approvals.jsonl` with `readFileSync` (`approvals.ts:275-313`);
 `readDecisionLines` uses `readFileSync` (`reconcile.ts:347-362`);

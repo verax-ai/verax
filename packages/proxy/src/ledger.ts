@@ -402,11 +402,12 @@ async function appendPlain(path: string, line: string): Promise<void> {
 }
 
 /** Write then fsync so a crash cannot drop a committed line. */
-export async function appendDurable(path: string, line: string): Promise<void> {
+export async function appendDurable(path: string, line: string, onDurable?: () => void): Promise<void> {
   const fh = await ledgerFs.open(path, "a");
   try {
     await fh.write(line);
     await fh.sync();
+    onDurable?.();
   } finally {
     await fh.close();
   }
@@ -1191,7 +1192,7 @@ export class FileLedger implements Ledger {
     };
   }
 
-  /** The effect line writeIndexHasEffect appends, done synchronously while opening. */
+  /** The effect line appendEffectUnlocked appends, done synchronously while opening. */
   private appendIndexEffectIfMissing(ref: string, pieceId: string): void {
     if (this.effectRefs.has(ref)) return;
     const line = this.indexEffectLine(ref, pieceId);
@@ -1380,19 +1381,23 @@ export class FileLedger implements Ledger {
     return this.inputsFromActiveTail(row.ref, row.inputsHash);
   }
 
-  private async writeIndexForDecision(signed: SignedDecisionRecord, prepared: DecisionInputs | null): Promise<void> {
-    const row = indexRowOf(signed);
-    if (!row) return;
+  private buildIndexForDecision(
+    row: DecisionIndexRow | null,
+    prepared: DecisionInputs | null,
+  ): { line: LedgerIndexLine; text: string; recentKey?: string } | null {
+    if (!row) return null;
     // The alias is the principal on the row this decision's inputsHash names.
     // The ref's newest inputs row, or the Nth row beside the Nth decision, can
     // be a different call. No matching row means no alias.
     let inputs = prepared;
-    if (inputs === null && typeof row.inputsHash === "string") {
-      const key = inputsKey(row.ref, row.inputsHash);
-      const recent = this.recentInputs.get(key) ?? null;
-      if (recent && sha256Canonical(recent) === row.inputsHash) inputs = recent;
+    let recentKey: string | undefined;
+    if (typeof row.inputsHash === "string") {
+      recentKey = inputsKey(row.ref, row.inputsHash);
+      if (inputs === null) {
+        const recent = this.recentInputs.get(recentKey) ?? null;
+        if (recent && sha256Canonical(recent) === row.inputsHash) inputs = recent;
+      }
     }
-    if (typeof row.inputsHash === "string") this.recentInputs.delete(inputsKey(row.ref, row.inputsHash));
     const principal = inputs?.principal;
     const tenantRef =
       principal && typeof principal.brain === "string"
@@ -1417,17 +1422,12 @@ export class FileLedger implements Ledger {
       policyHash: row.policyHash,
       ...(row.inputsHash !== undefined ? { inputsHash: row.inputsHash } : {}),
     };
-    this.assertOwned();
-    await appendPlain(indexPath(this.dir), lineOf(line));
-    this.applyIndexLine(line);
+    return { line, text: lineOf(line), ...(recentKey !== undefined ? { recentKey } : {}) };
   }
 
-  private async writeIndexHasEffect(ref: string): Promise<void> {
-    const line = this.indexEffectLine(ref, this.activeId);
-    if (!line) return;
+  private async writeIndexLine(text: string): Promise<void> {
     this.assertOwned();
-    await appendPlain(indexPath(this.dir), lineOf(line));
-    this.effectRefs.add(ref);
+    await appendPlain(indexPath(this.dir), text);
   }
 
   private noteActiveStamp(ts: number): void {
@@ -1742,21 +1742,25 @@ export class FileLedger implements Ledger {
       this.assertOwned();
       const prepared = this.resolveSignedInputs(signed);
       await mkdir(this.dir, { recursive: true, mode: 0o700 });
-      this.assertOwned();
       const line = lineOf(signed);
-      await appendDurable(this.decisionsPath, line);
-      await this.pulse("decisions.jsonl", line, "decision");
-      this.tailHash = decisionRecordHash(signed);
-      this.lastDecisionMs = signed.claims.timestampMs;
-      this.noteActiveStamp(signed.claims.timestampMs);
-      this.activeDecisionN += 1;
+      const nextTailHash = decisionRecordHash(signed);
       const row = indexRowOf(signed);
-      if (row) {
-        this.byRef.set(row.ref, row);
-        noteReauth(this.reauthByHash, row);
-        noteCounted(this.countedAt, row);
-      }
-      await this.writeIndexForDecision(signed, prepared);
+      const built = this.buildIndexForDecision(row, prepared);
+      this.assertOwned();
+      await appendDurable(this.decisionsPath, line, () => {
+        this.tailHash = nextTailHash;
+        this.lastDecisionMs = signed.claims.timestampMs;
+        this.noteActiveStamp(signed.claims.timestampMs);
+        this.activeDecisionN += 1;
+        this.decisionCount += 1;
+        if (row) noteCounted(this.countedAt, row);
+        if (built) {
+          if (built.recentKey !== undefined) this.recentInputs.delete(built.recentKey);
+          this.applyIndexLine(built.line);
+        }
+      });
+      await this.pulse("decisions.jsonl", line);
+      if (built) await this.writeIndexLine(built.text);
       await this.maybeRotate();
     });
   }
@@ -1779,21 +1783,25 @@ export class FileLedger implements Ledger {
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     const signed = build(prev);
     const prepared = this.acceptPrepared(signed, hinted);
-    this.assertOwned();
     const line = lineOf(signed);
-    await appendDurable(this.decisionsPath, line);
-    await this.pulse("decisions.jsonl", line, "decision");
-    this.tailHash = decisionRecordHash(signed);
-    this.lastDecisionMs = signed.claims.timestampMs;
-    this.noteActiveStamp(signed.claims.timestampMs);
-    this.activeDecisionN += 1;
+    const nextTailHash = decisionRecordHash(signed);
     const row = indexRowOf(signed);
-    if (row) {
-      this.byRef.set(row.ref, row);
-      noteReauth(this.reauthByHash, row);
-      noteCounted(this.countedAt, row);
-    }
-    await this.writeIndexForDecision(signed, prepared);
+    const built = this.buildIndexForDecision(row, prepared);
+    this.assertOwned();
+    await appendDurable(this.decisionsPath, line, () => {
+      this.tailHash = nextTailHash;
+      this.lastDecisionMs = signed.claims.timestampMs;
+      this.noteActiveStamp(signed.claims.timestampMs);
+      this.activeDecisionN += 1;
+      this.decisionCount += 1;
+      if (row) noteCounted(this.countedAt, row);
+      if (built) {
+        if (built.recentKey !== undefined) this.recentInputs.delete(built.recentKey);
+        this.applyIndexLine(built.line);
+      }
+    });
+    await this.pulse("decisions.jsonl", line);
+    if (built) await this.writeIndexLine(built.text);
     await this.maybeRotate();
   }
 
@@ -1979,22 +1987,26 @@ export class FileLedger implements Ledger {
         ),
       );
       this.assertOwned();
-      await appendDurable(this.effectsPath, dup);
-      await this.pulse("effects.jsonl", dup, "effect");
-      this.activeEffectN += 1;
+      await appendDurable(this.effectsPath, dup, () => {
+        this.activeEffectN += 1;
+        this.effectCount += 1;
+      });
+      await this.pulse("effects.jsonl", dup);
       throw new Error(`duplicate-effect:${row.ref}`);
     }
     const stored = await this.storeEffect(row, witnessClass, resultHash, externalReceipt);
-    this.assertOwned();
+    const isPrimary = row.effectClass !== "duplicate-effect";
+    const effectIndexLine = isPrimary ? this.indexEffectLine(row.ref, this.activeId) : null;
+    const effectIndexText = effectIndexLine ? lineOf(effectIndexLine) : null;
     const line = lineOf(stored);
-    await appendDurable(this.effectsPath, line);
-    await this.pulse("effects.jsonl", line, "effect");
-    this.activeEffectN += 1;
-    if (row.effectClass !== "duplicate-effect") {
-      this.assertOwned();
-      this.effectRefs.add(row.ref);
-      await this.writeIndexHasEffect(row.ref);
-    }
+    this.assertOwned();
+    await appendDurable(this.effectsPath, line, () => {
+      this.activeEffectN += 1;
+      this.effectCount += 1;
+      if (isPrimary) this.effectRefs.add(row.ref);
+    });
+    await this.pulse("effects.jsonl", line);
+    if (effectIndexText !== null) await this.writeIndexLine(effectIndexText);
   }
 
   async decisions(): Promise<SignedDecisionRecord[]> {
@@ -2068,17 +2080,11 @@ export class FileLedger implements Ledger {
     return this.effectRefs.has(ref);
   }
 
-  private async pulse(
-    name: "decisions.jsonl" | "effects.jsonl",
-    line: string,
-    kind: "decision" | "effect",
-  ): Promise<void> {
+  private async pulse(name: "decisions.jsonl" | "effects.jsonl", line: string): Promise<void> {
     this.assertOwned();
     const dest = name === "decisions.jsonl" ? this.copyDecisionsPath : this.copyEffectsPath;
     mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
     appendFileSync(dest, line, { encoding: "utf8" });
-    if (kind === "decision") this.decisionCount += 1;
-    else this.effectCount += 1;
     this.pulseHeartbeat("row");
   }
 

@@ -908,7 +908,7 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
       checks.push({
         id: "ledger-index",
         level: "fail",
-        detail: `index names 0 of ${decisionN} decisions; the next open rebuilds it, a running body misses the rest until then`,
+        detail: `index names 0 of ${decisionN} decisions; the next open rebuilds it, a running body holds them in memory`,
       });
     } else {
       const ghost = [...cov.pieces].find((id) => !known.has(id));
@@ -928,7 +928,7 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
         checks.push({
           id: "ledger-index",
           level: "fail",
-          detail: `index names ${cov.refs} of ${decisionN} decisions; the next open rebuilds it, a running body misses the rest until then`,
+          detail: `index names ${cov.refs} of ${decisionN} decisions; the next open rebuilds it, a running body holds them in memory`,
         });
       }
     }

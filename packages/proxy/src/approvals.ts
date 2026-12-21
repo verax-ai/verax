@@ -246,8 +246,8 @@ export class FileApprovalsLog implements ApprovalsLog {
     // Same ownership check as an inputs append and an index line: a lock that
     // changed hands must not leave a row in this file.
     this.guardOwned?.();
-    await appendDurable(this.path, `${JSON.stringify(row)}\n`);
-    this.byRef.set(row.ref, row);
+    const line = `${JSON.stringify(row)}\n`;
+    await appendDurable(this.path, line, () => this.byRef.set(row.ref, row));
   }
 
   async get(ref: string): Promise<ApprovalRow | null> {

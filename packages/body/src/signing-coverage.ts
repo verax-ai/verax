@@ -154,7 +154,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 457,
+        "line": 458,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -258,7 +258,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 457,
+        "line": 458,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -280,7 +280,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 479,
+        "line": 480,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -407,7 +407,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 479,
+        "line": 480,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -596,7 +596,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2258,
+        "line": 2264,
         "column": 10,
         "function": "signWindow"
       }
