@@ -106,6 +106,9 @@ function stubLedgerFetch(
         // The stop switch is its own door too.
         return new Response(JSON.stringify({ halted: false }), { status: 200 });
       }
+      if (url.includes("/api/update")) {
+        return new Response(JSON.stringify({ enabled: false, installed: "0.13.1" }), { status: 200 });
+      }
       return handler(url, init);
     }),
   );

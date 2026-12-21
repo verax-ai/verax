@@ -3,6 +3,7 @@ import type { Inventory } from "@verax-ai/inventory";
 import { panelCopy } from "../copy.ts";
 import { fillCopy } from "../fill.ts";
 import { coverageLine } from "../rail/coverage.ts";
+import { releaseNotesHref, type UpdateNoticeAnswer } from "./update-notice.ts";
 import { ReconcileCard, type ReconcileCardReport } from "../ReconcileCard.tsx";
 import { BlackBox } from "../blackbox/BlackBox.tsx";
 import type {
@@ -146,6 +147,7 @@ export function Observatory({
   onOlder,
   agents = null,
   agentsFailed = false,
+  updateNotice = null,
   ledgerDecisions = null,
   ledgerEffects = null,
   onLanguage,
@@ -161,6 +163,8 @@ export function Observatory({
   agents?: AgentsAnswer | null;
   /** The list was asked for and could not be read. */
   agentsFailed?: boolean;
+  /** GET /api/update. Null in the sample and until the body answers. */
+  updateNotice?: UpdateNoticeAnswer | null;
   /**
    * Rows as /api/ledger gave them. Null means the screen has only the
    * parsed actions, which the sample uses.
@@ -445,6 +449,7 @@ export function Observatory({
             onApprove={onApprove}
             agents={agents}
             agentsFailed={agentsFailed}
+            updateNotice={updateNotice}
             demo={demo}
           />
         ) : null}
@@ -671,6 +676,72 @@ function WhenLine({ template, ms, fallback }: { template: string; ms: number | n
   );
 }
 
+function UpdateNotice({
+  copy,
+  notice,
+}: {
+  copy: ReturnType<typeof panelCopy>;
+  notice: UpdateNoticeAnswer;
+}) {
+  const installed = fillCopy(copy["update.installed"], { installed: notice.installed });
+  if (notice.enabled !== true) {
+    return (
+      <p className="health-line unknown" data-testid="update-line">
+        <span className="health-state">{installed}</span>
+        <span className="health-note">{copy["update.off"]}</span>
+      </p>
+    );
+  }
+  const latest = typeof notice.latest === "string" ? notice.latest : "";
+  const href = latest === "" ? null : releaseNotesHref(latest);
+  if (notice.result !== "ok" || href === null) {
+    return (
+      <p className="health-line unknown" data-testid="update-line">
+        <span className="health-state">{installed}</span>
+        <span className="health-note">{copy["update.failed"]}</span>
+      </p>
+    );
+  }
+  const notes = (
+    <a href={href} target="_blank" rel="noopener noreferrer">
+      {copy["update.notes"]}
+    </a>
+  );
+  if (notice.updateAvailable === true) {
+    return (
+      <section className="update-card" data-testid="update-card">
+        <p className="health-line attention">
+          <span className="health-state">{installed}</span>
+          <span className="health-note">
+            {fillCopy(copy["update.available"], { latest })} {notes}
+          </span>
+        </p>
+      </section>
+    );
+  }
+  if (notice.updateAvailable === false) {
+    return (
+      <p className="health-line ok" data-testid="update-line">
+        <span className="health-state">{installed}</span>
+        <span className="health-note">
+          {copy["update.current"]}
+          {typeof notice.checkedAt === "string" && notice.checkedAt !== ""
+            ? ` · ${fillCopy(copy["update.checked"], { when: notice.checkedAt })}`
+            : ""}
+        </span>
+      </p>
+    );
+  }
+  return (
+    <p className="health-line unknown" data-testid="update-line">
+      <span className="health-state">{installed}</span>
+      <span className="health-note">
+        {fillCopy(copy["update.incomparable"], { latest })} {notes}
+      </span>
+    </p>
+  );
+}
+
 function StatusView({
   actions,
   health,
@@ -682,6 +753,7 @@ function StatusView({
   onApprove,
   agents = null,
   agentsFailed = false,
+  updateNotice = null,
   demo = false,
 }: {
   actions: RailAction[];
@@ -694,6 +766,7 @@ function StatusView({
   pending: PendingApproval[];
   agents?: AgentsAnswer | null;
   agentsFailed?: boolean;
+  updateNotice?: UpdateNoticeAnswer | null;
   demo?: boolean;
 }) {
   const copy = panelCopy();
@@ -711,7 +784,8 @@ function StatusView({
   const witnessTone = witnessToneOf(witnessCounts, who === copy.disconnected);
   const pinTone = pinSource === "env" ? "ok" : pinSource === "own-key" ? "attention" : "unknown";
   return (
-    <div className="status-view">
+    <div className="status-view" data-testid="status-view">
+      {!demo && updateNotice ? <UpdateNotice copy={copy} notice={updateNotice} /> : null}
       <HealthLine
         testId="health-decisions"
         tone={decisionsKnown ? "ok" : "unknown"}

@@ -65,6 +65,7 @@ export const DOOR_HTML: string = `<!doctype html>
 
     <div class="card">
       <p class="state"><span class="label">Body</span><strong data-test="halt-state" data-halted="false">Running</strong></p>
+      <p data-test="update-line" class="dim"></p>
       <p data-test="halt-since" class="dim" hidden></p>
       <button type="button" data-test="halt" class="danger">Stop the body</button>
       <button type="button" data-test="resume" class="primary" hidden>Resume with passkey</button>
@@ -529,6 +530,59 @@ const SCRIPT: string = String.raw`(function () {
     at("waiting-empty").hidden = list.children.length !== 0;
   }
 
+  var VERSION = /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/;
+
+  function hideUpdateLine() {
+    var line = at("update-line");
+    while (line.firstChild) line.removeChild(line.firstChild);
+    line.hidden = true;
+  }
+
+  function drawUpdate(answer) {
+    var line = at("update-line");
+    while (line.firstChild) line.removeChild(line.firstChild);
+    line.hidden = false;
+    var installed = answer && typeof answer.installed === "string" ? answer.installed : "";
+    var parts = ["Installed ", { value: installed }];
+    var latest = null;
+    if (!answer || typeof answer !== "object") {
+      parts.push(" — Update check could not complete");
+      fill(line, parts);
+      return;
+    }
+    if (answer.enabled !== true) {
+      parts.push(" — Update check off — VERAX_UPDATE_CHECK=1 in verax.env turns it on");
+      fill(line, parts);
+      return;
+    }
+    if (answer.result !== "ok") {
+      parts.push(" — Update check could not complete");
+      fill(line, parts);
+      return;
+    }
+    if (typeof answer.latest === "string" && VERSION.test(answer.latest)) latest = answer.latest;
+    if (latest === null) {
+      parts.push(" — Update check could not complete");
+      fill(line, parts);
+      return;
+    }
+    if (answer.updateAvailable === true) {
+      parts.push(" — ", { value: latest }, " is available");
+      fill(line, parts);
+      return;
+    }
+    if (answer.updateAvailable === false) {
+      parts.push(" — Up to date");
+      if (typeof answer.checkedAt === "string" && answer.checkedAt !== "") {
+        parts.push(" (", { value: answer.checkedAt }, ")");
+      }
+      fill(line, parts);
+      return;
+    }
+    parts.push(" — newest ", { value: latest }, ", installed version not comparable");
+    fill(line, parts);
+  }
+
   function drawHalt(state) {
     var halted = state.halted === true;
     var mark = at("halt-state");
@@ -548,17 +602,24 @@ const SCRIPT: string = String.raw`(function () {
 
   // ---- the session ----
 
+  var updateAsked = false;
+  var updateSession = 0;
+
   function endSession() {
     token = null;
+    updateAsked = false;
+    updateSession += 1;
     clearTimeout(expiryTimer);
     at("session-sub").textContent = "";
     at("session-expires").textContent = "";
+    hideUpdateLine();
     drawWaiting([]);
     show("signin");
   }
 
   function beginSession(session) {
     token = session.token;
+    updateSession += 1;
     at("session-sub").textContent = shown(session.sub);
     at("session-expires").textContent = clock(session.expiresAtMs);
     clearTimeout(expiryTimer);
@@ -584,6 +645,23 @@ const SCRIPT: string = String.raw`(function () {
         var listed = need(res);
         drawWaiting(Array.isArray(listed.waiting) ? listed.waiting : []);
       });
+  }
+
+  /** After sign-in only. The answer fills the update line and nothing else. */
+  function askUpdate() {
+    if (updateAsked || token === null) return;
+    updateAsked = true;
+    var asked = updateSession;
+    call("GET", "/api/update", undefined, true).then(
+      function (res) {
+        if (asked !== updateSession) return;
+        drawUpdate(res.ok ? res.body : null);
+      },
+      function () {
+        if (asked !== updateSession) return;
+        drawUpdate(null);
+      }
+    );
   }
 
   /** After something was done: a list that cannot be fetched must not hide that it was. */
@@ -652,6 +730,7 @@ const SCRIPT: string = String.raw`(function () {
       .then(function (res) {
         beginSession(need(res));
         show("main");
+        askUpdate();
         return load();
       })
       .then(function () {

@@ -279,5 +279,13 @@
   "status.note.witness.unknown": "No row here names a witness class. same-org means the witness answered; self means it did not. The witness runs on this machine.",
   "status.note.pin.env": "Source env means the trust root was read from the environment. verax verify states which key answered. This screen does not check the signature.",
   "status.note.pin.ownKey": "Source own-key means the pin is the body's own record key. That proves the file, not an external root. Set VERAX_RECORD_PUBKEY_PIN to name an external pin.",
-  "status.note.pin.unknown": "No trust-root source was read (env, own-key, or none). Inspect a record; explain reports the source. An own-key pin proves the file, not an external root."
+  "status.note.pin.unknown": "No trust-root source was read (env, own-key, or none). Inspect a record; explain reports the source. An own-key pin proves the file, not an external root.",
+  "update.installed": "Installed {installed}",
+  "update.available": "{latest} is available",
+  "update.notes": "Release notes",
+  "update.current": "Up to date",
+  "update.checked": "Checked {when}",
+  "update.incomparable": "Newest {latest}; installed version not comparable",
+  "update.failed": "Update check could not complete",
+  "update.off": "Update check off — VERAX_UPDATE_CHECK=1 in verax.env turns it on"
 }
