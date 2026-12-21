@@ -924,11 +924,17 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
           level: "ok",
           detail: `index names ${decisionN} of ${decisionN} decisions`,
         });
-      } else {
+      } else if (cov.refs < decisionN) {
         checks.push({
           id: "ledger-index",
           level: "fail",
           detail: `index names ${cov.refs} of ${decisionN} decisions; the next open rebuilds it, a running body holds them in memory`,
+        });
+      } else {
+        checks.push({
+          id: "ledger-index",
+          level: "fail",
+          detail: `index names ${cov.refs} of ${decisionN} decisions; the next open does not rebuild an index that names more than the pieces hold`,
         });
       }
     }
