@@ -1932,24 +1932,27 @@ between does not stop that expired write. A ledger with no `exclusive`
 method uses one serial queue kept per ledger object for those writes
 (`approvals.ts:495-504`).
 
-The approval cost was measured with `packages/proxy/perf/measure.ts`
-(`VERAX_PROXY_PERF_FILL` 600 and 4800, default 300 timed rounds and 30
-warm-up rounds). The same session alternated `6449347` and this tree,
-two runs each. `6449347` was measured with this tree's `measure.ts`
-overlaid. Approve user CPU is the printed `value`, wall median is
+The approval cost was measured on this change as it stood before its
+last round, which reorders the ledger's in-memory updates after a
+durable write and was not measured again. The measurement used
+`packages/proxy/perf/measure.ts` (`VERAX_PROXY_PERF_FILL` 600 and 4800,
+default 300 timed rounds and 30 warm-up rounds). The same session
+alternated `6449347`, an earlier commit of this change, and the
+measured tree, two runs each. `6449347` was measured with the measured
+tree's `measure.ts` overlaid. Approve user CPU is the printed `value`, wall median is
 `medianMs`, and the largest event loop delay is `eventLoopDelayMaxMs`,
 for `memory.put` and the spend approval. Repeat a run by setting
 `VERAX_PROXY_PERF_FILL` to 600 or 4800 and running
 `node --experimental-strip-types packages/proxy/perf/measure.ts`.
-At fill 4800 the largest event loop delay on this tree ranged from
+At fill 4800 the largest event loop delay on the measured tree ranged from
 18.137 ms to 31.474 ms. Three of those four samples were above 20 ms,
 so the 20 ms target is not met. Approve user CPU at fill 4800 was
 0.812 times `6449347` for `memory.put` (means 88515 and 108983.5 µs;
-two runs per tree: 126353 and 50677 µs on this tree, 154530 and
+two runs per tree: 126353 and 50677 µs on the measured tree, 154530 and
 63437 µs on `6449347`) and 0.896 times `6449347` for the spend approval
 (means 111458 and 124453 µs; two runs per tree: 121143 and 101773 µs on
-this tree, 147603 and 101303 µs on `6449347`). Both ratios are at most
-1.1, so that target held on the means of those two runs per tree in one
+the measured tree, 147603 and 101303 µs on `6449347`). Both ratios are
+at most 1.1, so that target held on the means of those two runs per tree in one
 session, with that spread between runs. The
 event-loop test asserts a 5 ms timer gap under 40 ms
 (`tests/approval-event-loop.test.ts:29,154,207`). The 20 ms figure is
