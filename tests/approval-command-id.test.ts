@@ -5,7 +5,7 @@
  */
 import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -15,6 +15,7 @@ import { runUnlock } from "../packages/body/src/unlock.ts";
 import {
   approvalFs,
   approvalsLogFor,
+  approvePending,
   drainApprovalCommands,
   enqueueApprovalCommand,
   type ApprovalCommand,
@@ -104,6 +105,103 @@ function decisionsOf(dir: string): Array<{ decision: string; reasonCode: string;
     .filter((line) => line !== "")
     .map((line) => JSON.parse(line) as { claims: { decision: string; reasonCode: string; ref: string } })
     .map((row) => row.claims);
+}
+
+function inputsRows(dir: string): Array<{ ref: string; inputs: { approver?: { resolves?: string }; principal: { brain: string; scopes: string[] }; inputs: unknown[] } }> {
+  if (!existsSync(join(dir, "inputs.jsonl"))) return [];
+  return readFileSync(join(dir, "inputs.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { ref: string; inputs: { approver?: { resolves?: string }; principal: { brain: string; scopes: string[] }; inputs: unknown[] } });
+}
+
+function appliedRows(dir: string): Array<{ ref?: string; result?: string }> {
+  if (!existsSync(join(dir, "approval-commands.applied.jsonl"))) return [];
+  return readFileSync(join(dir, "approval-commands.applied.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { ref?: string; result?: string });
+}
+
+function lastApproval(dir: string, ref: string): { status?: string } | undefined {
+  if (!existsSync(join(dir, "approvals.jsonl"))) return undefined;
+  const rows = readFileSync(join(dir, "approvals.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { ref: string; status: string });
+  return rows.filter((row) => row.ref === ref).at(-1);
+}
+
+function captureStderr(): { text: () => string; restore: () => void } {
+  const chunks: string[] = [];
+  const orig = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    chunks.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  return {
+    text: () => chunks.join(""),
+    restore: () => {
+      process.stderr.write = orig;
+    },
+  };
+}
+
+async function holdRef(dir: string, ref: string): Promise<void> {
+  const ledger = new FileLedger(dir);
+  try {
+    const proxy = createProxy({
+      policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => ref,
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    await proxy.call(putCall, principal);
+  } finally {
+    await ledger.close();
+  }
+}
+
+async function drainQueued(dir: string, cmd: ApprovalCommand): Promise<void> {
+  writeFileSync(join(dir, "approval-commands.jsonl"), `${JSON.stringify(cmd)}\n`);
+  const ledger = new FileLedger(dir);
+  try {
+    const proxy = createProxy({
+      policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
+      recordSigner: RECORD_SIGNER,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: () => Date.now(),
+      nonce: () => `n-${Math.random().toString(16).slice(2)}`,
+      inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+    });
+    await drainApprovalCommands(
+      dir,
+      async (queued) => {
+        const defer = (await ledger.decisions()).find((row) => row.claims.ref === queued.ref);
+        if (!defer) return { ok: false as const, reason: "unknown-ref" };
+        return await approvePending({
+          ledger,
+          recordSigner: RECORD_SIGNER,
+          now: () => Date.now(),
+          nonce: () => `n-${Math.random().toString(16).slice(2)}`,
+          ref: queued.ref,
+          approverId: queued.approverId,
+          via: "cli",
+          policyHash: defer.claims.policyHash,
+          approvals: approvalsLogFor(ledger),
+          inputsLog: proxy.inputsLog,
+          ...(queued.id ? { commandId: queued.id } : {}),
+        });
+      },
+      ledger,
+    );
+  } finally {
+    await ledger.close();
+  }
 }
 
 async function holdAndQueue(dir: string, ref: string, ttlMs = 86_400_000): Promise<void> {
@@ -434,5 +532,67 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
     assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator").length, 1);
     await finishDrain(dir);
     assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator").length, 1);
+  });
+
+  it("a later inputs line for the derived ref does not make the command-id check pass", async () => {
+    const dir = tempDir("later-inputs");
+    const id = "0123456789abcdef0123456789abcdef";
+    await holdRef(dir, "hold-later-q");
+    await drainQueued(dir, { ref: "hold-later-q", approverId: "op", atMs: 1, via: "cli", id });
+    const signed = inputsRows(dir).find((row) => row.ref === id);
+    assert.ok(signed);
+    const later = {
+      ...signed.inputs,
+      approver: { id: "op", via: "cli", resolves: "hold-later-p" },
+    };
+    appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: id, inputs: later })}\n`);
+    await holdRef(dir, "hold-later-p");
+    const cap = captureStderr();
+    try {
+      await drainQueued(dir, { ref: "hold-later-p", approverId: "op", atMs: 2, via: "cli", id });
+    } finally {
+      cap.restore();
+    }
+    const allows = decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator");
+    assert.equal(allows.length, 1);
+    assert.equal(allows[0]?.ref, id);
+    assert.equal(lastApproval(dir, "hold-later-p")?.status, "pending");
+    const applied = appliedRows(dir);
+    assert.equal(applied.some((row) => row.result === "command-ref-conflict"), true, JSON.stringify(applied));
+    assert.match(cap.text(), /verax-drain: hold-later-p command-ref-conflict/);
+  });
+
+  it("a record whose signed inputs resolve another ref is not taken as this command's", async () => {
+    const dir = tempDir("other-ref");
+    const id = "fedcba9876543210fedcba9876543210";
+    await holdRef(dir, "hold-other-q");
+    await drainQueued(dir, { ref: "hold-other-q", approverId: "op", atMs: 1, via: "cli", id });
+    await holdRef(dir, "hold-other-p");
+    const cap = captureStderr();
+    try {
+      await drainQueued(dir, { ref: "hold-other-p", approverId: "op", atMs: 2, via: "cli", id });
+    } finally {
+      cap.restore();
+    }
+    const withId = decisionsOf(dir).filter((row) => row.ref === id);
+    assert.equal(withId.length, 1);
+    const applied = appliedRows(dir);
+    assert.equal(applied.some((row) => row.result === "command-ref-conflict"), true, JSON.stringify(applied));
+    assert.match(cap.text(), /verax-drain: hold-other-p command-ref-conflict/);
+  });
+
+  it("a malformed command id is refused by name and does not fall back to a nonce", async () => {
+    const dir = tempDir("bad-id");
+    await holdRef(dir, "hold-bad-id");
+    const cap = captureStderr();
+    try {
+      await drainQueued(dir, { ref: "hold-bad-id", approverId: "op", atMs: 1, via: "cli", id: "not-hex-id" });
+    } finally {
+      cap.restore();
+    }
+    assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator").length, 0);
+    const applied = appliedRows(dir);
+    assert.equal(applied.some((row) => row.result === "command-id-invalid"), true, JSON.stringify(applied));
+    assert.match(cap.text(), /verax-drain: hold-bad-id command-id-invalid/);
   });
 });

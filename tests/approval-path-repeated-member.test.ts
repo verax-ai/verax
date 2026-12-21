@@ -715,19 +715,28 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
 
   it("a remainder write that fails keeps the original work file", async () => {
     const dir = tempDir("drain-keep");
-    const first: ApprovalCommand = { ref: "a", approverId: "op", atMs: 1, via: "cli" };
+    const first: ApprovalCommand = {
+      ref: "a",
+      approverId: "op",
+      atMs: 1,
+      via: "cli",
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
     const bad = `{"ref":"x","ref":"y"}`;
-    const later: ApprovalCommand = { ref: "b", approverId: "op", atMs: 2, via: "cli" };
+    const later: ApprovalCommand = {
+      ref: "b",
+      approverId: "op",
+      atMs: 2,
+      via: "cli",
+      id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    };
     const original = `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`;
     writeFileSync(join(dir, "approval-commands.processing-1-1"), original);
     mkdirSync(join(dir, "approval-commands.poison.jsonl"));
     const origWriteAtomic = approvalFs.writeFileAtomic;
-    let writes = 0;
-    approvalFs.writeFileAtomic = ((path: string, text: string) => {
-      writes += 1;
-      if (writes === 1) return origWriteAtomic(path, text);
+    approvalFs.writeFileAtomic = () => {
       throw new Error("remainder-write");
-    }) as typeof approvalFs.writeFileAtomic;
+    };
     const applied: string[] = [];
     try {
       await assert.rejects(() =>
@@ -741,10 +750,7 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     assert.deepEqual(applied, ["a"]);
     const left = processingFiles(dir);
     assert.equal(left.length, 1, readdirSync(dir).join(","));
-    const keptText = readFileSync(join(dir, left[0]!), "utf8");
-    assert.equal(keptText.includes('"ref":"a"'), true);
-    assert.equal(keptText.includes(bad), true);
-    assert.equal(keptText.includes('"ref":"b"'), true);
+    assert.equal(readFileSync(join(dir, left[0]!), "utf8"), original);
   });
 
   it("with the body running, a decision line rewritten after --from-script queued is poisoned and a clean queue still approves", async () => {

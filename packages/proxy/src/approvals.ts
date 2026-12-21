@@ -22,6 +22,12 @@ export const approvalFs = {
 };
 
 export const drainMetrics = { renameBusy: 0 };
+
+/** Clock and random seam so put-back and unreadable names can be forced in tests. */
+export const drainNames = {
+  now: (): number => Date.now(),
+  randomHex: (): string => randomBytes(8).toString("hex"),
+};
 import { join } from "node:path";
 import { signDecisionRecord } from "@cedulon/core";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -517,6 +523,9 @@ async function approvePendingUnlocked(opts: {
   commandId?: string;
 }): Promise<ApproveResult> {
   if (approvalsHalted(opts.ledger)) return { ok: false, reason: "halted" };
+  if (typeof opts.commandId === "string" && opts.commandId !== "" && !COMMAND_ID.test(opts.commandId)) {
+    return { ok: false, reason: "command-id-invalid" };
+  }
   const inputsLog = opts.inputsLog ?? inputsLogFor(opts.ledger);
   const defer = await lookupDecisionByRef(opts.ledger, opts.ref);
   if (!defer || defer.decision !== "defer") return { ok: false, reason: "unknown-ref" };
@@ -524,8 +533,12 @@ async function approvePendingUnlocked(opts: {
   if (commandRef) {
     const existing = await lookupDecisionByRef(opts.ledger, commandRef);
     if (existing) {
-      const prior = await inputsLog.get(commandRef);
-      if (prior?.approver?.resolves === opts.ref) {
+      const prior =
+        typeof existing.inputsHash === "string"
+          ? await inputsMatchingHash(inputsLog, commandRef, existing.inputsHash)
+          : null;
+      const sameRequest = existing.subject === defer.subject && existing.requestHash === defer.requestHash;
+      if (prior?.approver?.resolves === opts.ref && sameRequest) {
         if (existing.decision === "allow") {
           const snapNow = await opts.approvals.get(opts.ref);
           if (snapNow?.status === "pending") {
@@ -543,6 +556,7 @@ async function approvePendingUnlocked(opts: {
         }
         return { ok: false, reason: existing.reasonCode };
       }
+      return { ok: false, reason: "command-ref-conflict" };
     }
   }
   const snap = await opts.approvals.get(opts.ref);
@@ -773,7 +787,7 @@ export type ApprovalCommand = {
   id?: string;
 };
 
-const COMMAND_REF = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const COMMAND_ID = /^[0-9a-f]{32}$/;
 
 export function newApprovalCommandId(): string {
   return randomBytes(16).toString("hex");
@@ -781,7 +795,7 @@ export function newApprovalCommandId(): string {
 
 export function commandDecisionRef(commandId: string | undefined): string | null {
   if (typeof commandId !== "string" || commandId === "") return null;
-  if (COMMAND_REF.test(commandId)) return commandId;
+  if (COMMAND_ID.test(commandId)) return commandId;
   return null;
 }
 
@@ -860,7 +874,7 @@ function pidAlive(pid: number): boolean {
 }
 
 /** Names this process itself writes for a claimed or waiting work file. */
-const PROCESSING_WORK = /^approval-commands\.processing-\d+-\d+$/;
+const PROCESSING_WORK = /^approval-commands\.processing-\d+-\d+(?:-[0-9a-f]{16})?$/;
 const OWNER_DRAIN_WORK = /^approval-commands\.drain-([0-9a-f]{16})-([0-9a-f]{16})$/;
 const LEGACY_DRAIN_WORK = /^approval-commands\.drain-(\d+)-([0-9a-f]{16})$/;
 
@@ -887,12 +901,41 @@ function isLostLockError(err: unknown): boolean {
   return message === "ledger-lost-lock" || message === "ledger-closed";
 }
 
+function unusedPath(dir: string, makeName: () => string): string {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const path = join(dir, makeName());
+    if (!existsSync(path)) return path;
+  }
+  throw new Error("drain-name-exhausted");
+}
+
 function processingName(dir: string): string {
-  return join(dir, `approval-commands.processing-${Date.now()}-${process.pid}`);
+  return unusedPath(
+    dir,
+    () => `approval-commands.processing-${drainNames.now()}-${process.pid}-${drainNames.randomHex()}`,
+  );
+}
+
+function unreadableName(dir: string): string {
+  return unusedPath(dir, () => `approval-commands.unreadable-${drainNames.now()}-${drainNames.randomHex()}`);
 }
 
 function claimedName(dir: string, owner: string): string {
-  return join(dir, `approval-commands.drain-${owner}-${randomBytes(8).toString("hex")}`);
+  return unusedPath(dir, () => `approval-commands.drain-${owner}-${randomBytes(8).toString("hex")}`);
+}
+
+function renameUnused(
+  from: string,
+  makeTarget: () => string,
+  rename: (from: string, to: string) => void,
+): string {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const to = makeTarget();
+    if (existsSync(to)) continue;
+    rename(from, to);
+    return to;
+  }
+  throw new Error("drain-name-exhausted");
 }
 
 function dropLegacyOwner(file: string): void {
@@ -925,9 +968,15 @@ export async function drainApprovalCommands(
       if (err instanceof DrainLockLost) return;
       throw err;
     }
-    const processing = processingName(dir);
     try {
-      approvalFs.renameSync(live, processing);
+      renameUnused(live, () => processingName(dir), (from, to) => {
+        if (existsSync(to)) {
+          const err = new Error("drain-name-exists") as NodeJS.ErrnoException;
+          err.code = "EEXIST";
+          throw err;
+        }
+        approvalFs.renameSync(from, to);
+      });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EPERM" || code === "EBUSY") {
@@ -974,63 +1023,84 @@ export async function drainApprovalCommands(
     const listed = join(dir, name);
     // The rename is the claim. The owner digest is in the name, so a work
     // file never exists without a known holder of the ledger lock.
-    const claimed = claimedName(dir, owner);
+    let claimed: string;
     try {
-      approvalFs.renameSync(listed, claimed);
+      claimed = renameUnused(listed, () => claimedName(dir, owner), (from, to) => {
+        if (existsSync(to)) {
+          const err = new Error("drain-name-exists") as NodeJS.ErrnoException;
+          err.code = "EEXIST";
+          throw err;
+        }
+        approvalFs.renameSync(from, to);
+      });
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") continue;
       throw err;
     }
     drainingNow.add(claimed);
-    if (LEGACY_DRAIN_WORK.test(name)) dropLegacyOwner(listed);
     const file = claimed;
-    const putBack = (): void => {
-      try {
-        requireDrainLock(ledger, dir);
-        approvalFs.renameSync(file, processingName(dir));
-      } catch (err) {
-        if (err instanceof DrainLockLost) return;
-        const message = err instanceof Error ? err.message : String(err);
-        process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(message)}\n`);
-      }
-    };
-    let text: string;
-    try {
-      text = readFileSync(file, "utf8");
-    } catch (err) {
-      const kept = join(dir, `approval-commands.unreadable-${Date.now()}`);
-      let keptAt = kept;
-      try {
-        requireDrainLock(ledger, dir);
-        renameSync(file, kept);
-      } catch {
-        putBack();
-        keptAt = existsSync(file) ? file : listed;
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      process.stderr.write(
-        `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(message)}\n`,
-      );
-      drainingNow.delete(claimed);
-      continue;
-    }
-    try {
-      requireDrainLock(ledger, dir);
-      const assigned = assignCommandIds(text);
-      if (assigned.changed) {
-        approvalFs.writeFileAtomic(file, assigned.text);
-        text = assigned.text;
-      }
-    } catch (err) {
-      drainingNow.delete(claimed);
-      if (isLostLockError(err) || !drainHoldsLock(ledger, dir)) return;
-      putBack();
-      throw err;
-    }
     let finished = false;
     let stopped = false;
     try {
+      if (LEGACY_DRAIN_WORK.test(name)) dropLegacyOwner(listed);
+      const putBack = (): void => {
+        try {
+          requireDrainLock(ledger, dir);
+          renameUnused(file, () => processingName(dir), (from, to) => {
+            if (existsSync(to)) {
+              const err = new Error("drain-name-exists") as NodeJS.ErrnoException;
+              err.code = "EEXIST";
+              throw err;
+            }
+            approvalFs.renameSync(from, to);
+          });
+        } catch (err) {
+          if (err instanceof DrainLockLost) return;
+          const message = err instanceof Error ? err.message : String(err);
+          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(message)}\n`);
+        }
+      };
+      let text: string;
+      try {
+        text = readFileSync(file, "utf8");
+      } catch (err) {
+        let keptAt = file;
+        try {
+          requireDrainLock(ledger, dir);
+          keptAt = renameUnused(file, () => unreadableName(dir), (from, to) => {
+            if (existsSync(to)) {
+              const err = new Error("drain-name-exists") as NodeJS.ErrnoException;
+              err.code = "EEXIST";
+              throw err;
+            }
+            renameSync(from, to);
+          });
+        } catch {
+          putBack();
+          keptAt = existsSync(file) ? file : listed;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        process.stderr.write(
+          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(message)}\n`,
+        );
+        continue;
+      }
+      try {
+        requireDrainLock(ledger, dir);
+        const assigned = assignCommandIds(text);
+        if (assigned.changed) {
+          approvalFs.writeFileAtomic(file, assigned.text);
+          text = assigned.text;
+        }
+      } catch (err) {
+        if (isLostLockError(err) || !drainHoldsLock(ledger, dir)) {
+          stopped = true;
+          return;
+        }
+        putBack();
+        throw err;
+      }
       const lines = text.split("\n");
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i]!;
@@ -1048,7 +1118,10 @@ export async function drainApprovalCommands(
           const refused =
             outcome !== undefined &&
             outcome.ok === false &&
-            (outcome.reason === "hash-mismatch" || outcome.reason === "unknown-ref");
+            (outcome.reason === "hash-mismatch" ||
+              outcome.reason === "unknown-ref" ||
+              outcome.reason === "command-id-invalid" ||
+              outcome.reason === "command-ref-conflict");
           const recorded = refused ? JSON.stringify({ ...cmd, result: outcome.reason }) : line;
           appendFileSync(donePath, `${recorded}\n`, { encoding: "utf8", mode: 0o600 });
           if (refused) {

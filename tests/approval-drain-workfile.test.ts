@@ -49,7 +49,7 @@ function namesOf(dir: string): string[] {
 function workNames(dir: string): string[] {
   return namesOf(dir).filter(
     (name) =>
-      /^approval-commands\.processing-\d+-\d+$/.test(name) ||
+      /^approval-commands\.processing-\d+-\d+(?:-[0-9a-f]{16})?$/.test(name) ||
       /^approval-commands\.drain-[0-9a-f]+-\d*[0-9a-f]+$/.test(name) ||
       /^approval-commands\.drain-\d+-[0-9a-f]+$/.test(name),
   );
@@ -350,7 +350,9 @@ describe("approval command drain work files", { concurrency: 1 }, () => {
         ),
       );
       assert.deepEqual(applied, ["a"]);
-      const processing = namesOf(dir).filter((name) => /^approval-commands\.processing-\d+-\d+$/.test(name));
+      const processing = namesOf(dir).filter((name) =>
+        /^approval-commands\.processing-\d+-\d+(?:-[0-9a-f]{16})?$/.test(name),
+      );
       assert.equal(processing.length, 1, namesOf(dir).join(","));
       const { rmSync } = await import("node:fs");
       rmSync(join(dir, "approval-commands.poison.jsonl"), { recursive: true, force: true });

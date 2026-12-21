@@ -4,16 +4,17 @@
  * those files.
  */
 import { strict as assert } from "node:assert";
-import { appendFileSync, mkdtempSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { approvalsLogFor, approvePending } from "../packages/proxy/src/approvals.ts";
-import { FileLedger } from "../packages/proxy/src/ledger.ts";
+import { FileLedger, ledgerFs } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
-import { reconcileFs } from "../packages/proxy/src/reconcile.ts";
+import * as reconcile from "../packages/proxy/src/reconcile.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
 const POLICY = {
@@ -30,6 +31,69 @@ const POLICY = {
     },
   ],
 } as const;
+
+function pathKey(path: unknown): string {
+  return String(path).replaceAll("\\", "/");
+}
+
+function countLedgerReads(): {
+  decisions: () => number;
+  inputs: () => number;
+  restore: () => void;
+} {
+  let decisions = 0;
+  let inputs = 0;
+  const bump = (path: unknown): void => {
+    const key = pathKey(path);
+    if (key.endsWith("/decisions.jsonl") || key.endsWith("decisions.jsonl")) decisions += 1;
+    if (key.endsWith("/inputs.jsonl") || key.endsWith("inputs.jsonl")) inputs += 1;
+  };
+
+  const origReadFileSync = fs.readFileSync;
+  const origReadFile = fs.promises.readFile;
+  fs.readFileSync = ((path: Parameters<typeof origReadFileSync>[0], ...rest: unknown[]) => {
+    bump(path);
+    return (origReadFileSync as (p: typeof path, ...a: unknown[]) => unknown)(path, ...rest);
+  }) as typeof fs.readFileSync;
+  fs.promises.readFile = (async (path: Parameters<typeof origReadFile>[0], ...rest: unknown[]) => {
+    bump(path);
+    return (origReadFile as (p: typeof path, ...a: unknown[]) => Promise<unknown>)(path, ...rest);
+  }) as typeof fs.promises.readFile;
+  syncBuiltinESMExports();
+
+  const origLedgerSync = ledgerFs.readFileSync;
+  const origLedgerRead = ledgerFs.readFile;
+  ledgerFs.readFileSync = ((path: Parameters<typeof origLedgerSync>[0], ...rest: unknown[]) => {
+    bump(path);
+    return (origLedgerSync as (p: typeof path, ...a: unknown[]) => unknown)(path, ...rest);
+  }) as typeof ledgerFs.readFileSync;
+  ledgerFs.readFile = (async (path: Parameters<typeof origLedgerRead>[0], ...rest: unknown[]) => {
+    bump(path);
+    return (origLedgerRead as (p: typeof path, ...a: unknown[]) => Promise<unknown>)(path, ...rest);
+  }) as typeof ledgerFs.readFile;
+
+  const reconcileFs = (reconcile as { reconcileFs?: { readFileSync: typeof readFileSync } }).reconcileFs;
+  const origReconcile = reconcileFs?.readFileSync;
+  if (reconcileFs && origReconcile) {
+    reconcileFs.readFileSync = ((path: Parameters<typeof origReconcile>[0], ...rest: unknown[]) => {
+      bump(path);
+      return (origReconcile as (p: typeof path, ...a: unknown[]) => unknown)(path, ...rest);
+    }) as typeof origReconcile;
+  }
+
+  return {
+    decisions: () => decisions,
+    inputs: () => inputs,
+    restore: () => {
+      fs.readFileSync = origReadFileSync;
+      fs.promises.readFile = origReadFile;
+      syncBuiltinESMExports();
+      ledgerFs.readFileSync = origLedgerSync;
+      ledgerFs.readFile = origLedgerRead;
+      if (reconcileFs && origReconcile) reconcileFs.readFileSync = origReconcile;
+    },
+  };
+}
 
 describe("approval binding reads", { concurrency: 1 }, () => {
   it("one approvePending call reads decisions.jsonl and inputs.jsonl once each for the binding", async () => {
@@ -52,16 +116,10 @@ describe("approval binding reads", { concurrency: 1 }, () => {
         },
         { brain: "brain-1", scopes: new Set(["verax:memory"]) },
       );
-      const counts = new Map<string, number>();
-      const orig = reconcileFs.readFileSync;
-      reconcileFs.readFileSync = ((path: Parameters<typeof orig>[0], ...rest: unknown[]) => {
-        const key = String(path).replaceAll("\\", "/");
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-        return (orig as (p: typeof path, ...a: unknown[]) => unknown)(path, ...rest);
-      }) as typeof reconcileFs.readFileSync;
+      const defer = (await ledger.decisions()).find((row) => row.claims.ref === "hold-read");
+      assert.ok(defer);
+      const counts = countLedgerReads();
       try {
-        const defer = (await ledger.decisions()).find((row) => row.claims.ref === "hold-read");
-        assert.ok(defer);
         const result = await approvePending({
           ledger,
           recordSigner: RECORD_SIGNER,
@@ -76,14 +134,10 @@ describe("approval binding reads", { concurrency: 1 }, () => {
         });
         assert.equal(result.ok, true);
       } finally {
-        reconcileFs.readFileSync = orig;
+        counts.restore();
       }
-      const decisions = [...counts.entries()].filter(([path]) => path.endsWith("/decisions.jsonl"));
-      const inputs = [...counts.entries()].filter(([path]) => path.endsWith("/inputs.jsonl"));
-      assert.equal(decisions.length, 1, JSON.stringify([...counts.entries()]));
-      assert.equal(inputs.length, 1, JSON.stringify([...counts.entries()]));
-      assert.equal(decisions[0]?.[1], 1, JSON.stringify([...counts.entries()]));
-      assert.equal(inputs[0]?.[1], 1, JSON.stringify([...counts.entries()]));
+      assert.equal(counts.decisions(), 1, `decisions reads=${counts.decisions()} inputs reads=${counts.inputs()}`);
+      assert.equal(counts.inputs(), 1, `decisions reads=${counts.decisions()} inputs reads=${counts.inputs()}`);
     } finally {
       await ledger.close();
     }
