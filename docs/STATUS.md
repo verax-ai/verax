@@ -1580,8 +1580,10 @@ fixed field also matches that family. Measured examples: a tool named
 decision; `tool` with `deny` and `halt-history-mismatch` is
 unclassified; a tool named `verax.control` with `deny` and
 `halt-history-mismatch` classifies as halt-resume control. Tool and
-result decisions share the signing site `proxy.ts:335:22` and the same
+result decisions share the signing site `proxy.ts:382:22` and the same
 verifiers, so a tool decision classified as a result passes silently.
+A tool `deny`/`expired` written through `writeRecord` signs at
+`proxy.ts:350:26`.
 The `halt-resume-control` family signs at `control-sync.ts:502:5`, so a
 record made in the proxy and classified as halt-resume control fails
 the matrix. A new kind of decision written through `writeRecord` with
@@ -1618,7 +1620,7 @@ The static scanner in `tests/signing-coverage-scan.ts` still lists
 direct signing sites, and its 17-form fixtures still run. Every scanned
 direct site must be observed in the unit run, or appear in
 `tests/signing-observe-unreached.ts` with the reason no test reaches it.
-The current Node 24 run observed all 23 scanned direct sites. Transitive
+The current Node 24 run observed all 24 scanned direct sites. Transitive
 CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
 `packages/body/src/desktop.ts` removes `NODE_OPTIONS` from desktop
 children on purpose, so the observation preload does not run there.
@@ -1715,7 +1717,7 @@ and is not applied. When that poison write succeeds, the next valid
 command is applied. When writing the poison file fails, the drain stops.
 The bad line and the commands after it stay in the work file; those
 commands are not applied and are not written to the poison file
-(`approvals.ts:1246-1284`).
+(`approvals.ts:1297-1335`).
 
 `verax approve` exits 1. On the first read it prints
 `approve-failed:approvals-line-repeated-member:approvals.jsonl:<line>`
@@ -1793,7 +1795,7 @@ with that error and does not apply it. When that poison write succeeds,
 a later call still runs. When writing the poison file fails, the drain
 stops. The bad line and the commands after it stay in the work file;
 those commands are not applied and are not written to the poison file
-(`approvals.ts:1246-1284`).
+(`approvals.ts:1297-1335`).
 
 `FileLedger.decisionsWindow` and `FileLedger.effectsWindow` leave a
 decision or effect line that repeats a member name out of the window.
@@ -1817,7 +1819,7 @@ section. `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
 that repeats a member name out (`reconcile.ts:698-721`).
 `loadReconcileLedgerFromDir` already leaves such a line out and counts
 it. `approvalDiskBinding` runs separately and throws on such a line in
-a decision or inputs file (`reconcile.ts:500-558`). It does not read
+a decision or inputs file (`reconcile.ts:499-557`). It does not read
 `effects.jsonl`, so a line there that repeats a member name is only
 left out.
 
@@ -1895,7 +1897,7 @@ named-error check and the disk binding on every approval path,
 including `--from-script`, a queued command and a direct
 `approvePending` call.
 `approvalDiskBinding` reads each decision file and each inputs file
-once (`reconcile.ts:500-558`). Each of those reads is one
+once (`reconcile.ts:499-557`). Each of those reads is one
 `fs.promises.readFile`. The lines of the returned text are walked in
 batches of 256 KiB of UTF-8, counting the bytes of the text walked,
 line ends and empty lines included, and the walk returns to the event
@@ -1915,10 +1917,54 @@ by that left-out line out. `/api/ledger` still lists the approval row
 and marks it unbound. The HTTP approval pre-check and `verax approve`
 await `assertApprovalBindingLines` and `boundOnDisk`. After the binding
 returns, `approvePending` checks halt, the row and a resolution again
-(`approvals.ts:627-654`). The last check that the row is still pending,
-not resolved, not expired and not halted, the inputs append and the
-decision append run together in one turn of the ledger queue
-(`approvals.ts:712-724,748-790,814-852`).
+(`approvals.ts:678-705`). The last check that the row is still pending,
+not resolved and not halted, the inputs append and the decision append
+run together in one turn of the ledger queue
+(`approvals.ts:763-775,799-841,865-903`). The allow write reads the
+deadline again before it signs (`approvals.ts:874-875`). The expired
+write and the model refusal write do not read the deadline again:
+`approvalWriteBlocked` checks halt, the row and a resolution
+(`approvals.ts:511-538`). A retry that writes `deny`/`expired` looks
+the hold up again in that same turn before it appends
+(`proxy.ts:344-378`). When an expired record is already bound, it
+writes nothing and answers with the bound ref. An allow bound in
+between does not stop that expired write. A ledger with no `exclusive`
+method uses one serial queue kept per ledger object for those writes
+(`approvals.ts:495-504`).
+
+The approval cost was measured with `packages/proxy/perf/measure.ts`
+(`VERAX_PROXY_PERF_FILL` 600 and 4800, default 300 timed rounds and 30
+warm-up rounds). The same session alternated `6449347` and this tree,
+two runs each. `6449347` was measured with this tree's `measure.ts`
+overlaid. Approve user CPU is the printed `value`, wall median is
+`medianMs`, and the largest event loop delay is `eventLoopDelayMaxMs`,
+for `memory.put` and the spend approval. Repeat a run by setting
+`VERAX_PROXY_PERF_FILL` to 600 or 4800 and running
+`node --experimental-strip-types packages/proxy/perf/measure.ts`.
+At fill 4800 the largest event loop delay on this tree ranged from
+18.137 ms to 31.474 ms. Three of those four samples were above 20 ms,
+so the 20 ms target is not met. Approve user CPU at fill 4800 was
+0.812 times `6449347` for `memory.put` (means 88515 and 108983.5) and
+0.896 times `6449347` for the spend approval (means 111458 and
+124453). Both ratios are at most 1.1, so that target is met. The
+event-loop test asserts a 5 ms timer gap under 40 ms
+(`tests/approval-event-loop.test.ts:29,154,207`). The 20 ms figure is
+the measured target above, not that assertion.
+
+Synchronous work still on the approval path: `FileInputsLog.get`,
+`getMatching` and `readIndex` walk the inputs text after `readFile`
+(`inputs.ts:98-150`); `FileLedger.decisions` walks every decision line
+after `readFile` (`ledger.ts:2000-2006`); `FileApprovalsLog.read`,
+`loadApprovalsFromDir` and `loadApprovalLinesFromDir` read
+`approvals.jsonl` with `readFileSync` (`approvals.ts:275-313`);
+`readDecisionLines` uses `readFileSync` (`reconcile.ts:347-362`);
+`loadDecisionRefsFromDir`, `loadEffectsFromDir` and
+`loadReconcileLedgerFromDir` still read synchronously
+(`reconcile.ts:702-761`), including the `readFileSync` at
+`reconcile.ts:756`; the binding counts the whole returned text in
+UTF-8 before the batches (`reconcile.ts:397-400`);
+`loadReconcileLedgerFromDir` walks the inputs text a second time
+(`reconcile.ts:761-763`).
 
 The command drain runs only while this `FileLedger` holds the ledger
 lock. It claims a work file under a name that carries a digest of the
@@ -1928,26 +1974,26 @@ being drained is taken back. A drain file in the earlier
 `approval-commands.drain-<pid>-<suffix>` form is taken back only when
 that process is gone. While it runs, the file is left and
 `verax-drain: left <name>` is written on stderr once
-(`approvals.ts:1058-1063,1109-1116`). Only names the code creates are work
+(`approvals.ts:1109-1114,1160-1167`). Only names the code creates are work
 files. A lost lock stops the drain without consuming a command.
 Put-back names carry 64 random bits. Before each rename the drain
 checks that the target does not exist and draws a new name if it does.
 When no free name turns up after repeated draws it stops with
-`drain-name-exhausted` (`approvals.ts:1013-1047`). Right before the
+`drain-name-exhausted` (`approvals.ts:1064-1098`). Right before the
 rename it checks once more. A target that appears between the two
 checks stops that rename with `drain-name-exists`. When that happens
 on a put-back, the work file keeps its drain name and
 `verax-drain: put-back failed <file>: drain-name-exists` is written on
-stderr (`approvals.ts:1156-1170`). The code does not use an atomic
+stderr (`approvals.ts:1207-1222`). The code does not use an atomic
 no-replace rename. Only the process that holds the ledger lock writes
 these names.
 
 `enqueueApprovalCommand` adds an `id` of 32 lowercase hex characters to
 a command that has no `id` member. It writes an `id` the caller gives
-unchanged (`approvals.ts:911-913,936-938`). The drain gives a new id of
+unchanged (`approvals.ts:962-964,987-989`). The drain gives a new id of
 that form to a queued line that has no `id` member. A present but
 invalid id stops the command with `command-id-invalid`
-(`approvals.ts:1225-1232`). The decision
+(`approvals.ts:1276-1283`). The decision
 ref of a queued approval is derived from the id. A second application
 is skipped only when the record's signed inputs resolve the same
 pending ref for the same subject and request. Otherwise
@@ -1956,11 +2002,11 @@ pending ref for the same subject and request. Otherwise
 A `hash-mismatch`, `unknown-ref`, `command-id-invalid` or
 `command-ref-conflict` result is recorded in
 `approval-commands.applied.jsonl` with its result and named on stderr
-(`approvals.ts:1234-1245`).
+(`approvals.ts:1285-1296`).
 
 The single read per file covers the disk binding. A command for an
 already resolved ref can return before that check
-(`approvals.ts:573-622`). A queued command whose derived ref already
+(`approvals.ts:624-673`). A queued command whose derived ref already
 names a record can also return before that check. The drain checks the
 lock again after `apply` returns. When that check finds the lock lost,
 the drain stops. The command is not written to

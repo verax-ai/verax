@@ -18,7 +18,7 @@ const ELEVATED_MISSING_VERIFIERS = [
 ] as const;
 
 function observation(partial: Partial<Observation> & Pick<Observation, "kind" | "recordType">): Observation {
-  const site = partial.site ?? { path: "packages/proxy/src/proxy.ts", line: 335, column: 22, function: "writeRecord" };
+  const site = partial.site ?? { path: "packages/proxy/src/proxy.ts", line: 382, column: 22, function: "writeRecord" };
   return {
     primitive: partial.kind === "verify" ? "crypto.verify" : "crypto.sign",
     algorithm: "Ed25519",

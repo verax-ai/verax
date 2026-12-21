@@ -17,9 +17,11 @@ import {
   enqueueApprovalCommand,
 } from "../packages/proxy/src/approvals.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
+import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import { approvalDiskBinding, reconcileFs } from "../packages/proxy/src/reconcile.ts";
+import type { Ledger } from "../packages/proxy/src/types.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
 const POLICY = {
@@ -60,6 +62,49 @@ function decisionClaims(dir: string): Array<{ decision?: string; reasonCode?: st
     const claims = (row.claims ?? {}) as { decision?: string; reasonCode?: string; ref?: string };
     return claims;
   });
+}
+
+function expiredBoundTo(dir: string, hold: string): string[] {
+  const inputs = jsonl(join(dir, "inputs.jsonl"));
+  const refs: string[] = [];
+  for (const claims of decisionClaims(dir)) {
+    if (claims.reasonCode !== "expired" || typeof claims.ref !== "string") continue;
+    const row = inputs.find((item) => item.ref === claims.ref);
+    const approver = row && typeof row.inputs === "object" && row.inputs !== null
+      ? (row.inputs as { approver?: { resolves?: unknown } }).approver
+      : undefined;
+    if (approver?.resolves === hold) refs.push(claims.ref);
+  }
+  return refs;
+}
+
+function deniedRef(result: { content: Array<{ type: string; text?: string }> }): string {
+  const text = result.content[0]?.type === "text" ? result.content[0].text ?? "" : "";
+  const match = /^denied:expired:(.+)$/.exec(text);
+  assert.ok(match, text);
+  return match[1]!;
+}
+
+/** A FileLedger stand-in with no `exclusive` method, so the write helper takes the fallback queue. */
+class NoExclusive implements Ledger {
+  effectSigner?: typeof EFFECT_SIGNER;
+  private readonly inner: FileLedger;
+  constructor(inner: FileLedger) {
+    this.inner = inner;
+  }
+  get dir(): string {
+    return this.inner.dir;
+  }
+  appendDecision: Ledger["appendDecision"] = (signed) => this.inner.appendDecision(signed);
+  appendDecisionChained: Ledger["appendDecisionChained"] = (build, inputs) => this.inner.appendDecisionChained(build, inputs);
+  appendEffect: Ledger["appendEffect"] = (row, witnessClass, resultHash, externalReceipt) => {
+    this.inner.effectSigner = this.effectSigner;
+    return this.inner.appendEffect(row, witnessClass, resultHash, externalReceipt);
+  };
+  decisions: Ledger["decisions"] = () => this.inner.decisions();
+  effects: Ledger["effects"] = () => this.inner.effects();
+  lastDecisionHash: Ledger["lastDecisionHash"] = () => this.inner.lastDecisionHash();
+  exportExtract: Ledger["exportExtract"] = (window, signer) => this.inner.exportExtract(window, signer);
 }
 
 async function withHook<T>(hook: (path: string) => Promise<void>, work: () => Promise<T>): Promise<T> {
@@ -367,6 +412,124 @@ describe("approval wait points", { concurrency: 1 }, () => {
       assert.equal(jsonl(join(dir, "inputs.jsonl")).length, inputsBefore + 1);
     } finally {
       await ledger.close();
+    }
+  });
+
+  it("an approval expired between the retry read and the proxy write leaves one expired record", async () => {
+    const dir = tempDir("retry-write");
+    const ledger = new FileLedger(dir);
+    let nowMs = 10_000;
+    let holdDone = false;
+    let retryIdentity = 0;
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(JSON.stringify(POLICY)),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: () => nowMs,
+        nonce: () => `n-${nowMs}-${retryIdentity}`,
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+        modelIdentity: async () => {
+          if (!holdDone) return null;
+          retryIdentity += 1;
+          if (retryIdentity === 2) {
+            const defer = (await ledger.decisions()).find((row) => row.claims.ref === "hold-1");
+            assert.ok(defer);
+            await approvePending({
+              ledger,
+              recordSigner: RECORD_SIGNER,
+              now: () => nowMs,
+              nonce: () => "expire-op",
+              ref: "hold-1",
+              approverId: "op",
+              via: "cli",
+              policyHash: defer.claims.policyHash,
+              approvals: approvalsLogFor(ledger),
+              inputsLog: proxy.inputsLog,
+            });
+          }
+          return null;
+        },
+      });
+      await proxy.call(putCall, principal);
+      holdDone = true;
+      nowMs = 12_000;
+      const inputsBefore = jsonl(join(dir, "inputs.jsonl")).length;
+      const result = await proxy.call(putCall, principal);
+      const bound = expiredBoundTo(dir, "hold-1");
+      assert.equal(bound.length, 1);
+      assert.equal(bound[0], "expire-op");
+      assert.equal(jsonl(join(dir, "inputs.jsonl")).length, inputsBefore + 1);
+      assert.equal(deniedRef(result), "expire-op");
+    } finally {
+      await ledger.close();
+    }
+  });
+
+  it("a ledger with no exclusive still leaves one expired when both sides expire the same hold", async () => {
+    const dir = tempDir("no-exclusive");
+    const inner = new FileLedger(dir);
+    inner.effectSigner = EFFECT_SIGNER;
+    const ledger = new NoExclusive(inner);
+    let nowMs = 10_000;
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(JSON.stringify(POLICY)),
+        recordSigner: RECORD_SIGNER,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        inputsLog: inputsLogFor(inner),
+        now: () => nowMs,
+        nonce: () => `n-${nowMs}`,
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call(putCall, principal);
+      const defer = (await inner.decisions()).find((row) => row.claims.ref === "hold-1");
+      assert.ok(defer);
+      nowMs = 12_000;
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let appends = 0;
+      const orig = ledger.appendDecisionChained.bind(ledger);
+      ledger.appendDecisionChained = async (build, inputs) => {
+        appends += 1;
+        if (appends === 1) await held;
+        return orig(build, inputs);
+      };
+      const inputsBefore = jsonl(join(dir, "inputs.jsonl")).length;
+      const retry = proxy.call(putCall, principal);
+      const approve = approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now: () => nowMs,
+        nonce: () => "expire-op",
+        ref: "hold-1",
+        approverId: "op",
+        via: "cli",
+        policyHash: defer.claims.policyHash,
+        approvals: approvalsLogFor(ledger),
+        inputsLog: proxy.inputsLog,
+      });
+      const started = Date.now();
+      while (appends < 1) {
+        if (Date.now() - started > 5_000) throw new Error("append-did-not-start");
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const overlap = Date.now();
+      while (appends < 2 && Date.now() - overlap < 500) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      release();
+      const [result] = await Promise.all([retry, approve]);
+      const bound = expiredBoundTo(dir, "hold-1");
+      assert.equal(bound.length, 1);
+      assert.equal(jsonl(join(dir, "inputs.jsonl")).length, inputsBefore + 1);
+      assert.equal(deniedRef(result), bound[0]);
+    } finally {
+      await inner.close();
     }
   });
 

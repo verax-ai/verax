@@ -31,7 +31,7 @@ export const drainNames = {
 import { join } from "node:path";
 import { signDecisionRecord } from "@cedulon/core";
 import { writeFileAtomic } from "./atomic-write.ts";
-import { appendDurable, FileLedger, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution, type LedgerWriter } from "./ledger.ts";
+import { appendDurable, FileLedger, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution, type LedgerWriter, type ResolutionHit } from "./ledger.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
@@ -445,16 +445,67 @@ async function hasResolves(inputsLog: InputsLog, ledger: Ledger, deferRef: strin
   return false;
 }
 
+/**
+ * The allow or expired already bound to `deferRef`. The in-memory index is
+ * used when the ledger has one. Otherwise the signed decisions are walked
+ * and each inputs line is the one that decision's `inputsHash` names. When
+ * that walk finds both, the expired wins.
+ */
+export async function lookupHoldResolution(
+  ledger: Ledger,
+  inputsLog: InputsLog,
+  deferRef: string,
+): Promise<ResolutionHit | null> {
+  const indexed = ledger as Ledger & { lookupResolvedBy?: (ref: string) => ResolutionHit | null };
+  if (typeof indexed.lookupResolvedBy === "function") {
+    return lookupResolvedBy(ledger, deferRef);
+  }
+  let allow: ResolutionHit | null = null;
+  let expired: ResolutionHit | null = null;
+  for (const signed of await ledger.decisions()) {
+    const ref = signed.claims.ref;
+    const hash = signed.claims.inputsHash;
+    if (typeof ref !== "string" || ref === deferRef || typeof hash !== "string") continue;
+    const inputs = await inputsMatchingHash(inputsLog, ref, hash);
+    if (inputs?.approver?.resolves !== deferRef) continue;
+    if (signed.claims.reasonCode === "expired") expired = { ref, kind: "expired" };
+    else if (signed.claims.decision === "allow") allow = { ref, kind: "allow" };
+  }
+  return expired ?? allow;
+}
+
 type ApprovalAppend = LedgerWriter["appendDecisionChained"];
 
-async function withApprovalWrite<T>(ledger: Ledger, fn: (append: ApprovalAppend) => Promise<T>): Promise<T> {
+const RESOLUTION_WRITE = new WeakMap<object, SerialQueue>();
+
+function resolutionWriteQueue(ledger: object): SerialQueue {
+  let queue = RESOLUTION_WRITE.get(ledger);
+  if (!queue) {
+    queue = new SerialQueue();
+    RESOLUTION_WRITE.set(ledger, queue);
+  }
+  return queue;
+}
+
+/**
+ * One turn for an approval write and for the proxy's expired write of the
+ * same hold. Uses the ledger's `exclusive` when it has one. Otherwise one
+ * queue kept per ledger object. The work must not enqueue on that queue.
+ */
+export async function withResolutionWrite<T>(ledger: Ledger, fn: (append: ApprovalAppend) => Promise<T>): Promise<T> {
   const host = ledger as Ledger & {
     exclusive?: <R>(work: (writer: LedgerWriter) => Promise<R>) => Promise<R>;
   };
   if (typeof host.exclusive === "function") {
     return host.exclusive((writer) => fn((build, inputs) => writer.appendDecisionChained(build, inputs)));
   }
-  return fn((build, inputs) => ledger.appendDecisionChained(build, inputs));
+  return resolutionWriteQueue(ledger).enqueue(() =>
+    fn((build, inputs) => ledger.appendDecisionChained(build, inputs)),
+  );
+}
+
+async function withApprovalWrite<T>(ledger: Ledger, fn: (append: ApprovalAppend) => Promise<T>): Promise<T> {
+  return withResolutionWrite(ledger, fn);
 }
 
 async function approvalWriteBlocked(opts: {

@@ -11,8 +11,10 @@ import {
   approvalsLogFor,
   createApprovalBudgetGuard,
   drainApprovalCommands,
+  lookupHoldResolution,
   signedApprovalDispatch,
   spentTodayMinorOf,
+  withResolutionWrite,
 } from "./approvals.ts";
 import { SerialQueue } from "./serial-queue.ts";
 import { diskProbe } from "./disk.ts";
@@ -34,6 +36,7 @@ import {
   noteResolution,
   noteTenantRef,
   type LedgerWriter,
+  type ResolutionHit,
 } from "./ledger.ts";
 import { argumentDepth, gateDataClasses, MAX_ARGUMENT_DEPTH, scanCallMeta } from "./data-classes.ts";
 import { gateResultClasses, gateThrownError } from "./result-classes.ts";
@@ -321,7 +324,7 @@ export function createProxy(deps: ProxyDeps) {
     timestampMs: number;
     decider?: string;
     modelView?: ModelIdentity | null;
-  }): Promise<void> {
+  }): Promise<ResolutionHit | null> {
     const view = opts.modelView !== undefined
       ? opts.modelView
       : opts.inputs.model === undefined
@@ -330,6 +333,50 @@ export function createProxy(deps: ProxyDeps) {
     const model = modelForDecision(view);
     const inputs = model ? { ...opts.inputs, model } : opts.inputs;
     const inputsHash = sha256Canonical(inputs);
+    const resolves = opts.inputs.approver?.resolves;
+    const writeExpired = opts.reasonCode === "expired" && typeof resolves === "string" && resolves !== "";
+    const noteBound = (): void => {
+      if (!opts.inputs.approver?.resolves) return;
+      const kind =
+        opts.reasonCode === "expired" ? "expired" : opts.decision === "allow" ? "allow" : null;
+      if (kind) noteResolution(deps.ledger, opts.inputs.approver.resolves, { ref: opts.ref, kind });
+    };
+    if (writeExpired) {
+      return withResolutionWrite(deps.ledger, async (appendDecision) => {
+        const hit = await lookupHoldResolution(deps.ledger, inputsLog, resolves);
+        if (hit?.kind === "expired") return hit;
+        await inputsLog.append(opts.ref, inputs);
+        await appendDecision((prevRecordHash) => {
+          const signed = signDecisionRecord(
+            {
+              decider: opts.decider ?? "verax-proxy",
+              subject: opts.subject,
+              requestHash: opts.requestHash,
+              policyHash: deps.policy.hash,
+              inputsHash,
+              decision: opts.decision,
+              reasonCode: opts.reasonCode,
+              ref: opts.ref,
+              effectHash: opts.effectHash,
+              // The class of effect this decision names, in this channel's own
+              // vocabulary: the call it decided about. An allow must carry one, and
+              // a refusal names what it refused, so the audit can hold a decision
+              // and an effect row to the same word.
+              effectClass: opts.subject,
+              timestampMs: opts.timestampMs,
+              nonce: opts.ref,
+              prevRecordHash,
+            },
+            deps.recordSigner.privateKeyPem,
+            deps.recordSigner.publicKeyPem,
+          );
+          signedHashByRef.set(opts.ref, decisionRecordHash(signed));
+          return signed;
+        }, inputs);
+        noteBound();
+        return null;
+      });
+    }
     await inputsLog.append(opts.ref, inputs);
     await deps.ledger.appendDecisionChained((prevRecordHash) => {
       const signed = signDecisionRecord(
@@ -358,19 +405,16 @@ export function createProxy(deps: ProxyDeps) {
       signedHashByRef.set(opts.ref, decisionRecordHash(signed));
       return signed;
     }, inputs);
-    if (opts.inputs.approver?.resolves) {
-      const kind =
-        opts.reasonCode === "expired" ? "expired" : opts.decision === "allow" ? "allow" : null;
-      if (kind) noteResolution(deps.ledger, opts.inputs.approver.resolves, { ref: opts.ref, kind });
-    }
+    noteBound();
+    return null;
   }
 
-  async function writeRecordOrUnrecorded(opts: Parameters<typeof writeRecord>[0]): Promise<void> {
+  async function writeRecordOrUnrecorded(opts: Parameters<typeof writeRecord>[0]): Promise<ResolutionHit | null> {
     if (diskProbe.failAppend) {
       throw new LedgerDenyUnrecorded("ledger-disk-low");
     }
     try {
-      await writeRecord(opts);
+      return await writeRecord(opts);
     } catch (err) {
       if (opts.reasonCode === "ledger-disk-low") {
         throw new LedgerDenyUnrecorded("ledger-disk-low", err);
@@ -669,7 +713,7 @@ export function createProxy(deps: ProxyDeps) {
     scopedRef: string,
   ): Promise<ToolResult> {
     const denyRef = deps.nonce();
-    await writeRecord({
+    const bound = await writeRecord({
       decision: "deny",
       reasonCode,
       ref: denyRef,
@@ -682,6 +726,7 @@ export function createProxy(deps: ProxyDeps) {
       subject,
       timestampMs,
     });
+    if (bound?.kind === "expired") return denied("expired", bound.ref);
     return denied(reasonCode, denyRef);
   }
 
@@ -743,7 +788,7 @@ export function createProxy(deps: ProxyDeps) {
     const verdict = deps.policy.evaluate(dispatchedCall, principal, spendCtx);
     if (verdict.decision !== "deny") return null;
     const denyRef = deps.nonce();
-    await writeRecord({
+    const bound = await writeRecord({
       decision: "deny",
       reasonCode: verdict.reasonCode,
       ref: denyRef,
@@ -756,6 +801,7 @@ export function createProxy(deps: ProxyDeps) {
       subject,
       timestampMs,
     });
+    if (bound?.kind === "expired") return denied("expired", bound.ref);
     return denied(verdict.reasonCode, denyRef);
   }
 
@@ -1172,7 +1218,7 @@ export function createProxy(deps: ProxyDeps) {
               }
               const expireHeld = async (): Promise<AdmissionPlan> => {
                 const expireRef = deps.nonce();
-                await writeRecord({
+                const bound = await writeRecord({
                   decision: "deny",
                   reasonCode: "expired",
                   ref: expireRef,
@@ -1188,7 +1234,7 @@ export function createProxy(deps: ProxyDeps) {
                 if (snap?.status === "pending" && !approvalHasAllow(snap)) {
                   await approvals.updateStatus(heldRef, "expired");
                 }
-                return { kind: "done", result: denied("expired", expireRef) };
+                return { kind: "done", result: denied("expired", bound?.kind === "expired" ? bound.ref : expireRef) };
               };
               if (pastTtl) {
                 // A recorded effect is what happened: it replays, whatever
@@ -1216,9 +1262,10 @@ export function createProxy(deps: ProxyDeps) {
                 // operator's late approval leave: the row marked expired next to
                 // a signed expired. Only such a row is searched, once per hold
                 // once the search has finished, and the hit is noted: a retry,
-                // a replay included, must not read every decision. Any other
-                // miss costs at most a second expired record. It never runs
-                // the tool.
+                // a replay included, must not read every decision. A miss of
+                // this search still does not write a second expired record
+                // when one is already bound: writeRecord looks the hold up
+                // again before it appends. It never runs the tool.
                 let expiredRef = boundHit?.kind === "expired" ? boundHit.ref : undefined;
                 if (!settle && expiredRef === undefined && snap?.status === "expired" && !expiredSearched.has(heldRef)) {
                   const prior = await deps.ledger.decisions();
