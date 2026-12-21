@@ -1916,12 +1916,13 @@ that process is gone. While it runs, the file is left and
 (`approvals.ts:1008-1015`). Only names the code creates are work
 files. A lost lock stops the drain without consuming a command.
 Put-back names carry 64 random bits. Before each rename the drain
-checks that the target does not exist and draws a new name if it does,
-up to 32 times; after that it stops with `drain-name-exhausted`
-(`approvals.ts:935-946`). Right before the rename it checks once more.
-A target that appears between the two checks stops that rename with
-`drain-name-exists`, and the file keeps its name; a put-back then
-writes `verax-drain: put-back failed <file>: drain-name-exists` on
+checks that the target does not exist and draws a new name if it does.
+When no free name turns up after repeated draws it stops with
+`drain-name-exhausted` (`approvals.ts:912-946`). Right before the
+rename it checks once more. A target that appears between the two
+checks stops that rename with `drain-name-exists`. When that happens
+on a put-back, the work file keeps its drain name and
+`verax-drain: put-back failed <file>: drain-name-exists` is written on
 stderr (`approvals.ts:1058-1069`). The code does not use an atomic
 no-replace rename. Only the process that holds the ledger lock writes
 these names.
