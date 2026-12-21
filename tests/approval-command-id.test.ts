@@ -6,6 +6,7 @@
 import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { signDecisionRecord } from "@cedulon/core";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -20,6 +21,7 @@ import {
   enqueueApprovalCommand,
   type ApprovalCommand,
 } from "../packages/proxy/src/approvals.ts";
+import { sha256Canonical } from "../packages/proxy/src/hash.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -165,8 +167,8 @@ async function holdRef(dir: string, ref: string): Promise<void> {
   }
 }
 
-async function drainQueued(dir: string, cmd: ApprovalCommand): Promise<void> {
-  writeFileSync(join(dir, "approval-commands.jsonl"), `${JSON.stringify(cmd)}\n`);
+async function drainQueuedLine(dir: string, line: string): Promise<void> {
+  writeFileSync(join(dir, "approval-commands.jsonl"), `${line}\n`);
   const ledger = new FileLedger(dir);
   try {
     const proxy = createProxy({
@@ -194,11 +196,64 @@ async function drainQueued(dir: string, cmd: ApprovalCommand): Promise<void> {
           policyHash: defer.claims.policyHash,
           approvals: approvalsLogFor(ledger),
           inputsLog: proxy.inputsLog,
-          ...(queued.id ? { commandId: queued.id } : {}),
+          ...("id" in queued ? { commandId: queued.id } : {}),
         });
       },
       ledger,
     );
+  } finally {
+    await ledger.close();
+  }
+}
+
+async function drainQueued(dir: string, cmd: ApprovalCommand): Promise<void> {
+  await drainQueuedLine(dir, JSON.stringify(cmd));
+}
+
+async function plantCommandRecord(
+  dir: string,
+  row: { id: string; resolves: string; subject: string; requestHash: string; policyHash: string },
+): Promise<void> {
+  const inputs = {
+    principal: { brain: "brain-1", scopes: ["verax:memory"] },
+    inputs: [] as unknown[],
+    approver: { id: "op", via: "cli" as const, resolves: row.resolves },
+  };
+  appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: row.id, inputs })}\n`);
+  const ledger = new FileLedger(dir);
+  try {
+    await ledger.appendDecisionChained((prev) =>
+      signDecisionRecord(
+        {
+          decider: "verax-operator",
+          subject: row.subject,
+          requestHash: row.requestHash,
+          policyHash: row.policyHash,
+          inputsHash: sha256Canonical(inputs),
+          decision: "allow",
+          reasonCode: "approved-by-operator",
+          ref: row.id,
+          effectHash: sha256Canonical({ tool: row.subject, arguments: {} }),
+          effectClass: row.subject,
+          timestampMs: Date.now(),
+          nonce: row.id,
+          prevRecordHash: prev,
+        },
+        RECORD_SIGNER.privateKeyPem,
+        RECORD_SIGNER.publicKeyPem,
+      ),
+    );
+  } finally {
+    await ledger.close();
+  }
+}
+
+async function deferOf(dir: string, ref: string): Promise<{ subject: string; requestHash: string; policyHash: string }> {
+  const ledger = new FileLedger(dir);
+  try {
+    const row = (await ledger.decisions()).find((item) => item.claims.ref === ref);
+    assert.ok(row);
+    return { subject: row.claims.subject, requestHash: row.claims.requestHash, policyHash: row.claims.policyHash };
   } finally {
     await ledger.close();
   }
@@ -280,7 +335,7 @@ await drainApprovalCommands(dir, async (cmd) => {
     policyHash: defer.claims.policyHash,
     approvals: approvalsLogFor(ledger),
     inputsLog: proxy.inputsLog,
-    ...(cmd.id ? { commandId: cmd.id } : {}),
+    ...("id" in cmd ? { commandId: cmd.id } : {}),
     ...(refuse ? { modelIdentity: async () => ({ id: "m", digest: null, source: "declared", refusal: "model-pin-invalid:m" }) } : {}),
   });
 }, ledger);
@@ -346,7 +401,7 @@ async function approvePendingSafe(
     policyHash,
     approvals: approvalsLogFor(ledger),
     inputsLog: proxy.inputsLog,
-    ...(cmd.id ? { commandId: cmd.id } : {}),
+    ...("id" in cmd ? { commandId: cmd.id } : {}),
     ...(extra.refuse
       ? { modelIdentity: async () => ({ id: "m", digest: null, source: "declared" as const, refusal: "model-pin-invalid:m" }) }
       : {}),
@@ -594,5 +649,121 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
     const applied = appliedRows(dir);
     assert.equal(applied.some((row) => row.result === "command-id-invalid"), true, JSON.stringify(applied));
     assert.match(cap.text(), /verax-drain: hold-bad-id command-id-invalid/);
+  });
+
+  const invalidIds: Array<{ label: string; idJson: string }> = [
+    { label: "empty", idJson: '""' },
+    { label: "null", idJson: "null" },
+    { label: "zero", idJson: "0" },
+    { label: "object", idJson: "{}" },
+    { label: "upper", idJson: '"0123456789ABCDEF0123456789ABCDEF"' },
+    { label: "short", idJson: '"0123456789abcdef0123456789abcde"' },
+  ];
+  for (const sample of invalidIds) {
+    it(`a present command id of ${sample.label} is refused with command-id-invalid and writes no record`, async () => {
+      const dir = tempDir(`bad-${sample.label}`);
+      const ref = `hold-bad-${sample.label}`;
+      await holdRef(dir, ref);
+      const cap = captureStderr();
+      try {
+        await drainQueuedLine(
+          dir,
+          `{"ref":${JSON.stringify(ref)},"approverId":"op","atMs":1,"via":"cli","id":${sample.idJson}}`,
+        );
+      } finally {
+        cap.restore();
+      }
+      assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator").length, 0);
+      assert.equal(lastApproval(dir, ref)?.status, "pending");
+      const applied = appliedRows(dir);
+      assert.equal(applied.some((row) => row.result === "command-id-invalid"), true, JSON.stringify(applied));
+      assert.match(cap.text(), new RegExp(`verax-drain: ${ref} command-id-invalid`));
+    });
+  }
+
+  it("a line without id still gets one and is applied once", async () => {
+    const dir = tempDir("no-id");
+    await holdRef(dir, "hold-no-id");
+    await drainQueuedLine(dir, `{"ref":"hold-no-id","approverId":"op","atMs":1,"via":"cli"}`);
+    const allows = decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator");
+    assert.equal(allows.length, 1);
+    assert.equal(typeof allows[0]?.ref, "string");
+    assert.match(allows[0]!.ref, /^[0-9a-f]{32}$/);
+    assert.equal(lastApproval(dir, "hold-no-id")?.status, "approved");
+    await drainQueuedLine(dir, `{"ref":"hold-no-id","approverId":"op","atMs":1,"via":"cli"}`);
+    assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator").length, 1);
+  });
+
+  it("a record with no inputs row for the signed hash stops with command-ref-conflict and writes no second record", async () => {
+    const dir = tempDir("no-hash-row");
+    const id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    await holdRef(dir, "hold-hash-q");
+    await drainQueued(dir, { ref: "hold-hash-q", approverId: "op", atMs: 1, via: "cli", id });
+    const kept = inputsRows(dir).filter((row) => row.ref !== id);
+    writeFileSync(join(dir, "inputs.jsonl"), kept.map((row) => JSON.stringify(row)).join("\n") + (kept.length ? "\n" : ""));
+    await holdRef(dir, "hold-hash-p");
+    const cap = captureStderr();
+    try {
+      await drainQueued(dir, { ref: "hold-hash-p", approverId: "op", atMs: 2, via: "cli", id });
+    } finally {
+      cap.restore();
+    }
+    assert.equal(decisionsOf(dir).filter((row) => row.ref === id).length, 1);
+    assert.equal(lastApproval(dir, "hold-hash-p")?.status, "pending");
+    const applied = appliedRows(dir);
+    assert.equal(applied.some((row) => row.result === "command-ref-conflict"), true, JSON.stringify(applied));
+    assert.match(cap.text(), /verax-drain: hold-hash-p command-ref-conflict/);
+  });
+
+  it("a record whose subject is not this request's stops with command-ref-conflict and writes no second record", async () => {
+    const dir = tempDir("other-subject");
+    const id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    await holdRef(dir, "hold-subject-p");
+    const defer = await deferOf(dir, "hold-subject-p");
+    await plantCommandRecord(dir, {
+      id,
+      resolves: "hold-subject-p",
+      subject: "other.tool",
+      requestHash: defer.requestHash,
+      policyHash: defer.policyHash,
+    });
+    const cap = captureStderr();
+    try {
+      await drainQueued(dir, { ref: "hold-subject-p", approverId: "op", atMs: 2, via: "cli", id });
+    } finally {
+      cap.restore();
+    }
+    assert.equal(decisionsOf(dir).filter((row) => row.ref === id).length, 1);
+    assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator" && row.ref !== id).length, 0);
+    assert.equal(lastApproval(dir, "hold-subject-p")?.status, "pending");
+    const applied = appliedRows(dir);
+    assert.equal(applied.some((row) => row.result === "command-ref-conflict"), true, JSON.stringify(applied));
+    assert.match(cap.text(), /verax-drain: hold-subject-p command-ref-conflict/);
+  });
+
+  it("a record whose request is not this request's stops with command-ref-conflict and writes no second record", async () => {
+    const dir = tempDir("other-request");
+    const id = "cccccccccccccccccccccccccccccccc";
+    await holdRef(dir, "hold-request-p");
+    const defer = await deferOf(dir, "hold-request-p");
+    await plantCommandRecord(dir, {
+      id,
+      resolves: "hold-request-p",
+      subject: defer.subject,
+      requestHash: "0".repeat(64),
+      policyHash: defer.policyHash,
+    });
+    const cap = captureStderr();
+    try {
+      await drainQueued(dir, { ref: "hold-request-p", approverId: "op", atMs: 2, via: "cli", id });
+    } finally {
+      cap.restore();
+    }
+    assert.equal(decisionsOf(dir).filter((row) => row.ref === id).length, 1);
+    assert.equal(decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator" && row.ref !== id).length, 0);
+    assert.equal(lastApproval(dir, "hold-request-p")?.status, "pending");
+    const applied = appliedRows(dir);
+    assert.equal(applied.some((row) => row.result === "command-ref-conflict"), true, JSON.stringify(applied));
+    assert.match(cap.text(), /verax-drain: hold-request-p command-ref-conflict/);
   });
 });

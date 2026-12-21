@@ -469,7 +469,7 @@ export async function approvePending(opts: {
   /** When the roster declares a model, a mismatch refuses this approval. */
   modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
   /** Durable id of the queued command this approval applies, when it came from the drain. */
-  commandId?: string;
+  commandId?: unknown;
 }): Promise<ApproveResult> {
   if (writersSealed(opts.ledger)) throw new Error("ledger-closed");
   return approvalLockFor(opts.ledger).enqueue(() => admitLedgerWrites(opts.ledger, () => approvePendingUnlocked(opts)));
@@ -520,16 +520,16 @@ async function approvePendingUnlocked(opts: {
     | { ok: false; reason: "budget-exceeded" | "rule-missing" }
     | Promise<{ ok: true } | { ok: false; reason: "budget-exceeded" | "rule-missing" }>;
   modelIdentity?: (brain: string, evidence?: ModelPinEvidence) => Promise<ModelIdentity | null>;
-  commandId?: string;
+  commandId?: unknown;
 }): Promise<ApproveResult> {
   if (approvalsHalted(opts.ledger)) return { ok: false, reason: "halted" };
-  if (typeof opts.commandId === "string" && opts.commandId !== "" && !COMMAND_ID.test(opts.commandId)) {
+  if (opts.commandId !== undefined && (typeof opts.commandId !== "string" || !COMMAND_ID.test(opts.commandId))) {
     return { ok: false, reason: "command-id-invalid" };
   }
   const inputsLog = opts.inputsLog ?? inputsLogFor(opts.ledger);
   const defer = await lookupDecisionByRef(opts.ledger, opts.ref);
   if (!defer || defer.decision !== "defer") return { ok: false, reason: "unknown-ref" };
-  const commandRef = commandDecisionRef(opts.commandId);
+  const commandRef = typeof opts.commandId === "string" ? commandDecisionRef(opts.commandId) : null;
   if (commandRef) {
     const existing = await lookupDecisionByRef(opts.ledger, commandRef);
     if (existing) {
@@ -799,8 +799,16 @@ export function commandDecisionRef(commandId: string | undefined): string | null
   return null;
 }
 
+function commandIdPresent(cmd: object): boolean {
+  return Object.prototype.hasOwnProperty.call(cmd, "id");
+}
+
+function commandIdValid(value: unknown): value is string {
+  return typeof value === "string" && COMMAND_ID.test(value);
+}
+
 function commandWithId(cmd: ApprovalCommand): ApprovalCommand {
-  if (typeof cmd.id === "string" && cmd.id !== "") return cmd;
+  if (commandIdPresent(cmd)) return cmd;
   return { ...cmd, id: newApprovalCommandId() };
 }
 
@@ -817,7 +825,7 @@ function assignCommandIds(text: string): { text: string; changed: boolean } {
       return line;
     }
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return line;
-    if (typeof parsed.id === "string" && parsed.id !== "") return line;
+    if (commandIdPresent(parsed)) return line;
     changed = true;
     return JSON.stringify({ ...parsed, id: newApprovalCommandId() });
   });
@@ -1113,7 +1121,14 @@ export async function drainApprovalCommands(
           }
           const cmd = JSON.parse(line) as ApprovalCommand;
           requireDrainLock(ledger, dir);
-          const outcome = await apply(cmd);
+          const outcome =
+            cmd !== null &&
+            typeof cmd === "object" &&
+            !Array.isArray(cmd) &&
+            commandIdPresent(cmd) &&
+            !commandIdValid((cmd as { id?: unknown }).id)
+              ? ({ ok: false, reason: "command-id-invalid" } as const)
+              : await apply(cmd);
           requireDrainLock(ledger, dir);
           const refused =
             outcome !== undefined &&

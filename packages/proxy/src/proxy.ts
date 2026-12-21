@@ -875,7 +875,7 @@ export function createProxy(deps: ProxyDeps) {
                 inputsLog,
                 budgetGuard,
                 ...(deps.modelIdentity ? { modelIdentity: deps.modelIdentity } : {}),
-                ...(cmd.id ? { commandId: cmd.id } : {}),
+                ...("id" in cmd ? { commandId: cmd.id } : {}),
               });
             },
             deps.ledger,
