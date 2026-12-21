@@ -1580,9 +1580,9 @@ fixed field also matches that family. Measured examples: a tool named
 decision; `tool` with `deny` and `halt-history-mismatch` is
 unclassified; a tool named `verax.control` with `deny` and
 `halt-history-mismatch` classifies as halt-resume control. Tool and
-result decisions share the signing site `proxy.ts:334:22` and the same
+result decisions share the signing site `proxy.ts:335:22` and the same
 verifiers, so a tool decision classified as a result passes silently.
-The `halt-resume-control` family signs at `control-sync.ts:498:5`, so a
+The `halt-resume-control` family signs at `control-sync.ts:502:5`, so a
 record made in the proxy and classified as halt-resume control fails
 the matrix. A new kind of decision written through `writeRecord` with
 the tool family's fields cannot be told apart by its fields. A one-effect
@@ -1712,10 +1712,10 @@ repeats a member name is written to `approval-commands.poison.jsonl`
 with the error
 `approval-commands-line-repeated-member:approval-commands.jsonl:<line>`
 and is not applied. When that poison write succeeds, the next valid
-command is applied. When writing the poison file fails, the drain stops
-and its `finally` removes the work file, including the commands after
-the bad line; those commands are not applied and are not written to the
-poison file.
+command is applied. When writing the poison file fails, the drain stops.
+The bad line and the commands after it stay in the work file; those
+commands are not applied and are not written to the poison file
+(`approvals.ts:1158-1194`).
 
 `verax approve` exits 1. On the first read it prints
 `approve-failed:approvals-line-repeated-member:approvals.jsonl:<line>`
@@ -1747,10 +1747,11 @@ and on the `createProxy` stop.
 
 What this change does not cover yet: `halt-history.jsonl`,
 `alarm-history.jsonl` and `taint-clear.jsonl` are covered in the later
-section for those state logs. The approval path's loaders in
-`reconcile.ts`, the ledger lock document, the canary store and lock, the
-`message.read` inbox, and the syncs that stop at an inputs-log error
-are named there as well.
+section for those state logs. The ledger lock document, the canary store
+and lock, the `message.read` inbox, and the syncs that stop at an
+inputs-log error are named there as well. The approval path's loaders
+in `reconcile.ts` are covered in the later section for the approval
+path.
 
 ## Inputs log and the window readers — unreleased
 
@@ -1790,9 +1791,9 @@ In the approval command queue, an inputs read that stops on a repeated
 member name writes the command to `approval-commands.poison.jsonl`
 with that error and does not apply it. When that poison write succeeds,
 a later call still runs. When writing the poison file fails, the drain
-stops and its `finally` removes the work file, including the commands
-after the bad line; those commands are not applied and are not written
-to the poison file.
+stops. The bad line and the commands after it stay in the work file;
+those commands are not applied and are not written to the poison file
+(`approvals.ts:1158-1194`).
 
 `FileLedger.decisionsWindow` and `FileLedger.effectsWindow` leave a
 decision or effect line that repeats a member name out of the window.
@@ -1811,11 +1812,12 @@ approval count and is separate from `ledgerUnreadLines`.
 
 What this change does not cover yet: `halt-history.jsonl`,
 `alarm-history.jsonl` and `taint-clear.jsonl` are covered in the next
-section. The older `reconcile.ts` loaders `loadSignedForwardedHashesFromDir`,
-`loadDecisionRefsFromDir`, `loadDecisionRequestHashesFromDir` and
-`loadEffectsFromDir` still parse with `JSON.parse`.
+section. `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
+`loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave a line
+that repeats a member name out (`reconcile.ts:550-577`).
 `loadReconcileLedgerFromDir` already leaves such a line out and counts
-it. Those remaining readers come later.
+it. `approvalDiskBinding` runs separately and throws on such a line
+(`reconcile.ts:382-440`).
 
 ## Halt history, the revocation list, the taint-clear file and the alarm files — unreleased
 
@@ -1832,9 +1834,10 @@ otherwise it is left out.
 `historyTail` still hashes the raw newest line, so a signed halt or resume
 written right after a left-out line binds that line, which has no
 control record; `verax verify` counts that signature as `signed-failed`.
-The stderr skip line is
-not written when the sync takes the history-mismatch path first and
-sets its cursor to the end of the history.
+When the sync takes the history-mismatch path first and sets its cursor
+to the end of the history, it still writes
+`verax-proxy: halt-history skipped halt-history.jsonl:<line>` once for
+each left-out line (`control-sync.ts:159-169`).
 
 A JSON line in `revoked-jti.jsonl` that repeats a member name is left
 out of the revoke sync. The sync writes
@@ -1866,12 +1869,79 @@ write one without a webhook when the keys are present. The sender POSTs
 a readable fresh envelope. No test covers these paths for an envelope
 that repeats a member name.
 
-What this change does not cover yet: the approval path's loaders
+What this change does not cover yet: the ledger lock document is still
+read with `JSON.parse` in `readLock`. The canary store is still read
+with `JSON.parse` in `parseFile`, and the canary lock in `readCanaryLock`.
+The `message.read` inbox still parses each line with `JSON.parse`. The
+halt sync's `readRecorded`, the revoke sync's `replay`, the operator
+removal sync's `replay`, and the session taint rebuild
+`loadTaintFromLedger` still read the inputs log through `FileInputsLog`,
+which stops at a repeated member name. Stored incident records are still
+parsed with `JSON.parse` in `parseStoredIncident`, and model incident
+files in `readModelIncidents`. The approval path's loaders
 `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
-`loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` still parse
-with `JSON.parse`. The ledger lock document is still read with
-`JSON.parse` in `readLock`. The canary store is still read with
-`JSON.parse` in `parseFile`, and the canary lock in `readCanaryLock`.
+`loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave a line
+that repeats a member name out. `approvalDiskBinding` runs separately
+and throws on such a line.
+
+## Approval path binding, the command drain and queued command ids — unreleased
+
+A decision or inputs line that repeats a member name stops approving.
+On a ledger with a state directory, `approvePending` runs that
+named-error check and the disk binding on every approval path,
+including `--from-script`, a queued command and a direct
+`approvePending` call.
+`approvalDiskBinding` reads each decision file and each inputs file
+once (`reconcile.ts:382-440`). A repeated member name anywhere in those
+files throws `ledger-line-repeated-member:<file>:<line>` or
+`inputs-line-repeated-member:<file>:<line>`.
+`loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
+`loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave such
+a line out (`reconcile.ts:550-577`). A list that reads those loaders
+still answers. The operator door's waiting list leaves a row unbound
+by that left-out line out. `/api/ledger` still lists the approval row
+and marks it unbound.
+
+The command drain runs only while this `FileLedger` holds the ledger
+lock. It claims a work file under a name that carries a digest of the
+ledger lock token (`ledger.ts:1549-1551`). A drain file of an earlier
+lock holder is taken back. A drain file of this process that is not
+being drained is taken back. Only names the code creates are work
+files. A lost lock stops the drain without consuming a command.
+Put-back names carry 64 random bits. Before each rename the drain
+checks that the target does not exist and draws a new name if it does
+(`approvals.ts:935-946,1058-1065`). The code does not use an atomic
+no-replace rename. Only the process that holds the ledger lock writes
+these names.
+
+`enqueueApprovalCommand` writes an `id` of 32 lowercase hex characters.
+The drain assigns that id to a line that has none. A present but
+invalid id stops the command with `command-id-invalid`. The decision
+ref of a queued approval is derived from the id. A second application
+is skipped only when the record's signed inputs resolve the same
+pending ref for the same subject and request. Otherwise
+`command-ref-conflict` stops it without a second record.
+
+A `hash-mismatch`, `unknown-ref`, `command-id-invalid` or
+`command-ref-conflict` result is recorded in
+`approval-commands.applied.jsonl` with its result and named on stderr
+(`approvals.ts:1133-1144`).
+
+The single read per file covers the disk binding. A command for an
+already resolved ref can return before that check
+(`approvals.ts:531-593`). A queued command whose derived ref already
+names a record can also return before that check. The drain checks the
+lock again after `apply` returns. When that check finds the lock lost,
+the drain stops. The command is not written to
+`approval-commands.applied.jsonl`. The work file still holds that
+command and the commands after it. A later drain that holds the lock
+takes the file back. A second application of that queued approval
+writes no second record when the record's signed inputs resolve the
+same pending ref for the same subject and request.
+
+What this change does not cover yet: the ledger lock document is still
+read with `JSON.parse` in `readLock`. The canary store is still read
+with `JSON.parse` in `parseFile`, and the canary lock in `readCanaryLock`.
 The `message.read` inbox still parses each line with `JSON.parse`. The
 halt sync's `readRecorded`, the revoke sync's `replay`, the operator
 removal sync's `replay`, and the session taint rebuild
