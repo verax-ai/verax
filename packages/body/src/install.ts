@@ -30,6 +30,7 @@ import { fileURLToPath } from "node:url";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
 import { INSTALL_HEALTH_NONCE } from "./health-extras.ts";
 import { parseOperatorDoorFlag, runInitLocal } from "./init-local.ts";
+import { NPM_REGISTRY } from "./npm-registry.ts";
 import { psModuleImports, type PsModule } from "./ps-module-imports.ts";
 
 export const EX_ELEVATION = 77;
@@ -3332,8 +3333,6 @@ function privateTempPath(
   const parent = prefix ? `${prefix}/var/tmp` : "/var/tmp";
   return `${parent}/verax-install-tmp-${id}`;
 }
-
-const NPM_REGISTRY = "https://registry.npmjs.org/";
 
 function npmConfigPaths(tempDir: string, platform: InstallPlatform): { userconfig: string; globalconfig: string; cache: string } {
   const p = platform === "win32" ? path.win32 : path.posix;

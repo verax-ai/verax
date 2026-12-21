@@ -17,6 +17,7 @@ import type {
 } from "./rail/types.ts";
 import type { ReconcileCardReport } from "./ReconcileCard.tsx";
 import { StopSwitch, type HaltState, type SwitchOutcome } from "./StopSwitch.tsx";
+import type { UpdateNoticeAnswer } from "./observatory/update-notice.ts";
 import { panelCopy } from "./copy.ts";
 import { approveWithPasskey } from "./approve-ceremony.ts";
 import { resumeWithPasskey } from "./resume-ceremony.ts";
@@ -67,7 +68,7 @@ async function readErrorBody(r: Response): Promise<string | null> {
 }
 
 /**
- * Audit doors (/api/ledger, /api/agents, /api/inventory, /api/contest) answer
+ * Audit doors (/api/ledger, /api/agents, /api/inventory, /api/update, /api/contest) answer
  * 403 scope-missing when the session has no verax:audit. Other 403s, including
  * origin-not-allowed and local-mode-operator-scope, are not this case.
  * /api/approve uses the same status for a missing verax:approve and is not an
@@ -102,8 +103,11 @@ export function App() {
   const [ledgerEffects, setLedgerEffects] = useState<unknown[]>([]);
   // Null until the body answers: an unknown switch is not drawn as "running".
   const [halt, setHalt] = useState<HaltState | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<UpdateNoticeAnswer | null>(null);
   const pollRef = useRef<() => Promise<void>>(async () => undefined);
   const passkeyHeld = useRef(false);
+  const demoLive = useRef(false);
+  const updateAsked = useRef(false);
   const showPasskey = useCallback(() => {
     if (wantDemo()) return;
     passkeyHeld.current = true;
@@ -166,6 +170,33 @@ export function App() {
     }
   }, []);
 
+  const loadUpdate = useCallback(async () => {
+    if (wantDemo() || demoLive.current) return;
+    try {
+      const r = await authorizedFetch("/api/update");
+      if (wantDemo() || demoLive.current) return;
+      if (r.status !== 200) {
+        setUpdateNotice(null);
+        return;
+      }
+      let body: UpdateNoticeAnswer;
+      try {
+        body = (await r.json()) as UpdateNoticeAnswer;
+      } catch {
+        setUpdateNotice(null);
+        return;
+      }
+      if (wantDemo() || demoLive.current) return;
+      if (body && typeof body.enabled === "boolean" && typeof body.installed === "string") {
+        setUpdateNotice(body);
+      } else {
+        setUpdateNotice(null);
+      }
+    } catch {
+      if (!(wantDemo() || demoLive.current)) setUpdateNotice(null);
+    }
+  }, []);
+
   const loadHealth = useCallback(async () => {
     try {
       const r = await authorizedFetch("/healthz");
@@ -214,6 +245,7 @@ export function App() {
 
   /** The sample for one language. It fills the screen from rows it already holds. */
   const showSample = useCallback((lang: Lang) => {
+    demoLive.current = true;
     const sample = loadDemoActions(lang);
     const held = rowsFromActions(sample);
     setActions(sample);
@@ -223,12 +255,14 @@ export function App() {
     setAgentsFailed(false);
     setLedgerDecisions(held.decisions);
     setLedgerEffects(held.effects);
+    setUpdateNotice(null);
     setDemo(true);
   }, []);
 
   /** The newest page, replacing whatever the screen held. */
   const load = useCallback(async () => {
     if (wantDemo()) {
+      demoLive.current = true;
       // The sample scenario stands on its own flag, not on a failing request.
       // It used to survive only because an unauthorised /api/ledger took the
       // early return below; once the session worked, an empty real ledger
@@ -240,6 +274,7 @@ export function App() {
         // than left out: the published screen used to show less than the
         // product, and a visitor had no way to know why.
         setHalt({ halted: false });
+        setUpdateNotice(null);
         setStatus("ok");
         setLastReadMs(Date.now());
       }
@@ -393,7 +428,13 @@ export function App() {
         return;
       }
       setCanApprove(phase === "demo" || sessionScopes().has("verax:approve"));
+      if (phase === "demo" || wantDemo()) demoLive.current = true;
       void load();
+      // One ask per page load, outside the refresh loop, and never waited for.
+      if (phase === "ok" && !wantDemo() && !demoLive.current && !updateAsked.current) {
+        updateAsked.current = true;
+        void loadUpdate();
+      }
       id = setInterval(() => {
         void pollRef.current();
       }, REFRESH_MS);
@@ -484,6 +525,7 @@ export function App() {
         onOlder={() => void loadOlder()}
         agents={agents}
         agentsFailed={agentsFailed}
+        updateNotice={demo ? null : updateNotice}
         ledgerDecisions={ledgerDecisions}
         ledgerEffects={ledgerEffects}
         onLanguage={(lang) => {

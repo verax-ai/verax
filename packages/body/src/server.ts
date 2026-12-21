@@ -55,6 +55,7 @@ import {
   type DownstreamTool,
 } from "./downstream.ts";
 import { scanAttachedTools, unacknowledgedIds, type ToolDescriptionFinding } from "./tool-description-scan.ts";
+import { createUpdateCheck, type UpdateCheck } from "./update-check.ts";
 
 // What a brain reads before it calls. Each description says what the tool is
 // for, what it does and does not do, what the gate may answer, and what comes
@@ -595,8 +596,14 @@ function jsonFromBytes(buf: Buffer | undefined): JsonBody {
   }
 }
 
-export async function listen(config: BodyConfig): Promise<Server> {
+export type ListenHooks = {
+  /** Test hook. One instance is shared by the main listener and the door. */
+  updateCheck?: UpdateCheck;
+};
+
+export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<Server> {
   if (config.alarmWebhookUrl) assertAlarmWebhookUrl(config.alarmWebhookUrl);
+  const updateCheck = hooks?.updateCheck ?? createUpdateCheck({ env: process.env });
   // Keys first: a weights mismatch signs its incident with the record key
   // and posts it, when a webhook is configured, before the throw. Listen
   // does not open. A file that changes after a clean start is refused on
@@ -903,6 +910,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
     const apiApprove = req.method === "POST" && url.pathname === "/api/approve";
     const apiApproveChallenge = req.method === "GET" && url.pathname === "/api/approve/challenge";
     const apiAgents = req.method === "GET" && url.pathname === "/api/agents";
+    const apiUpdate = url.pathname === "/api/update";
     const apiHalt = url.pathname === "/api/halt" && (req.method === "GET" || req.method === "POST");
     const apiResume = req.method === "POST" && url.pathname === "/api/resume";
     const apiControlChallenge =
@@ -915,6 +923,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
       !apiApprove &&
       !apiApproveChallenge &&
       !apiAgents &&
+      !apiUpdate &&
       !apiHalt &&
       !apiResume &&
       !apiControlChallenge
@@ -1029,7 +1038,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
         await handleApprove(operatorRequest);
         return;
       }
-      if (apiLedger || apiInventory || contest || apiAgents) {
+      if (apiLedger || apiInventory || contest || apiAgents || apiUpdate) {
         if (await refuseStaleBearer()) return;
         // The audit doors hand out the whole ledger: every tenant's decisions, the
         // inputs documents that name their principals, and the approval snapshots
@@ -1045,6 +1054,14 @@ export async function listen(config: BodyConfig): Promise<Server> {
             return;
           }
           send(res, 200, readInventoryFile(config.inventoryFile));
+          return;
+        }
+        if (apiUpdate) {
+          if (req.method !== "GET") {
+            send(res, 405, { error: "method-not-allowed" });
+            return;
+          }
+          send(res, 200, await updateCheck.ask());
           return;
         }
         if (apiAgents) {
@@ -1331,7 +1348,7 @@ export async function listen(config: BodyConfig): Promise<Server> {
   // /healthz answers has its door, and the port is not someone else's.
   if (config.operatorDoor) {
     try {
-      door = await openOperatorDoor({ door: config.operatorDoor, stateDir: config.stateDir, services });
+      door = await openOperatorDoor({ door: config.operatorDoor, stateDir: config.stateDir, services, updateCheck });
     } catch (err) {
       await stopStart();
       throw err;

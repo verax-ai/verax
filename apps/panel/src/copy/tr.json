@@ -279,5 +279,13 @@
   "status.note.witness.unknown": "Buradaki satırlarda tanık sınıfı yok. same-org cevap verdi demektir, self vermedi demektir. Tanık bu makinede çalışır.",
   "status.note.pin.env": "Kaynak env: güven kökü ortamdan okundu. verax verify hangi anahtarın cevap verdiğini söyler. İmza bu ekranda denetlenmez.",
   "status.note.pin.ownKey": "Kaynak own-key: pin gövdenin kendi kayıt anahtarıdır. Bu dosyayı kanıtlar, dış kökü değil. Dış pin için VERAX_RECORD_PUBKEY_PIN ayarlayın.",
-  "status.note.pin.unknown": "Güven kökü kaynağı okunmadı (env, own-key veya none). Kaydı inceleyin; explain kaynağı yazar. own-key pini dosyayı kanıtlar, dış kökü değil."
+  "status.note.pin.unknown": "Güven kökü kaynağı okunmadı (env, own-key veya none). Kaydı inceleyin; explain kaynağı yazar. own-key pini dosyayı kanıtlar, dış kökü değil.",
+  "update.installed": "Yüklü sürüm {installed}",
+  "update.available": "{latest} çıktı",
+  "update.notes": "Sürüm notları",
+  "update.current": "Güncel",
+  "update.checked": "Denetlendi: {when}",
+  "update.incomparable": "En yeni {latest}; yüklü sürüm karşılaştırılamıyor",
+  "update.failed": "Güncelleme denetimi tamamlanamadı",
+  "update.off": "Güncelleme denetimi kapalı — verax.env içinde VERAX_UPDATE_CHECK=1 açar"
 }
