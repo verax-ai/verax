@@ -2,10 +2,10 @@
  * The paths that write or sign keep reading a line with a repeated member
  * name as they did: `JSON.parse` keeps the last value, and what they write
  * from it is unchanged here. The witness's anchor read, the approvals write
- * path and the inputs log are the exceptions: they stop. The report paths
- * read the same files through their own checked readers. Each test uses a
- * line whose last value changes what the path would write if the line were
- * left out, and pins what it reads or writes.
+ * path and the inputs log are the exceptions: they stop. The halt history,
+ * the alarm delivery read and the report paths leave such a line out. Each
+ * test uses a line whose last value changes what the path would write if
+ * the line were left out, and pins what it reads or writes.
  */
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
@@ -171,20 +171,20 @@ describe("write and sign paths read a repeated-member line as before", () => {
     });
   });
 
-  it("the alarm delivery read keeps the last value, so a delivered alarm is not sent again", () => {
+  it("the alarm delivery read leaves a repeated member out, so that line is not a delivery", () => {
     const dir = tempDir("alarm");
     const id = "0f0e0d0c-0b0a-4908-8706-050403020100";
     writeLines(join(dir, ALARM_HISTORY), [`{"eventId":"junk","eventId":"${id}"}`]);
-    assert.deepEqual([...deliveredAlarmIds(dir)], [id]);
+    assert.deepEqual([...deliveredAlarmIds(dir)], []);
   });
 
-  it("the halt history: the tail hash is of the raw line, and the halted state comes from the switch", () => {
+  it("the halt history: the tail hash is of the raw line, and a repeated member names nobody", () => {
     const dir = tempDir("halt");
     const line = `{"action":"resume","action":"halt","atMs":5,"by":"op","via":"cli"}`;
     writeLines(join(dir, "halt-history.jsonl"), [line]);
     assert.equal(historyTail(dir), sha256(canonical(line)));
     writeFileSync(join(dir, "halted"), "");
-    assert.deepEqual(readHalt(dir), { halted: true, since: { action: "halt", atMs: 5, by: "op", via: "cli" } });
+    assert.deepEqual(readHalt(dir), { halted: true });
   });
 
   it("the tail reader the writer calls parses every line, as before", async () => {

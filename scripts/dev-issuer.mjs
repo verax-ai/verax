@@ -17,6 +17,7 @@ import {
   updateCounter,
 } from "../packages/body/src/operator-credentials.ts";
 import { readRpConfig } from "../packages/body/src/rp-config.ts";
+import { ledgerLineVerdict } from "../packages/proxy/src/ledger-lines.ts";
 import { payloadTooLarge, readIssuerBody as readBody } from "./issuer-body.mjs";
 import { collectVendorEsm, readVendorFile } from "./vendor-allow.mjs";
 import { watchDesktopParent } from "../packages/body/src/desktop-parent.ts";
@@ -347,6 +348,9 @@ function bearerJtiRevoked(jti) {
   }
   for (const line of text.split("\n")) {
     if (line === "") continue;
+    // A repeated member name may name any jti. Every bearer is refused, as
+    // the body's switch refuses every token while such a line is in the file.
+    if (ledgerLineVerdict(line) === "leave-out") return true;
     try {
       const row = JSON.parse(line);
       if (row && row.jti === jti) return true;

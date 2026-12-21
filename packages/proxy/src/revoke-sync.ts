@@ -5,6 +5,7 @@ import { signDecisionRecord } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
 import type { DecisionInputs, InputsLog, RecordSigner, RevokeInput } from "./types.ts";
 
@@ -36,10 +37,12 @@ export type RevokeMemory = {
   loaded: boolean;
   stamp: Stamp;
   revoked: Set<string>;
+  /** Repeated-member revocation lines already named on stderr. */
+  revokeWarned: Set<string>;
 };
 
 export function createRevokeMemory(): RevokeMemory {
-  return { loaded: false, stamp: null, revoked: new Set() };
+  return { loaded: false, stamp: null, revoked: new Set(), revokeWarned: new Set() };
 }
 
 export function revokeUnchanged(stateDir: string, memory: RevokeMemory): boolean {
@@ -64,8 +67,11 @@ export async function syncRevokeControl(opts: {
 
   let stamp = fileStamp(opts.stateDir);
   let listed: Listed[] = [];
+  let leftOut = false;
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    listed = readListed(opts.stateDir);
+    const read = readListed(opts.stateDir, memory.revokeWarned);
+    listed = read.rows;
+    leftOut = read.leftOut;
     const after = fileStamp(opts.stateDir);
     if (sameStamp(stamp, after)) break;
     stamp = after;
@@ -91,10 +97,14 @@ export async function syncRevokeControl(opts: {
       });
       memory.revoked.add(row.jti);
     }
-    for (const jti of [...memory.revoked]) {
-      if (inFile.has(jti)) continue;
-      await writeRevoke(opts, { action: "unrevoke", jti, by: "unknown", via: "file", atMs: opts.now() });
-      memory.revoked.delete(jti);
+    // A left-out line may name any jti. An unrevoke would say the ledger let
+    // a token in while the body still refuses every token.
+    if (!leftOut) {
+      for (const jti of [...memory.revoked]) {
+        if (inFile.has(jti)) continue;
+        await writeRevoke(opts, { action: "unrevoke", jti, by: "unknown", via: "file", atMs: opts.now() });
+        memory.revoked.delete(jti);
+      }
     }
     memory.stamp = stamp;
   } catch (err) {
@@ -125,18 +135,29 @@ function sameStamp(a: Stamp, b: Stamp): boolean {
  * the same file and decides what such a line does to a token; this list only
  * records jtis it can name.
  */
-function readListed(stateDir: string): Listed[] {
+function readListed(stateDir: string, warned: Set<string>): { rows: Listed[]; leftOut: boolean } {
   let text: string;
   try {
     text = readFileSync(join(stateDir, REVOKED), "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { rows: [], leftOut: false };
     throw err;
   }
   const out: Listed[] = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.replace(/\r$/, "");
+  let leftOut = false;
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = (lines[i] ?? "").replace(/\r$/, "");
     if (line.trim() === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") {
+      leftOut = true;
+      const warnKey = `${i + 1}:${line}`;
+      if (!warned.has(warnKey)) {
+        warned.add(warnKey);
+        process.stderr.write(`verax-proxy: revoke skipped ${REVOKED}:${i + 1}\n`);
+      }
+      continue;
+    }
     let row: { jti?: unknown; by?: unknown; atMs?: unknown };
     try {
       row = JSON.parse(line) as typeof row;
@@ -149,7 +170,7 @@ function readListed(stateDir: string): Listed[] {
     const atMs = typeof row.atMs === "number" && Number.isFinite(row.atMs) ? row.atMs : null;
     out.push({ jti: row.jti, by: named ? (row.by as string) : "unknown", via: named ? "http" : "file", atMs });
   }
-  return out;
+  return { rows: out, leftOut };
 }
 
 async function replay(opts: {

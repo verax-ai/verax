@@ -6,6 +6,7 @@ import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
+import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
 import type { ControlInput, ControlSignature, DecisionInputs, InputsLog, RecordSigner } from "./types.ts";
 
@@ -68,6 +69,8 @@ export type ControlMemory = {
   recorded: Recorded;
   stamp: HistoryStamp;
   haltedPresent: boolean | null;
+  /** Repeated-member history lines already named on stderr. */
+  historyWarned: Set<string>;
 };
 
 export function createControlMemory(): ControlMemory {
@@ -86,6 +89,7 @@ export function createControlMemory(): ControlMemory {
     },
     stamp: null,
     haltedPresent: null,
+    historyWarned: new Set(),
   };
 }
 
@@ -171,6 +175,10 @@ export async function syncHaltControl(opts: {
       const lineHash = sha256Canonical(raw);
       const known = recorded.hashesByLine.get(i);
       if (known?.includes(lineHash)) continue;
+      if (ledgerLineVerdict(raw) === "leave-out") {
+        warnHistorySkip(memory, i + 1, raw);
+        continue;
+      }
       const event = parseHistoryLine(raw, i);
       if (!event) continue;
       await writeControlAllow(opts, event, lineHash);
@@ -267,7 +275,15 @@ function readHistory(stateDir: string): string[] {
     .filter((line) => line.trim() !== "");
 }
 
+function warnHistorySkip(memory: ControlMemory, line: number, raw: string): void {
+  const warnKey = `${line}:${raw}`;
+  if (memory.historyWarned.has(warnKey)) return;
+  memory.historyWarned.add(warnKey);
+  process.stderr.write(`verax-proxy: halt-history skipped ${HALT_HISTORY}:${line}\n`);
+}
+
 function parseHistoryLine(raw: string, line: number): ParsedLine | null {
+  if (ledgerLineVerdict(raw) === "leave-out") return null;
   let row: Partial<ParsedLine>;
   try {
     row = JSON.parse(raw) as Partial<ParsedLine>;

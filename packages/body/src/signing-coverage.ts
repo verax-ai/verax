@@ -180,7 +180,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/control-sync.ts",
-        "line": 482,
+        "line": 498,
         "column": 5,
         "function": "writeDecision"
       }
@@ -476,7 +476,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/revoke-sync.ts",
-        "line": 191,
+        "line": 212,
         "column": 5,
         "function": "writeRevoke"
       }
@@ -542,7 +542,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/session-taint.ts",
-        "line": 325,
+        "line": 334,
         "column": 9,
         "function": "applyTaintClearFile"
       }

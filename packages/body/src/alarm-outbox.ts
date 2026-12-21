@@ -17,6 +17,8 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { ledgerLineVerdict, repeatedMemberDocument } from "@verax-ai/proxy";
+
 export const ALARM_OUTBOX_DIR = "alarm-outbox";
 export const ALARM_HISTORY = "alarm-history.jsonl";
 export const ALARM_EVENT_ID = /^[0-9a-f-]{36}$/i;
@@ -103,7 +105,9 @@ function outboxRecordPath(stateDir: string): string {
 function readOutboxEnvelope(path: string): AlarmEnvelope | null {
   try {
     if (!statSync(path).isFile()) return null;
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as AlarmEnvelope;
+    const text = readFileSync(path, "utf8");
+    if (repeatedMemberDocument(text)) return null;
+    const parsed = JSON.parse(text) as AlarmEnvelope;
     if (!parsed || typeof parsed !== "object" || typeof parsed.sig !== "string" || parsed.sig === "") return null;
     if (!parsed.payload || typeof parsed.payload !== "object") return null;
     const id = parsed.payload.eventId;
@@ -127,6 +131,7 @@ export function deliveredAlarmIds(stateDir: string): Set<string> {
   const ids = new Set<string>();
   for (const line of raw.split("\n")) {
     if (line.trim() === "") continue;
+    if (ledgerLineVerdict(line) === "leave-out") continue;
     try {
       const row = JSON.parse(line) as { eventId?: unknown };
       if (typeof row.eventId === "string" && isSafeOutboxEventId(row.eventId)) ids.add(row.eventId);
