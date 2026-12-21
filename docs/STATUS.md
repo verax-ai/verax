@@ -1816,8 +1816,10 @@ section. `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
 `loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave a line
 that repeats a member name out (`reconcile.ts:550-577`).
 `loadReconcileLedgerFromDir` already leaves such a line out and counts
-it. `approvalDiskBinding` runs separately and throws on such a line
-(`reconcile.ts:382-440`).
+it. `approvalDiskBinding` runs separately and throws on such a line in
+a decision or inputs file (`reconcile.ts:382-440`). It does not read
+`effects.jsonl`, so a line there that repeats a member name is only
+left out.
 
 ## Halt history, the revocation list, the taint-clear file and the alarm files — unreleased
 
@@ -1882,7 +1884,8 @@ files in `readModelIncidents`. The approval path's loaders
 `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
 `loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave a line
 that repeats a member name out. `approvalDiskBinding` runs separately
-and throws on such a line.
+and throws on such a line in a decision or inputs file. It does not
+read `effects.jsonl`.
 
 ## Approval path binding, the command drain and queued command ids — unreleased
 
@@ -1906,17 +1909,29 @@ The command drain runs only while this `FileLedger` holds the ledger
 lock. It claims a work file under a name that carries a digest of the
 ledger lock token (`ledger.ts:1549-1551`). A drain file of an earlier
 lock holder is taken back. A drain file of this process that is not
-being drained is taken back. Only names the code creates are work
+being drained is taken back. A drain file in the earlier
+`approval-commands.drain-<pid>-<suffix>` form is taken back only when
+that process is gone. While it runs, the file is left and
+`verax-drain: left <name>` is written on stderr once
+(`approvals.ts:1008-1015`). Only names the code creates are work
 files. A lost lock stops the drain without consuming a command.
 Put-back names carry 64 random bits. Before each rename the drain
-checks that the target does not exist and draws a new name if it does
-(`approvals.ts:935-946,1058-1065`). The code does not use an atomic
+checks that the target does not exist and draws a new name if it does,
+up to 32 times; after that it stops with `drain-name-exhausted`
+(`approvals.ts:935-946`). Right before the rename it checks once more.
+A target that appears between the two checks stops that rename with
+`drain-name-exists`, and the file keeps its name; a put-back then
+writes `verax-drain: put-back failed <file>: drain-name-exists` on
+stderr (`approvals.ts:1058-1069`). The code does not use an atomic
 no-replace rename. Only the process that holds the ledger lock writes
 these names.
 
-`enqueueApprovalCommand` writes an `id` of 32 lowercase hex characters.
-The drain assigns that id to a line that has none. A present but
-invalid id stops the command with `command-id-invalid`. The decision
+`enqueueApprovalCommand` adds an `id` of 32 lowercase hex characters to
+a command that has no `id` member. It writes an `id` the caller gives
+unchanged (`approvals.ts:810-812,835-837`). The drain gives a new id of
+that form to a queued line that has no `id` member. A present but
+invalid id stops the command with `command-id-invalid`
+(`approvals.ts:1124-1131`). The decision
 ref of a queued approval is derived from the id. A second application
 is skipped only when the record's signed inputs resolve the same
 pending ref for the same subject and request. Otherwise
