@@ -548,6 +548,11 @@ aside {
   color: var(--mute);
   font-size: 0.85em;
 }
+.update-card {
+  margin: 0 0 0.85rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--line);
+}
 .health-line {
   margin: 0.35rem 0 0.85rem;
 }

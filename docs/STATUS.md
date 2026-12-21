@@ -1880,6 +1880,26 @@ which stops at a repeated member name. Stored incident records are still
 parsed with `JSON.parse` in `parseStoredIncident`, and model incident
 files in `readModelIncidents`.
 
+## Update notice — unreleased
+
+A request can leave only with `VERAX_UPDATE_CHECK=1`. The operator door
+page asks `GET /api/update` once after sign-in. The panel asks once per
+page load in a session that is not the demo. Asks that arrive while a
+check is running share its one registry request. Any caller with access
+to `GET /api/update` on either listener can ask. Each ask sends a
+registry request only when the cache is empty or stale (24 hours after
+an answer, 1 hour after a failure), and the first ask after a restart
+sends one. The door page names the newer version as text; the panel
+links its release notes. Nothing is asked at start or on a timer by the
+body. The request carries no token, cookie or install id. Without the
+setting the update check makes no request.
+
+The notice is seen on the operator door page (published since 0.6.0;
+installs started with `--operator-door`) and on the panel status tab
+(`apps/panel`, not published; a code-flow session with `verax:audit` on
+the main listener). An install with neither sees no notice. Nothing is
+installed.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

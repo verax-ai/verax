@@ -43,6 +43,7 @@ import { DOOR_CSS, DOOR_HTML, DOOR_JS } from "./operator-door-page.ts";
 import { handleApprove, handleApproveChallenge, handleControl, type OperatorRequest } from "./operator-handlers.ts";
 import { checkPairing, consumePairing, pairingPath, readPairing } from "./operator-pairing.ts";
 import { COSE_ALGORITHMS, verifyAssertion, verifyRegistration, type PostedRegistration } from "./webauthn-verify.ts";
+import { createUpdateCheck, type UpdateCheck } from "./update-check.ts";
 import type { createBodyServices } from "./wiring.ts";
 
 /** MAC algorithm at the sign-in and enrolment challenge call sites. */
@@ -101,6 +102,7 @@ const ROUTES = new Set([
   "GET /api/halt/challenge",
   "POST /api/resume",
   "GET /api/resume/challenge",
+  "GET /api/update",
 ]);
 
 function first(value: string | string[] | undefined): string | undefined {
@@ -157,8 +159,10 @@ export async function openOperatorDoor(opts: {
   signinBodyMs?: number;
   /** Test hook. Stands in for the pairing check, to make its write fail. */
   checkPairing?: typeof checkPairing;
+  updateCheck?: UpdateCheck;
 }): Promise<Server> {
   const { door, stateDir, services } = opts;
+  const updateCheck = opts.updateCheck ?? createUpdateCheck({ env: process.env });
   const now = opts.now ?? (() => Date.now());
   const pairingCheck = opts.checkPairing ?? checkPairing;
   const sessions = new Map<string, Session>();
@@ -439,6 +443,11 @@ export async function openOperatorDoor(opts: {
       if (url.pathname === "/api/signout") {
         sessions.delete(sessionKey(token!));
         send(res, 200, { ok: true });
+        return;
+      }
+
+      if (url.pathname === "/api/update") {
+        send(res, 200, await updateCheck.ask());
         return;
       }
 
