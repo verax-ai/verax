@@ -3491,6 +3491,80 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
     });
   });
 
+  it("a changed row does not bind to an allow whose signature does not verify", async () => {
+    delete process.env.VERAX_RECORD_PUBKEY_PIN;
+    const forgedHash = "ab".repeat(32);
+    for (const receipts of ["kept", "removed"]) {
+      for (const checkpointed of [true, false]) {
+        for (const forged of ["changed claims", "changed signature"]) {
+          await withTempDir("verax-p0d-forged-", async (dir) => {
+            await writeEx2Ledger(dir);
+            const effects = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
+            const other = structuredClone(effects[1]!.receipt!);
+            effects[0]!.row.effectHash = forgedHash;
+            if (receipts === "removed") delete effects[0]!.receipt;
+            writeJsonl(join(dir, "effects.jsonl"), effects);
+            const records = readJsonl<SignedDecisionRecord>(join(dir, "decisions.jsonl"));
+            const genuine = records.find((r) => r.claims.ref === "c1" && r.claims.decision === "allow")!;
+            // The chain is broken behind the call already, so one more break is not named for it.
+            const later = records.findIndex((r, i) => i > records.indexOf(genuine) && r.claims.ref !== "c1");
+            assert.ok(later > 0);
+            const copy = structuredClone(genuine);
+            Object.assign(copy.claims, { nonce: "forged-nonce", effectHash: forgedHash });
+            if (forged === "changed signature") copy.coseHex = `${copy.coseHex.slice(0, -8)}00000000`;
+            records[later]!.claims.reasonCode = "changed";
+            writeJsonl(join(dir, "decisions.jsonl"), [...records, copy]);
+            if (!checkpointed) writeJsonl(join(dir, "checkpoints.jsonl"), []);
+            const fl = new FileLedger(dir);
+            try {
+              for (const [name, opts] of [["pinned", PINNED_OPTS], ["unpinned", {}]] as const) {
+                const label = `${receipts}/${checkpointed}/${forged}/${name}`;
+                const res = await explain(fl, "c1", { ...opts, extract: other });
+                assert.equal(res.balanced, false, label);
+                if (!checkpointed) {
+                  assert.equal(res.finding.code, "effect-mismatch", label);
+                  assert.equal(res.finding.detail, "the ledger's effect row for c1 does not match its signed decision", label);
+                }
+              }
+            } finally {
+              fl.close();
+            }
+          });
+        }
+      }
+    }
+  });
+
+  it("the ledger's own third-party receipt, handed in by the caller, keeps its pinned trust", async () => {
+    delete process.env.VERAX_RECORD_PUBKEY_PIN;
+    await withTempDir("verax-p0d-tp-same-", async (dir) => {
+      writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [makeRow("r1", 1_000)], {
+        storeReceipts: true,
+        witnessClass: "third-party",
+        receiptSigner: KEY_TP,
+      });
+      const fl = new FileLedger(dir);
+      try {
+        const effects = await fl.effects();
+        const ledger = new Proxy(fl, {
+          get(target, key) {
+            if (key === "effects") return async () => effects;
+            const value = Reflect.get(target, key, target) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const opts = { ...PINNED_OPTS, thirdPartyTrust: { publicKeyPem: KEY_TP.publicKeyPem, party: "vendor", independent: true } };
+        const without = await explain(ledger, "r1", opts);
+        assert.equal(without.balanced, true);
+        const handed = await explain(ledger, "r1", { ...opts, extract: effects[0]!.receipt! });
+        assert.deepEqual(handed.warnings, without.warnings);
+        assert.equal(handed.guarantee, without.guarantee);
+      } finally {
+        fl.close();
+      }
+    });
+  });
+
   it("real createProxy run with approval and retry of a tool named duplicate-effect", async () => {
     delete process.env.VERAX_RECORD_PUBKEY_PIN;
     await withTempDir("verax-p0d-tool-dup-", async (dir) => {

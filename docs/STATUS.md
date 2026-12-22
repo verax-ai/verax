@@ -2103,7 +2103,8 @@ extract the caller presented:
 - **One row:** more than one ledger row for `x` (equal or not) sets
   `balanced` to `false` with `effect-mismatch` and count 1.
 - **Bound:** the single row must bind to one `allow` decision for `x`
-  via the shared `verifyLedger` predicates (`effectClassBinds`,
+  whose signature verifies (under a pinned record key, or with no
+  readable pin under the key the record carries) via the shared `verifyLedger` predicates (`effectClassBinds`,
   `haltedBindsToSameAllow`, `isThrownEffectClass`,
   `thrownEffectClassBinds`): a non-`third-party` `:threw` row matches
   an `allow` for `x` with non-empty `effectClass` + `:threw` (hash not

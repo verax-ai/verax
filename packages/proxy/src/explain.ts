@@ -626,10 +626,29 @@ function ledgerEffectBindsToDecisions(
   return effectClassBinds(ref, effectHash, effectClass, decisions);
 }
 
+/**
+ * The allows of `ref` whose signature verifies: under a pinned record key, or
+ * with no readable pin under the key the record carries. The chain check names the first
+ * break only, so a record behind it can be in the ledger with no valid signature.
+ */
+function verifiedAllowsOf(
+  ref: string,
+  decisions: readonly SignedDecisionRecord[],
+  pinnedKeys: readonly string[] | null,
+): SignedDecisionRecord[] {
+  return decisions.filter(
+    (r) =>
+      r.claims.ref === ref &&
+      r.claims.decision === "allow" &&
+      (pinnedKeys === null ? verifyDecisionRecord(r) : pinnedKeys.some((key) => verifyDecisionRecord(r, key))),
+  );
+}
+
+/** `allows` are the verified allows of the ref: a row binds to a signed decision or to none. */
 function checkLedgerEffectRows(
   explainedEffectRef: string,
   effects: readonly LedgerEffect[],
-  decisions: readonly SignedDecisionRecord[],
+  allows: readonly SignedDecisionRecord[],
 ): LedgerRowProblem | null {
   const matching = effects.filter((e) => isEffectRowOf(e.row, explainedEffectRef));
   if (matching.length === 0) return null;
@@ -640,7 +659,7 @@ function checkLedgerEffectRows(
     };
   }
   const single = matching[0]!;
-  if (!ledgerEffectBindsToDecisions(single, explainedEffectRef, decisions)) {
+  if (!ledgerEffectBindsToDecisions(single, explainedEffectRef, allows)) {
     return {
       code: "effect-mismatch",
       detail: `the ledger's effect row for ${explainedEffectRef} does not match its signed decision`,
@@ -894,7 +913,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     ...(auditIssuerTrust ? { issuerTrust: auditIssuerTrust } : {}),
     ...(auditExtract ? { extract: auditExtract } : {}),
     // On DECISION_PROFILE RailTrustPin pins the effect-extract signer.
-    ...(!callerPresentedExtract && thirdPartyVerified && presentedExtract === effect?.receipt
+    ...(!falsyCallerExtract && thirdPartyVerified && presentedExtract === effect?.receipt
       ? { trust: { publicKeyPem: thirdPartyTrust!.publicKeyPem } } : {}),
   });
   const inputsMismatch = Boolean(
@@ -1233,7 +1252,11 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     (effectsUnchecked ? 1 : 0) +
     (extractSettlementMismatch ? 1 : 0);
   const ledgerRowProblem = baseBalanced
-    ? checkLedgerEffectRows(explainedEffectRef, effects, decisions)
+    ? checkLedgerEffectRows(
+        explainedEffectRef,
+        effects,
+        verifiedAllowsOf(explainedEffectRef, decisions, hasUsableRecordKey ? usableRecordKeys : null),
+      )
     : null;
   const balanced = baseBalanced && ledgerRowProblem === null;
   const code = ledgerRowProblem ? ledgerRowProblem.code : baseFindingCode;
