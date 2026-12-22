@@ -3535,6 +3535,44 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
     }
   });
 
+  it("under a pin, a changed row does not bind to an allow another key signed, and any pinned key counts", async () => {
+    delete process.env.VERAX_RECORD_PUBKEY_PIN;
+    await withTempDir("verax-p0d-pins-", async (dir) => {
+      await writeEx2Ledger(dir);
+      writeJsonl(join(dir, "checkpoints.jsonl"), []);
+      const effects = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
+      const extract = structuredClone(effects[1]!.receipt!);
+      const pins = (...keys: string[]) => ({ ...PINNED_OPTS, issuerTrust: { publicKeyPem: keys }, extract });
+      const read = async (opts: ExplainOpts) => {
+        const fl = new FileLedger(dir);
+        try {
+          return await explain(fl, "c1", opts);
+        } finally {
+          fl.close();
+        }
+      };
+      const both = await read(pins(KEY_OTHER.publicKeyPem, KEY_R.publicKeyPem));
+      assert.equal(both.balanced, true, "the key that signed is the second pin");
+
+      const forgedHash = "ab".repeat(32);
+      effects[0]!.row.effectHash = forgedHash;
+      delete effects[0]!.receipt;
+      writeJsonl(join(dir, "effects.jsonl"), effects);
+      const records = readJsonl<SignedDecisionRecord>(join(dir, "decisions.jsonl"));
+      const genuine = records.find((r) => r.claims.ref === "c1" && r.claims.decision === "allow")!;
+      const foreign = signDecisionRecord(
+        { ...genuine.claims, nonce: "foreign-nonce", effectHash: forgedHash },
+        KEY_OTHER.privateKeyPem,
+        KEY_OTHER.publicKeyPem,
+      );
+      writeJsonl(join(dir, "decisions.jsonl"), [...records, foreign]);
+      const res = await read(pins(KEY_R.publicKeyPem));
+      assert.equal(res.balanced, false);
+      // The audit names the foreign record itself, before the row is looked at.
+      assert.equal(res.finding.code, "issuer-key-mismatch", JSON.stringify(res.finding));
+    });
+  });
+
   it("the ledger's own third-party receipt, handed in by the caller, keeps its pinned trust", async () => {
     delete process.env.VERAX_RECORD_PUBKEY_PIN;
     await withTempDir("verax-p0d-tp-same-", async (dir) => {

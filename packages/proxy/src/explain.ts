@@ -628,8 +628,9 @@ function ledgerEffectBindsToDecisions(
 
 /**
  * The allows of `ref` whose signature verifies: under a pinned record key, or
- * with no readable pin under the key the record carries. The chain check names the first
- * break only, so a record behind it can be in the ledger with no valid signature.
+ * with no readable pin under the key the record carries. The chain check names
+ * the first break only, so a record behind it can be in the ledger with no
+ * valid signature. Only this ref's allows cost a verification.
  */
 function verifiedAllowsOf(
   ref: string,
@@ -913,7 +914,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     ...(auditIssuerTrust ? { issuerTrust: auditIssuerTrust } : {}),
     ...(auditExtract ? { extract: auditExtract } : {}),
     // On DECISION_PROFILE RailTrustPin pins the effect-extract signer.
-    ...(!falsyCallerExtract && thirdPartyVerified && presentedExtract === effect?.receipt
+    ...(thirdPartyVerified && presentedExtract === effect?.receipt
       ? { trust: { publicKeyPem: thirdPartyTrust!.publicKeyPem } } : {}),
   });
   const inputsMismatch = Boolean(
