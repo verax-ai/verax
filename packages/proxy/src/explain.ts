@@ -35,7 +35,15 @@ import type {
   LedgerEffect,
 } from "./types.ts";
 import { decisionModelFrom } from "./model-record.ts";
-import { firstCheckpointKey, ledgerVerifyAcceptsKeyType, resultRecordIsMismatch } from "./verify-ledger.ts";
+import {
+  effectClassBinds,
+  firstCheckpointKey,
+  haltedBindsToSameAllow,
+  isThrownEffectClass,
+  ledgerVerifyAcceptsKeyType,
+  resultRecordIsMismatch,
+  thrownEffectClassBinds,
+} from "./verify-ledger.ts";
 
 async function pairFor(
   ledger: Ledger,
@@ -582,6 +590,75 @@ function effectsAreNoList(extract: unknown): boolean {
 }
 
 /**
+ * A truthy unreadable extract handed to `audit` when the caller presented a
+ * falsy value (`""`, `0`, `false`). `audit` checks truthiness on `extract`,
+ * so passing the raw value would drop it; this keeps `settlements` bounds
+ * active and produces the existing `presented-object-malformed` report with
+ * zero submitted records.
+ */
+const UNREADABLE_EXTRACT = { body: { effects: [null] } } as unknown as NonNullable<ExplainOpts["extract"]>;
+
+type LedgerRowProblem = {
+  code: "effect-mismatch" | "extract-settlement-mismatch";
+  detail: string;
+};
+
+function ledgerEffectBindsToDecisions(
+  effect: LedgerEffect,
+  ref: string,
+  decisions: readonly SignedDecisionRecord[],
+): boolean {
+  const { effectHash, effectClass } = effect.row;
+  if (typeof effectHash !== "string" || typeof effectClass !== "string") return false;
+  if (effect.witnessClass !== "third-party" && isThrownEffectClass(effectClass)) {
+    const allowedClasses = new Set<string>();
+    for (const r of decisions) {
+      if (r.claims.ref !== ref || r.claims.decision !== "allow") continue;
+      if (typeof r.claims.effectClass === "string" && r.claims.effectClass !== "") {
+        allowedClasses.add(r.claims.effectClass);
+      }
+    }
+    return thrownEffectClassBinds(effectClass, allowedClasses);
+  }
+  if (effect.witnessClass !== "third-party" && effectClass.endsWith(":halted")) {
+    return haltedBindsToSameAllow(ref, effectHash, effectClass, decisions);
+  }
+  return effectClassBinds(ref, effectHash, effectClass, decisions);
+}
+
+function checkLedgerEffectRows(
+  explainedEffectRef: string,
+  effects: readonly LedgerEffect[],
+  decisions: readonly SignedDecisionRecord[],
+): LedgerRowProblem | null {
+  const matching = effects.filter((e) => isEffectRowOf(e.row, explainedEffectRef));
+  if (matching.length === 0) return null;
+  if (matching.length > 1) {
+    return {
+      code: "effect-mismatch",
+      detail: `the ledger holds more than one effect row for ${explainedEffectRef}`,
+    };
+  }
+  const single = matching[0]!;
+  if (!ledgerEffectBindsToDecisions(single, explainedEffectRef, decisions)) {
+    return {
+      code: "effect-mismatch",
+      detail: `the ledger's effect row for ${explainedEffectRef} does not match its signed decision`,
+    };
+  }
+  if (
+    single.receipt &&
+    isExtractSettlementMismatch(single.receipt, false, explainedEffectRef, single, effects)
+  ) {
+    return {
+      code: "extract-settlement-mismatch",
+      detail: `stored receipt for ${explainedEffectRef} does not contain the ledger row`,
+    };
+  }
+  return null;
+}
+
+/**
  * The extract as `audit` gets it. `audit` bounds on the `length` of `effects`
  * before it looks at them, so any object with a `length` could make it throw.
  * Effects that are no list are handed over as one unreadable row: the same
@@ -737,10 +814,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const model = decisionModelFrom(matched);
   const modelUnverified =
     model === null && signedHash !== null && matched === null && decisionModelFrom(inputsDoc) !== null;
-  const effect = effects.find((e) => isEffectRowOf(e.row, resultOf ?? ref)) ?? null;
+  const explainedEffectRef = resultOf ?? ref;
+  const effect = effects.find((e) => isEffectRowOf(e.row, explainedEffectRef)) ?? null;
   const userExtract = opts?.extract;
-  const presentedExtract = userExtract ?? effect?.receipt;
-  const extractPresented = Boolean(presentedExtract);
+  const callerPresentedExtract = userExtract !== undefined && userExtract !== null;
+  const falsyCallerExtract = callerPresentedExtract && !userExtract;
+  const presentedExtract = callerPresentedExtract ? userExtract : effect?.receipt;
+  const extractPresented = callerPresentedExtract || Boolean(effect?.receipt);
   const resolvedTrust = resolveIssuerTrust(opts);
   const issuerTrust = resolvedTrust.pin;
   const pinSource = resolvedTrust.source;
@@ -791,7 +871,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       }
     }
   }
-  const withinBounds = withinAuditBounds(decisions, checkpoints, effects, presentedExtract);
+  const withinBounds =
+    !falsyCallerExtract && withinAuditBounds(decisions, checkpoints, effects, presentedExtract);
   const roleCheck =
     hasUsableRecordKey && checkpoints.length > 0 && withinBounds
       ? checkClassicKeyRolesDetailed(decisions, checkpoints, issuerKeys, chosenCheckpointKey)
@@ -800,15 +881,20 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     withinBounds && checkpointLinesSkipped === 0 && roleCheck.widen && issuerTrust && chosenCheckpointKey !== null
       ? { publicKeyPem: [...issuerKeys, chosenCheckpointKey] }
       : issuerTrust;
+  const auditExtract = falsyCallerExtract
+    ? UNREADABLE_EXTRACT
+    : presentedExtract
+      ? extractForAudit(presentedExtract)
+      : undefined;
   const report = audit({
     receipts: decisions,
     checkpoints,
     settlements: effects.map((e) => e.row),
     profile: DECISION_PROFILE,
     ...(auditIssuerTrust ? { issuerTrust: auditIssuerTrust } : {}),
-    ...(presentedExtract ? { extract: extractForAudit(presentedExtract) } : {}),
+    ...(auditExtract ? { extract: auditExtract } : {}),
     // On DECISION_PROFILE RailTrustPin pins the effect-extract signer.
-    ...(thirdPartyVerified && presentedExtract === effect?.receipt
+    ...(!callerPresentedExtract && thirdPartyVerified && presentedExtract === effect?.receipt
       ? { trust: { publicKeyPem: thirdPartyTrust!.publicKeyPem } } : {}),
   });
   const inputsMismatch = Boolean(
@@ -1026,10 +1112,9 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     auditedRows(effect, ref, presentedExtract).some(
       (row) => typeof row?.effectClass === "string" && row.effectClass.endsWith(":halted") && !isBoundHaltedRow(row, record),
     );
-  const explainedEffectRef = resultOf ?? ref;
   const extractSettlementMismatch = isExtractSettlementMismatch(
     presentedExtract,
-    Boolean(userExtract),
+    callerPresentedExtract,
     explainedEffectRef,
     effect,
     effects,
@@ -1091,7 +1176,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     auditContextFindings.length > 0 || auditContextWarnings.length > 0
       ? { findings: auditContextFindings, warnings: auditContextWarnings }
       : undefined;
-  const balanced =
+  const baseBalanced =
     refFindings.length === 0 &&
     !chainBreak &&
     !issuerMismatch &&
@@ -1112,7 +1197,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           : haltedUnbound
             ? (hit?.code ?? "effect-class-mismatch")
             : (hit?.code ?? null);
-  const code =
+  const baseFindingCode =
     baseCode ??
     (effectsUnchecked
       ? (uncheckedFinding?.code ?? "presented-object-malformed")
@@ -1120,7 +1205,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         ? "extract-settlement-mismatch"
         : null);
   const extractSettlementDetail = `presented extract row for ${explainedEffectRef} does not match the ledger row`;
-  const detail = chainBreak
+  const baseFindingDetail = chainBreak
     ? `receipt-chain-break at ${breakAt ?? "unknown"} (${brk?.reason ?? "broken"})`
     : inputsMismatch
       ? "inputs document hash does not match claims.inputsHash"
@@ -1136,7 +1221,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
                 : extractSettlementMismatch
                   ? extractSettlementDetail
                   : null));
-  const findingCount =
+  const baseFindingCount =
     (chainBreak
       ? Math.max(refFindings.length, 1)
       : refFindings.length +
@@ -1147,6 +1232,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         (haltedUnbound && refFindings.length === 0 ? 1 : 0)) +
     (effectsUnchecked ? 1 : 0) +
     (extractSettlementMismatch ? 1 : 0);
+  const ledgerRowProblem = baseBalanced
+    ? checkLedgerEffectRows(explainedEffectRef, effects, decisions)
+    : null;
+  const balanced = baseBalanced && ledgerRowProblem === null;
+  const code = ledgerRowProblem ? ledgerRowProblem.code : baseFindingCode;
+  const detail = ledgerRowProblem ? ledgerRowProblem.detail : baseFindingDetail;
+  const findingCount = ledgerRowProblem ? 1 : baseFindingCount;
   const guarantee = guaranteeWithConditions(report.guarantee, conditions);
   const baseBalancedSummary = balancedSummary(guarantee, conditions, report.summary);
   const summary = balanced

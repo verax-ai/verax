@@ -2093,7 +2093,45 @@ records by ref without requiring a unique nonce; `explain` requires a
 unique nonce on purpose because a finding keyed only by nonce cannot
 tell two records sharing that nonce apart. A finding that fits records
 of more than one ref counts against each of them, and its detail adds
-that more than one record carries the id. Guards: `explain-key-roles`,
+that more than one record carries the id.
+
+When the answer would otherwise be `balanced`, `explain` also checks
+the ledger's own effect rows for `x = resultOf ?? ref` (leaving out a
+refused duplicate's row, told by its fixed refusal hash), whatever
+extract the caller presented:
+
+- **One row:** more than one ledger row for `x` (equal or not) sets
+  `balanced` to `false` with `effect-mismatch` and count 1.
+- **Bound:** the single row must bind to one `allow` decision for `x`
+  via the shared `verifyLedger` predicates (`effectClassBinds`,
+  `haltedBindsToSameAllow`, `isThrownEffectClass`,
+  `thrownEffectClassBinds`): a non-`third-party` `:threw` row matches
+  an `allow` for `x` with non-empty `effectClass` + `:threw` (hash not
+  compared); a non-`third-party` `:halted` row matches one `allow` for
+  `x` with the row's `effectHash` and non-empty `effectClass` +
+  `:halted`; every other row, and every `third-party` row whatever its
+  class ends with, matches one `allow` for `x` with both `effectHash`
+  and exact `effectClass`. Non-text hash or class never binds, and a
+  `deny` never binds. No row for `x` is not a problem here.
+- **Stored receipt:** when the row carries a truthy stored receipt,
+  `explain` runs the same `DECISION_PROFILE.rowKey` check against it
+  even when the caller presented another extract; a mismatch sets
+  `balanced` to `false` with `extract-settlement-mismatch` and count 1.
+
+These checks replace a warning code (such as `boundary-deferred`) when
+they fire, leave already failing answers unchanged, and add nothing to
+`auditContext`. A falsy caller `extract` (`""`, `0`, `false`) is
+treated as presented instead of falling back to the stored receipt:
+the classic key-role check is skipped (zero role-check verifications)
+and `audit` receives an unreadable extract so the answer fails with
+`presented-object-malformed` (`issuerMatches: null`, counted once,
+unless an earlier code decides first). `undefined` and `null` keep
+falling back to the stored receipt, and a falsy stored receipt still
+reads as no receipt. `verify` reads every row of class
+`duplicate-effect` as a refusal, while `explain` tells a refused
+duplicate by the fixed refusal hash; `FileLedger` still keys duplicate
+refusal on class name alone, so a real tool named `duplicate-effect`
+can accumulate two rows for one allow. Guards: `explain-key-roles`,
 `explain-finding-readings`, `explain-audit-context`.
 
 ## Historical record
