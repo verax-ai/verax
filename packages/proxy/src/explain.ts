@@ -278,6 +278,8 @@ export function classifyAuditFindings(
 
   const acceptedAllowsByRef = new Map<string, SignedDecisionRecord[]>();
   const acceptedAllowsByNonce = new Map<string, SignedDecisionRecord[]>();
+  const nonceAndRef = (nonce: string, ref: string): string => JSON.stringify([nonce, ref]);
+  const acceptedAllowsByNonceAndRef = new Map<string, SignedDecisionRecord[]>();
   for (const rec of acceptedRecords) {
     if (rec.claims.decision !== "allow") continue;
     const rRef = recordRefOf(rec);
@@ -290,6 +292,12 @@ export function classifyAuditFindings(
       const list = acceptedAllowsByNonce.get(rec.claims.nonce);
       if (list) list.push(rec);
       else acceptedAllowsByNonce.set(rec.claims.nonce, [rec]);
+      if (rRef !== null) {
+        const key = nonceAndRef(rec.claims.nonce, rRef);
+        const sameRef = acceptedAllowsByNonceAndRef.get(key);
+        if (sameRef) sameRef.push(rec);
+        else acceptedAllowsByNonceAndRef.set(key, [rec]);
+      }
     }
   }
 
@@ -336,6 +344,17 @@ export function classifyAuditFindings(
     const allows = acceptedAllowsByNonce.get(id) ?? [];
     return allows.length > 0 ? allows.map(byRecord) : [{ by: "nonce", ref: null, records: [] }];
   });
+  const deferredRefReadings = new Map<string, readonly FindingReading[]>();
+  const deferredRefReading = (nonce: string, needRef: string): readonly FindingReading[] => {
+    const key = nonceAndRef(nonce, needRef);
+    const known = deferredRefReadings.get(key);
+    if (known) return known;
+    const list: FindingReading[] = [
+      { by: "nonce", ref: needRef, records: acceptedAllowsByNonceAndRef.get(key) ?? [] },
+    ];
+    deferredRefReadings.set(key, list);
+    return list;
+  };
   const recordReading = once((id) => {
     const matches = allRecordsByNonce.get(id) ?? [];
     return matches.length > 0 ? matches.map(byRecord) : [{ by: "nonce", ref: null, records: [] }];
@@ -366,9 +385,7 @@ export function classifyAuditFindings(
         return refOrRowReading(rowRef);
       }
       const needRef = finding.needs?.ref;
-      if (typeof needRef !== "string") return deferredReading(finding.id);
-      const matching = (acceptedAllowsByNonce.get(finding.id) ?? []).filter((rec) => rec.claims.ref === needRef);
-      return [{ by: "nonce", ref: needRef, records: matching }];
+      return typeof needRef === "string" ? deferredRefReading(finding.id, needRef) : deferredReading(finding.id);
     }
 
     if (finding.code === "extract-scope-mismatch") {
@@ -712,7 +729,12 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     }
     let namedCount = 0;
     for (const rec of decisions) {
-      if (typeof rec.claims.ref !== "string" || typeof rec.claims.inputsHash !== "string") continue;
+      if (typeof rec.claims.inputsHash !== "string") continue;
+      // An inputs row is found by its record's ref: without one, none can be read.
+      if (typeof rec.claims.ref !== "string") {
+        otherInputsUnread = true;
+        continue;
+      }
       const other =
         rec.claims.ref === record.claims.ref
           ? inputsDoc
@@ -820,12 +842,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     (pinned ? issuerFinding : null) ??
     applicableWarningEntries.find((e) => readingMatchesRef(e.readings))?.finding ??
     null;
-  // Records of more than one ref carry the finding's id: Cedulon's text names
-  // one of them, and which one it is about cannot be told.
+  // Records of more than one ref carry the finding's id: Cedulon's text can be
+  // about another of them. The text stays, since the id can also be a general
+  // one ("issuer") that a record's nonce happens to equal.
   const hitReadings = hit === null ? [] : (allReadings[allRaw.indexOf(hit)] ?? []);
   const hitDetail =
-    hit !== null && new Set(hitReadings.map((r) => r.ref)).size > 1
-      ? `id ${hit.id} fits more than one ref of this ledger; the finding is about one of them`
+    hit !== null && readingMatchesRef(hitReadings) && new Set(hitReadings.map((r) => r.ref)).size > 1
+      ? `${hit.detail} (id ${hit.id} fits more than one ref of this ledger, so this can be about another one)`
       : (hit?.detail ?? null);
   const prefix = decisions.slice(0, decisions.indexOf(record) + 1);
   const brk = findDecisionRecordChainBreak(prefix);

@@ -1985,22 +1985,24 @@ count of findings, rather than matching `id === ref`:
   no record yields no ref.
 
 For a valid result record, `explain` drops `decision-without-effect`
-for the explained ref only when the inputs document named by the
-record's signed `inputsHash` is on disk (not a fallback row for the
-ref) and carries `resultOf`, `resultRecordIsMismatch` is false, the
+for the explained ref only when the inputs log it reads (the caller's
+`inputsLog`, else the ledger's own) has the document named by the
+record's signed `inputsHash` (not a fallback row for the ref) and that
+document carries `resultOf`, `resultRecordIsMismatch` is false, the
 finding's reading for the explained ref is `by: "nonce"` for that
 record (an aggregate finding is never dropped), no other decision
 record of any decision carries that nonce, the named call has a row
 among the reconciled rows, and the inputs document of every other
 record that signs one can be read (a second record for the same call
-cannot be ruled out otherwise). This holds whether the extract is the
+cannot be ruled out otherwise; a record that signs one and has no ref
+counts as unread). This holds whether the extract is the
 stored one or one the caller presents. The earlier unused filter on
 `receipt-without-settlement` is removed. `verify` exempts result
 records by ref without requiring a unique nonce; `explain` requires a
 unique nonce on purpose because a finding keyed only by nonce cannot
 tell two records sharing that nonce apart. A finding that fits records
-of more than one ref counts against each of them, and its detail says
-so. Guards: `explain-key-roles`,
+of more than one ref counts against each of them, and its detail adds
+that it can be about another one. Guards: `explain-key-roles`,
 `explain-finding-readings`.
 
 ## Historical record

@@ -388,7 +388,33 @@ const BASE_EX2_FAULT_ANSWERS: Record<string, { balanced: boolean; code: string |
   "second-result-inputs-missing": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
   "second-result-inputs-altered": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
   "second-result-deny-inputs-missing": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "no-ref-deny-same-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "no-ref-deny-other-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "no-ref-defer-same-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "no-ref-defer-other-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
 };
+
+/** Adds a signed record without a ref that signs an inputs document no log can name. */
+function addRecordWithoutRef(d: string, decision: "deny" | "defer", inputsHash: "same" | "other" | "none"): void {
+  const decs = readJsonl<SignedDecisionRecord>(join(d, "decisions.jsonl"));
+  const s1 = decs.find((x) => x.claims.ref === "s1")!;
+  const hash = inputsHash === "same" ? s1.claims.inputsHash : inputsHash === "other" ? sha256Canonical({ other: true }) : null;
+  decs.push({
+    ...s1,
+    claims: {
+      ...s1.claims,
+      decision,
+      reasonCode: "no-rule",
+      effectClass: null,
+      effectHash: null,
+      ref: null,
+      nonce: "t1",
+      inputsHash: hash,
+      timestampMs: 1300,
+    } as never,
+  });
+  resignChainAndCheckpoint(d, decs);
+}
 
 /** Adds a second signed record over the result document of `s1`, under its own ref and nonce. */
 function addSecondResult(d: string, decision: "allow" | "deny", inputs: "missing" | "altered"): void {
@@ -486,6 +512,20 @@ describe("EX2: result-of-call exemption in explain", () => {
         const without = await explain(fl, "s1", { ...PINNED_OPTS, extract: presented(stored.filter((row) => row.ref !== "c1")) });
         assert.equal(without.finding.code, "decision-without-effect");
         assert.equal(without.balanced, false);
+      } finally {
+        fl.close();
+      }
+    });
+  });
+
+  it("a record without a ref that signs no inputs document leaves the exemption", async () => {
+    await withTempDir("verax-ex2-noref-", async (dir) => {
+      await writeEx2Ledger(dir);
+      stripStoredExtracts(dir);
+      addRecordWithoutRef(dir, "deny", "none");
+      const fl = new FileLedger(dir);
+      try {
+        assert.equal((await explain(fl, "s1", PINNED_OPTS)).balanced, true);
       } finally {
         fl.close();
       }
@@ -602,6 +642,10 @@ describe("EX2: result-of-call exemption in explain", () => {
         { name: "second-result-inputs-missing", mutate: (d) => addSecondResult(d, "allow", "missing") },
         { name: "second-result-inputs-altered", mutate: (d) => addSecondResult(d, "allow", "altered") },
         { name: "second-result-deny-inputs-missing", mutate: (d) => addSecondResult(d, "deny", "missing") },
+        { name: "no-ref-deny-same-hash", mutate: (d) => addRecordWithoutRef(d, "deny", "same") },
+        { name: "no-ref-deny-other-hash", mutate: (d) => addRecordWithoutRef(d, "deny", "other") },
+        { name: "no-ref-defer-same-hash", mutate: (d) => addRecordWithoutRef(d, "defer", "same") },
+        { name: "no-ref-defer-other-hash", mutate: (d) => addRecordWithoutRef(d, "defer", "other") },
       ];
 
       for (const fault of faults) {
@@ -1036,6 +1080,34 @@ describe("EX3: classifier readings against Cedulon audit", () => {
         assert.deepEqual(noncesOf(classify(synthetic, decisions, decisions, [outRow])[0]!), [
           { by: "row", ref: null, nonces: [] },
         ]);
+      }
+    });
+  });
+
+  it("Cedulon's boundary-deferred warnings of one nonce and one ref share one reading", async () => {
+    const classify = getClassifier();
+    await withTempDir("verax-bd-growth-", async (work) => {
+      for (const n of [8, 32]) {
+        const ext = signEffectExtract(
+          { deciderId: "verax-proxy", channelId: "verax-body", windowStartMs: 0, windowEndMs: 1_000_000, effects: [] },
+          KEY_X.privateKeyPem,
+          KEY_X.publicKeyPem,
+        );
+        const specs = Array.from({ length: n }, (_, i): DecisionSpec => ({ ref: i % 2 ? "r" : "s", nonce: "z", decision: "allow", ts: 1000 + i }));
+        const { decisions, report } = runAudit(join(work, `n${n}`), specs, [], {
+          checkpointStartMs: 0,
+          checkpointEndMs: 1_000_000,
+          extract: ext,
+        });
+        const deferred = report.warnings.filter((w) => w.code === "boundary-deferred");
+        assert.equal(deferred.length, n);
+        assert.deepEqual([...new Set(deferred.map((w) => w.needs?.ref))].sort(), ["r", "s"]);
+        const readings = classify(deferred, decisions, decisions, []);
+        assert.equal(new Set(readings).size, 2, `${n} records`);
+        deferred.forEach((w, i) => {
+          assert.deepEqual(noncesOf(readings[i]!), [{ by: "nonce", ref: w.needs!.ref!, nonces: Array.from({ length: n / 2 }, () => "z") }]);
+          assert.equal(readings[i]![0]!.records.every((rec) => rec.claims.ref === w.needs!.ref), true);
+        });
       }
     });
   });
@@ -1692,7 +1764,7 @@ describe("One id, two things; refused records; no double count; deny findings; c
 });
 
 describe("One nonce on many records", () => {
-  it("a defer and an allow with one nonce: window-coverage counts against both, and the detail names neither", async () => {
+  it("a defer and an allow with one nonce: window-coverage counts against both, and the detail says it can be about another", async () => {
     await withTempDir("verax-defer-nonce-", async (dir) => {
       const row: EffectRow = { ref: "r", effectHash: sha256Canonical({ eff: "r" }), effectClass: TOOL, timestampMs: 1050 };
       writeCustomLedger(
@@ -1709,8 +1781,35 @@ describe("One nonce on many records", () => {
         for (const ref of ["r", "s"]) {
           const res = await explain(fl, ref, PINNED_OPTS);
           assert.equal(res.balanced, false, ref);
-          assert.equal(res.finding.detail, "id z fits more than one ref of this ledger; the finding is about one of them");
+          assert.match(res.finding.detail!, / \(id z fits more than one ref of this ledger, so this can be about another one\)$/);
+          assert.equal(res.finding.detail!.startsWith("id z"), false, "Cedulon's own text stays in front");
         }
+      } finally {
+        fl.close();
+      }
+    });
+  });
+
+  it("a general finding keeps its text when a record's nonce equals its id", async () => {
+    await withTempDir("verax-issuer-nonce-", async (dir) => {
+      writeCustomLedger(
+        dir,
+        [
+          { ref: "a", nonce: "issuer", decision: "deny", ts: 1000 },
+          { ref: "b", nonce: "issuer", decision: "deny", ts: 1100 },
+          { ref: "c", nonce: "c", decision: "deny", ts: 1200 },
+        ],
+        [],
+      );
+      const fl = new FileLedger(dir);
+      try {
+        const unpinned = await explain(fl, "a");
+        assert.equal(unpinned.finding.code, "unauthenticated-issuer");
+        assert.match(unpinned.finding.detail!, /^no verifier-supplied .* \(id issuer fits more than one ref of this ledger, so this can be about another one\)$/s);
+        const unreadable = await explain(fl, "c", { issuerTrust: { publicKeyPem: "not a key" } });
+        assert.equal(unreadable.finding.code, "trust-key-unreadable");
+        assert.match(unreadable.finding.detail!, /^no pinned issuer key could be read as a public key/);
+        assert.equal(unreadable.finding.detail!.includes("fits more than one ref"), false);
       } finally {
         fl.close();
       }
