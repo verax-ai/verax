@@ -3270,6 +3270,35 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
     });
   });
 
+  /** SHA-256 of the whole answer of the revision before this check, for answers that must not change. */
+  const BASE_ANSWERS: Record<string, string> = {
+    "valid-full other b6bb4347d5872bc31a94ca42e6a3afea470ccd99bf40f52e1314c9e1d53a1e2a:write-note-1": "312ea59230d67c3756d386b542f1f14c82944d33bec72a508f7c9e298f26dffd",
+    "valid-full other 1316a41a-3a6f-4a77-9ea2-605a70977eb9": "9a2d0893ef93cc16b87d4e582917481c4582f83407ce36033b6d181a4e9ddc2e",
+    "valid-full other e643e682-ee6c-4b0c-b054-0630e0f6c704": "920a799a353340b7c6ceffe24bd59d8f824184afa91c5214a1bfca0674850fb7",
+    "valid-full other 099612c7-83e3-45a2-a201-efe48f44f3d5": "5b670b9e4f3be1b6775c9a5949ef06f769acb16f1d5a7a7c009bb408be78c005",
+    "valid-full other b96d69ca-1e59-462c-a226-7ff526a8ffca": "948877400a5ef8d33e25e5907b9d77901a7754a5788bcf21ab6a0da21b4c5227",
+    "valid-full other ba3015ab-fabe-463b-8b09-dad2de80036c": "c4b6801dac6e03d4d2280891d8ae183cfa1fb500593d8edc4d5230944843579d",
+    "valid-full other 8012d938-68e1-4164-9753-cc182efdb21a": "8e49d68d2ac5abcdbc1ba80ff2d89125a2f1424e6f6eb7f3fc7ee6326f78c72b",
+    "valid-full other 2caf3c34-6939-4b92-89c4-89f7a2b6f8bd": "ccef00753f32460fa0d03179064df28534a777188adff8857c9e2a502589b49c",
+    "second row of the receipt none": "c765c6c3be0ab7191e492635a901d63a012e891555c766ff4daa9516480af722",
+    "second row of the receipt other": "9ff14f9f83003f9b7d68f56375fabd79b185f9a6199640b029280a642a4ccc4f",
+    "bound :halted own": "886dd71e3c1b2e5ea7e7f574a8689ef3407e3c70eefdd77760210329748d48b8",
+    "bound :halted other": "d70b9abd13549bd451b0805c1c309c309ffda61a134c788f516c6a91fdc86e88",
+    "second allow binds": "903388d56f88a0dd5e0881a899ffa3cd8cceb3a500a23152f97a9d4eea6b94b3",
+    "refused duplicate c1 none": "71dcd6f00912fbea0f354e1fe5079d0d4dc1f55a1a459f5352cd879614b46150",
+    "refused duplicate c1 other": "0f8eb279aaec7c7ca09f3447560840991d07f0420c69d348ef962418e27a3ae1",
+    "refused duplicate s1 none": "0c03efa870b2ceeaa0e13e37db7e9c845e5b7de28474490b687eeb6fc0b106bb",
+    "refused duplicate s1 other": "ac64dcd4f55895a5214fa0250ae2d7859a7231fcdc900c4c4e663770fde7a84c",
+    "deny without a row": "eca9cbc5fcab1480288a7ab3d83b6bf9808fadece158c3cfa8d0d3bf2d5c799e",
+    "bound :threw other": "257b308250712f34c0935d217cae11843ef7f1e323e98f5c638dc4995d89877b",
+    "bound :threw own": "ad76b6c51d72ca40a546ea7c261a3f574831a439744ee7989f196a88e33c1ff4",
+  };
+
+  function sameAsBase(label: string, res: ExplainResult): void {
+    assert.ok(BASE_ANSWERS[label], `no base answer for ${label}`);
+    assert.equal(sha256Text(JSON.stringify(res)), BASE_ANSWERS[label], `${label}: ${JSON.stringify(res)}`);
+  }
+
   it("balanced before and after: valid-full (nothing, other extract, own extract), multi-row stored receipt, bound :halted, third-party, second allow binds, refused duplicate, deny without row, bound :threw", async () => {
     delete process.env.VERAX_RECORD_PUBKEY_PIN;
 
@@ -3295,6 +3324,7 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
           const withOther = await explain(fl, ref, { ...VALID_FULL_OPTS, extract: other.receipt! });
           assert.equal(withOther.balanced, true, `valid-full other ${ref}`);
           assert.equal(withOther.finding.code, null, `valid-full other code ${ref}`);
+          sameAsBase(`valid-full other ${ref}`, withOther);
 
           const own = receiptEffects.find((e) => e.row.ref === ref);
           if (own) {
@@ -3332,9 +3362,11 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
         const noExt = await explain(fl, "r1", PINNED_OPTS);
         assert.equal(noExt.balanced, true);
         assert.equal(noExt.finding.code, null);
+        sameAsBase("second row of the receipt none", noExt);
         const withOther = await explain(fl, "r1", { ...PINNED_OPTS, extract: otherExtract });
         assert.equal(withOther.balanced, true);
         assert.equal(withOther.finding.code, null);
+        sameAsBase("second row of the receipt other", withOther);
       } finally {
         fl.close();
       }
@@ -3361,6 +3393,7 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
           const res = await explain(fl, "r1", opts);
           assert.equal(res.balanced, true, `bound :halted ${label}`);
           assert.equal(res.finding.code, null, `bound :halted code ${label}`);
+          sameAsBase(`bound :halted ${label}`, res);
         }
       } finally {
         fl.close();
@@ -3414,6 +3447,7 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
         const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: otherExtract });
         assert.equal(res.balanced, true);
         assert.equal(res.finding.code, null);
+        sameAsBase("second allow binds", res);
       } finally {
         fl.close();
       }
@@ -3436,6 +3470,7 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
             const res = await explain(fl, ref, opts);
             assert.equal(res.balanced, true, `refused-dup ${ref} ${label}`);
             assert.equal(res.finding.code, null, `refused-dup code ${ref} ${label}`);
+            sameAsBase(`refused duplicate ${ref} ${label}`, res);
           }
         }
       } finally {
@@ -3456,6 +3491,7 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
         const res = await explain(fl, "d1", PINNED_OPTS);
         assert.equal(res.balanced, true);
         assert.equal(res.finding.code, null);
+        sameAsBase("deny without a row", res);
       } finally {
         fl.close();
       }
@@ -3479,12 +3515,14 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
         const withOther = await explain(fl, "r1", { ...PINNED_OPTS, extract: otherExtract });
         assert.equal(withOther.balanced, true);
         assert.equal(withOther.finding.code, null);
+        sameAsBase("bound :threw other", withOther);
 
         const withOwn = await explain(fl, "r1", PINNED_OPTS);
         assert.equal(withOwn.balanced, false);
         assert.equal(withOwn.finding.code, "effect-mismatch");
         assert.ok(withOwn.finding.detail?.includes(threwHash), withOwn.finding.detail ?? "");
         assert.equal(withOwn.finding.summary, "audit: 1 finding(s) → FAIL");
+        sameAsBase("bound :threw own", withOwn);
       } finally {
         fl.close();
       }
