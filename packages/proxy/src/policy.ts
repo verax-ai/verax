@@ -2,6 +2,7 @@ import { parseIJson } from "@cedulon/core";
 import { dataClassMapHasLocal, parseDataClassMap } from "./data-classes.ts";
 import { defaultDiskFreeBytes } from "./disk.ts";
 import { sha256Canonical } from "./hash.ts";
+import type { SigningProfile } from "./signing-profile.ts";
 import { parseToolLabelMap } from "./tool-labels.ts";
 import type {
   DataClassChoice,
@@ -765,8 +766,17 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
     if (rule.tool !== "spend" || !rule.spend?.descriptors) continue;
     for (const payee of rule.spend.payees) descriptorsByPayee[payee] = rule.spend.descriptors;
   }
+  const hashes = new Map<SigningProfile, string>();
   return {
     hash,
+    hashUnder(profile: SigningProfile): string {
+      let under = hashes.get(profile);
+      if (under === undefined) {
+        under = profile.digest(document);
+        hashes.set(profile, under);
+      }
+      return under;
+    },
     descriptorsByPayee,
     dayOffsetMinutes: spendRule?.spend?.dayOffsetMinutes ?? 0,
     approvalTtlMs: document.approvalTtlMs ?? DEFAULT_APPROVAL_TTL_MS,

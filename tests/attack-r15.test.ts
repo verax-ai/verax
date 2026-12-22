@@ -180,7 +180,7 @@ describe("attack R15", () => {
     const dir = ownerDir("verax-r15-verify-");
     const witness = ed25519();
     const third = ed25519();
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let witnessed = 0;
     let issued = 0;
     ledger.remoteWitness = async (row, resultHash) => {
@@ -192,7 +192,6 @@ describe("attack R15", () => {
     try {
       const proxy = createProxy({
         policy: loadPolicy(GET_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_700_000_000_000,
@@ -216,7 +215,7 @@ describe("attack R15", () => {
     assert.equal(mixed.witnessTrust.publicKeyPem?.includes("BEGIN PUBLIC KEY"), true);
     assert.match(mixed.witnessTrust.note, /not that the key was ever trusted/);
 
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     again.remoteWitness = async (row, resultHash) => {
       const signed = signEffectAttestation(row, "same-org", resultHash, third);
       return { witnessClass: "same-org", ...signed };
@@ -224,7 +223,6 @@ describe("attack R15", () => {
     try {
       const proxy = createProxy({
         policy: loadPolicy(GET_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: again,
         now: () => 1_700_000_000_100,
@@ -302,13 +300,12 @@ describe("attack R15", () => {
     const hold = async (prefix: string, policyDoc: Record<string, unknown>): Promise<{ dir: string; hash: string }> => {
       const dir = ownerDir(prefix);
       const signers = loadOrCreateSigners(dir);
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       const today = new Date();
       let clock = Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()) - 3_600_000;
       let i = 0;
       const proxy = createProxy({
         policy: loadPolicy(policyDoc),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => clock,
@@ -389,10 +386,9 @@ describe("attack R15", () => {
   it("R15-7 a halted state directory refuses approval and leaves the row pending", async () => {
     const dir = ownerDir("verax-r15-halted-");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(spendDoc(false)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -416,11 +412,10 @@ describe("attack R15", () => {
     assert.ok(defer);
     ledger.close();
     writeFileSync(join(dir, "halted"), "", { encoding: "utf8" });
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       const result = await approvePending({
         ledger: again,
-        recordSigner: signers.recordSigner,
         now: () => Date.now(),
         nonce: () => "allow-1",
         ref: defer.claims.ref!,
@@ -437,7 +432,6 @@ describe("attack R15", () => {
         async (cmd) => {
           await approvePending({
             ledger: again,
-            recordSigner: signers.recordSigner,
             now: () => Date.now(),
             nonce: () => "allow-2",
             ref: cmd.ref,

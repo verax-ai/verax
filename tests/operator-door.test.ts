@@ -1741,11 +1741,10 @@ describe("operator door", () => {
       await shut();
 
       const defer = decisionsIn(body.stateDir).find((record) => record.claims.ref === row!.ref && record.claims.decision === "defer")!;
-      const ledger = new FileLedger(body.stateDir);
+      const ledger = new FileLedger(body.stateDir, { recordSigner: loadOrCreateSigners(body.stateDir).recordSigner });
       try {
         const outcome = await approvePending({
           ledger,
-          recordSigner: loadOrCreateSigners(body.stateDir).recordSigner,
           now: () => Date.now(),
           nonce: () => crypto.randomUUID(),
           ref: row!.ref,

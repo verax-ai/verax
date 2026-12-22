@@ -7,14 +7,14 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { approvePending } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
 import { FileLedger, ledgerFs } from "../src/ledger.ts";
 import { createProxy } from "../src/proxy.ts";
 import { loadPolicy } from "../src/policy.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
+import type { DecisionClaims } from "../src/signing-profile.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, appendTestRecord, queuedNonce, tickingNow } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const worker = join(here, "ledger-perf-worker.ts");
@@ -24,26 +24,20 @@ type HandleSync = {
   sync: (...args: unknown[]) => Promise<unknown>;
 };
 
-function cheapRecord(i: number, prev: string | null): SignedDecisionRecord {
+function cheapRecord(i: number): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: "00".repeat(32),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `perf-${i}`,
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs: i,
-      nonce: `perf-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-    encoding: "cose",
-    coseHex: i.toString(16).padStart(128, "0"),
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: "00".repeat(32),
+    decision: "allow",
+    reasonCode: "allow",
+    ref: `perf-${i}`,
+    effectClass: "memory.get",
+    effectHash: "11".repeat(32),
+    timestampMs: i,
+    nonce: `perf-${i}`,
   };
 }
 
@@ -65,7 +59,7 @@ describe("B8 FileLedger append cost and durability", () => {
 
   it("chained append does not reread decisions.jsonl", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-reread-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let reads = 0;
     const origRead = ledgerFs.readFile.bind(ledgerFs);
     const origReadSync = ledgerFs.readFileSync.bind(ledgerFs);
@@ -79,7 +73,7 @@ describe("B8 FileLedger append cost and durability", () => {
     }) as typeof ledgerFs.readFileSync;
     try {
       for (let i = 0; i < 200; i += 1) {
-        await ledger.appendDecisionChained((prev) => cheapRecord(i, prev));
+        await appendTestRecord(ledger, cheapRecord(i));
       }
       assert.equal(reads, 0, `decision rereads during append: ${reads}`);
     } finally {
@@ -103,10 +97,11 @@ describe("B8 FileLedger append cost and durability", () => {
       return origSync.apply(this, args);
     };
     const dir = mkdtempSync(join(tmpdir(), "verax-fsync-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
-      await ledger.appendDecision(cheapRecord(0, null));
-      await ledger.appendDecision(cheapRecord(1, "aa".repeat(32)));
+      // Each decision is two durable lines: its inputs row, then the record.
+      await appendTestRecord(ledger, cheapRecord(0));
+      await appendTestRecord(ledger, cheapRecord(1));
       await ledger.appendEffect(
         {
           ref: "e1",
@@ -117,7 +112,7 @@ describe("B8 FileLedger append cost and durability", () => {
         "self",
         "33".repeat(32),
       );
-      assert.equal(syncs, 3, `fsync count ${syncs} (want 1 per append)`);
+      assert.equal(syncs, 5, `fsync count ${syncs} (want 1 per durable line: 2 inputs rows, 2 records, 1 effect)`);
     } finally {
       proto.sync = origSync;
       ledger.close();
@@ -138,11 +133,10 @@ describe("B8 FileLedger append cost and durability", () => {
       return origSync.apply(this, args);
     };
     const dir = mkdtempSync(join(tmpdir(), "verax-inputs-fsync-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -170,7 +164,7 @@ async function measureApprove(fill: number): Promise<{
   explainReads: number;
 }> {
   const dir = mkdtempSync(join(tmpdir(), "verax-resolve-cost-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   const approvePolicy = loadPolicy({
     version: 1,
     default: "deny",
@@ -190,7 +184,6 @@ async function measureApprove(fill: number): Promise<{
   let n = 0;
   const proxy = createProxy({
     policy: approvePolicy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_000, 10),
@@ -228,7 +221,6 @@ async function measureApprove(fill: number): Promise<{
       t0 = performance.now();
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(10_000, 10),
         nonce: queuedNonce(["a5"]),
         ref: "r5",
@@ -299,7 +291,7 @@ describe("S1F resolvedBy cost", () => {
 describe("S2-5 spend-reauth requestHash index", () => {
   it("reauth lookup does not reread decisions.jsonl after 600 records", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-reauth-cost-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const spendPolicy = loadPolicy({
       version: 1,
       default: "deny",
@@ -319,7 +311,7 @@ describe("S2-5 spend-reauth requestHash index", () => {
     const args = { amountMinor: 125_050, currency: "TRY", payee: "true-ads", reference: "verax:d1", _ref: "p1" };
     try {
       for (let i = 0; i < 600; i += 1) {
-        await ledger.appendDecisionChained((prev) => cheapRecord(i, prev));
+        await appendTestRecord(ledger, cheapRecord(i));
       }
       const origEffect = ledger.appendEffect.bind(ledger);
       let skip = true;
@@ -332,7 +324,6 @@ describe("S2-5 spend-reauth requestHash index", () => {
       };
       const proxy = createProxy({
         policy: spendPolicy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(1_000, 10),
@@ -345,7 +336,6 @@ describe("S2-5 spend-reauth requestHash index", () => {
         () =>
           approvePending({
             ledger,
-            recordSigner: RECORD_SIGNER,
             now: tickingNow(10_000, 10),
             nonce: queuedNonce(["a1"]),
             ref: "p1",

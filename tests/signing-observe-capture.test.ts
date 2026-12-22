@@ -475,32 +475,32 @@ describe("signing observe capture", () => {
   it("does not name FileLedger.decisions as the verifier of a record read from the ledger", async () => {
     const dir = localObserveDir();
     const ledgerDir = mkdtempSync(join(tmpdir(), "verax-ledger-observe-"));
-    const ledger = new FileLedger(ledgerDir);
+    const pair = generateKeyPairSync("ed25519");
+    const privateKeyPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const publicKeyPem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const ledger = new FileLedger(ledgerDir, { recordSigner: { privateKeyPem, publicKeyPem } });
     try {
       installSigningObserve();
-      const pair = generateKeyPairSync("ed25519");
-      const privateKeyPem = pair.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-      const publicKeyPem = pair.publicKey.export({ type: "spki", format: "pem" }).toString();
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "tool",
-            requestHash: "a".repeat(64),
-            policyHash: "b".repeat(64),
-            inputsHash: "c".repeat(64),
-            decision: "allow",
-            reasonCode: "allowed",
-            ref: "r1",
-            effectHash: "d".repeat(64),
-            effectClass: "tool",
-            timestampMs: 1,
-            nonce: "r1",
-            prevRecordHash: prev,
-          },
-          privateKeyPem,
-          publicKeyPem,
-        ),
+      const profile = ledger.signingProfile();
+      const inputs = { principal: { brain: "brain-1", scopes: [] }, inputs: [] };
+      const inputsHash = profile.digest(inputs);
+      await ledger.appendDecisionChained(
+        profile,
+        { ref: "r1", inputs, inputsHash },
+        () => ({
+          decider: "verax-proxy",
+          subject: "tool",
+          requestHash: "a".repeat(64),
+          policyHash: "b".repeat(64),
+          inputsHash,
+          decision: "allow",
+          reasonCode: "allowed",
+          ref: "r1",
+          effectHash: "d".repeat(64),
+          effectClass: "tool",
+          timestampMs: 1,
+          nonce: "r1",
+        }),
       );
       const rows = await ledger.decisions();
       assert.equal(rows.length, 1);
@@ -1001,12 +1001,11 @@ describe("signing observe classifier tool names", () => {
     const { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } = await import("../packages/proxy/tests/helpers.ts");
     const dir = localObserveDir();
     const ledgerDir = mkdtempSync(join(tmpdir(), "verax-tool-observe-"));
-    const ledger = new FileLedger(ledgerDir);
+    const ledger = new FileLedger(ledgerDir, { recordSigner: RECORD_SIGNER });
     try {
       installSigningObserve();
       const proxy = createProxy({
         policy: loadPolicy({ version: 1, default: "deny", rules: [] }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),

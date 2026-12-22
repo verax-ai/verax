@@ -60,11 +60,10 @@ async function pinnedWeights(t: TestContext) {
 
 it("signs a model denial and skips dispatch when weights change during admission", async (t) => {
   const { weights, gate } = await pinnedWeights(t);
-  const ledger = new MemoryLedger();
+  const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
   let runs = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(),
@@ -101,13 +100,12 @@ it("signs a model denial and skips dispatch when weights change during admission
 
 it("signs the expected and measured digests on a model refusal and shows both in verify and explain", async (t) => {
   const { weights, stateDir, gate } = await pinnedWeights(t);
-  const ledger = new FileLedger(stateDir);
+  const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER });
   const ref = "model-refusal";
   writeFileSync(weights, changed);
   try {
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

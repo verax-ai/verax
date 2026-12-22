@@ -41,11 +41,10 @@ const sender = { brain: "brain-1", scopes: new Set(["verax:act", "verax:read"]) 
 
 describe("S3 egress allow-list", () => {
   it("egress-blocked: a host not on the list is a signed deny and does not call inner", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy(SEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -68,10 +67,9 @@ describe("S3 egress allow-list", () => {
   });
 
   it("egress-host-missing: a marked tool whose extractor returns no host fails closed", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy(SEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -86,11 +84,10 @@ describe("S3 egress allow-list", () => {
 
   it("allowed host: message.send writes the outbox and does not open a network", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-outbox-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy(SEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_000, 10),
@@ -124,10 +121,9 @@ describe("S3 egress allow-list", () => {
   });
 
   it("a to value with no @ is egress-host-missing, not a bare host", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy(SEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

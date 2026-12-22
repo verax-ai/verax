@@ -17,6 +17,7 @@ import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
 import type { ExplainOpts, ExplainPair, ExplainResult, ExplainWarning, InputsLog, Ledger, LedgerEffect } from "./types.ts";
 import { decisionModelFrom } from "./model-record.ts";
 import { resultRecordIsMismatch } from "./verify-ledger.ts";
+import { CLASSIC_PROFILE } from "./signing-profile.ts";
 
 async function pairFor(
   ledger: Ledger,
@@ -394,6 +395,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       resultHashByRef,
       effectClassByRef,
       namedCount,
+      // Every record is classic until a ledger holds a transition record.
+      CLASSIC_PROFILE,
     );
   }
   if (inputsMissing) conditions.push("inputs document missing");

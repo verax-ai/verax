@@ -63,12 +63,11 @@ describe("black box P1-k: halt between allow and run, honest CLI resume, resume 
     const state = mkdtempSync(join(tmpdir(), "verax-bbp1k-"));
     try {
       const armed = { on: false };
-      const ledger = haltOnAllow(new FileLedger(state), state, armed);
+      const ledger = haltOnAllow(new FileLedger(state, { recordSigner: RECORD_SIGNER }), state, armed);
       let innerCalls = 0;
       let n = 0;
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

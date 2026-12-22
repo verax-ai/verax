@@ -21,7 +21,7 @@ if (!raw) {
 }
 const cases = JSON.parse(raw) as Case[];
 const base = loadPolicy({ version: 1, default: "deny", rules: [] });
-const ledger = new MemoryLedger();
+const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
 const proxy = createProxy({
   policy: {
     ...base,
@@ -31,7 +31,6 @@ const proxy = createProxy({
       return { decision: next.decision, reasonCode: next.reasonCode, rule: null };
     },
   },
-  recordSigner: RECORD_SIGNER,
   effectSigner: EFFECT_SIGNER,
   ledger,
   now: tickingNow(),

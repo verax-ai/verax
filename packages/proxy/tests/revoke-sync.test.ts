@@ -34,11 +34,10 @@ function inputsFor(dir: string, ref: string): DecisionInputs {
   return found;
 }
 
-function open(dir: string, ledger = new FileLedger(dir)) {
+function open(dir: string, ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER })) {
   let n = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_700_000_000_000, 10),
@@ -154,7 +153,7 @@ describe("token revocations in the ledger", () => {
   it("R8 an unreadable revocation list does not make every call read the ledger again", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-revoke-r8-"));
     mkdirSync(join(dir, "revoked-jti.jsonl"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let reads = 0;
     const counting = new Proxy(ledger, {
       get(target, prop) {
@@ -219,7 +218,7 @@ describe("token revocations in the ledger", () => {
   it("R6 twenty calls with a revocation file read decisions once", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-revoke-r6-"));
     revokeLine(dir, { jti: "first" });
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let reads = 0;
     const counting = new Proxy(ledger, {
       get(target, prop) {

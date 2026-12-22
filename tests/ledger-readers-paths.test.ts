@@ -127,7 +127,7 @@ describe("ledger readers: signed paths, views, large files", () => {
     assert.doesNotMatch(cliOut.join(""), /checkpoint-line-repeated-member/);
     const stop = "checkpoint-line-repeated-member:checkpoints.jsonl:1";
     const principal = { brain: "agent-1", scopes: new Set(["verax:read"]) };
-    const ledger = new FileLedger(repeated);
+    const ledger = new FileLedger(repeated, { recordSigner: RECORD_SIGNER });
     try {
       await assert.rejects(
         () => explain(ledger, ref),
@@ -135,7 +135,6 @@ describe("ledger readers: signed paths, views, large files", () => {
       );
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(1_700_000_000_000, 10),
@@ -157,13 +156,12 @@ describe("ledger readers: signed paths, views, large files", () => {
     } finally {
       ledger.close();
     }
-    const clean = new FileLedger(intact);
+    const clean = new FileLedger(intact, { recordSigner: RECORD_SIGNER });
     try {
       const shown = await explain(clean, ref);
       assert.equal(shown.unreadLines, undefined);
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: clean,
         now: tickingNow(1_700_000_000_000, 10),

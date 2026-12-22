@@ -146,6 +146,7 @@ import { anchorEntryHash, readAnchors } from "./anchors.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 import { sha256Canonical } from "./hash.ts";
+import { CLASSIC_PROFILE, fitsProfile, type SigningProfile } from "./signing-profile.ts";
 import { readCheckpointStatement } from "./signed-statement.ts";
 import { verifyCcfReceipt, verifyReceipt } from "./transparency-receipt.ts";
 import {
@@ -1351,13 +1352,18 @@ export type ResultRecordMeta = {
   resultClasses: unknown;
 };
 
-/** The same checks verifyLedger applies to a result record. */
+/**
+ * The same checks verifyLedger applies to a result record. `profile` is the
+ * record's signing profile, from its regime: `returnedHash` has that
+ * profile's width, as the writer computed it with the call's snapshot.
+ */
 export function resultRecordIsMismatch(
   rec: SignedDecisionRecord,
   meta: ResultRecordMeta,
   resultHashByRef: ReadonlyMap<string, string>,
   effectClassByRef: ReadonlyMap<string, string>,
   namedCount: number,
+  profile: SigningProfile,
 ): boolean {
   const expected = resultHashByRef.get(meta.resultOf);
   const decision = rec.claims.decision;
@@ -1371,7 +1377,7 @@ export function resultRecordIsMismatch(
     expected === undefined ||
     rec.claims.requestHash !== expected ||
     !effectOk ||
-    !resultClassesShapeOk(meta.resultClasses) ||
+    !resultClassesShapeOk(meta.resultClasses, profile) ||
     !subjectMatchesNamedCall(rec.claims.subject, effectClassByRef.get(meta.resultOf)) ||
     namedCount > 1
   );
@@ -1426,7 +1432,7 @@ function positiveIntMap(raw: unknown): boolean {
   return true;
 }
 
-function resultClassesShapeOk(raw: unknown): boolean {
+function resultClassesShapeOk(raw: unknown, profile: SigningProfile): boolean {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return false;
   const o = raw as {
     returnedHash?: unknown;
@@ -1434,7 +1440,7 @@ function resultClassesShapeOk(raw: unknown): boolean {
     withheld?: unknown;
     transcribed?: unknown;
   };
-  if (typeof o.returnedHash !== "string" || !/^[0-9a-f]{64}$/.test(o.returnedHash)) return false;
+  if (!fitsProfile(profile, o.returnedHash)) return false;
   if (!positiveIntMap(o.masked) || !positiveIntMap(o.withheld)) return false;
   if (typeof o.transcribed !== "number" || !Number.isInteger(o.transcribed) || o.transcribed < 0) {
     return false;
@@ -2527,6 +2533,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
         resultHashByRef,
         effectClassByRef,
         (namedByCall.get(meta.resultOf) ?? []).length,
+        // No ledger holds a transition record yet, so every record's regime is classic.
+        CLASSIC_PROFILE,
       )
     ) {
       problems.push(`result-record-mismatch ${ref}`);

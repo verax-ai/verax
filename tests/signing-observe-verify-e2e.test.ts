@@ -51,11 +51,10 @@ const taintPolicy = loadPolicy({
 describe("product reader verifies remaining decision types", () => {
   it("verifyLedger verifies an approval-model-refusal record", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-observe-refusal-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: approvePolicy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -69,7 +68,6 @@ describe("product reader verifies remaining decision types", () => {
       assert.match(held.content[0]?.text ?? "", /deferred:approval-required:hold-1/);
       const outcome = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 100,
         nonce: () => "refuse-1",
         ref: "hold-1",
@@ -107,11 +105,10 @@ describe("product reader verifies remaining decision types", () => {
 
   it("verifyLedger verifies a taint-clear-decision record", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-observe-taint-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: taintPolicy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),

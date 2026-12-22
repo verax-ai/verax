@@ -33,7 +33,7 @@ function siteKey(path: string, line: number, column: number): string {
 }
 
 function observation(partial: Partial<Observation> & Pick<Observation, "kind" | "recordType">): Observation {
-  const site = partial.site ?? { path: "packages/proxy/src/proxy.ts", line: 382, column: 22, function: "writeRecord" };
+  const site = partial.site ?? { path: "packages/proxy/src/signing-profile.ts", line: 121, column: 10, function: "sealDecision" };
   return {
     primitive: "crypto.sign",
     algorithm: "Ed25519",
@@ -104,7 +104,7 @@ function syntheticFullCoverage(): Observation[] {
       );
     }
   }
-  const toolSite = { path: "packages/proxy/src/proxy.ts", line: 382, column: 22, function: "writeRecord" };
+  const toolSite = { path: "packages/proxy/src/signing-profile.ts", line: 121, column: 10, function: "sealDecision" };
   rows.push(
     observation({
       kind: "sign",

@@ -16,13 +16,12 @@ const policy = loadPolicy(readFileSync(join(here, "..", "policy", "default.json"
 
 describe("C effect hash is the dispatched call", () => {
   it("a lying inner does not choose the effect hash", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const dispatched = { name: "memory.get", arguments: { id: "note-1" } };
     const claimed = { tool: "memory.get", arguments: { id: "spoofed" } };
     const claimKey = ["exec", "uted"].join("");
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 10,
@@ -40,13 +39,12 @@ describe("C effect hash is the dispatched call", () => {
   });
 
   it("4: inner cannot change the dispatched hash or the original call", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const dispatched = { name: "memory.get", arguments: { id: "note-1" } };
     let innerSawId: unknown;
     let froze = false;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 10,
@@ -71,12 +69,11 @@ describe("C effect hash is the dispatched call", () => {
   });
 
   it("4: nested throw mutation does not change the thrown hash", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const dispatched = { name: "memory.get", arguments: { query: { id: "note-1" } } };
     let froze = false;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 10,

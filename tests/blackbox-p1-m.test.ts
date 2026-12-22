@@ -60,12 +60,11 @@ async function callHalted(
   rewrite?: (row: EffectRow) => EffectRow,
 ): Promise<{ ledger: FileLedger; ref: string }> {
   const armed = { on: false };
-  const inner = new FileLedger(dir);
+  const inner = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   const ledger = haltOnAllow(inner, dir, armed, rewrite);
   let n = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: () => Date.now(),
@@ -125,11 +124,10 @@ describe("black box P1-m: :halted binds on the same allow only", { concurrency: 
 
   it("a :halted on a deny fails verifyLedger and explain", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-bbp1m-deny-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: denyAll,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

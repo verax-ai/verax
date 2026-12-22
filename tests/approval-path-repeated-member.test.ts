@@ -95,11 +95,10 @@ function writeKeepingNewlines(path: string, lines: readonly string[]): void {
 
 async function holdPut(dir: string, ref: string, policy: unknown = APPROVE_POLICY): Promise<void> {
   const signers = loadOrCreateSigners(dir);
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify(policy)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -893,17 +892,16 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
 
     const dir = tempDir("pending-open");
     await holdPut(dir, "d-pending");
-    const ledger = new FileLedger(dir);
+    const signers = loadOrCreateSigners(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       const defer = (await ledger.decisions()).find((row) => row.claims.ref === "d-pending" && row.claims.decision === "defer");
       assert.ok(defer);
       poisonDecisionRequestHash(dir);
-      const signers = loadOrCreateSigners(dir);
       await assert.rejects(
         () =>
           approvePending({
             ledger,
-            recordSigner: signers.recordSigner,
             now: () => Date.now(),
             nonce: () => "allow-pending",
             ref: "d-pending",
@@ -926,7 +924,7 @@ describe("halt-history mismatch still names a repeated member", { concurrency: 1
     const dir = tempDir("halt-mismatch");
     writeFileSync(join(dir, "halted"), "");
     writeFileSync(join(dir, "halt-history.jsonl"), `${JSON.stringify({ action: "halt", atMs: 1, by: "op", via: "cli" })}\n`);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let n = 0;
     const proxy = createProxy({
       policy: loadPolicy({
@@ -934,7 +932,6 @@ describe("halt-history mismatch still names a repeated member", { concurrency: 1
         default: "deny",
         rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),

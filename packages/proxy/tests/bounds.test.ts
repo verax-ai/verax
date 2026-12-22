@@ -22,10 +22,9 @@ function policyOf(limits: Record<string, unknown>) {
 
 describe("S3 damage limits", () => {
   it("rate-limited: only allow and defer count; a deny does not", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: policyOf({ ratePerMinute: 1 }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),
@@ -46,11 +45,10 @@ describe("S3 damage limits", () => {
   it("unreadable FileLedger counts fail closed as rate-limited", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-counts-"));
     writeFileSync(join(dir, "decisions.jsonl"), "{not-json\n", { encoding: "utf8" });
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     assert.equal(ledger.countsReadable, false);
     const proxy = createProxy({
       policy: policyOf({ ratePerMinute: 100 }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -66,11 +64,10 @@ describe("S3 damage limits", () => {
   });
 
   it("unreadable ledger counts fail closed as rate-limited", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     (ledger as { countsReadable?: boolean }).countsReadable = false;
     const proxy = createProxy({
       policy: policyOf({ ratePerMinute: 100 }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -82,10 +79,9 @@ describe("S3 damage limits", () => {
   });
 
   it("daily-limited is a signed deny", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: policyOf({ dailyMax: 1 }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),
@@ -99,12 +95,11 @@ describe("S3 damage limits", () => {
 
   it("ledger-disk-low is a signed deny when the probe is low", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-disk-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const orig = diskProbe.freeBytes;
     diskProbe.freeBytes = (probeDir) => (probeDir === dir ? 1024 : orig(probeDir));
     const proxy = createProxy({
       policy: policyOf({ diskFreeBytes: 64 * 1024 * 1024 }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -124,7 +119,7 @@ describe("S3 damage limits", () => {
 
   it("unrecorded disk deny throws LedgerDenyUnrecorded and does not drop silently", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-disk-507-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const orig = diskProbe.freeBytes;
     diskProbe.freeBytes = (probeDir) => (probeDir === dir ? 0 : orig(probeDir));
     const origAppend = ledger.appendDecisionChained.bind(ledger);
@@ -133,7 +128,6 @@ describe("S3 damage limits", () => {
     };
     const proxy = createProxy({
       policy: policyOf({}),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -160,10 +154,9 @@ describe("S3 damage limits", () => {
   it("halted still appends a signed deny", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-halt-"));
     writeFileSync(join(dir, "halted"), "", { encoding: "utf8" });
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: policyOf({}),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -192,12 +185,11 @@ describe("S3 damage limits", () => {
   it("halted wins over a zero disk probe and still appends", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-halt-disk-"));
     writeFileSync(join(dir, "halted"), "", { encoding: "utf8" });
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const orig = diskProbe.freeBytes;
     diskProbe.freeBytes = (probeDir) => (probeDir === dir ? 0 : orig(probeDir));
     const proxy = createProxy({
       policy: policyOf({ diskFreeBytes: 64 * 1024 * 1024 }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -233,9 +225,8 @@ describe("S3 damage limits", () => {
     try {
       createProxy({
         policy: policyOf({}),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
-        ledger: new MemoryLedger(),
+        ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
         now: tickingNow(),
         nonce: queuedNonce(["warn-1"]),
         inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
@@ -253,10 +244,9 @@ describe("S3 damage limits", () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-halt-resume-"));
     const haltPath = join(dir, "halted");
     writeFileSync(haltPath, "", { encoding: "utf8" });
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: policyOf({}),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

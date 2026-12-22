@@ -36,7 +36,7 @@ export class MemoryInputsLog implements InputsLog {
 export class FileInputsLog implements InputsLog {
   private readonly dir: string;
   private readonly resolve: (() => { active: string; all: string[] }) | undefined;
-  private readonly note: ((ref: string, inputs: DecisionInputs) => void) | undefined;
+  private readonly note: ((ref: string, inputs: DecisionInputs, inputsHash: string) => void) | undefined;
   private readonly ledger: object | undefined;
   private readonly guardOwned: (() => void) | undefined;
   private sealed = false;
@@ -45,7 +45,7 @@ export class FileInputsLog implements InputsLog {
   constructor(
     dir: string,
     resolve?: () => { active: string; all: string[] },
-    note?: (ref: string, inputs: DecisionInputs) => void,
+    note?: (ref: string, inputs: DecisionInputs, inputsHash: string) => void,
     bound?: { ledger?: object; guardOwned?: () => void },
   ) {
     this.dir = dir;
@@ -77,15 +77,16 @@ export class FileInputsLog implements InputsLog {
     return { active: root, all: [root] };
   }
 
-  async append(ref: string, inputs: DecisionInputs): Promise<void> {
+  /** The ledger's seam is the only writer; `inputsHash` is the hash it was handed. */
+  async append(ref: string, inputs: DecisionInputs, inputsHash?: string): Promise<void> {
     if (this.sealed && !(this.ledger !== undefined && ledgerWritesAdmitted(this.ledger))) {
       throw new Error("ledger-closed");
     }
     this.guardOwned?.();
     const run = appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`, () => {
-      // Handed to the ledger in memory: the decision that follows needs the
-      // principal for its index line and must not read this file back.
-      this.note?.(ref, inputs);
+      // Handed to the ledger in memory under the hash the decision that follows
+      // signs. A row written with no hash is not noted.
+      if (inputsHash !== undefined) this.note?.(ref, inputs, inputsHash);
     });
     this.inflight.add(run);
     try {
@@ -265,12 +266,15 @@ export function inputsLogFor(ledger: object): InputsLog {
   const bag = ledger as {
     dir?: unknown;
     inputsPaths?: () => { active: string; all: string[] };
-    noteInputs?: (ref: string, inputs: DecisionInputs) => void;
+    noteInputs?: (ref: string, inputs: DecisionInputs, inputsHash: string) => void;
     [STASH]?: InputsLog;
   };
   if (bag[STASH]) return bag[STASH];
   const resolve = typeof bag.inputsPaths === "function" ? () => bag.inputsPaths!() : undefined;
-  const note = typeof bag.noteInputs === "function" ? (ref: string, inputs: DecisionInputs) => bag.noteInputs!(ref, inputs) : undefined;
+  const note =
+    typeof bag.noteInputs === "function"
+      ? (ref: string, inputs: DecisionInputs, inputsHash: string) => bag.noteInputs!(ref, inputs, inputsHash)
+      : undefined;
   const host = bag as { guardOwnedWrite?: () => void };
   const guardOwned = typeof host.guardOwnedWrite === "function" ? () => host.guardOwnedWrite!() : undefined;
   const log =

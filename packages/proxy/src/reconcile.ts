@@ -13,6 +13,7 @@ import {
   type ApprovalRow,
 } from "./approvals.ts";
 import { sha256Canonical } from "./hash.ts";
+import { CLASSIC_PROFILE, type SigningProfile } from "./signing-profile.ts";
 import type { DecisionInputs } from "./types.ts";
 import { LedgerRepeatedMemberError } from "./ledger.ts";
 import { ledgerLineVerdict, readLedgerLines, splitLedgerLines } from "./ledger-lines.ts";
@@ -500,6 +501,7 @@ export async function approvalDiskBinding(
   stateDir: string,
   row: ApprovalRow,
   defer: { requestHash: string; inputsHash?: string },
+  profile: SigningProfile = CLASSIC_PROFILE,
 ): Promise<ApprovalDiskBinding> {
   let requestHash: string | undefined;
   let inputsHash: string | undefined;
@@ -545,7 +547,7 @@ export async function approvalDiskBinding(
     }
   }
   const bound =
-    typeof requestHash === "string" && requestHash !== "" && approvalArgsBound(row, requestHash, forwarded);
+    typeof requestHash === "string" && requestHash !== "" && approvalArgsBound(row, requestHash, forwarded, profile);
   let signed: ApprovalDiskBinding["signed"] = null;
   const deferInputsHash = defer.inputsHash ?? inputsHash;
   if (deferInputsHash === undefined) {

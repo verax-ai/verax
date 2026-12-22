@@ -2,12 +2,11 @@ import { createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { signDecisionRecord } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
-import { sha256Canonical } from "./hash.ts";
 import type { LedgerWriter } from "./ledger.ts";
-import type { DecisionInputs, InputsLog, OperatorRemovalInput, RecordSigner } from "./types.ts";
+import type { PolicyHashOf } from "./signing-profile.ts";
+import type { DecisionInputs, InputsLog, OperatorRemovalInput } from "./types.ts";
 
 /**
  * Same directory as `packages/body/src/operator-credentials.ts`. The directory
@@ -72,8 +71,7 @@ export async function syncOperatorRemovalControl(opts: {
   stateDir: string;
   now: () => number;
   nonce: () => string;
-  policyHash: string;
-  recordSigner: RecordSigner;
+  policyHash: PolicyHashOf;
   inputsLog: InputsLog;
   decisions: () => Promise<SignedDecisionRecord[]>;
   memory: OperatorRemovalMemory;
@@ -169,8 +167,7 @@ async function replay(opts: {
 async function writeRemoval(
   opts: {
     nonce: () => string;
-    policyHash: string;
-    recordSigner: RecordSigner;
+    policyHash: PolicyHashOf;
     inputsLog: InputsLog;
     writer: LedgerWriter;
   },
@@ -182,28 +179,27 @@ async function writeRemoval(
     inputs: [],
     operatorRemoval,
   };
-  const inputsHash = sha256Canonical(inputs);
-  await opts.inputsLog.append(ref, inputs);
-  await opts.writer.appendDecisionChained((prevRecordHash) =>
-    signDecisionRecord(
-      {
-        decider: "verax-proxy",
-        subject: SUBJECT,
-        requestHash: sha256Canonical(operatorRemoval),
-        policyHash: opts.policyHash,
-        inputsHash,
-        decision: "deny",
-        reasonCode: operatorRemoval.action === "remove" ? "passkey-removed" : "passkey-removal-undone",
-        ref,
-        effectHash: null,
-        effectClass: CONTROL_EFFECT,
-        timestampMs: operatorRemoval.atMs,
-        nonce: ref,
-        prevRecordHash,
-      },
-      opts.recordSigner.privateKeyPem,
-      opts.recordSigner.publicKeyPem,
-    ),
-    inputs,
+  // Every signed digest comes from one snapshot, taken before the first of them.
+  const profile = opts.writer.signingProfile();
+  const inputsHash = profile.digest(inputs);
+  const requestHash = profile.digest(operatorRemoval);
+  const policyHash = opts.policyHash(profile);
+  await opts.writer.appendDecisionChained(
+    profile,
+    { ref, inputs, inputsHash, inputsLog: opts.inputsLog },
+    () => ({
+      decider: "verax-proxy",
+      subject: SUBJECT,
+      requestHash,
+      policyHash,
+      inputsHash,
+      decision: "deny",
+      reasonCode: operatorRemoval.action === "remove" ? "passkey-removed" : "passkey-removal-undone",
+      ref,
+      effectHash: null,
+      effectClass: CONTROL_EFFECT,
+      timestampMs: operatorRemoval.atMs,
+      nonce: ref,
+    }),
   );
 }

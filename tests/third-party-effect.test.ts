@@ -50,8 +50,8 @@ function receipt(ref = "tp", signer = keys, change?: (b: EffectExtractClaims) =>
   return signEffectExtract(body, signer.privateKeyPem, signer.publicKeyPem);
 }
 async function memory(ex?: SignedEffectExtract) {
-  const ledger = new MemoryLedger();
-  const proxy = createProxy({ ledger, policy: loadPolicy(policyDoc), recordSigner: RECORD_SIGNER, effectSigner: EFFECT_SIGNER,
+  const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
+  const proxy = createProxy({ ledger, policy: loadPolicy(policyDoc), effectSigner: EFFECT_SIGNER,
     now: () => 100, nonce: () => "tp", inner: async () => ({ ...normal, ...(ex ? { effectReceipt: ex } : {}) }) });
   const result = await proxy.call(call, principal);
   return { ledger, result };

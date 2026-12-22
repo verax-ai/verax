@@ -71,7 +71,6 @@ function proxyOf(opts: {
   let innerCalls = 0;
   const proxy = createProxy({
     policy: loadPolicy(opts.policy ?? APPROVE_POLICY),
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger: opts.ledger,
     now: opts.now,
@@ -88,7 +87,7 @@ function proxyOf(opts: {
 
 describe("approval queue", () => {
   it("a: mode approve writes a signed chained defer and does not call inner", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, innerCalls } = proxyOf({
       ledger,
       now: tickingNow(100, 10),
@@ -112,14 +111,13 @@ describe("approval queue", () => {
   });
 
   it("b: approve is a second signed allow bound by requestHash", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow(100, 10);
     const { proxy } = proxyOf({ ledger, now, nonce: queuedNonce(["d1", "a1"]) });
     await proxy.call(putCall, principal);
     const defer = (await ledger.decisions())[0]!;
     const result = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a1"]),
       ref: "d1",
@@ -156,7 +154,7 @@ describe("approval queue", () => {
   });
 
   it("c: different arguments are a new defer", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy } = proxyOf({ ledger, now: tickingNow(), nonce: queuedNonce(["d1", "d2"]) });
     await proxy.call(putCall, principal);
     await proxy.call(
@@ -171,7 +169,7 @@ describe("approval queue", () => {
   });
 
   it("d: after TTL, approve writes deny expired", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 100;
     const { proxy } = proxyOf({
       ledger,
@@ -182,7 +180,6 @@ describe("approval queue", () => {
     t = 100 + 1_000 + 1;
     const result = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["e1"]),
       ref: "d1",
@@ -202,7 +199,7 @@ describe("approval queue", () => {
   });
 
   it("e: same _ref + same requestHash does not write a third record", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, innerCalls } = proxyOf({
       ledger,
@@ -213,7 +210,6 @@ describe("approval queue", () => {
     await proxy.call(call, principal);
     await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a1"]),
       ref: "idem-1",
@@ -234,7 +230,7 @@ describe("approval queue", () => {
   });
 
   it("f: same _ref + different args is deny ref-reuse under a new nonce", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy } = proxyOf({ ledger, now: tickingNow(), nonce: queuedNonce(["n-reuse"]) });
     await proxy.call({ ...putCall, arguments: { ...putCall.arguments, _ref: "same" } }, principal);
     const out = await proxy.call(
@@ -250,7 +246,7 @@ describe("approval queue", () => {
   });
 
   it("g: invalid _ref is deny ref-invalid with a generated ref", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy } = proxyOf({ ledger, now: tickingNow(), nonce: queuedNonce(["n-bad"]) });
     const out = await proxy.call(
       { ...putCall, arguments: { ...putCall.arguments, _ref: "bad ref!" } },
@@ -261,13 +257,12 @@ describe("approval queue", () => {
   });
 
   it("h: explain pair shows defer and allow", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy } = proxyOf({ ledger, now, nonce: queuedNonce(["d1"]) });
     await proxy.call(putCall, principal);
     await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a1"]),
       ref: "d1",
@@ -286,7 +281,7 @@ describe("approval queue", () => {
   });
 
   it("i: an interleaved decision still pairs and a second approve is refused", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy } = proxyOf({
       ledger,
@@ -302,7 +297,6 @@ describe("approval queue", () => {
     const defer = (await ledger.decisions())[0]!;
     const first = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a1"]),
       ref: "d1",
@@ -315,7 +309,6 @@ describe("approval queue", () => {
     assert.equal(first.ok, true);
     const second = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a2"]),
       ref: "d1",
@@ -339,7 +332,7 @@ describe("approval queue", () => {
   });
 
   it("j: a second _ref for the same command does not ride the first approval", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, innerCalls } = proxyOf({
       ledger,
@@ -351,7 +344,6 @@ describe("approval queue", () => {
     await proxy.call({ name: "memory.put", arguments: { ...args, _ref: "s2" } }, principal);
     await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a1"]),
       ref: "s1",
@@ -391,7 +383,7 @@ describe("approval queue", () => {
   });
 
   it("l: retry repairs the snapshot after updateStatus throws once", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, innerCalls } = proxyOf({ ledger, now, nonce: queuedNonce(["unused"]) });
     const call = { ...putCall, arguments: { ...putCall.arguments, _ref: "r1" } };
@@ -410,7 +402,6 @@ describe("approval queue", () => {
       () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now,
           nonce: queuedNonce(["a1"]),
           ref: "r1",
@@ -427,7 +418,6 @@ describe("approval queue", () => {
     assert.equal(innerCalls(), 1);
     const second = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["a2"]),
       ref: "r1",
@@ -446,7 +436,7 @@ describe("approval queue", () => {
   });
 
   it("m: expiry crash does not write a second expired record", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 100;
     const { proxy } = proxyOf({
       ledger,
@@ -513,7 +503,7 @@ describe("approval queue", () => {
   });
 
   it("o: lazy expiry written by the proxy claims via proxy", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 100;
     const { proxy } = proxyOf({
       ledger,
@@ -533,11 +523,10 @@ describe("approval queue", () => {
 
   it("p: an approval queued while the ledger was locked still claims via cli", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-drain-via-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(APPROVE_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(100, 1),
@@ -560,11 +549,10 @@ describe("approval queue", () => {
 
   it("p2: a queued command with no via is applied as cli-script", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-drain-via-old-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(APPROVE_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(100, 1),

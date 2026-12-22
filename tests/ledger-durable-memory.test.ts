@@ -14,7 +14,6 @@ import {
   decisionRecordHash,
   findDecisionRecordChainBreak,
   signDecisionRecord,
-  type SignedDecisionRecord,
 } from "@cedulon/core";
 
 import type { EffectRow } from "@cedulon/effect-extract";
@@ -30,6 +29,7 @@ import { FileInputsLog, inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, ledgerFs, lookupResolvedBy } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
+import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import type { DecisionInputs } from "../packages/proxy/src/types.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "../packages/proxy/tests/helpers.ts";
 
@@ -69,33 +69,27 @@ function countLines(path: string): number {
     .filter((l) => l !== "").length;
 }
 
-function signTestDecision(opts: {
+function testDecisionClaims(opts: {
   ref: string;
   decision: "allow" | "deny" | "defer";
   reasonCode: string;
   inputsHash: string;
-  prevRecordHash: string | null;
   timestampMs: number;
-}): SignedDecisionRecord {
-  return signDecisionRecord(
-    {
-      decider: "verax-proxy",
-      subject: "memory.put",
-      requestHash: sha256Canonical({ ref: opts.ref }),
-      policyHash: sha256Canonical(POLICY),
-      inputsHash: opts.inputsHash,
-      decision: opts.decision,
-      reasonCode: opts.reasonCode,
-      ref: opts.ref,
-      effectHash: opts.decision === "allow" ? sha256Canonical({ effect: opts.ref }) : null,
-      effectClass: "memory.put",
-      timestampMs: opts.timestampMs,
-      nonce: opts.ref,
-      prevRecordHash: opts.prevRecordHash,
-    },
-    RECORD_SIGNER.privateKeyPem,
-    RECORD_SIGNER.publicKeyPem,
-  );
+}): DecisionClaims {
+  return {
+    decider: "verax-proxy",
+    subject: "memory.put",
+    requestHash: sha256Canonical({ ref: opts.ref }),
+    policyHash: sha256Canonical(POLICY),
+    inputsHash: opts.inputsHash,
+    decision: opts.decision,
+    reasonCode: opts.reasonCode,
+    ref: opts.ref,
+    effectHash: opts.decision === "allow" ? sha256Canonical({ effect: opts.ref }) : null,
+    effectClass: "memory.put",
+    timestampMs: opts.timestampMs,
+    nonce: opts.ref,
+  };
 }
 
 function sampleInputs(resolves?: string): DecisionInputs {
@@ -198,11 +192,10 @@ function failSyncOnce(match: (path: string, flags: string) => boolean, err: Erro
 describe("memory follows durable ledger appends before later steps can fail", { concurrency: 1 }, () => {
   it("(a) failed index append on expired decision still records resolvedBy and prevents a second expired write", async () => {
     const dir = tempDir("index-fail");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let clock = 1_000;
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify(POLICY)),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => clock,
@@ -246,19 +239,21 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
   it("(b) failed evidence copy append on decision keeps counts and hash chain intact across reopen", async () => {
     const dir = tempDir("copy-decision-fail");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let durableHash = "";
     try {
+      const profile = ledger.signingProfile();
       const inp1 = sampleInputs();
-      const hash1 = sha256Canonical(inp1);
+      const hash1 = profile.digest(inp1);
       await ledger.appendDecisionChained(
-        (prev) => signTestDecision({ ref: "d1", decision: "allow", reasonCode: "ok", inputsHash: hash1, prevRecordHash: prev, timestampMs: 1_000 }),
-        inp1,
+        profile,
+        { ref: "d1", inputs: inp1, inputsHash: hash1 },
+        () => testDecisionClaims({ ref: "d1", decision: "allow", reasonCode: "ok", inputsHash: hash1, timestampMs: 1_000 }),
       );
       assert.equal(ledger.counts()?.decisions, 1);
 
       const inp2 = sampleInputs();
-      const hash2 = sha256Canonical(inp2);
+      const hash2 = profile.digest(inp2);
       const restore = failAppendFileSyncOnce(
         (key) => key.includes("/evidence-copy/") && key.endsWith("/decisions.jsonl"),
         new Error("copy-decisions-fail"),
@@ -266,18 +261,23 @@ describe("memory follows durable ledger appends before later steps can fail", { 
       try {
         await assert.rejects(
           () =>
-            ledger.appendDecisionChained((prev) => {
-              const rec = signTestDecision({
-                ref: "d2",
-                decision: "allow",
-                reasonCode: "ok",
-                inputsHash: hash2,
-                prevRecordHash: prev,
-                timestampMs: 2_000,
-              });
-              durableHash = decisionRecordHash(rec);
-              return rec;
-            }, inp2),
+            ledger.appendDecisionChained(
+              profile,
+              { ref: "d2", inputs: inp2, inputsHash: hash2 },
+              ({ prevRecordHash }) => {
+                const claims = testDecisionClaims({
+                  ref: "d2",
+                  decision: "allow",
+                  reasonCode: "ok",
+                  inputsHash: hash2,
+                  timestampMs: 2_000,
+                });
+                durableHash = decisionRecordHash(
+                  signDecisionRecord({ ...claims, prevRecordHash }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
+                );
+                return claims;
+              },
+            ),
           /copy-decisions-fail/,
         );
       } finally {
@@ -288,18 +288,21 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
       let seenPrev: string | null = null;
       const inp3 = sampleInputs();
-      const hash3 = sha256Canonical(inp3);
-      await ledger.appendDecisionChained((prev) => {
-        seenPrev = prev;
-        return signTestDecision({
-          ref: "d3",
-          decision: "allow",
-          reasonCode: "ok",
-          inputsHash: hash3,
-          prevRecordHash: prev,
-          timestampMs: 3_000,
-        });
-      }, inp3);
+      const hash3 = profile.digest(inp3);
+      await ledger.appendDecisionChained(
+        profile,
+        { ref: "d3", inputs: inp3, inputsHash: hash3 },
+        ({ prevRecordHash }) => {
+          seenPrev = prevRecordHash;
+          return testDecisionClaims({
+            ref: "d3",
+            decision: "allow",
+            reasonCode: "ok",
+            inputsHash: hash3,
+            timestampMs: 3_000,
+          });
+        },
+      );
 
       assert.equal(seenPrev, durableHash);
       assert.equal(ledger.counts()?.decisions, 3);
@@ -319,21 +322,23 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
   it("(c) failed evidence copy append on primary effect still marks hasPrimaryEffect and refuses a duplicate", async () => {
     const dir = tempDir("copy-effect-fail");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     try {
+      const profile = ledger.signingProfile();
       const inp = sampleInputs();
+      const inputsHash = profile.digest(inp);
       await ledger.appendDecisionChained(
-        (prev) =>
-          signTestDecision({
+        profile,
+        { ref: "e1", inputs: inp, inputsHash },
+        () =>
+          testDecisionClaims({
             ref: "e1",
             decision: "allow",
             reasonCode: "ok",
-            inputsHash: sha256Canonical(inp),
-            prevRecordHash: prev,
+            inputsHash,
             timestampMs: 1_000,
           }),
-        inp,
       );
 
       const restore = failAppendFileSyncOnce(
@@ -355,63 +360,13 @@ describe("memory follows durable ledger appends before later steps can fail", { 
     }
   });
 
-  it("(d) close fails after sync on appendDecision: memory holds resolvedBy, counts, and tailHash", async () => {
-    const dir = tempDir("close-append-decision");
-    const ledger = new FileLedger(dir);
-    const inputsLog = inputsLogFor(ledger);
-    try {
-      const inp = sampleInputs("hold-a");
-      const inpHash = sha256Canonical(inp);
-      await inputsLog.append("res-a", inp);
-
-      const signed = signTestDecision({
-        ref: "res-a",
-        decision: "deny",
-        reasonCode: "expired",
-        inputsHash: inpHash,
-        prevRecordHash: null,
-        timestampMs: 1_000,
-      });
-      const durableHash = decisionRecordHash(signed);
-
-      const restore = failCloseOnce(
-        (key, flags) => flags === "a" && key.endsWith("/decisions.jsonl"),
-        new Error("close-decision-fail"),
-      );
-      try {
-        await assert.rejects(() => ledger.appendDecision(signed), /close-decision-fail/);
-      } finally {
-        restore();
-      }
-
-      assert.deepEqual(lookupResolvedBy(ledger, "hold-a"), { kind: "expired", ref: "res-a" });
-      assert.equal(ledger.counts()?.decisions, 1);
-
-      let nextPrev: string | null = null;
-      const inp2 = sampleInputs();
-      await ledger.appendDecisionChained((prev) => {
-        nextPrev = prev;
-        return signTestDecision({
-          ref: "next-a",
-          decision: "allow",
-          reasonCode: "ok",
-          inputsHash: sha256Canonical(inp2),
-          prevRecordHash: prev,
-          timestampMs: 2_000,
-        });
-      }, inp2);
-      assert.equal(nextPrev, durableHash);
-    } finally {
-      await ledger.close();
-    }
-  });
-
   it("(d) close fails after sync on appendDecisionChained: memory holds resolvedBy, counts, and tailHash", async () => {
     const dir = tempDir("close-append-chained");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
+      const profile = ledger.signingProfile();
       const inp = sampleInputs("hold-b");
-      const inpHash = sha256Canonical(inp);
+      const inpHash = profile.digest(inp);
       let durableHash = "";
 
       const restore = failCloseOnce(
@@ -421,18 +376,23 @@ describe("memory follows durable ledger appends before later steps can fail", { 
       try {
         await assert.rejects(
           () =>
-            ledger.appendDecisionChained((prev) => {
-              const rec = signTestDecision({
-                ref: "res-b",
-                decision: "deny",
-                reasonCode: "expired",
-                inputsHash: inpHash,
-                prevRecordHash: prev,
-                timestampMs: 1_000,
-              });
-              durableHash = decisionRecordHash(rec);
-              return rec;
-            }, inp),
+            ledger.appendDecisionChained(
+              profile,
+              { ref: "res-b", inputs: inp, inputsHash: inpHash },
+              ({ prevRecordHash }) => {
+                const claims = testDecisionClaims({
+                  ref: "res-b",
+                  decision: "deny",
+                  reasonCode: "expired",
+                  inputsHash: inpHash,
+                  timestampMs: 1_000,
+                });
+                durableHash = decisionRecordHash(
+                  signDecisionRecord({ ...claims, prevRecordHash }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
+                );
+                return claims;
+              },
+            ),
           /close-chained-fail/,
         );
       } finally {
@@ -444,17 +404,21 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
       let nextPrev: string | null = null;
       const inp2 = sampleInputs();
-      await ledger.appendDecisionChained((prev) => {
-        nextPrev = prev;
-        return signTestDecision({
-          ref: "next-b",
-          decision: "allow",
-          reasonCode: "ok",
-          inputsHash: sha256Canonical(inp2),
-          prevRecordHash: prev,
-          timestampMs: 2_000,
-        });
-      }, inp2);
+      const hash2 = profile.digest(inp2);
+      await ledger.appendDecisionChained(
+        profile,
+        { ref: "next-b", inputs: inp2, inputsHash: hash2 },
+        ({ prevRecordHash }) => {
+          nextPrev = prevRecordHash;
+          return testDecisionClaims({
+            ref: "next-b",
+            decision: "allow",
+            reasonCode: "ok",
+            inputsHash: hash2,
+            timestampMs: 2_000,
+          });
+        },
+      );
       assert.equal(nextPrev, durableHash);
     } finally {
       await ledger.close();
@@ -463,21 +427,23 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
   it("(d) close fails after sync on primary effect: memory holds effect counts and hasPrimaryEffect", async () => {
     const dir = tempDir("close-primary-effect");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     try {
+      const profile = ledger.signingProfile();
       const inp = sampleInputs();
+      const inputsHash = profile.digest(inp);
       await ledger.appendDecisionChained(
-        (prev) =>
-          signTestDecision({
+        profile,
+        { ref: "ef-1", inputs: inp, inputsHash },
+        () =>
+          testDecisionClaims({
             ref: "ef-1",
             decision: "allow",
             reasonCode: "ok",
-            inputsHash: sha256Canonical(inp),
-            prevRecordHash: prev,
+            inputsHash,
             timestampMs: 1_000,
           }),
-        inp,
       );
 
       const restorePrimary = failCloseOnce(
@@ -499,21 +465,23 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
   it("(d) close fails after sync on duplicate-effect row: memory holds effect counts", async () => {
     const dir = tempDir("close-dup-effect");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     try {
+      const profile = ledger.signingProfile();
       const inp = sampleInputs();
+      const inputsHash = profile.digest(inp);
       await ledger.appendDecisionChained(
-        (prev) =>
-          signTestDecision({
+        profile,
+        { ref: "ef-2", inputs: inp, inputsHash },
+        () =>
+          testDecisionClaims({
             ref: "ef-2",
             decision: "allow",
             reasonCode: "ok",
-            inputsHash: sha256Canonical(inp),
-            prevRecordHash: prev,
+            inputsHash,
             timestampMs: 1_000,
           }),
-        inp,
       );
       await ledger.appendEffect(sampleEffect("ef-2", 1_100));
       assert.equal(ledger.counts()?.effects, 1);
@@ -569,30 +537,38 @@ describe("memory follows durable ledger appends before later steps can fail", { 
     }
   });
 
-  it("(d) close fails after sync on inputs log: line is handed to the ledger as when close succeeds", async () => {
+  it("(d) close fails after sync on inputs log: line is handed to the ledger under its hash, and cleared after the decision", async () => {
     const dir = tempDir("close-inputs");
-    const ledger = new FileLedger(dir);
-    const noted: Array<{ ref: string; inputs: DecisionInputs }> = [];
-    const inputsLog = new FileInputsLog(dir, () => ledger.inputsPaths(), (ref, inputs) => {
-      noted.push({ ref, inputs });
-      ledger.noteInputs(ref, inputs);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    const recent = (ledger as unknown as { recentInputs: Map<string, DecisionInputs> }).recentInputs;
+    const noted: Array<{ ref: string; inputs: DecisionInputs; inputsHash: string; recentKeys: string[] }> = [];
+    const inputsLog = new FileInputsLog(dir, () => ledger.inputsPaths(), (ref, inputs, inputsHash) => {
+      ledger.noteInputs(ref, inputs, inputsHash);
+      noted.push({ ref, inputs, inputsHash, recentKeys: [...recent.keys()] });
     });
     try {
+      const profile = ledger.signingProfile();
       const inp = sampleInputs("hold-in");
+      const inpHash = profile.digest(inp);
       const restore = failCloseOnce(
         (key, flags) => flags === "a" && key.endsWith("/inputs.jsonl"),
         new Error("close-inputs-fail"),
       );
       try {
-        await assert.rejects(() => inputsLog.append("in-1", inp), /close-inputs-fail/);
+        await assert.rejects(() => inputsLog.append("in-1", inp, inpHash), /close-inputs-fail/);
       } finally {
         restore();
       }
 
       assert.equal(noted.length, 1);
       assert.equal(noted[0]?.ref, "in-1");
+      assert.equal(noted[0]?.inputsHash, inpHash);
+      assert.deepEqual(noted[0]?.recentKeys, [`in-1\0${inpHash}`]);
+      assert.deepEqual(recent.get(`in-1\0${inpHash}`), inp);
 
-      // Confirm the ledger received the row in recentInputs and does not read inputs.jsonl back.
+      // The seam notes the inputs row under the handed hash inside its durable
+      // callback, does not read inputs.jsonl back, and deletes the entry after
+      // the decision lands.
       let inputReads = 0;
       const origReadSync = ledgerFs.readFileSync.bind(ledgerFs);
       ledgerFs.readFileSync = ((path: Parameters<typeof origReadSync>[0], ...rest: unknown[]) => {
@@ -600,24 +576,26 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         return origReadSync(path, ...(rest as []));
       }) as typeof ledgerFs.readFileSync;
       try {
-        const inpHash = sha256Canonical(inp);
         await ledger.appendDecisionChained(
-          (prev) =>
-            signTestDecision({
+          profile,
+          { ref: "in-1", inputs: inp, inputsHash: inpHash, inputsLog },
+          () =>
+            testDecisionClaims({
               ref: "in-1",
               decision: "deny",
               reasonCode: "expired",
               inputsHash: inpHash,
-              prevRecordHash: prev,
               timestampMs: 1_000,
             }),
-          { ref: "in-1", inputsHash: inpHash },
         );
       } finally {
         ledgerFs.readFileSync = origReadSync;
       }
 
       assert.equal(inputReads, 0);
+      assert.equal(noted.length, 2);
+      assert.deepEqual(noted[1]?.recentKeys, [`in-1\0${inpHash}`]);
+      assert.equal(recent.has(`in-1\0${inpHash}`), false);
       assert.deepEqual(lookupResolvedBy(ledger, "hold-in"), { kind: "expired", ref: "in-1" });
     } finally {
       await ledger.close();
@@ -626,17 +604,19 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
   it("guard: failure thrown by sync leaves memory unchanged", async () => {
     const dir = tempDir("sync-fail-guard");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     const approvals = approvalsLogFor(ledger);
     const noted: string[] = [];
-    const inputsLog = new FileInputsLog(dir, () => ledger.inputsPaths(), (ref, inputs) => {
+    const inputsLog = new FileInputsLog(dir, () => ledger.inputsPaths(), (ref, inputs, inputsHash) => {
       noted.push(ref);
-      ledger.noteInputs(ref, inputs);
+      ledger.noteInputs(ref, inputs, inputsHash);
     });
     try {
       // Decision sync failure
+      const profile = ledger.signingProfile();
       const inp = sampleInputs("hold-sync");
+      const inpHash = profile.digest(inp);
       const restoreDec = failSyncOnce(
         (key, flags) => flags === "a" && key.endsWith("/decisions.jsonl"),
         new Error("sync-decision-fail"),
@@ -645,16 +625,16 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         await assert.rejects(
           () =>
             ledger.appendDecisionChained(
-              (prev) =>
-                signTestDecision({
+              profile,
+              { ref: "sync-d1", inputs: inp, inputsHash: inpHash },
+              () =>
+                testDecisionClaims({
                   ref: "sync-d1",
                   decision: "deny",
                   reasonCode: "expired",
-                  inputsHash: sha256Canonical(inp),
-                  prevRecordHash: prev,
+                  inputsHash: inpHash,
                   timestampMs: 1_000,
                 }),
-              inp,
             ),
           /sync-decision-fail/,
         );
@@ -709,7 +689,7 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("sync-inputs-fail"),
       );
       try {
-        await assert.rejects(() => inputsLog.append("sync-in1", inp), /sync-inputs-fail/);
+        await assert.rejects(() => inputsLog.append("sync-in1", inp, inpHash), /sync-inputs-fail/);
       } finally {
         restoreIn();
       }

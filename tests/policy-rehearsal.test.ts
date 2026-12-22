@@ -552,13 +552,12 @@ describe("verax policy rehearse", () => {
     const principal = { brain: "brain-1", scopes: new Set(["verax:read"]) };
     const dir = tempDir();
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       let clock = Date.UTC(2026, 10, 27, 12, 0, 0);
       let n = 0;
       const proxy = createProxy({
         policy: loadPolicy(recorded),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => clock++,
@@ -580,11 +579,10 @@ describe("verax policy rehearse", () => {
     }
 
     const denyDir = tempDir();
-    const denyLedger = new FileLedger(denyDir);
+    const denyLedger = new FileLedger(denyDir, { recordSigner: signers.recordSigner });
     try {
       const denyProxy = createProxy({
         policy: loadPolicy(next),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger: denyLedger,
         now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
@@ -1096,14 +1094,13 @@ describe("verax policy rehearse", () => {
     const levels = [64, 65, 70];
     const dir = tempDir();
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       persistPolicySnapshot(dir, loadPolicy(recorded).hash, recorded);
       let clock = Date.UTC(2026, 10, 27, 12, 0, 0);
       let n = 0;
       const proxy = createProxy({
         policy: loadPolicy(recorded),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => clock++,
@@ -1130,11 +1127,10 @@ describe("verax policy rehearse", () => {
 
     for (const level of levels) {
       const denyDir = tempDir();
-      const denyLedger = new FileLedger(denyDir);
+      const denyLedger = new FileLedger(denyDir, { recordSigner: signers.recordSigner });
       try {
         const denyProxy = createProxy({
           policy: loadPolicy(next),
-          recordSigner: signers.recordSigner,
           effectSigner: signers.effectSigner,
           ledger: denyLedger,
           now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
@@ -1200,12 +1196,11 @@ describe("verax policy rehearse", () => {
     const principal = { brain: "brain-1", scopes: new Set<string>() };
     const dir = tempDir();
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       persistPolicySnapshot(dir, loadPolicy(recorded).hash, recorded);
       const proxy = createProxy({
         policy: loadPolicy(recorded),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
@@ -1221,11 +1216,10 @@ describe("verax policy rehearse", () => {
     }
 
     const denyDir = tempDir();
-    const denyLedger = new FileLedger(denyDir);
+    const denyLedger = new FileLedger(denyDir, { recordSigner: signers.recordSigner });
     try {
       const denyProxy = createProxy({
         policy: loadPolicy(next),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger: denyLedger,
         now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
@@ -1280,12 +1274,11 @@ describe("verax policy rehearse", () => {
     const args = nestedArguments(64);
     const dir = tempDir();
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       persistPolicySnapshot(dir, loadPolicy(recorded).hash, recorded);
       const proxy = createProxy({
         policy: loadPolicy(recorded),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
@@ -1299,11 +1292,10 @@ describe("verax policy rehearse", () => {
     }
 
     const denyDir = tempDir();
-    const denyLedger = new FileLedger(denyDir);
+    const denyLedger = new FileLedger(denyDir, { recordSigner: signers.recordSigner });
     try {
       const denyProxy = createProxy({
         policy: loadPolicy(next),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger: denyLedger,
         now: () => Date.UTC(2026, 10, 27, 12, 0, 0),

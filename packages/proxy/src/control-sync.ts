@@ -1,14 +1,14 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { signDecisionRecord } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
-import type { ControlInput, ControlSignature, DecisionInputs, InputsLog, RecordSigner } from "./types.ts";
+import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
+import type { ControlInput, ControlSignature, DecisionInputs, InputsLog } from "./types.ts";
 
 /**
  * Same file names as `packages/body/src/halt.ts`. The history file stays plain
@@ -112,8 +112,7 @@ export async function syncHaltControl(opts: {
   stateDir: string;
   now: () => number;
   nonce: () => string;
-  policyHash: string;
-  recordSigner: RecordSigner;
+  policyHash: PolicyHashOf;
   inputsLog: InputsLog;
   decisions: () => Promise<SignedDecisionRecord[]>;
   memory: ControlMemory;
@@ -402,8 +401,7 @@ async function writeMismatch(
   opts: {
     now: () => number;
     nonce: () => string;
-    policyHash: string;
-    recordSigner: RecordSigner;
+    policyHash: PolicyHashOf;
     inputsLog: InputsLog;
     writer: LedgerWriter;
   },
@@ -418,13 +416,14 @@ async function writeMismatch(
     line: resumeFrom,
     lineHash: sha256Canonical("halt-history-mismatch"),
   };
-  await writeDecision(opts, {
+  const profile = opts.writer.signingProfile();
+  await writeDecision(opts, profile, {
     decision: "deny",
     subject: CONTROL_EFFECT,
     reasonCode: "halt-history-mismatch",
     effectClass: CONTROL_EFFECT,
     effectHash: null,
-    requestHash: sha256Canonical({ mismatch: "halt-history", resumeFrom }),
+    requestHash: profile.digest({ mismatch: "halt-history", resumeFrom }),
     timestampMs: atMs,
     control,
   });
@@ -434,8 +433,7 @@ async function writeControlAllow(
   opts: {
     now: () => number;
     nonce: () => string;
-    policyHash: string;
-    recordSigner: RecordSigner;
+    policyHash: PolicyHashOf;
     inputsLog: InputsLog;
     writer: LedgerWriter;
   },
@@ -450,8 +448,11 @@ async function writeControlAllow(
     line: event.line,
     ...(event.signature ? { signature: event.signature } : {}),
   };
-  const bound = sha256Canonical(body);
-  const ref = await writeDecision(opts, {
+  // One snapshot for the decision and its self row: `bound` is the record's
+  // effect and request hash and the row's effect and result hash.
+  const profile = opts.writer.signingProfile();
+  const bound = profile.digest(body);
+  const ref = await writeDecision(opts, profile, {
     decision: "allow",
     subject: event.action === "halt" ? "verax.halt" : "verax.resume",
     reasonCode: event.action === "halt" ? "operator-halt" : "operator-resume",
@@ -474,11 +475,11 @@ async function writeControlAllow(
 async function writeDecision(
   opts: {
     nonce: () => string;
-    policyHash: string;
-    recordSigner: RecordSigner;
+    policyHash: PolicyHashOf;
     inputsLog: InputsLog;
     writer: LedgerWriter;
   },
+  profile: SigningProfile,
   row: {
     decision: "allow" | "deny";
     subject: string;
@@ -496,29 +497,25 @@ async function writeDecision(
     inputs: [],
     control: row.control,
   };
-  const inputsHash = sha256Canonical(inputs);
-  await opts.inputsLog.append(ref, inputs);
-  await opts.writer.appendDecisionChained((prevRecordHash) =>
-    signDecisionRecord(
-      {
-        decider: "verax-proxy",
-        subject: row.subject,
-        requestHash: row.requestHash,
-        policyHash: opts.policyHash,
-        inputsHash,
-        decision: row.decision,
-        reasonCode: row.reasonCode,
-        ref,
-        effectHash: row.effectHash,
-        effectClass: row.effectClass,
-        timestampMs: row.timestampMs,
-        nonce: ref,
-        prevRecordHash,
-      },
-      opts.recordSigner.privateKeyPem,
-      opts.recordSigner.publicKeyPem,
-    ),
-    inputs,
+  const inputsHash = profile.digest(inputs);
+  const policyHash = opts.policyHash(profile);
+  await opts.writer.appendDecisionChained(
+    profile,
+    { ref, inputs, inputsHash, inputsLog: opts.inputsLog },
+    () => ({
+      decider: "verax-proxy",
+      subject: row.subject,
+      requestHash: row.requestHash,
+      policyHash,
+      inputsHash,
+      decision: row.decision,
+      reasonCode: row.reasonCode,
+      ref,
+      effectHash: row.effectHash,
+      effectClass: row.effectClass,
+      timestampMs: row.timestampMs,
+      nonce: ref,
+    }),
   );
   return ref;
 }

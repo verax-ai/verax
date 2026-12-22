@@ -3,8 +3,6 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { signDecisionRecord } from "@cedulon/core";
-import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { approvePending, createApprovalBudgetGuard } from "../src/approvals.ts";
 import type { ApprovalRow } from "../src/approvals.ts";
@@ -15,8 +13,9 @@ import { listPieceFiles, readLedgerIndex } from "../src/ledger-manifest.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import { tenantKey } from "../src/tenant.ts";
-import type { DecisionInputs, Principal, ToolResult } from "../src/types.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "./helpers.ts";
+import type { DecisionClaims } from "../src/signing-profile.ts";
+import type { DecisionInputs, InputsLog, Principal, ToolResult } from "../src/types.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, ROW_PLACED_BY_TEST, appendTestRecord, queuedNonce } from "./helpers.ts";
 
 const MEMORY_POLICY = {
   version: 1,
@@ -74,12 +73,12 @@ const attacker: Principal = { brain: "attacker", scopes: new Set(["verax:memory"
 const spender: Principal = { brain: "owner", scopes: new Set(["verax:spend"]) };
 
 function appendSigned(
-  ledger: { appendDecisionChained: FileLedger["appendDecisionChained"] },
+  ledger: Pick<FileLedger, "signingProfile" | "appendDecisionChained">,
   claims: {
     subject: string;
     requestHash: string;
     policyHash: string;
-    inputsHash: string;
+    inputs: DecisionInputs;
     decision: "allow" | "deny" | "defer";
     reasonCode: string;
     ref: string;
@@ -87,51 +86,43 @@ function appendSigned(
     timestampMs: number;
     nonce: string;
   },
-): Promise<void> {
-  return ledger.appendDecisionChained((prev) =>
-    signDecisionRecord(
-      {
-        decider: "verax-proxy",
-        subject: claims.subject,
-        requestHash: claims.requestHash,
-        policyHash: claims.policyHash,
-        inputsHash: claims.inputsHash,
-        decision: claims.decision,
-        reasonCode: claims.reasonCode,
-        ref: claims.ref,
-        effectHash: claims.decision === "allow" ? "11".repeat(32) : null,
-        effectClass: claims.effectClass,
-        timestampMs: claims.timestampMs,
-        nonce: claims.nonce,
-        prevRecordHash: prev,
-      },
-      RECORD_SIGNER.privateKeyPem,
-      RECORD_SIGNER.publicKeyPem,
-    ),
-    { ref: claims.ref, inputsHash: claims.inputsHash },
+  inputsLog?: InputsLog,
+): Promise<unknown> {
+  return appendTestRecord(
+    ledger,
+    {
+      decider: "verax-proxy",
+      subject: claims.subject,
+      requestHash: claims.requestHash,
+      policyHash: claims.policyHash,
+      inputsHash: null,
+      decision: claims.decision,
+      reasonCode: claims.reasonCode,
+      ref: claims.ref,
+      effectHash: claims.decision === "allow" ? "11".repeat(32) : null,
+      effectClass: claims.effectClass,
+      timestampMs: claims.timestampMs,
+      nonce: claims.nonce,
+    },
+    claims.inputs,
+    inputsLog,
   );
 }
 
-function filler(i: number, prev: string | null): SignedDecisionRecord {
+function filler(i: number): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: "00".repeat(32),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `filler-${i}`,
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs: 1_700_000_000_000 + i,
-      nonce: `filler-n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: RECORD_SIGNER.publicKeyPem,
-    encoding: "cose",
-    coseHex: "ab".repeat(64),
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: "00".repeat(32),
+    decision: "allow",
+    reasonCode: "allow",
+    ref: `filler-${i}`,
+    effectClass: "memory.get",
+    effectHash: "11".repeat(32),
+    timestampMs: 1_700_000_000_000 + i,
+    nonce: `filler-n-${i}`,
   };
 }
 
@@ -153,10 +144,9 @@ describe("approval release: ledger rebuild", () => {
       return { content: [{ type: "text" as const, text: "ok" }], isError: false };
     };
     const policy = loadPolicy(MEMORY_POLICY);
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 1_700_000_000_000,
@@ -169,7 +159,6 @@ describe("approval release: ledger rebuild", () => {
       assert.match(textOf(held), /deferred:approval-required:hold-cross/);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 1_700_000_000_000,
         nonce: queuedNonce(["allow-cross"]),
         ref: "hold-cross",
@@ -183,7 +172,7 @@ describe("approval release: ledger rebuild", () => {
       const first = await proxy.call(call, owner);
       assert.equal(textOf(first), "ok");
       assert.equal(ran, 1);
-      await ledger.appendDecisionChained((prev) => filler(1, prev));
+      await appendTestRecord(ledger, filler(1));
       const allowPiece = pieceWith(dir, "decisions", "allow-cross");
       const effectPiece = pieceWith(dir, "effects", "allow-cross");
       assert.ok(allowPiece && effectPiece, "allow or effect piece missing");
@@ -195,10 +184,9 @@ describe("approval release: ledger rebuild", () => {
     }
 
     unlinkSync(join(dir, "index.jsonl"));
-    const again = new FileLedger(dir, { pieceMaxRows: 1 });
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     const retryProxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger: again,
       now: () => 1_700_000_000_000,
@@ -216,7 +204,7 @@ describe("approval release: ledger rebuild", () => {
 
   it("a rebuilt index keeps the tenant alias and resolves when inputs sit in another piece", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-inputs-piece-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     const inputs = inputsLogFor(ledger);
     const row: DecisionInputs = {
       principal: { brain: "owner", scopes: ["verax:memory"] },
@@ -226,20 +214,21 @@ describe("approval release: ledger rebuild", () => {
     const hash = sha256Canonical(row);
     const key = tenantKey({ brain: "owner" });
     try {
-      await inputs.append("allow-split", row);
-      await ledger.appendDecisionChained((prev) => filler(1, prev));
+      // Placed before the piece closes, and noted as a written row is.
+      await inputs.append("allow-split", row, hash);
+      await appendTestRecord(ledger, filler(1));
       await appendSigned(ledger, {
         subject: "memory.put",
         requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "n1" } }),
         policyHash: "ab".repeat(32),
-        inputsHash: hash,
+        inputs: row,
         decision: "allow",
         reasonCode: "approved-by-operator",
         ref: "allow-split",
         effectClass: "memory.put",
         timestampMs: 1_700_000_000_000,
         nonce: "allow-split",
-      });
+      }, ROW_PLACED_BY_TEST);
       assert.equal(ledger.lookupByRef(`${key}:allow-split`)?.ref, "allow-split");
       assert.deepEqual(ledger.lookupResolvedBy("hold-split"), { ref: "allow-split", kind: "allow" });
       const allowPiece = pieceWith(dir, "decisions", "allow-split");
@@ -253,7 +242,7 @@ describe("approval release: ledger rebuild", () => {
     }
 
     unlinkSync(join(dir, "index.jsonl"));
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       assert.equal(again.lookupByRef(`${key}:allow-split`)?.ref, "allow-split");
       assert.deepEqual(again.lookupResolvedBy("hold-split"), { ref: "allow-split", kind: "allow" });
@@ -265,13 +254,12 @@ describe("approval release: ledger rebuild", () => {
 
 describe("approval release: ttl", () => {
   it("an approved call that never ran is expired after the ttl and does not run", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -286,7 +274,6 @@ describe("approval release: ttl", () => {
     assert.match(textOf(held), /deferred:approval-required:late-hold/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-late"]),
       ref: "late-hold",
@@ -306,13 +293,12 @@ describe("approval release: ttl", () => {
   });
 
   it("a signed expired record from 0.12.0 is not run and is not written again", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -327,7 +313,6 @@ describe("approval release: ttl", () => {
     assert.match(textOf(held), /deferred:approval-required:old-hold/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-old"]),
       ref: "old-hold",
@@ -346,12 +331,11 @@ describe("approval release: ttl", () => {
       inputs: [],
       approver: { id: "verax-proxy", via: "proxy", resolves: "old-hold" },
     };
-    await proxy.inputsLog.append("expired-old", expiredInputs);
     await appendSigned(ledger, {
       subject: "memory.put",
       requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "n1", body: "hello" } }),
       policyHash: policy.hash,
-      inputsHash: sha256Canonical(expiredInputs),
+      inputs: expiredInputs,
       decision: "deny",
       reasonCode: "expired",
       ref: "expired-old",
@@ -395,14 +379,13 @@ describe("approval release: ttl cost", () => {
   }
 
   it("a replayed effect after the ttl does not read the whole ledger", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const counter = countDecisionReads(ledger);
     let t = 10_000;
     let ran = 0;
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -417,7 +400,6 @@ describe("approval release: ttl cost", () => {
     assert.match(textOf(held), /deferred:approval-required:replay-hold/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-replay"]),
       ref: "replay-hold",
@@ -442,14 +424,13 @@ describe("approval release: ttl cost", () => {
   });
 
   it("a signed expired the resolution map does not name is searched for once", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const counter = countDecisionReads(ledger);
     let t = 10_000;
     let ran = 0;
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -463,7 +444,6 @@ describe("approval release: ttl cost", () => {
     await proxy.call(call, owner);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-search"]),
       ref: "search-hold",
@@ -481,12 +461,11 @@ describe("approval release: ttl cost", () => {
       inputs: [],
       approver: { id: "verax-proxy", via: "proxy", resolves: "search-hold" },
     };
-    await proxy.inputsLog.append("expired-search", expiredInputs);
     await appendSigned(ledger, {
       subject: "memory.put",
       requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "n1", body: "hello" } }),
       policyHash: policy.hash,
-      inputsHash: sha256Canonical(expiredInputs),
+      inputs: expiredInputs,
       decision: "deny",
       reasonCode: "expired",
       ref: "expired-search",
@@ -506,7 +485,7 @@ describe("approval release: ttl cost", () => {
 
 describe("approval release: one approval, one run", () => {
   it("a retry that read no effect while the first run finished does not run the tool again", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let ran = 0;
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => {
@@ -531,7 +510,6 @@ describe("approval release: one approval, one run", () => {
     const policy = loadPolicy(MEMORY_POLICY);
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 10_000,
@@ -547,7 +525,6 @@ describe("approval release: one approval, one run", () => {
     assert.match(textOf(held), /deferred:approval-required:once-hold/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => 10_000,
       nonce: queuedNonce(["allow-once"]),
       ref: "once-hold",
@@ -574,7 +551,7 @@ describe("approval release: one approval, one run", () => {
 
 describe("approval release: ttl and a run in flight", () => {
   it("a retry past the ttl while the approved run is still going waits for it and replays", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     let release: () => void = () => {};
@@ -584,7 +561,6 @@ describe("approval release: ttl and a run in flight", () => {
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -600,7 +576,6 @@ describe("approval release: ttl and a run in flight", () => {
     assert.match(textOf(held), /deferred:approval-required:flying-hold/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-flying"]),
       ref: "flying-hold",
@@ -642,13 +617,12 @@ describe("approval release: ttl and a run in flight", () => {
   });
 
   it("a recorded effect replays even when another writer bound a signed expired to the hold", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -662,7 +636,6 @@ describe("approval release: ttl and a run in flight", () => {
     await proxy.call(call, owner);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-crossx"]),
       ref: "cross-hold",
@@ -680,12 +653,11 @@ describe("approval release: ttl and a run in flight", () => {
       inputs: [],
       approver: { id: "verax-proxy", via: "proxy", resolves: "cross-hold" },
     };
-    await proxy.inputsLog.append("expired-cross", expiredInputs);
     await appendSigned(ledger, {
       subject: "memory.put",
       requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "n1", body: "hello" } }),
       policyHash: policy.hash,
-      inputsHash: sha256Canonical(expiredInputs),
+      inputs: expiredInputs,
       decision: "deny",
       reasonCode: "expired",
       ref: "expired-cross",
@@ -703,13 +675,12 @@ describe("approval release: ttl and a run in flight", () => {
 
 describe("approval release: approval instant", () => {
   it("a budget guard that crosses the ttl refuses the approval with no allow and no effect", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const ttl = 60_000;
     let t = 1_000_000;
     const policy = loadPolicy({ ...SPEND_POLICY, approvalTtlMs: ttl });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -723,7 +694,6 @@ describe("approval release: approval instant", () => {
     assert.ok(snap);
     const result = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-clock", "exp-clock"]),
       ref: "clock-1",
@@ -745,14 +715,13 @@ describe("approval release: approval instant", () => {
   });
 
   it("the budget day and the recorded approval day stay the same across midnight", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const day1 = Date.UTC(2026, 0, 1, 23, 0);
     const day2 = Date.UTC(2026, 0, 2, 0, 30);
     let t = day1;
     const policy = loadPolicy(SPEND_POLICY);
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => day1,
@@ -770,7 +739,6 @@ describe("approval release: approval instant", () => {
     let checkedAt = 0;
     const result = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-night"]),
       ref: "night-1",
@@ -800,12 +768,11 @@ describe("approval release: approval instant", () => {
   });
 
   it("approvePending counts an approved row through the real budget guard", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const t = Date.UTC(2026, 5, 2, 12);
     const policy = loadPolicy(SPEND_POLICY);
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -821,7 +788,6 @@ describe("approval release: approval instant", () => {
     });
     const first = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-cap-1"]),
       ref: "cap-1",
@@ -840,12 +806,11 @@ describe("approval release: approval instant", () => {
     assert.ok(firstInputs);
     const secondArgs = { amountMinor: 600, currency: "USD", payee: "acme", reference: "cap-2" };
     const secondHash = sha256Canonical({ name: "spend", arguments: secondArgs });
-    await proxy.inputsLog.append("cap-2", firstInputs);
     await appendSigned(ledger, {
       subject: "spend",
       requestHash: secondHash,
       policyHash: policy.hash,
-      inputsHash: sha256Canonical(firstInputs),
+      inputs: firstInputs,
       decision: "defer",
       reasonCode: "approval-required",
       ref: "cap-2",
@@ -866,7 +831,6 @@ describe("approval release: approval instant", () => {
     });
     const second = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-cap-2"]),
       ref: "cap-2",
@@ -916,39 +880,40 @@ describe("approval release: index alias reads", () => {
 
   it("two inputs rows for one ref keep their own aliases without reading inputs.jsonl", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-same-ref-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1000 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1000 });
     const inputs = inputsLogFor(ledger);
     const alice: DecisionInputs = { principal: { brain: "alice", scopes: ["verax:memory"] }, inputs: [] };
     const bob: DecisionInputs = { principal: { brain: "bob", scopes: ["verax:memory"] }, inputs: [] };
     const ref = "same-ref";
-    await inputs.append(ref, alice);
-    await inputs.append(ref, bob);
+    // Both rows first, each noted under its hash as the seam notes a row.
+    await inputs.append(ref, alice, sha256Canonical(alice));
+    await inputs.append(ref, bob, sha256Canonical(bob));
     const watch = watchInputs([join(dir, "inputs.jsonl")]);
     try {
       await appendSigned(ledger, {
         subject: "memory.put",
         requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "a" } }),
         policyHash: "aa".repeat(32),
-        inputsHash: sha256Canonical(alice),
+        inputs: alice,
         decision: "allow",
         reasonCode: "approved-by-operator",
         ref,
         effectClass: "memory.put",
         timestampMs: 1,
         nonce: "n-alice",
-      });
+      }, ROW_PLACED_BY_TEST);
       await appendSigned(ledger, {
         subject: "memory.put",
         requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "b" } }),
         policyHash: "bb".repeat(32),
-        inputsHash: sha256Canonical(bob),
+        inputs: bob,
         decision: "defer",
         reasonCode: "approval-required",
         ref,
         effectClass: "memory.put",
         timestampMs: 2,
         nonce: "n-bob",
-      });
+      }, ROW_PLACED_BY_TEST);
       const lines = readLedgerIndex(dir).filter((line) => line.ref === ref && line.kind !== "effect");
       assert.equal(lines.length, 2);
       assert.equal(lines[0]!.tenantRef, tenantKey({ brain: "alice" }));
@@ -962,7 +927,7 @@ describe("approval release: index alias reads", () => {
 
   it("an index fallback does not read a closed piece's inputs archive", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-tail-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     const inputs = inputsLogFor(ledger);
     const pad: DecisionInputs = { principal: { brain: "pad", scopes: ["verax:memory"] }, inputs: [] };
     const closedLines: string[] = [];
@@ -971,7 +936,7 @@ describe("approval release: index alias reads", () => {
     }
     await inputs.append("pad-open", pad);
     appendFileSync(ledger.inputsPaths().active, `${closedLines.join("\n")}\n`);
-    await ledger.appendDecisionChained((prev) => filler(1, prev));
+    await appendTestRecord(ledger, filler(1));
     const closed = listPieceFiles(dir).find((p) => p.closed);
     assert.ok(closed, "no closed piece");
     const match: DecisionInputs = { principal: { brain: "owner", scopes: ["verax:memory"] }, inputs: [] };
@@ -982,14 +947,14 @@ describe("approval release: index alias reads", () => {
         subject: "memory.put",
         requestHash: sha256Canonical({ name: "memory.put", arguments: { id: "tail" } }),
         policyHash: "cc".repeat(32),
-        inputsHash: sha256Canonical(match),
+        inputs: match,
         decision: "defer",
         reasonCode: "approval-required",
         ref: "tail-hit",
         effectClass: "memory.put",
         timestampMs: 3,
         nonce: "tail-hit",
-      });
+      }, ROW_PLACED_BY_TEST);
       assert.equal(watch.hits.get(closed!.inputs) ?? 0, 0, "closed inputs piece was read");
       assert.equal(ledger.lookupByRef(`${tenantKey({ brain: "owner" })}:tail-hit`)?.ref, "tail-hit");
     } finally {
@@ -998,7 +963,7 @@ describe("approval release: index alias reads", () => {
     }
   });
 
-  it("an inputs row outside the tail bound does not let another tenant run the hold", async () => {
+  it("an unaliased index line for a buried hold does not let another tenant run the hold", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-bound-"));
     const ownerInputs: DecisionInputs = { principal: { brain: "owner", scopes: ["verax:memory"] }, inputs: [] };
     const decoy: DecisionInputs = { principal: { brain: "attacker", scopes: ["verax:memory"] }, inputs: [] };
@@ -1008,23 +973,35 @@ describe("approval release: index alias reads", () => {
     const policy = loadPolicy(MEMORY_POLICY);
     const args = { id: "n1", body: "hello" };
     const requestHash = sha256Canonical({ name: "memory.put", arguments: args });
-    const ledger = new FileLedger(dir);
-    let ran = 0;
+    // Write the hold with the seam, then simulate an older unaliased index line
+    // (tenantRef: "") left by a pre-seam tail-bounded lookup and reopen.
+    const setup = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
-      await appendSigned(ledger, {
+      await appendSigned(setup, {
         subject: "memory.put",
         requestHash,
         policyHash: policy.hash,
-        inputsHash: sha256Canonical(ownerInputs),
+        inputs: ownerInputs,
         decision: "defer",
         reasonCode: "approval-required",
         ref: "buried-1",
         effectClass: "memory.put",
         timestampMs: 5_000,
         nonce: "buried-1",
-      });
+      }, ROW_PLACED_BY_TEST);
+    } finally {
+      setup.close();
+    }
+    const indexFile = join(dir, "index.jsonl");
+    const rewritten = readLedgerIndex(dir).map((line) =>
+      line.ref === "buried-1" && line.kind === "defer" ? { ...line, tenantRef: "" } : line,
+    );
+    writeFileSync(indexFile, `${rewritten.map((line) => JSON.stringify(line)).join("\n")}\n`);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    let ran = 0;
+    try {
       const deferLine = readLedgerIndex(dir).find((line) => line.ref === "buried-1" && line.kind === "defer");
-      assert.equal(deferLine?.tenantRef, "", "buried inputs still produced an alias");
+      assert.equal(deferLine?.tenantRef, "", "unaliased index line still produced an alias");
       const row: ApprovalRow = {
         ref: "buried-1",
         requestHash,
@@ -1040,7 +1017,6 @@ describe("approval release: index alias reads", () => {
       };
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 5_000,
@@ -1053,7 +1029,6 @@ describe("approval release: index alias reads", () => {
       await proxy.approvals.append(row);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 5_000,
         nonce: queuedNonce(["allow-buried"]),
         ref: "buried-1",
@@ -1079,12 +1054,11 @@ describe("approval release: index alias reads", () => {
 describe("approval release: hash reads and empty allow", () => {
   it("a later hold inputs row does not replace the row the decision hashed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-hold-hash-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let ran = 0;
     const policy = loadPolicy(MEMORY_POLICY);
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 20_000,
@@ -1104,7 +1078,6 @@ describe("approval release: hash reads and empty allow", () => {
       });
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 20_000,
         nonce: queuedNonce(["allow-hash-hold"]),
         ref: "hash-hold",
@@ -1125,12 +1098,11 @@ describe("approval release: hash reads and empty allow", () => {
 
   it("a later allow inputs row does not replace the row the allow hashed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-r6-allow-hash-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let ran = 0;
     const policy = loadPolicy(MEMORY_POLICY);
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 20_000,
@@ -1146,7 +1118,6 @@ describe("approval release: hash reads and empty allow", () => {
       assert.match(textOf(held), /deferred:approval-required:hash-allow/);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 20_000,
         nonce: queuedNonce(["allow-hash-allow"]),
         ref: "hash-allow",
@@ -1172,13 +1143,12 @@ describe("approval release: hash reads and empty allow", () => {
   });
 
   it("an empty allowRef is not an approval and the pending row expires", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const policy = loadPolicy({ ...MEMORY_POLICY, approvalTtlMs: 1_000 });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,

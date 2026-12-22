@@ -31,10 +31,9 @@ describe("policy.requireInputs", () => {
     assert.equal("requireInputs" in parsed, false);
     const policy = loadPolicy(defaultJson);
     assert.notEqual(policy.requireInputs, true);
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -51,10 +50,9 @@ describe("policy.requireInputs", () => {
   it("requireInputs: true and no _inputs is a signed deny inputs-required", async () => {
     const policy = policyWith({ requireInputs: true });
     assert.equal(policy.requireInputs, true);
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -73,11 +71,10 @@ describe("policy.requireInputs", () => {
 
   it("an empty _inputs array is inputs-required when the policy requires inputs", async () => {
     const policy = policyWith({ requireInputs: true });
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -101,10 +98,9 @@ describe("policy.requireInputs", () => {
 
   it("a broken _inputs declaration stays input-invalid", async () => {
     const policy = policyWith({ requireInputs: true });
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -126,10 +122,9 @@ describe("policy.requireInputs", () => {
 
   it("DecisionInputRow still names validFromMs and validUntilMs", async () => {
     const policy = policyWith({ requireInputs: true });
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

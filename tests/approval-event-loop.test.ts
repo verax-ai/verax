@@ -127,12 +127,11 @@ function assertLoopTurnsBetweenBatches(walks: Batch[][]): void {
 describe("approval event loop", { concurrency: 1 }, () => {
   it("a memory.put approval lets the event loop turn between the batches of each binding walk", async () => {
     const dir = tempDir("put");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       let nonce = 0;
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(PUT_POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -153,7 +152,6 @@ describe("approval event loop", { concurrency: 1 }, () => {
       const walks = await walksDuring(async () => {
         result = await approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => Date.now(),
           nonce: () => "allow-put",
           ref: "hold-put",
@@ -173,13 +171,12 @@ describe("approval event loop", { concurrency: 1 }, () => {
 
   it("a spend approval under a daily limit lets the event loop turn between the batches of each binding walk", async () => {
     const dir = tempDir("spend");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const policy = loadPolicy(JSON.stringify(SPEND_POLICY));
       let nonce = 0;
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -200,7 +197,6 @@ describe("approval event loop", { concurrency: 1 }, () => {
       const walks = await walksDuring(async () => {
         result = await approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => Date.now(),
           nonce: () => "allow-spend",
           ref: "hold-spend",

@@ -11,7 +11,7 @@ import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import { tenantKey } from "../src/tenant.ts";
 import { admitLedgerWrites } from "../src/write-admit.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, TEST_RECORD_INPUTS, queuedNonce, tickingNow } from "./helpers.ts";
 
 function effect(ref: string) {
   return { ref, effectHash: "ab", effectClass: "probe", timestampMs: 1 };
@@ -235,8 +235,10 @@ describe("FileLedger close waits for accepted writes", () => {
         new Promise<string>((resolve) => setTimeout(() => resolve("still-queued"), 500)),
       ]);
       assert.equal(refused, "ledger-closed");
+      const profile = ledger.signingProfile();
+      const inputsHash = profile.digest(TEST_RECORD_INPUTS);
       await assert.rejects(
-        ledger.appendDecisionChained(() => {
+        ledger.appendDecisionChained(profile, { ref: "late-dec", inputs: TEST_RECORD_INPUTS, inputsHash }, () => {
           built = true;
           throw new Error("built");
         }),
@@ -340,12 +342,11 @@ describe("FileLedger close waits for accepted writes", () => {
 
   it("an approval already accepted is on disk before close drops the lock", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-close-approval-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const payer = { brain: "brain-1", scopes: new Set(["verax:pay"]), iss: "https://issuer-a.example" };
     const proxy = createProxy({
       policy: loadPolicy(SPEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now,
@@ -362,7 +363,6 @@ describe("FileLedger close waits for accepted writes", () => {
     const held = gate();
     const approval = approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["allow-1"]),
       ref,
@@ -639,10 +639,9 @@ describe("FileLedger close waits for accepted writes", () => {
 
   it("an index write after the lock changes hands does not record the ref", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-close-index-lost-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy(SPEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -724,11 +723,10 @@ describe("FileLedger close waits for accepted writes", () => {
   it("an exclusive sync accepted before close still writes its inputs", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-close-exclusive-inputs-"));
     writeFileSync(join(dir, "halted"), "");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let n = 0;
     const proxy = createProxy({
       policy: loadPolicy(SPEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

@@ -2,34 +2,29 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { SignedDecisionRecord } from "@cedulon/core";
+import type { DecisionClaims } from "../src/signing-profile.ts";
 
 import { FileLedger, ledgerFs } from "../src/ledger.ts";
+import { RECORD_SIGNER, appendTestRecord } from "./helpers.ts";
 
-function cheapRecord(i: number, prev: string | null): SignedDecisionRecord {
+function cheapRecord(i: number): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: "00".repeat(32),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `perf-${i}`,
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs: i,
-      nonce: `perf-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-    encoding: "cose",
-    coseHex: i.toString(16).padStart(128, "0"),
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: "00".repeat(32),
+    decision: "allow",
+    reasonCode: "allow",
+    ref: `perf-${i}`,
+    effectClass: "memory.get",
+    effectHash: "11".repeat(32),
+    timestampMs: i,
+    nonce: `perf-${i}`,
   };
 }
 
-const ledger = new FileLedger(mkdtempSync(join(tmpdir(), "verax-perf-")));
+const ledger = new FileLedger(mkdtempSync(join(tmpdir(), "verax-perf-")), { recordSigner: RECORD_SIGNER });
 let decisionReads = 0;
 const origRead = ledgerFs.readFile.bind(ledgerFs);
 const origReadSync = ledgerFs.readFileSync.bind(ledgerFs);
@@ -45,7 +40,7 @@ ledgerFs.readFileSync = ((path: Parameters<typeof origReadSync>[0], ...rest: unk
 const times: number[] = [];
 for (let i = 0; i < 2000; i += 1) {
   const t0 = performance.now();
-  await ledger.appendDecisionChained((prev) => cheapRecord(i, prev));
+  await appendTestRecord(ledger, cheapRecord(i));
   times.push(performance.now() - t0);
 }
 ledger.close();

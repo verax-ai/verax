@@ -115,20 +115,19 @@ describe("healthz counts from memory", () => {
 
   it("6: after a close at 50, healthz decisions stays 50 and activeDecisions is 0", async () => {
     const { FileLedger } = await import("../packages/proxy/src/ledger.ts");
-    const { inputsLogFor } = await import("../packages/proxy/src/inputs.ts");
+    const { RECORD_SIGNER, appendTestRecord } = await import("../packages/proxy/tests/helpers.ts");
     const { sha256Canonical } = await import("../packages/proxy/src/hash.ts");
     const stateDir = mkdtempSync(join(tmpdir(), "verax-healthz-rot-"));
-    const writer = new FileLedger(stateDir, { pieceMaxRows: 50 });
-    const inputs = inputsLogFor(writer);
+    const writer = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 50 });
     try {
       for (let i = 0; i < 50; i += 1) {
         const body = {
           principal: { brain: "fixture", scopes: ["verax:read"] },
           inputs: [{ id: `k${i}`, versionHash: "00".repeat(32), validFromMs: 0, validUntilMs: 9_000_000_000_000 }],
         };
-        await inputs.append(`h-${i}`, body);
-        await writer.appendDecisionChained((prev) => ({
-          claims: {
+        await appendTestRecord(
+          writer,
+          {
             decider: "verax-proxy",
             subject: "memory.get",
             requestHash: "00".repeat(32),
@@ -141,12 +140,9 @@ describe("healthz counts from memory", () => {
             effectHash: "11".repeat(32),
             timestampMs: 1_700_000_000_000 + i * 1000,
             nonce: `n-${i}`,
-            prevRecordHash: prev,
           },
-          publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-          encoding: "cose",
-          coseHex: i.toString(16).padStart(128, "0"),
-        }));
+          body,
+        );
       }
     } finally {
       writer.close();

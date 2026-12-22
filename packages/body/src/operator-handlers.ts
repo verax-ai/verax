@@ -260,7 +260,6 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
   const approvals = approvalsLogFor(services.ledger);
   const outcome = await approvePending({
     ledger: services.ledger,
-    recordSigner: services.recordSigner,
     now: () => Date.now(),
     nonce: () => crypto.randomUUID(),
     ref,

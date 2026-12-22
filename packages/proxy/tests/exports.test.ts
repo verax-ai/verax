@@ -161,6 +161,12 @@ const ALLOWED = new Set([
   "assertLedgerOpen",
   "loadReconcileLedgerFromDir",
   "CheckedInputsLog",
+  // The signing profile a ledger signs under: the body's read-only ledger
+  // stub returns the classic one, and writers outside the proxy take the
+  // policy hash and check a digest's width under a snapshot.
+  "CLASSIC_PROFILE",
+  "fitsProfile",
+  "policyHashUnder",
 ]);
 
 describe("B1 exports map", () => {

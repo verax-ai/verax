@@ -143,10 +143,9 @@ describe("session taint doctor and cli", () => {
 
   it("prints the taint source for a held call and appends a clear without the ledger lock", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-cli-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

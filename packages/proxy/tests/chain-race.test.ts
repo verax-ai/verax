@@ -20,7 +20,6 @@ async function storm(ledger: Ledger): Promise<void> {
   let n = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: () => {
@@ -40,7 +39,7 @@ async function storm(ledger: Ledger): Promise<void> {
 
 describe("P1-4 concurrent proxy.call keeps a single chain", () => {
   it("MemoryLedger and FileLedger survive 25 parallel calls without a chain break or duplicate-effect", async () => {
-    for (const ledger of [new MemoryLedger(), new FileLedger(mkdtempSync(join(tmpdir(), "verax-race-")))]) {
+    for (const ledger of [new MemoryLedger({ recordSigner: RECORD_SIGNER }), new FileLedger(mkdtempSync(join(tmpdir(), "verax-race-")), { recordSigner: RECORD_SIGNER })]) {
       await storm(ledger);
       const decisions = await ledger.decisions();
       assert.equal(decisions.length, 25);

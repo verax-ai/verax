@@ -85,12 +85,11 @@ function delayMaxMs(histogram: ReturnType<typeof monitorEventLoopDelay>): number
 
 async function run(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "verax-proxy-perf-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   const principal = { brain: "brain-1", scopes: new Set(["verax:memory", "verax:read"]) };
   let nonce = 0;
   const proxy = createProxy({
     policy: approvePolicy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_000, 10),
@@ -148,7 +147,6 @@ async function run(): Promise<void> {
       const t0 = performance.now();
       const out = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(10_000 + i * 1_000, 10),
         nonce: queuedNonce([`a${i}`]),
         ref,
@@ -210,12 +208,11 @@ async function run(): Promise<void> {
 
 async function measureSpendApprove(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "verax-proxy-perf-spend-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   const principal = { brain: "brain-1", scopes: new Set(["verax:pay", "verax:read"]) };
   let nonce = 0;
   const proxy = createProxy({
     policy: spendPolicy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_000, 10),
@@ -256,7 +253,6 @@ async function measureSpendApprove(): Promise<void> {
       const t0 = performance.now();
       const out = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(10_000 + i * 1_000, 10),
         nonce: queuedNonce([`s${i}`]),
         ref,

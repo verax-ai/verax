@@ -49,7 +49,7 @@ import { dirname, join, relative } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 
 ledgerFs.writeFileAtomic = writeFileAtomic;
-import { canonical, decisionRecordHash } from "@cedulon/core";
+import { canonical } from "@cedulon/core";
 import { coseToHex, signCoseSign1 } from "@cedulon/cose";
 import {
   signEffectExtract,
@@ -81,7 +81,7 @@ import {
   type LedgerManifest,
   type LedgerPieceRow,
 } from "./ledger-manifest.ts";
-import { ledgerLineVerdict, repeatedMemberDocument, repeatedMemberLine } from "./ledger-lines.ts";
+import { repeatedMemberDocument, repeatedMemberLine } from "./ledger-lines.ts";
 import { terminalText } from "./policy.ts";
 import { tenantKey } from "./tenant.ts";
 import type {
@@ -90,21 +90,32 @@ import type {
   ExtractWindow,
   Ledger,
   LedgerEffect,
+  RecordSigner,
   WitnessClass,
 } from "./types.ts";
 import type { DecisionKind, SignedDecisionRecord } from "@cedulon/core";
 import { sha256Canonical } from "./hash.ts";
+import { inputsLogFor } from "./inputs.ts";
 import { SerialQueue } from "./serial-queue.ts";
+import {
+  CLASSIC_PROFILE,
+  PROFILE_CHANGED,
+  RECORD_SIGNER_MISSING,
+  RECORD_SIGNER_TWICE,
+  sealDecision,
+  type AppendedDecision,
+  type DecisionBuild,
+  type DecisionEntry,
+  type SigningProfile,
+} from "./signing-profile.ts";
 import { admitLedgerWrites, bindLedgerWriteIdentity, ledgerWritesAdmitted } from "./write-admit.ts";
 
 export type PermissionCheck = "owner-only" | "not checked on this platform";
 
 /** Appends that already hold the ledger queue. Calling the public methods from here deadlocks. */
 export type LedgerWriter = {
-  appendDecisionChained(
-    build: (prevRecordHash: string | null) => SignedDecisionRecord,
-    inputs?: DecisionInputs | { ref: string; inputsHash: string },
-  ): Promise<void>;
+  signingProfile(): SigningProfile;
+  appendDecisionChained(profile: SigningProfile, entry: DecisionEntry, build: DecisionBuild): Promise<AppendedDecision>;
   appendEffect(row: EffectRow, witnessClass: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
 };
 
@@ -213,13 +224,6 @@ function assertJsonDocument(dir: string, path: string): void {
   if (repeatedMemberDocument(text)) {
     throw new LedgerRepeatedMemberError(`ledger-manifest-repeated-member:${ledgerRel(dir, path)}`);
   }
-}
-
-function isDiskInputs(
-  value: DecisionInputs | { ref: string; inputsHash: string },
-): value is { ref: string; inputsHash: string } {
-  const row = value as { ref?: unknown; inputsHash?: unknown; principal?: unknown };
-  return typeof row.ref === "string" && typeof row.inputsHash === "string" && row.principal === undefined;
 }
 
 function readJsonlSync<T>(dir: string, path: string): T[] {
@@ -597,9 +601,25 @@ function noteCounted(times: number[], row: DecisionIndexRow): void {
   if (row.decision === "allow" || row.decision === "defer") times.push(row.timestampMs);
 }
 
+/**
+ * The signing seam's configuration, given once when a ledger is opened. The
+ * record key lives here and nowhere else: no writer hands a key to the seam.
+ */
+export type LedgerSigningOpts = {
+  /** Signs every decision record this ledger appends. Absent: a ledger that reads, and refuses to append a decision. */
+  recordSigner?: RecordSigner;
+};
+
+/** The seam's own copy of the record key, so a later change to the caller's object does not reach it. */
+function copyRecordSigner(signer: RecordSigner | undefined): RecordSigner | null {
+  if (!signer) return null;
+  return Object.freeze({ publicKeyPem: signer.publicKeyPem, privateKeyPem: signer.privateKeyPem });
+}
+
 export class MemoryLedger implements Ledger {
   readonly permissionCheck: PermissionCheck = "owner-only";
   effectSigner?: EffectSigner;
+  readonly #recordSigner: RecordSigner | null;
   private readonly _decisions: SignedDecisionRecord[] = [];
   private readonly _effects: LedgerEffect[] = [];
   private readonly byRef = new Map<string, DecisionIndexRow>();
@@ -609,8 +629,9 @@ export class MemoryLedger implements Ledger {
   countsReadable = true;
   private readonly q = new SerialQueue();
 
-  constructor() {
+  constructor(opts?: LedgerSigningOpts) {
     bindLedgerWriteIdentity(this);
+    this.#recordSigner = copyRecordSigner(opts?.recordSigner);
   }
 
   lookupByRef(ref: string): DecisionIndexRow | null {
@@ -646,30 +667,31 @@ export class MemoryLedger implements Ledger {
     return this._effects.some((e) => e.row.ref === ref && e.row.effectClass !== "duplicate-effect");
   }
 
-  async appendDecision(signed: SignedDecisionRecord): Promise<void> {
-    return this.q.enqueue(async () => {
-      this._decisions.push(signed);
-      const row = indexRowOf(signed);
-      if (row) {
-        this.byRef.set(row.ref, row);
-        noteReauth(this.reauthByHash, row);
-        noteCounted(this.countedAt, row);
-      }
-    });
+  /** The profile of the next record. Every ledger is classic until a transition exists. */
+  signingProfile(): SigningProfile {
+    return CLASSIC_PROFILE;
   }
 
   async appendDecisionChained(
-    build: (prevRecordHash: string | null) => SignedDecisionRecord,
-    _inputs?: DecisionInputs | { ref: string; inputsHash: string },
-  ): Promise<void> {
-    return this.q.enqueue(() => this.appendDecisionChainedUnlocked(build));
+    profile: SigningProfile,
+    entry: DecisionEntry,
+    build: DecisionBuild,
+  ): Promise<AppendedDecision> {
+    return this.q.enqueue(() => this.appendDecisionChainedUnlocked(profile, entry, build));
   }
 
+  /** The same order as `FileLedger`'s seam: check, tail, build, sign, inputs row, record. */
   private async appendDecisionChainedUnlocked(
-    build: (prevRecordHash: string | null) => SignedDecisionRecord,
-  ): Promise<void> {
+    profile: SigningProfile,
+    entry: DecisionEntry,
+    build: DecisionBuild,
+  ): Promise<AppendedDecision> {
+    if (profile !== this.signingProfile()) throw new Error(PROFILE_CHANGED);
+    const signer = this.#recordSigner;
+    if (!signer) throw new Error(RECORD_SIGNER_MISSING);
     const last = this._decisions[this._decisions.length - 1];
-    const signed = build(last ? decisionRecordHash(last) : null);
+    const signed = sealDecision(profile, signer, entry, last ? profile.identity(last) : null, build);
+    await (entry.inputsLog ?? inputsLogFor(this)).append(entry.ref, entry.inputs, entry.inputsHash);
     this._decisions.push(signed);
     const row = indexRowOf(signed);
     if (row) {
@@ -677,13 +699,15 @@ export class MemoryLedger implements Ledger {
       noteReauth(this.reauthByHash, row);
       noteCounted(this.countedAt, row);
     }
+    return { ref: entry.ref, recordHash: profile.identity(signed), profile };
   }
 
   /** One turn of this ledger's queue: read a cursor and append without a second writer seeing the same cursor. */
   async exclusive<T>(fn: (writer: LedgerWriter) => Promise<T>): Promise<T> {
     return this.q.enqueue(() =>
       fn({
-        appendDecisionChained: (build, _inputs) => this.appendDecisionChainedUnlocked(build),
+        signingProfile: () => this.signingProfile(),
+        appendDecisionChained: (profile, entry, build) => this.appendDecisionChainedUnlocked(profile, entry, build),
         appendEffect: (row, witnessClass, resultHash, externalReceipt) => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
       }),
     );
@@ -730,7 +754,7 @@ export class MemoryLedger implements Ledger {
 
   async lastDecisionHash(): Promise<string | null> {
     const last = this._decisions[this._decisions.length - 1];
-    return last ? decisionRecordHash(last) : null;
+    return last ? this.signingProfile().identity(last) : null;
   }
 
   async exportExtract(window: ExtractWindow, signer: EffectSigner): Promise<SignedEffectExtract> {
@@ -864,7 +888,14 @@ function readLock(path: string): { pid: number; startedAt: number; token?: strin
   }
 }
 
-export type FileLedgerOpts = {
+export type FileLedgerOpts = LedgerSigningOpts & {
+  /**
+   * Called once after the lock is taken and the ledger read, to supply the
+   * record key. Use this when opening may fail with `ledger-locked` and no
+   * key should be read or created until the lock is ours. Cannot be given
+   * beside `recordSigner`.
+   */
+  loadRecordSigner?: () => RecordSigner;
   pieceMaxRows?: number;
   pieceMaxBytes?: number;
   onPieceClose?: (window: { startMs: number; endMs: number; pieceId: string }) => Promise<void>;
@@ -889,6 +920,8 @@ export class FileLedger implements Ledger {
   readonly permissionCheck: PermissionCheck;
   readonly dir: string;
   effectSigner?: EffectSigner;
+  #recordSigner: RecordSigner | null;
+  #loadRecordSigner: (() => RecordSigner) | null;
   /** Optional signer in another process. Null means stay `self`. */
   remoteWitness?: RemoteWitnessSign;
   /** Asked after a piece closes. A missing or failing hook does not block the close. */
@@ -944,7 +977,13 @@ export class FileLedger implements Ledger {
   private loaded = false;
 
   constructor(dir: string, opts?: FileLedgerOpts) {
+    // Read each signing option once from the caller's object.
+    const givenSigner = opts?.recordSigner;
+    const loadSigner = opts?.loadRecordSigner;
+    if (givenSigner && loadSigner) throw new Error(RECORD_SIGNER_TWICE);
     bindLedgerWriteIdentity(this);
+    this.#recordSigner = copyRecordSigner(givenSigner);
+    this.#loadRecordSigner = loadSigner ?? null;
     this.dir = dir;
     this.permissionCheck = ensureLedgerDir(dir);
     this.pieceMaxRows = opts?.pieceMaxRows ?? DEFAULT_PIECE_MAX_ROWS;
@@ -981,17 +1020,26 @@ export class FileLedger implements Ledger {
   private finishLoad(): void {
     try {
       this.loadCaches();
+      // The key is read only once the lock is ours and the ledger is read: an
+      // open the lock refuses or a `hold` alone never calls the loader.
+      if (this.#loadRecordSigner) {
+        const load = this.#loadRecordSigner;
+        this.#loadRecordSigner = null;
+        this.#recordSigner = copyRecordSigner(load());
+      }
       this.loaded = true;
     } catch (err) {
-      // A ledger that cannot be read is not held: the lock goes back so the
-      // operator's next attempt is not refused as "locked" by a dead open.
+      // A ledger that cannot be read, or whose key cannot be, is not held: the
+      // lock goes back so the operator's next attempt is not refused as
+      // "locked" by a dead open.
       guardCleanup(`ledger lock ${this.lockPath}`, () => this.close());
       throw err;
     }
   }
 
-  noteInputs(ref: string, inputs: DecisionInputs): void {
-    this.recentInputs.set(inputsKey(ref, sha256Canonical(inputs)), inputs);
+  /** Keyed by the hash the seam was handed, the one the decision that follows signs. */
+  noteInputs(ref: string, inputs: DecisionInputs, inputsHash: string): void {
+    this.recentInputs.set(inputsKey(ref, inputsHash), inputs);
     if (this.recentInputs.size > RECENT_INPUTS_MAX) {
       const oldest = this.recentInputs.keys().next().value;
       if (oldest !== undefined) this.recentInputs.delete(oldest);
@@ -1094,7 +1142,7 @@ export class FileLedger implements Ledger {
     this.pruneCounted(Date.now());
     const last = activeDecisions[activeDecisions.length - 1];
     if (last) {
-      this.tailHash = decisionRecordHash(last);
+      this.tailHash = this.signingProfile().identity(last);
       this.lastDecisionMs = last.claims.timestampMs;
     } else {
       const prev = [...this.pieces].reverse().find((p) => p.closed);
@@ -1317,88 +1365,13 @@ export class FileLedger implements Ledger {
     return lines;
   }
 
-  /**
-   * Newest matching row in the active piece's inputs file, within the last
-   * INPUTS_TAIL_MAX lines. Closed pieces are not read. A repeated member
-   * name stops the call. The walk stops at the first hash match.
-   */
-  private inputsFromActiveTail(ref: string, hash: string): DecisionInputs | null {
-    let text: string;
-    try {
-      text = ledgerFs.readFileSync(this.inputsPath, "utf8");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw err;
-    }
-    const lines = text.split("\n");
-    let seen = 0;
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]!;
-      // A blank or whitespace-only line is passed over, as the tail reader did.
-      if (line.trim() === "") continue;
-      if (seen >= INPUTS_TAIL_MAX) return null;
-      seen += 1;
-      if (ledgerLineVerdict(line) === "leave-out") {
-        throw new LedgerRepeatedMemberError(
-          `ledger-line-repeated-member:${ledgerRel(this.dir, this.inputsPath)}:${i + 1}`,
-        );
-      }
-      const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
-      if (typeof row.ref === "string" && row.ref === ref && row.inputs && sha256Canonical(row.inputs) === hash) {
-        return row.inputs;
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Inputs in hand before `build`. An object is returned as it is. A disk
-   * handle uses the remembered row, then the active tail, and can stop the
-   * call before anything is written. No handle reads nothing.
-   */
-  private resolveHint(hint?: DecisionInputs | { ref: string; inputsHash: string }): DecisionInputs | null {
-    if (!hint) return null;
-    if (!isDiskInputs(hint)) return hint;
-    const recent = this.recentInputs.get(inputsKey(hint.ref, hint.inputsHash)) ?? null;
-    if (recent && sha256Canonical(recent) === hint.inputsHash) return recent;
-    return this.inputsFromActiveTail(hint.ref, hint.inputsHash);
-  }
-
-  /** Keep a prepared row only when it is the one this decision's inputsHash names. */
-  private acceptPrepared(signed: SignedDecisionRecord, hinted: DecisionInputs | null): DecisionInputs | null {
-    if (!hinted) return null;
-    const row = indexRowOf(signed);
-    if (!row || typeof row.inputsHash !== "string") return null;
-    return sha256Canonical(hinted) === row.inputsHash ? hinted : null;
-  }
-
-  /** Remembered row, or the active tail, for a decision that is already signed. */
-  private resolveSignedInputs(signed: SignedDecisionRecord): DecisionInputs | null {
-    const row = indexRowOf(signed);
-    if (!row || typeof row.inputsHash !== "string") return null;
-    const recent = this.recentInputs.get(inputsKey(row.ref, row.inputsHash)) ?? null;
-    if (recent && sha256Canonical(recent) === row.inputsHash) return recent;
-    return this.inputsFromActiveTail(row.ref, row.inputsHash);
-  }
-
   private buildIndexForDecision(
     row: DecisionIndexRow | null,
-    prepared: DecisionInputs | null,
+    inputs: DecisionInputs,
   ): { line: LedgerIndexLine; text: string; recentKey?: string } | null {
     if (!row) return null;
-    // The alias is the principal on the row this decision's inputsHash names.
-    // The ref's newest inputs row, or the Nth row beside the Nth decision, can
-    // be a different call. No matching row means no alias.
-    let inputs = prepared;
-    let recentKey: string | undefined;
-    if (typeof row.inputsHash === "string") {
-      recentKey = inputsKey(row.ref, row.inputsHash);
-      if (inputs === null) {
-        const recent = this.recentInputs.get(recentKey) ?? null;
-        if (recent && sha256Canonical(recent) === row.inputsHash) inputs = recent;
-      }
-    }
-    const principal = inputs?.principal;
+    const recentKey = typeof row.inputsHash === "string" ? inputsKey(row.ref, row.inputsHash) : undefined;
+    const principal = inputs.principal;
     const tenantRef =
       principal && typeof principal.brain === "string"
         ? tenantKey({
@@ -1415,7 +1388,7 @@ export class FileLedger implements Ledger {
       ts: row.timestampMs,
       kind: row.decision,
       requestHash: row.requestHash,
-      resolves: inputs?.approver?.resolves ?? null,
+      resolves: inputs.approver?.resolves ?? null,
       hasEffect: this.effectRefs.has(row.ref),
       reasonCode: row.reasonCode,
       subject: row.subject,
@@ -1736,60 +1709,51 @@ export class FileLedger implements Ledger {
     }
   }
 
-  async appendDecision(signed: SignedDecisionRecord): Promise<void> {
-    this.assertAccepting();
-    return this.q.enqueue(async () => {
-      this.assertOwned();
-      const prepared = this.resolveSignedInputs(signed);
-      await mkdir(this.dir, { recursive: true, mode: 0o700 });
-      const line = lineOf(signed);
-      const nextTailHash = decisionRecordHash(signed);
-      const row = indexRowOf(signed);
-      const built = this.buildIndexForDecision(row, prepared);
-      this.assertOwned();
-      await appendDurable(this.decisionsPath, line, () => {
-        this.tailHash = nextTailHash;
-        this.lastDecisionMs = signed.claims.timestampMs;
-        this.noteActiveStamp(signed.claims.timestampMs);
-        this.activeDecisionN += 1;
-        this.decisionCount += 1;
-        if (row) noteCounted(this.countedAt, row);
-        if (built) {
-          if (built.recentKey !== undefined) this.recentInputs.delete(built.recentKey);
-          this.applyIndexLine(built.line);
-        }
-      });
-      await this.pulse("decisions.jsonl", line);
-      if (built) await this.writeIndexLine(built.text);
-      await this.maybeRotate();
-    });
+  /** The profile of the next record. Every ledger is classic until a transition exists. */
+  signingProfile(): SigningProfile {
+    return CLASSIC_PROFILE;
   }
 
+  /**
+   * The one way a decision reaches the ledger. Inside one queue turn: refuse a
+   * snapshot that is not the ledger's profile, read the tail, build, check and
+   * sign, all before anything durable; then the inputs row, then the record.
+   */
   async appendDecisionChained(
-    build: (prevRecordHash: string | null) => SignedDecisionRecord,
-    inputs?: DecisionInputs | { ref: string; inputsHash: string },
-  ): Promise<void> {
+    profile: SigningProfile,
+    entry: DecisionEntry,
+    build: DecisionBuild,
+  ): Promise<AppendedDecision> {
     this.assertAccepting();
-    return this.q.enqueue(() => this.appendDecisionChainedUnlocked(build, inputs));
+    return this.q.enqueue(() => this.appendDecisionChainedUnlocked(profile, entry, build));
   }
 
   private async appendDecisionChainedUnlocked(
-    build: (prevRecordHash: string | null) => SignedDecisionRecord,
-    inputs?: DecisionInputs | { ref: string; inputsHash: string },
-  ): Promise<void> {
+    profile: SigningProfile,
+    entry: DecisionEntry,
+    build: DecisionBuild,
+  ): Promise<AppendedDecision> {
     this.assertOwned();
-    const hinted = this.resolveHint(inputs);
+    if (profile !== this.signingProfile()) throw new Error(PROFILE_CHANGED);
+    const signer = this.#recordSigner;
+    if (!signer) throw new Error(RECORD_SIGNER_MISSING);
     const prev = await this.lastDecisionHashUnlocked();
+    const signed = sealDecision(profile, signer, entry, prev, build);
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
-    const signed = build(prev);
-    const prepared = this.acceptPrepared(signed, hinted);
+    // A crash after this row and before the record leaves a row no record
+    // names. Readers find a row from a record's ref and inputsHash, so it is never read.
+    // Admit only this inputs append (not `build` or the whole turn), so a turn
+    // accepted before `close` still lands its row while a `build` cannot start
+    // new writes after close.
+    const inputsLog = entry.inputsLog ?? inputsLogFor(this);
+    await admitLedgerWrites(this, () => inputsLog.append(entry.ref, entry.inputs, entry.inputsHash));
     const line = lineOf(signed);
-    const nextTailHash = decisionRecordHash(signed);
+    const recordHash = profile.identity(signed);
     const row = indexRowOf(signed);
-    const built = this.buildIndexForDecision(row, prepared);
+    const built = this.buildIndexForDecision(row, entry.inputs);
     this.assertOwned();
     await appendDurable(this.decisionsPath, line, () => {
-      this.tailHash = nextTailHash;
+      this.tailHash = recordHash;
       this.lastDecisionMs = signed.claims.timestampMs;
       this.noteActiveStamp(signed.claims.timestampMs);
       this.activeDecisionN += 1;
@@ -1803,6 +1767,7 @@ export class FileLedger implements Ledger {
     await this.pulse("decisions.jsonl", line);
     if (built) await this.writeIndexLine(built.text);
     await this.maybeRotate();
+    return { ref: entry.ref, recordHash, profile };
   }
 
   /** One turn of this ledger's queue: read a cursor and append without a second writer seeing the same cursor. */
@@ -1811,7 +1776,8 @@ export class FileLedger implements Ledger {
     return this.q.enqueue(() =>
       admitLedgerWrites(this, () =>
         fn({
-          appendDecisionChained: (build, inputs) => this.appendDecisionChainedUnlocked(build, inputs),
+          signingProfile: () => this.signingProfile(),
+          appendDecisionChained: (profile, entry, build) => this.appendDecisionChainedUnlocked(profile, entry, build),
           appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
             this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
         }),
@@ -2131,8 +2097,6 @@ export class FileLedger implements Ledger {
 }
 
 const RECENT_INPUTS_MAX = 4096;
-/** Rows of the active inputs file the index may scan when memory has no match. */
-const INPUTS_TAIL_MAX = 256;
 
 function inputsKey(ref: string, hash: string): string {
   return `${ref}\0${hash}`;

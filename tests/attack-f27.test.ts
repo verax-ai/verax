@@ -78,7 +78,7 @@ const STOCK_NODEJS =
 describe("attack F27", () => {
   it("R19-2 a successful tool whose effect row cannot be written is effect-unrecorded, not :threw", async () => {
     const dir = ownerDir("verax-f27-effect-");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let runs = 0;
     let effectAppends = 0;
     const realAppend = ledger.appendEffect.bind(ledger);
@@ -91,7 +91,6 @@ describe("attack F27", () => {
     try {
       const proxy = createProxy({
         policy: loadPolicy(GET_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_700_000_000_000,
@@ -116,12 +115,11 @@ describe("attack F27", () => {
       ledger.close();
     }
 
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let runsAgain = 0;
     try {
       const proxy = createProxy({
         policy: loadPolicy(GET_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: again,
         now: () => 1_700_000_000_000,

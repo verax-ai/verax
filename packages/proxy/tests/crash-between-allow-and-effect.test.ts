@@ -51,11 +51,10 @@ type Kurulum = {
 };
 
 function proxyKur(k: Kurulum, opts: { asili?: boolean } = {}) {
-  const ledger = new FileLedger(k.stateDir);
+  const ledger = new FileLedger(k.stateDir, { recordSigner: RECORD_SIGNER });
   let n = 0;
   const proxy = createProxy({
     policy: loadPolicy(APPROVE_POLICY),
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: () => Date.now(),
@@ -82,7 +81,6 @@ async function deferVeOnayla(k: Kurulum): Promise<void> {
   assert.ok(defer, "defer kaydı yazılmadı");
   const onay = await approvePending({
     ledger,
-    recordSigner: RECORD_SIGNER,
     now: () => Date.now(),
     nonce: () => `n-approve-${Date.now()}`,
     ref: defer.claims.ref!,
@@ -154,11 +152,10 @@ describe("allow ile etki arasındaki çökme", () => {
     const k: Kurulum = { stateDir: mkdtempSync(join(tmpdir(), "verax-crash-d-")), calls: [], bekleyen: [] };
     await deferVeOnayla(k);
 
-    const ledger1 = new FileLedger(k.stateDir);
+    const ledger1 = new FileLedger(k.stateDir, { recordSigner: RECORD_SIGNER });
     let n = 0;
     const patlayan = createProxy({
       policy: loadPolicy(APPROVE_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger: ledger1,
       now: () => Date.now(),

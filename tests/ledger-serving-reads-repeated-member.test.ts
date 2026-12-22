@@ -426,9 +426,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
       effects: async () => {
         throw new LedgerRepeatedMemberError("ledger-line-repeated-member:effects.jsonl:2");
       },
-      appendDecision: async () => {
-        throw new Error("signed");
-      },
+      signingProfile: () => ({ name: "classic", digest: () => "", identity: () => "", hashHex: 64 }),
       appendDecisionChained: async () => {
         throw new Error("signed");
       },
@@ -471,7 +469,6 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
       () =>
         approvePending({
           ledger: indexed,
-          recordSigner: RECORD_SIGNER,
           now: () => 1,
           nonce: () => "n",
           ref: "d1",
@@ -588,11 +585,10 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
 
   it("a completed call stops on the effect read and signs nothing more", async () => {
     const dir = tempDir("replay");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_000,
@@ -615,12 +611,11 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
 
   it("an approved retry signs the effect, then the decision read stops and signs nothing more", async () => {
     const dir = tempDir("after");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let now = 1_000;
     try {
       const proxy = createProxy({
         policy: holdPolicy(86_400_000, true),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => now,
@@ -632,7 +627,6 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
       assert.ok(defer);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => now,
         nonce: () => "allow-1",
         ref: "hold-1",
@@ -677,12 +671,11 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
 
   it("a hold marked expired stops before a second expired decision is signed", async () => {
     const dir = tempDir("expired");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let now = 1_000;
     try {
       const proxy = createProxy({
         policy: holdPolicy(1_000, false),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => now,
@@ -706,7 +699,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
 
   it("a hold with no ambiguousHold index reads the decision file and signs nothing", async () => {
     const dir = tempDir("hold");
-    const real = new FileLedger(dir);
+    const real = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const ledger = new Proxy(real, {
       get(target, prop, receiver) {
         if (prop === "ambiguousHold") return undefined;
@@ -718,7 +711,6 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
     try {
       const proxy = createProxy({
         policy: holdPolicy(86_400_000, false),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => now,
@@ -730,7 +722,6 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
       assert.ok(defer);
       const approved = await approvePending({
         ledger: real,
-        recordSigner: RECORD_SIGNER,
         now: () => now,
         nonce: () => "allow-1",
         ref: "hold-1",
@@ -1016,11 +1007,10 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
   it("verax approve exits 1 and prints the name", async () => {
     const cleanDir = tempDir("cli-clean");
     const signers = loadOrCreateSigners(cleanDir);
-    const ledger = new FileLedger(cleanDir);
+    const ledger = new FileLedger(cleanDir, { recordSigner: signers.recordSigner });
     try {
       const proxy = createProxy({
         policy: holdPolicy(86_400_000, false),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => Date.now(),

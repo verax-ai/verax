@@ -329,9 +329,14 @@ export async function runApprove(
       }
     }
   }
+  // The record key is the ledger's: it is read when the ledger opens, and the
+  // approval itself never holds it. It is read only after the lock is taken,
+  // so a queued approval neither creates nor reads a key.
   let ledger: FileLedger;
   try {
-    ledger = new FileLedger(stateDir);
+    ledger = new FileLedger(stateDir, {
+      loadRecordSigner: () => loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR).recordSigner,
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.startsWith("ledger-locked")) {
@@ -343,7 +348,6 @@ export async function runApprove(
     return 1;
   }
   try {
-    const signers = loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR);
     const approvals = approvalsLogFor(ledger);
     const decisions = await ledger.decisions();
     const defer = decisions.find((d) => d.claims.ref === ref && d.claims.decision === "defer");
@@ -360,7 +364,6 @@ export async function runApprove(
     const modelIdentity = modelIdentityFromState(stateDir, env);
     const result = await approvePending({
       ledger,
-      recordSigner: signers.recordSigner,
       now: () => Date.now(),
       nonce: () => crypto.randomUUID(),
       ref,

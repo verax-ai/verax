@@ -58,7 +58,6 @@ function spendProxy(ledger: MemoryLedger, allowRef: string) {
   const now = tickingNow();
   const proxy = createProxy({
     policy: loadPolicy(SPEND_POLICY),
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now,
@@ -76,7 +75,7 @@ describe("S4 tenant _ref and the approval loop", () => {
   const call = { name: "spend", arguments: { ...spendArgs, _ref: "d1" } };
 
   it("a token that carries iss can retry the _ref an operator approved", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, now, ran } = spendProxy(ledger, "t-spare");
     const deferred = await proxy.call(call, payer);
     // The brain must get back a ref it can resend as `_ref`; `_ref` takes no colon.
@@ -88,7 +87,6 @@ describe("S4 tenant _ref and the approval loop", () => {
 
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["t-op"]),
       ref: scoped,
@@ -107,7 +105,7 @@ describe("S4 tenant _ref and the approval loop", () => {
 
   it("an approval in one tenant does not resolve the same _ref in another", async () => {
     const other = { brain: "brain-1", scopes: new Set(["verax:pay"]), iss: "https://issuer-b.example" };
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, now } = spendProxy(ledger, "t-spare");
     await proxy.call(call, payer);
     await proxy.call(call, other);
@@ -115,7 +113,6 @@ describe("S4 tenant _ref and the approval loop", () => {
     const mine = (await ledger.decisions()).find((d) => d.claims.ref === `${tenantKey(payer)}:d1`)!;
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["t-op"]),
       ref: `${tenantKey(payer)}:d1`,

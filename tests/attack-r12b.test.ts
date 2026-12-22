@@ -40,7 +40,7 @@ function ownerDir(prefix: string): string {
 }
 
 async function oneAllowedGet(dir: string, ref: string): Promise<void> {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy({
@@ -48,7 +48,6 @@ async function oneAllowedGet(dir: string, ref: string): Promise<void> {
         default: "deny",
         rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

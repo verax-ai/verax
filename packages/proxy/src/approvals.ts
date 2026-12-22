@@ -29,18 +29,18 @@ export const drainNames = {
   randomHex: (): string => randomBytes(8).toString("hex"),
 };
 import { join } from "node:path";
-import { signDecisionRecord } from "@cedulon/core";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { appendDurable, FileLedger, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution, type LedgerWriter, type ResolutionHit } from "./ledger.ts";
-import { effectDescriptor, sha256Canonical } from "./hash.ts";
+import { effectDescriptor } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
 import { ledgerLineVerdict, readLedgerLines, repeatedMemberLine } from "./ledger-lines.ts";
 import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
+import { CLASSIC_PROFILE, type SigningProfile } from "./signing-profile.ts";
 import { admitLedgerWrites, ledgerWritesAdmitted } from "./write-admit.ts";
-import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, ModelPinEvidence, Policy, RecordSigner } from "./types.ts";
+import type { ApprovalChannel, ApprovalSignature, DecisionInputs, DecisionModel, InputsLog, Ledger, ModelIdentity, ModelPinEvidence, Policy } from "./types.ts";
 
 export type ApprovalRow = {
   ref: string;
@@ -70,8 +70,12 @@ export function approvalDispatchArgs(row: Pick<ApprovalRow, "args" | "forwardedA
   return row.forwardedArgs ?? row.args;
 }
 
-export function approvalDispatchHash(row: Pick<ApprovalRow, "subject" | "args" | "forwardedArgs">): string {
-  return sha256Canonical({ name: row.subject, arguments: approvalDispatchArgs(row) });
+/** The hash a deferred record signed for this call, under the writer's snapshot. Readers use classic. */
+export function approvalDispatchHash(
+  row: Pick<ApprovalRow, "subject" | "args" | "forwardedArgs">,
+  profile: SigningProfile = CLASSIC_PROFILE,
+): string {
+  return profile.digest({ name: row.subject, arguments: approvalDispatchArgs(row) });
 }
 
 /**
@@ -108,10 +112,11 @@ export function approvalArgsBound(
   row: Pick<ApprovalRow, "subject" | "args" | "forwardedArgs" | "requestHash" | "dataClasses">,
   signedRequestHash: string,
   signedForwardedHash?: string | null,
+  profile: SigningProfile = CLASSIC_PROFILE,
 ): boolean {
   if (row.requestHash !== signedRequestHash) return false;
   if (signedForwardedHash === null) return false;
-  const dispatchHash = approvalDispatchHash(row);
+  const dispatchHash = approvalDispatchHash(row, profile);
   if (signedForwardedHash !== undefined) {
     return dispatchHash === signedForwardedHash && row.dataClasses?.forwardedHash === signedForwardedHash;
   }
@@ -474,7 +479,7 @@ export async function lookupHoldResolution(
   return expired ?? allow;
 }
 
-type ApprovalAppend = LedgerWriter["appendDecisionChained"];
+type ApprovalAppend = Pick<LedgerWriter, "signingProfile" | "appendDecisionChained">;
 
 const RESOLUTION_WRITE = new WeakMap<object, SerialQueue>();
 
@@ -497,10 +502,18 @@ export async function withResolutionWrite<T>(ledger: Ledger, fn: (append: Approv
     exclusive?: <R>(work: (writer: LedgerWriter) => Promise<R>) => Promise<R>;
   };
   if (typeof host.exclusive === "function") {
-    return host.exclusive((writer) => fn((build, inputs) => writer.appendDecisionChained(build, inputs)));
+    return host.exclusive((writer) =>
+      fn({
+        signingProfile: () => writer.signingProfile(),
+        appendDecisionChained: (profile, entry, build) => writer.appendDecisionChained(profile, entry, build),
+      }),
+    );
   }
   return resolutionWriteQueue(ledger).enqueue(() =>
-    fn((build, inputs) => ledger.appendDecisionChained(build, inputs)),
+    fn({
+      signingProfile: () => ledger.signingProfile(),
+      appendDecisionChained: (profile, entry, build) => ledger.appendDecisionChained(profile, entry, build),
+    }),
   );
 }
 
@@ -540,7 +553,6 @@ async function approvalWriteBlocked(opts: {
 
 export async function approvePending(opts: {
   ledger: Ledger;
-  recordSigner: RecordSigner;
   now: () => number;
   nonce: () => string;
   ref: string;
@@ -595,7 +607,6 @@ function approvalsHalted(ledger: object): boolean {
 
 async function approvePendingUnlocked(opts: {
   ledger: Ledger;
-  recordSigner: RecordSigner;
   now: () => number;
   nonce: () => string;
   ref: string;
@@ -672,10 +683,11 @@ async function approvePendingUnlocked(opts: {
   }
   if (!snap) return { ok: false, reason: "snapshot-missing" };
   const stateDir = (opts.ledger as { dir?: unknown }).dir;
+  const checkProfile = opts.ledger.signingProfile();
   let signed: { hash: string; inputs: DecisionInputs | null } | null = null;
   if (typeof stateDir === "string") {
     const binding = await import("./reconcile.ts");
-    const disk = await binding.approvalDiskBinding(stateDir, snap, defer);
+    const disk = await binding.approvalDiskBinding(stateDir, snap, defer, checkProfile);
     // The binding yields, so the proxy can resolve this ref, the TTL can pass,
     // and the body can halt while it runs. Check the same states the path
     // checked before the binding.
@@ -704,7 +716,7 @@ async function approvePendingUnlocked(opts: {
     }
     signed = disk.signed;
   }
-  const dispatchHash = approvalDispatchHash(snap);
+  const dispatchHash = approvalDispatchHash(snap, checkProfile);
   if (signed === null) signed = await signedApprovalDispatch(opts.ledger, inputsLog, opts.ref, defer);
   if (signed === null || dispatchHash !== signed.hash || snap.requestHash !== defer.requestHash) {
     return { ok: false, reason: "hash-mismatch" };
@@ -730,31 +742,29 @@ async function approvePendingUnlocked(opts: {
       approver: approverInputs(opts),
       ...(carried ? { model: carried } : {}),
     };
-    const inputsHash = sha256Canonical(inputs);
-    await inputsLog.append(expireRef, inputs);
-    await append((prevRecordHash) =>
-      signDecisionRecord(
-        {
-          decider: "verax-operator",
-          subject: heldDefer.subject,
-          requestHash: heldDefer.requestHash,
-          policyHash: opts.policyHash,
-          inputsHash,
-          decision: "deny",
-          reasonCode: "expired",
-          ref: expireRef,
-          effectHash: null,
-          // A refusal names what it refused, in the same word the effect row
-          // would have carried had the operator approved in time.
-          effectClass: heldDefer.subject,
-          timestampMs: atMs,
-          nonce: expireRef,
-          prevRecordHash,
-        },
-        opts.recordSigner.privateKeyPem,
-        opts.recordSigner.publicKeyPem,
-      ),
-      inputs,
+    // One snapshot taken inside the turn, before its first signed digest.
+    // The deferred record's requestHash and policyHash are repeated as signed.
+    const profile = append.signingProfile();
+    const inputsHash = profile.digest(inputs);
+    await append.appendDecisionChained(
+      profile,
+      { ref: expireRef, inputs, inputsHash, inputsLog },
+      () => ({
+        decider: "verax-operator",
+        subject: heldDefer.subject,
+        requestHash: heldDefer.requestHash,
+        policyHash: opts.policyHash,
+        inputsHash,
+        decision: "deny",
+        reasonCode: "expired",
+        ref: expireRef,
+        effectHash: null,
+        // A refusal names what it refused, in the same word the effect row
+        // would have carried had the operator approved in time.
+        effectClass: heldDefer.subject,
+        timestampMs: atMs,
+        nonce: expireRef,
+      }),
     );
     noteResolution(opts.ledger, opts.ref, { ref: expireRef, kind: "expired" });
     await opts.approvals.updateStatus(opts.ref, "expired");
@@ -813,29 +823,25 @@ async function approvePendingUnlocked(opts: {
         approver: approverInputs(opts),
         ...(refusedModel ? { model: refusedModel } : {}),
       };
-      const refusedHash = sha256Canonical(refused);
-      await inputsLog.append(denyRef, refused);
-      await append((prevRecordHash) =>
-        signDecisionRecord(
-          {
-            decider: "verax-operator",
-            subject: defer.subject,
-            requestHash: defer.requestHash,
-            policyHash: opts.policyHash,
-            inputsHash: refusedHash,
-            decision: "deny",
-            reasonCode: refusal,
-            ref: denyRef,
-            effectHash: null,
-            effectClass: defer.subject,
-            timestampMs: opts.now(),
-            nonce: denyRef,
-            prevRecordHash,
-          },
-          opts.recordSigner.privateKeyPem,
-          opts.recordSigner.publicKeyPem,
-        ),
-        refused,
+      const profile = append.signingProfile();
+      const refusedHash = profile.digest(refused);
+      await append.appendDecisionChained(
+        profile,
+        { ref: denyRef, inputs: refused, inputsHash: refusedHash, inputsLog },
+        () => ({
+          decider: "verax-operator",
+          subject: defer.subject,
+          requestHash: defer.requestHash,
+          policyHash: opts.policyHash,
+          inputsHash: refusedHash,
+          decision: "deny",
+          reasonCode: refusal,
+          ref: denyRef,
+          effectHash: null,
+          effectClass: defer.subject,
+          timestampMs: opts.now(),
+          nonce: denyRef,
+        }),
       );
       return { ok: false, reason: refusal };
     });
@@ -859,10 +865,11 @@ async function approvePendingUnlocked(opts: {
     ...(prior?.session !== undefined ? { session: prior.session } : {}),
     ...(prior?.toolLabels !== undefined ? { toolLabels: prior.toolLabels } : {}),
   };
-  const inputsHash = sha256Canonical(inputs);
   const dispatchArgs = approvalDispatchArgs(snap);
-  const effectHash = sha256Canonical(effectDescriptor(snap.subject, dispatchArgs));
-  const wrote = await withApprovalWrite(opts.ledger, async (append) => {
+  type AllowWriteResult =
+    | { kind: "done"; result: ApproveResult }
+    | { kind: "allowed"; allowRef: string; profile: SigningProfile; effectHash: string };
+  const wrote = await withApprovalWrite<AllowWriteResult>(opts.ledger, async (append) => {
     const blocked = await approvalWriteBlocked({
       ledger: opts.ledger,
       ref: opts.ref,
@@ -870,43 +877,41 @@ async function approvePendingUnlocked(opts: {
       inputsLog,
       now: opts.now,
     });
-    if (blocked) return blocked;
+    if (blocked) return { kind: "done", result: blocked };
     const writeAtMs = opts.now();
-    if (writeAtMs > snap.expiresAtMs) return writeExpired(append, writeAtMs);
-    await inputsLog.append(allowRef, inputs);
-    await append((prevRecordHash) =>
-      signDecisionRecord(
-        {
-          decider: "verax-operator",
-          subject: defer.subject,
-          requestHash: defer.requestHash,
-          policyHash: opts.policyHash,
-          inputsHash,
-          decision: "allow",
-          reasonCode: "approved-by-operator",
-          ref: allowRef,
-          effectHash,
-          // Same word the effect row below carries, so the audit can hold the
-          // two to each other.
-          effectClass: defer.subject,
-          timestampMs: approvedAtMs,
-          nonce: allowRef,
-          prevRecordHash,
-        },
-        opts.recordSigner.privateKeyPem,
-        opts.recordSigner.publicKeyPem,
-      ),
-      inputs,
+    if (writeAtMs > snap.expiresAtMs) return { kind: "done", result: await writeExpired(append, writeAtMs) };
+    const profile = append.signingProfile();
+    const inputsHash = profile.digest(inputs);
+    const effectHash = profile.digest(effectDescriptor(snap.subject, dispatchArgs));
+    await append.appendDecisionChained(
+      profile,
+      { ref: allowRef, inputs, inputsHash, inputsLog },
+      () => ({
+        decider: "verax-operator",
+        subject: defer.subject,
+        requestHash: defer.requestHash,
+        policyHash: opts.policyHash,
+        inputsHash,
+        decision: "allow",
+        reasonCode: "approved-by-operator",
+        ref: allowRef,
+        effectHash,
+        // Same word the effect row below carries, so the audit can hold the
+        // two to each other.
+        effectClass: defer.subject,
+        timestampMs: approvedAtMs,
+        nonce: allowRef,
+      }),
     );
     noteResolution(opts.ledger, opts.ref, { ref: allowRef, kind: "allow" });
-    return { ok: true as const, allowRef };
+    return { kind: "allowed", allowRef, profile, effectHash };
   });
-  if (!wrote.ok) return wrote;
+  if (wrote.kind === "done") return wrote.result;
   // The allow is on the ledger. Mark the snapshot approved before the effect
   // row, so a stop during appendEffect still counts this spend.
   await opts.approvals.updateStatus(opts.ref, "approved", { allowRef, approvedAtMs });
   if (snap.subject === "spend") {
-    const resultHash = sha256Canonical({
+    const resultHash = wrote.profile.digest({
       authorized: true,
       ref: allowRef,
       amountMinor: dispatchArgs.amountMinor,
@@ -917,7 +922,7 @@ async function approvePendingUnlocked(opts: {
     await opts.ledger.appendEffect(
       {
         ref: allowRef,
-        effectHash,
+        effectHash: wrote.effectHash,
         effectClass: "spend",
         timestampMs: approvedAtMs,
         actor: opts.approverId,

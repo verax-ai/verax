@@ -65,7 +65,7 @@ describe("attack R12", () => {
     const approveA = Date.UTC(2026, 8, 26, 0, 2, 0);
     const approveB = Date.UTC(2026, 8, 26, 0, 3, 0);
     let nowMs = createdA;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     // The body and the CLI both pass this guard to approvePending; without it the cap is not checked at all.
     const policy = loadPolicy({
         version: 1,
@@ -84,7 +84,6 @@ describe("attack R12", () => {
       });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => nowMs,
@@ -107,7 +106,6 @@ describe("attack R12", () => {
       nowMs = at;
       return approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => nowMs,
         nonce: queuedNonce([`allow-${ref}`]),
         ref,
@@ -159,7 +157,7 @@ describe("attack R12", () => {
       `a@evil.com${tab}b@allowed.com`,
       `b@allowed.com${lf}`,
     ];
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy({
@@ -176,7 +174,6 @@ describe("attack R12", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -197,7 +194,7 @@ describe("attack R12", () => {
   });
 
   it("a single plain address still passes egress", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy({
@@ -214,7 +211,6 @@ describe("attack R12", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -327,7 +323,7 @@ describe("attack R12", () => {
 
     let mismatch = false;
     let ran = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy({
         version: 1,
@@ -343,7 +339,6 @@ describe("attack R12", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -368,7 +363,6 @@ describe("attack R12", () => {
     assert.ok(defer?.claims.ref);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: tickingNow(),
       nonce: queuedNonce(["allow-ref"]),
       ref: defer.claims.ref,
@@ -410,14 +404,13 @@ describe("attack R12", () => {
       ],
     });
     let calls = 0;
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.appendEffect = async () => {
       throw new Error("effect-unwritable");
     };
     let n = 0;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => Date.now(),
@@ -434,7 +427,6 @@ describe("attack R12", () => {
       assert.ok(defer?.claims.ref);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => Date.now(),
         nonce: () => `n-approve-${++n}`,
         ref: defer.claims.ref,
@@ -453,10 +445,9 @@ describe("attack R12", () => {
       assert.equal(startedWithoutEnd(dir, "r-once"), true);
       ledger.close();
 
-      const ledger2 = new FileLedger(dir);
+      const ledger2 = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       const proxy2 = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: ledger2,
         now: () => Date.now(),
@@ -501,10 +492,9 @@ describe("attack R12", () => {
     });
     let calls = 0;
     let n = 0;
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 1_700_000_000_000,
@@ -521,7 +511,6 @@ describe("attack R12", () => {
       assert.ok(defer?.claims.ref);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 1_700_000_000_010,
         nonce: () => `t-approve-${++n}`,
         ref: defer.claims.ref,
@@ -542,10 +531,9 @@ describe("attack R12", () => {
       assert.equal(verified.ok, true, JSON.stringify(verified.problems));
       assert.ok(verified.effectsBound >= 1);
 
-      const ledger2 = new FileLedger(dir);
+      const ledger2 = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       const proxy2 = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: ledger2,
         now: () => 1_700_000_000_020,
@@ -569,7 +557,7 @@ describe("attack R12", () => {
 
   it("R12-5 deleting effects.jsonl is not a clean ledger", async () => {
     const dir = ownerDir("verax-r12-5-");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy({
         version: 1,
@@ -583,7 +571,6 @@ describe("attack R12", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_000, 10),
@@ -628,7 +615,7 @@ describe("attack R12", () => {
 
   it("an allow whose effect never happened and which the index does not mark still verifies", async () => {
     const dir = ownerDir("verax-r12-5b-");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.appendEffect = async () => {};
     const proxy = createProxy({
       policy: loadPolicy({
@@ -643,7 +630,6 @@ describe("attack R12", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -680,7 +666,7 @@ describe("attack R12", () => {
   });
 
   it("R12-6 an empty _inputs list is inputs-required", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy({
@@ -696,7 +682,6 @@ describe("attack R12", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

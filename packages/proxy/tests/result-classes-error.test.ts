@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { maskField } from "@conarium-ai/mask";
 
 import { sha256Canonical } from "../src/hash.ts";
+import { CLASSIC_PROFILE } from "../src/signing-profile.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { gateResultClasses, type ResultRecordWriter } from "../src/result-classes.ts";
 import type { Principal, ToolResult } from "../src/types.ts";
@@ -40,6 +41,7 @@ async function runGate(
 ): Promise<{ gated: ToolResult; writes: Array<Parameters<ResultRecordWriter>[0]> }> {
   const writes: Array<Parameters<ResultRecordWriter>[0]> = [];
   const gated = await gateResultClasses(result, "media.read", CALL_REF, sha256Canonical(result), P, {
+    profile: CLASSIC_PROFILE,
     policy: pol,
     nonce: () => "r-2",
     now: () => 100,

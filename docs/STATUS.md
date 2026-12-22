@@ -2063,6 +2063,23 @@ installs started with `--operator-door`) and on the panel status tab
 the main listener). An install with neither sees no notice. Nothing is
 installed.
 
+## One signing seam for decision writers — unreleased
+
+Every decision writer — the proxy, operator approvals (allow, model
+refusal and expiry), halt/resume control sync, operator passkey removal
+sync, revocation sync and session taint clear — now signs decision
+records through one seam on the ledger (`signingProfile()` and
+`appendDecisionChained`), backed by `sealDecision`. The ledger holds
+the record key (`recordSigner`, or `loadRecordSigner` read only after
+the ledger lock is taken and the ledger is loaded), and no decision
+writer holds that key or calls `inputsLog.append` or
+`signDecisionRecord`. Inside the ledger's queue turn, the inputs row is
+written in the same turn as its decision record, after the profile,
+key, claims and inputs checks pass, and a refused append writes nothing
+durable. The ledger stays classic (Ed25519 and SHA-256) and the files
+and line formats on disk do not change. Guard: `signing-seam`,
+`ledger-close`, `approve-cli`, `signing-coverage`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

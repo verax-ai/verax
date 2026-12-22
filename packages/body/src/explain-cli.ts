@@ -7,6 +7,7 @@ import { readFileSync, statSync } from "node:fs";
 
 import type { SignedDecisionRecord } from "@cedulon/core";
 import {
+  CLASSIC_PROFILE,
   CheckedInputsLog,
   explain,
   listPieceFiles,
@@ -205,10 +206,10 @@ function readOnlyLedger(dir: string, leftOut: LeftOut): Ledger {
       }
       return rows;
     },
-    async appendDecision(): Promise<void> {
-      throw new Error("explain-readonly");
+    signingProfile() {
+      return CLASSIC_PROFILE;
     },
-    async appendDecisionChained(): Promise<void> {
+    async appendDecisionChained(): Promise<never> {
       throw new Error("explain-readonly");
     },
     async appendEffect(): Promise<void> {

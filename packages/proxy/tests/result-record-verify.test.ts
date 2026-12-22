@@ -37,11 +37,10 @@ function policy() {
 
 async function ledgerWithResultRecord(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "verax-rrv-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: policy(),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -230,7 +229,7 @@ describe("verifyLedger — result records", () => {
 
   it("explain refuses a result record verifyLedger rejects, and binds inputs by inputsHash", async () => {
     const dir = await ledgerWithResultRecord();
-    const opened = new FileLedger(dir);
+    const opened = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const resultRef = (await opened.decisions()).at(-1)!.claims.ref as string;
     opened.close();
     rewriteLastDecision(dir, (rec) =>
@@ -243,7 +242,7 @@ describe("verifyLedger — result records", () => {
     const verified = await verifyLedger(dir, { boundaryAllowanceMs: 0 });
     assert.equal(verified.ok, false);
     assert.ok(verified.problems.some((p) => p.startsWith("result-record-mismatch ")));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const explained = await explain(ledger, resultRef);
       assert.equal(explained.balanced, false, "explain accepted a result record verifyLedger rejects");
@@ -266,7 +265,7 @@ describe("verifyLedger — result records", () => {
     }
     assert.ok(shadowRef && shadow, "no result inputs row");
     appendFileSync(inpPath, `${JSON.stringify(shadow)}\n`);
-    const shadowLedger = new FileLedger(shadowDir);
+    const shadowLedger = new FileLedger(shadowDir, { recordSigner: RECORD_SIGNER });
     try {
       const explained = await explain(shadowLedger, shadowRef);
       assert.notEqual(
@@ -281,7 +280,7 @@ describe("verifyLedger — result records", () => {
 
   it("a duplicate-effect row does not overwrite the call's resultHash", async () => {
     const dir = await ledgerWithResultRecord();
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     try {
       await assert.rejects(
@@ -334,11 +333,10 @@ async function assertResultMismatch(dir: string): Promise<void> {
 
 async function ledgerWithBlockRecord(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "verax-rrv-block-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: policyDoc({ tckn: "block" }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -357,11 +355,10 @@ async function ledgerWithBlockRecord(): Promise<string> {
 
 async function ledgerWithThrownRecord(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "verax-rrv-threw-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: policy(),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

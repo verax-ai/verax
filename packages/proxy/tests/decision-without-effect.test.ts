@@ -17,7 +17,7 @@ const DENIED = "deny-third";
 /** Two allowed reads and one refused write, written by the proxy as it runs. */
 async function ledgerWithTwoAllows(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "verax-dwe-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy({
@@ -25,7 +25,6 @@ async function ledgerWithTwoAllows(): Promise<string> {
         default: "deny",
         rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

@@ -17,10 +17,9 @@ const fixtureDir = join(here, "fixtures", "policy");
 
 describe("inputs binding", () => {
   it("a: a deny record binds identity under inputsHash", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -36,10 +35,9 @@ describe("inputs binding", () => {
   });
 
   it("b: a wrong _inputs versionHash is deny input-invalid", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -61,10 +59,9 @@ describe("inputs binding", () => {
 
   it("d: a tampered inputs.jsonl is an explain finding", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-inputs-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -87,10 +84,9 @@ describe("inputs binding", () => {
 
   it("f: a missing inputs document is reported, not read as balanced", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-inputs-miss-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

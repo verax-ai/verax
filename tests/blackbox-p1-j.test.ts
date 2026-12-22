@@ -17,7 +17,6 @@ import { listen } from "../packages/body/src/server.ts";
 import { approvalsLogFor, approvePending } from "../packages/proxy/src/approvals.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { clearProcessHalted, isProcessHalted, markProcessHalted } from "../packages/proxy/src/process-halt.ts";
-import type { RecordSigner } from "../packages/proxy/src/types.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -47,7 +46,6 @@ describe("black box P1-j: approval door, cross-process resume, last-resort id", 
       assert.equal(existsSync(join(dir, "halted")), false, "the flag stands alone before the gate runs");
       const outcome = await approvePending({
         ledger,
-        recordSigner: {} as RecordSigner,
         now: () => Date.now(),
         nonce: () => randomBytes(8).toString("hex"),
         ref: "pending-ref-j1",

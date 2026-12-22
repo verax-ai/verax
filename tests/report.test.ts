@@ -24,7 +24,7 @@ import {
   totalsFromDecisionRecords,
   type SignedCheckpoint,
 } from "@cedulon/checkpoint";
-import { canonical, decisionRecordHash, signDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
+import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
 import { approvePending, approvalsLogFor, createProxy, FileLedger, loadPolicy, verifyLedger } from "@verax-ai/proxy";
 
 import { runCli } from "../packages/body/src/cli.ts";
@@ -46,6 +46,14 @@ import {
   type PeriodReport,
 } from "../packages/body/src/report-cli.ts";
 import { EX_VERIFY_FAILED } from "../packages/body/src/verify-cli.ts";
+import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
+import type { DecisionInputs } from "../packages/proxy/src/types.ts";
+import {
+  ROW_PLACED_BY_TEST,
+  TEST_RECORD_INPUTS,
+  appendLineAsBefore,
+  appendTestRecord,
+} from "../packages/proxy/tests/helpers.ts";
 
 const FROM = "2026-03-01";
 const TO = "2026-03-31";
@@ -218,10 +226,9 @@ async function buildLedger(): Promise<string> {
     return n;
   };
 
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
   const proxy = createProxy({
     policy,
-    recordSigner: signers.recordSigner,
     effectSigner: signers.effectSigner,
     ledger,
     now,
@@ -257,7 +264,6 @@ async function buildLedger(): Promise<string> {
   clock = Date.UTC(2026, 2, 15, 12) + 1_000;
   const approved = await approvePending({
     ledger,
-    recordSigner: signers.recordSigner,
     now,
     nonce: () => "allow-approved",
     ref: "defer-approved",
@@ -286,10 +292,9 @@ async function buildLedger(): Promise<string> {
 
   // Leave a second hold still pending inside the window.
   const holdClock = Date.UTC(2026, 2, 22, 12);
-  const ledger2 = new FileLedger(dir);
+  const ledger2 = new FileLedger(dir, { recordSigner: signers.recordSigner });
   const proxy2 = createProxy({
     policy,
-    recordSigner: signers.recordSigner,
     effectSigner: signers.effectSigner,
     ledger: ledger2,
     now: () => holdClock,
@@ -351,7 +356,7 @@ const answer = (decision: "allow" | "deny", ref: string, resolves: string, ts: n
 async function handLedger(specs: readonly Spec[]): Promise<{ dir: string; records: SignedDecisionRecord[] }> {
   const dir = mkdtempSync(join(tmpdir(), "verax-report-hand-"));
   const signers = loadOrCreateSigners(dir);
-  const ledger = new FileLedger(dir);
+  let ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
   try {
     for (const [i, s] of specs.entries()) {
       const subject = s.subject ?? "memory.put";
@@ -370,30 +375,29 @@ async function handLedger(specs: readonly Spec[]): Promise<{ dir: string; record
             }
           : {}),
       };
+      const claims: DecisionClaims = {
+        decider: s.decision === "defer" ? "verax-proxy" : "verax-operator",
+        subject,
+        requestHash: s.requestHash ?? REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: sha(canonical(inputs)),
+        decision: s.decision,
+        reasonCode: s.decision === "allow" ? "approved-by-operator" : s.decision === "deny" ? "expired" : "needs-approval",
+        ref: s.ref,
+        effectHash: s.decision === "allow" ? sha(`effect-${i}`) : null,
+        effectClass: subject,
+        timestampMs: s.ts,
+        nonce: `hand-${i}`,
+      };
       if (s.ref !== null) {
-        appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: s.ref, inputs })}\n`, "utf8");
+        await appendTestRecord(ledger, claims, inputs as unknown as DecisionInputs);
+      } else {
+        // A record with no ref names no inputs row the seam could write. It is
+        // the line an older writer left, read back when the ledger opens again.
+        ledger.close();
+        appendLineAsBefore(dir, claims, signers.recordSigner);
+        ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       }
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: s.decision === "defer" ? "verax-proxy" : "verax-operator",
-            subject,
-            requestHash: s.requestHash ?? REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: sha(canonical(inputs)),
-            decision: s.decision,
-            reasonCode: s.decision === "allow" ? "approved-by-operator" : s.decision === "deny" ? "expired" : "needs-approval",
-            ref: s.ref,
-            effectHash: s.decision === "allow" ? sha(`effect-${i}`) : null,
-            effectClass: subject,
-            timestampMs: s.ts,
-            nonce: `hand-${i}`,
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
     }
   } finally {
     ledger.close();
@@ -463,56 +467,42 @@ describe("verax report", () => {
 
     const dir = mkdtempSync(join(tmpdir(), "verax-report-j1-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const refs = [refColon, refKnownClass, refSixty];
     try {
       for (const [i, ref] of refs.entries()) {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.get",
-              requestHash: sha(`req-j1-${i}`),
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "allow",
-              reasonCode: "ok",
-              ref,
-              effectHash: sha(`effect-j1-${i}`),
-              effectClass: "memory.get",
-              // Older than the default boundary allowance of the trailing deny.
-              timestampMs: DAY + i,
-              nonce: `j1-${i}`,
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
+        await appendTestRecord(ledger, {
+          decider: "verax-proxy",
+          subject: "memory.get",
+          requestHash: sha(`req-j1-${i}`),
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "allow",
+          reasonCode: "ok",
+          ref,
+          effectHash: sha(`effect-j1-${i}`),
+          effectClass: "memory.get",
+          // Older than the default boundary allowance of the trailing deny.
+          timestampMs: DAY + i,
+          nonce: `j1-${i}`,
+        }, TEST_RECORD_INPUTS);
       }
       // Newest record: pulls the three allows outside the in-flight allowance
       // so default verifyLedger names decision-without-effect for each.
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.get",
-            requestHash: sha("req-j1-tail"),
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "deny",
-            reasonCode: "denied",
-            ref: "j1-tail",
-            effectHash: null,
-            effectClass: "memory.get",
-            timestampMs: DAY + 600_000,
-            nonce: "j1-tail",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: sha("req-j1-tail"),
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "deny",
+        reasonCode: "denied",
+        ref: "j1-tail",
+        effectHash: null,
+        effectClass: "memory.get",
+        timestampMs: DAY + 600_000,
+        nonce: "j1-tail",
+      }, TEST_RECORD_INPUTS);
     } finally {
       ledger.close();
     }
@@ -546,71 +536,50 @@ describe("verax report", () => {
 
     const dir = mkdtempSync(join(tmpdir(), "verax-report-j4-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "defer",
-            reasonCode: "needs-approval",
-            ref: "empty-subj",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY,
-            nonce: "j4-empty",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.put",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "defer",
-            reasonCode: "needs-approval",
-            ref: "ordinary",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY + 2,
-            nonce: "j4-ord",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.get",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "deny",
-            reasonCode: "denied",
-            ref: "ordinary-deny",
-            effectHash: null,
-            effectClass: "memory.get",
-            timestampMs: DAY + 3,
-            nonce: "j4-deny",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "defer",
+        reasonCode: "needs-approval",
+        ref: "empty-subj",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY,
+        nonce: "j4-empty",
+      }, TEST_RECORD_INPUTS);
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "memory.put",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "defer",
+        reasonCode: "needs-approval",
+        ref: "ordinary",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY + 2,
+        nonce: "j4-ord",
+      }, TEST_RECORD_INPUTS);
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "deny",
+        reasonCode: "denied",
+        ref: "ordinary-deny",
+        effectHash: null,
+        effectClass: "memory.get",
+        timestampMs: DAY + 3,
+        nonce: "j4-deny",
+      }, TEST_RECORD_INPUTS);
     } finally {
       ledger.close();
     }
@@ -636,50 +605,38 @@ describe("verax report", () => {
   it("k4. text and HTML show the held counts that reconcile when stillHeld is null", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-report-k4-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.put",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "defer",
-            reasonCode: "needs-approval",
-            ref: "d-k4",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY,
-            nonce: "k4-defer",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-operator",
-            subject: "memory.put",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "deny",
-            reasonCode: "expired",
-            ref: "u-k4",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY + 100,
-            nonce: "k4-deny",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
+      // Unbound records carry no inputsHash, which the seam refuses: they are
+      // lines an older writer left, read back when the ledger is next opened.
+      appendLineAsBefore(dir, {
+        decider: "verax-proxy",
+        subject: "memory.put",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "defer",
+        reasonCode: "needs-approval",
+        ref: "d-k4",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY,
+        nonce: "k4-defer",
+      }, signers.recordSigner);
+      appendLineAsBefore(dir, {
+        decider: "verax-operator",
+        subject: "memory.put",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "deny",
+        reasonCode: "expired",
+        ref: "u-k4",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY + 100,
+        nonce: "k4-deny",
+      }, signers.recordSigner);
     } finally {
       ledger.close();
     }
@@ -737,71 +694,50 @@ describe("verax report", () => {
 
     const dir = mkdtempSync(join(tmpdir(), "verax-report-k3-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "defer",
-            reasonCode: "needs-approval",
-            ref: "k3-empty",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY,
-            nonce: "k3-empty",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "\u001f",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "allow",
-            reasonCode: "ok",
-            ref: "k3-unitsep",
-            effectHash: sha("effect-k3"),
-            effectClass: "memory.put",
-            timestampMs: DAY + 1,
-            nonce: "k3-unit",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.get",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "deny",
-            reasonCode: "denied",
-            ref: "k3-named",
-            effectHash: null,
-            effectClass: "memory.get",
-            timestampMs: DAY + 2,
-            nonce: "k3-named",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "defer",
+        reasonCode: "needs-approval",
+        ref: "k3-empty",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY,
+        nonce: "k3-empty",
+      }, TEST_RECORD_INPUTS);
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "\u001f",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "allow",
+        reasonCode: "ok",
+        ref: "k3-unitsep",
+        effectHash: sha("effect-k3"),
+        effectClass: "memory.put",
+        timestampMs: DAY + 1,
+        nonce: "k3-unit",
+      }, TEST_RECORD_INPUTS);
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "deny",
+        reasonCode: "denied",
+        ref: "k3-named",
+        effectHash: null,
+        effectClass: "memory.get",
+        timestampMs: DAY + 2,
+        nonce: "k3-named",
+      }, TEST_RECORD_INPUTS);
     } finally {
       ledger.close();
     }
@@ -890,50 +826,38 @@ describe("verax report", () => {
   it("j2. unbound terminals do not present stillHeld as established", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-report-j2-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.put",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "defer",
-            reasonCode: "needs-approval",
-            ref: "d-unbound",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY,
-            nonce: "j2-defer",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-operator",
-            subject: "memory.put",
-            requestHash: REQ_A,
-            policyHash: sha("policy"),
-            inputsHash: null,
-            decision: "deny",
-            reasonCode: "expired",
-            ref: "a-unbound",
-            effectHash: null,
-            effectClass: "memory.put",
-            timestampMs: DAY + 100,
-            nonce: "j2-deny",
-            prevRecordHash: prev,
-          } as never,
-          signers.recordSigner.privateKeyPem,
-          signers.recordSigner.publicKeyPem,
-        ),
-      );
+      // Unbound records carry no inputsHash, which the seam refuses: they are
+      // lines an older writer left, read back when the ledger is next opened.
+      appendLineAsBefore(dir, {
+        decider: "verax-proxy",
+        subject: "memory.put",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "defer",
+        reasonCode: "needs-approval",
+        ref: "d-unbound",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY,
+        nonce: "j2-defer",
+      }, signers.recordSigner);
+      appendLineAsBefore(dir, {
+        decider: "verax-operator",
+        subject: "memory.put",
+        requestHash: REQ_A,
+        policyHash: sha("policy"),
+        inputsHash: null,
+        decision: "deny",
+        reasonCode: "expired",
+        ref: "a-unbound",
+        effectHash: null,
+        effectClass: "memory.put",
+        timestampMs: DAY + 100,
+        nonce: "j2-deny",
+      }, signers.recordSigner);
     } finally {
       ledger.close();
     }
@@ -995,50 +919,38 @@ describe("verax report", () => {
     async function ledgerWithUnboundAt(unboundTs: number): Promise<string> {
       const dir = mkdtempSync(join(tmpdir(), "verax-report-k1-"));
       const signers = loadOrCreateSigners(dir);
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       try {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "defer",
-              reasonCode: "needs-approval",
-              ref: "d",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY,
-              nonce: "k1-defer",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-operator",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "deny",
-              reasonCode: "expired",
-              ref: "u",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: unboundTs,
-              nonce: "k1-deny",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
+        // Unbound records carry no inputsHash, which the seam refuses: they are
+        // lines an older writer left, read back when the ledger is next opened.
+        appendLineAsBefore(dir, {
+          decider: "verax-proxy",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "defer",
+          reasonCode: "needs-approval",
+          ref: "d",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY,
+          nonce: "k1-defer",
+        }, signers.recordSigner);
+        appendLineAsBefore(dir, {
+          decider: "verax-operator",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "deny",
+          reasonCode: "expired",
+          ref: "u",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: unboundTs,
+          nonce: "k1-deny",
+        }, signers.recordSigner);
       } finally {
         ledger.close();
       }
@@ -1071,50 +983,36 @@ describe("verax report", () => {
     const afterOutside = await (async () => {
       const dir = mkdtempSync(join(tmpdir(), "verax-report-k1-id-"));
       const signers = loadOrCreateSigners(dir);
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       try {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "defer",
-              reasonCode: "needs-approval",
-              ref: "d-id",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY,
-              nonce: "k1-id-d",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-operator",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "deny",
-              reasonCode: "expired",
-              ref: "u-after",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: april,
-              nonce: "k1-id-u",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
+        appendLineAsBefore(dir, {
+          decider: "verax-proxy",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "defer",
+          reasonCode: "needs-approval",
+          ref: "d-id",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY,
+          nonce: "k1-id-d",
+        }, signers.recordSigner);
+        appendLineAsBefore(dir, {
+          decider: "verax-operator",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "deny",
+          reasonCode: "expired",
+          ref: "u-after",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: april,
+          nonce: "k1-id-u",
+        }, signers.recordSigner);
       } finally {
         ledger.close();
       }
@@ -1128,50 +1026,36 @@ describe("verax report", () => {
     const beforeUnbound = await (async () => {
       const dir = mkdtempSync(join(tmpdir(), "verax-report-k1-before-"));
       const signers = loadOrCreateSigners(dir);
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       try {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-operator",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "deny",
-              reasonCode: "expired",
-              ref: "u-before",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY - 50,
-              nonce: "k1-before-u",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "defer",
-              reasonCode: "needs-approval",
-              ref: "d-before",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY,
-              nonce: "k1-before-d",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
+        appendLineAsBefore(dir, {
+          decider: "verax-operator",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "deny",
+          reasonCode: "expired",
+          ref: "u-before",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY - 50,
+          nonce: "k1-before-u",
+        }, signers.recordSigner);
+        appendLineAsBefore(dir, {
+          decider: "verax-proxy",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "defer",
+          reasonCode: "needs-approval",
+          ref: "d-before",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY,
+          nonce: "k1-before-d",
+        }, signers.recordSigner);
       } finally {
         ledger.close();
       }
@@ -1210,71 +1094,52 @@ describe("verax report", () => {
     ): Promise<{ dir: string; records: SignedDecisionRecord[] }> {
       const dir = mkdtempSync(join(tmpdir(), "verax-report-k2-"));
       const signers = loadOrCreateSigners(dir);
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       try {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "defer",
-              reasonCode: "needs-approval",
-              ref: "d1",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY,
-              nonce: "k2-d1",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "defer",
-              reasonCode: "needs-approval",
-              ref: "d2",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY + 50,
-              nonce: "k2-d2",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-operator",
-              subject: "memory.put",
-              requestHash: REQ_A,
-              policyHash: sha("policy"),
-              inputsHash: null,
-              decision: "deny",
-              reasonCode: "expired",
-              ref: "u-multi",
-              effectHash: null,
-              effectClass: "memory.put",
-              timestampMs: DAY + 100,
-              nonce: "k2-u",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
+        // Unbound records carry no inputsHash, which the seam refuses: they are
+        // lines an older writer left, read back when the ledger is next opened.
+        appendLineAsBefore(dir, {
+          decider: "verax-proxy",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "defer",
+          reasonCode: "needs-approval",
+          ref: "d1",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY,
+          nonce: "k2-d1",
+        }, signers.recordSigner);
+        appendLineAsBefore(dir, {
+          decider: "verax-proxy",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "defer",
+          reasonCode: "needs-approval",
+          ref: "d2",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY + 50,
+          nonce: "k2-d2",
+        }, signers.recordSigner);
+        appendLineAsBefore(dir, {
+          decider: "verax-operator",
+          subject: "memory.put",
+          requestHash: REQ_A,
+          policyHash: sha("policy"),
+          inputsHash: null,
+          decision: "deny",
+          reasonCode: "expired",
+          ref: "u-multi",
+          effectHash: null,
+          effectClass: "memory.put",
+          timestampMs: DAY + 100,
+          nonce: "k2-u",
+        }, signers.recordSigner);
       } finally {
         ledger.close();
       }
@@ -1538,10 +1403,9 @@ describe("verax report", () => {
     let clock = Date.UTC(2026, 2, 10, 12);
     const names = ["__proto__", "constructor", "toString"] as const;
     let i = 0;
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy,
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => clock,
@@ -1817,10 +1681,9 @@ describe("verax report", () => {
     const now = () => clock;
     let n = 0;
     const nonce = () => `n-${n++}`;
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy,
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now,
@@ -1842,7 +1705,6 @@ describe("verax report", () => {
     clock = Date.UTC(2026, 2, 10, 12) + 500;
     const approved = await approvePending({
       ledger,
-      recordSigner: signers.recordSigner,
       now,
       nonce: () => "allow-ok",
       ref: "defer-ok",
@@ -1861,7 +1723,6 @@ describe("verax report", () => {
     clock = Date.UTC(2026, 2, 11, 12) + 1_001;
     const expired = await approvePending({
       ledger,
-      recordSigner: signers.recordSigner,
       now,
       nonce: () => "expire-1",
       ref: "defer-expired",
@@ -2600,31 +2461,24 @@ describe("verax report", () => {
         `${JSON.stringify({ ref: "halt-forged", inputs: controlInputs })}\n`,
         "utf8",
       );
-      const ledger = new FileLedger(badControl);
+      const ledger = new FileLedger(badControl, { recordSigner: signers.recordSigner });
       try {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-operator",
-              subject: "verax.halt",
-              requestHash: sha("halt-req"),
-              policyHash: sha("policy"),
-              inputsHash,
-              decision: "allow",
-              reasonCode: "halted",
-              ref: "halt-forged",
-              effectHash: sha("halt-effect"),
-              effectClass: "verax.control",
-              // Newest enough to sit inside the in-flight effect allowance so
-              // verifyLedger stays ok; completeVerify still fails the signature.
-              timestampMs: Date.now(),
-              nonce: "halt-forged",
-              prevRecordHash: prev,
-            } as never,
-            signers.recordSigner.privateKeyPem,
-            signers.recordSigner.publicKeyPem,
-          ),
-        );
+        await appendTestRecord(ledger, {
+          decider: "verax-operator",
+          subject: "verax.halt",
+          requestHash: sha("halt-req"),
+          policyHash: sha("policy"),
+          inputsHash,
+          decision: "allow",
+          reasonCode: "halted",
+          ref: "halt-forged",
+          effectHash: sha("halt-effect"),
+          effectClass: "verax.control",
+          // Newest enough to sit inside the in-flight effect allowance so
+          // verifyLedger stays ok; completeVerify still fails the signature.
+          timestampMs: Date.now(),
+          nonce: "halt-forged",
+        }, controlInputs as unknown as DecisionInputs, ROW_PLACED_BY_TEST);
       } finally {
         ledger.close();
       }

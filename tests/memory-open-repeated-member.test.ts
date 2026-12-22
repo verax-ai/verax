@@ -34,6 +34,7 @@ import {
   recordSigner,
 } from "../packages/body/src/memory-store.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
+import { TEST_RECORD_INPUTS, appendTestRecord } from "../packages/proxy/tests/helpers.ts";
 import { LEGACY_PIECE_ID, listPieceFiles } from "../packages/proxy/src/ledger-manifest.ts";
 
 type Kind = "plain" | "escaped" | "nested";
@@ -78,26 +79,20 @@ function poisonTail(path: string, kind: Kind): void {
   writeFileSync(path, lines.join("\n"));
 }
 
-function record(i: number, prev: string | null): SignedDecisionRecord {
+function recordClaims(i: number) {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "11".repeat(32),
-      inputsHash: "00".repeat(32),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `r-${i}`,
-      effectClass: "memory.get",
-      effectHash: "22".repeat(32),
-      timestampMs: 1_700_000_000_000 + i,
-      nonce: `n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "pub",
-    encoding: "cose",
-    coseHex: "ab",
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "11".repeat(32),
+    inputsHash: "00".repeat(32),
+    decision: "allow" as const,
+    reasonCode: "allow",
+    ref: `r-${i}`,
+    effectClass: "memory.get",
+    effectHash: "22".repeat(32),
+    timestampMs: 1_700_000_000_000 + i,
+    nonce: `n-${i}`,
   };
 }
 
@@ -248,10 +243,10 @@ async function buildPlain(): Promise<Tree> {
   const head = join(root, "head");
   mkdirSync(head, { recursive: true, mode: 0o700 });
   const signers = loadOrCreateSigners(state, keys);
-  const ledger = new FileLedger(state);
+  const ledger = new FileLedger(state, { recordSigner: signers.recordSigner });
   ledger.effectSigner = signers.effectSigner;
   try {
-    await ledger.appendDecisionChained((prev) => record(0, prev));
+    await appendTestRecord(ledger, recordClaims(0));
     await ledger.appendEffect(
       { ref: "r-0", effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: 1 },
       "self",
@@ -287,16 +282,16 @@ async function buildRotated(): Promise<Rotated> {
   const head = join(root, "head");
   mkdirSync(head, { recursive: true, mode: 0o700 });
   const signers = loadOrCreateSigners(state, keys);
-  const ledger = new FileLedger(state, { pieceMaxRows: 1 });
+  const ledger = new FileLedger(state, { pieceMaxRows: 1, recordSigner: signers.recordSigner });
   ledger.effectSigner = signers.effectSigner;
   try {
-    await ledger.appendDecisionChained((prev) => record(0, prev));
+    await appendTestRecord(ledger, recordClaims(0));
     await ledger.appendEffect(
       { ref: "r-0", effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: 2 },
       "self",
       "33".repeat(32),
     );
-    await ledger.appendDecisionChained((prev) => record(1, prev));
+    await appendTestRecord(ledger, recordClaims(1));
   } finally {
     ledger.close();
   }
@@ -566,11 +561,17 @@ describe("memory open repeated member", { concurrency: 1 }, () => {
     const held = FileLedger.hold(tree.state);
     try {
       let built = 0;
+      const profile = held.signingProfile();
+      const inputsHash = profile.digest(TEST_RECORD_INPUTS);
       await assert.rejects(
-        () => held.appendDecisionChained((prev) => {
-          built += 1;
-          return record(1, prev);
-        }),
+        () => held.appendDecisionChained(
+          profile,
+          { ref: "r-1", inputs: TEST_RECORD_INPUTS, inputsHash },
+          () => {
+            built += 1;
+            return { ...recordClaims(1), inputsHash };
+          },
+        ),
         /ledger-not-loaded/,
       );
       assert.equal(built, 0);
