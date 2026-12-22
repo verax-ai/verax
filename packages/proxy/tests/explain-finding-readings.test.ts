@@ -12,7 +12,7 @@ import {
   totalsFromDecisionRecords,
   type SignedCheckpoint,
 } from "@cedulon/checkpoint";
-import { decisionRecordHash, signDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
+import { decisionRecordHash, signDecisionRecord, verifyDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
 import { coseDecodeRefusalHex } from "@cedulon/cose";
 import { signEffectExtract, type EffectRow } from "@cedulon/effect-extract";
 
@@ -109,6 +109,7 @@ type DecisionSpec = {
   decision: "allow" | "deny" | "defer";
   ts?: number;
   signer?: KeyPair;
+  carriedKey?: string;
   effectHash?: string | null;
   effectClass?: string | null;
   requestHash?: string;
@@ -154,7 +155,8 @@ function writeCustomLedger(
       ref: s.ref,
       nonce: s.nonce,
     };
-    decisions.push(signDecisionRecord(claims as never, signer.privateKeyPem, signer.publicKeyPem));
+    const signed = signDecisionRecord(claims as never, signer.privateKeyPem, signer.publicKeyPem);
+    decisions.push(s.carriedKey === undefined ? signed : { ...signed, publicKeyPem: s.carriedKey });
   }
   if (opts?.uppercaseNonce !== undefined) {
     for (const d of decisions) {
@@ -240,10 +242,10 @@ function readJsonl<T>(path: string): T[] {
     .map((l) => JSON.parse(l) as T);
 }
 
-async function writeEx2Ledger(dir: string): Promise<void> {
+async function writeEx2Ledger(dir: string, fromMs = 0): Promise<void> {
   const fl = new FileLedger(dir);
   try {
-    const clock = [1000, 1000, 1010, 1100, 1100, 1110, 1200, 1200, 1210];
+    const clock = [1000, 1000, 1010, 1100, 1100, 1110, 1200, 1200, 1210].map((ms) => fromMs + ms);
     const nonces = ["c1", "s1", "c2", "s2", "c3", "s3"];
     const proxy = createProxy({
       policy: POLICY,
@@ -275,7 +277,7 @@ async function writeEx2Ledger(dir: string): Promise<void> {
     }
     const decs = await fl.decisions();
     const cp = signCheckpoint(
-      buildCheckpointClaims(0, decs, 0, 5000, null, totalsFromDecisionRecords, decisionRecordHash),
+      buildCheckpointClaims(0, decs, 0, fromMs + 5000, null, totalsFromDecisionRecords, decisionRecordHash),
       KEY_W.privateKeyPem,
       KEY_W.publicKeyPem,
     );
@@ -364,6 +366,10 @@ const BASE_CROSS_ANSWERS: Record<string, Record<string, { balanced: boolean; cod
     r: { balanced: false, code: "decision-without-effect" },
     s: { balanced: false, code: "issuer-key-mismatch" },
   },
+  "carried-key-s-nonce-r-no-cp": {
+    r: { balanced: false, code: "decision-without-effect" },
+    s: { balanced: true, code: null },
+  },
 };
 
 /**
@@ -379,7 +385,24 @@ const BASE_EX2_FAULT_ANSWERS: Record<string, { balanced: boolean; code: string |
   "inputs-hash-mismatch": { balanced: false, code: "inputs-hash-mismatch", summary: "audit: 2 finding(s) → FAIL" },
   "inputsHash-null-with-row": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
   "shared-nonce-deny": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "second-result-inputs-missing": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "second-result-inputs-altered": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "second-result-deny-inputs-missing": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
 };
+
+/** Adds a second signed record over the result document of `s1`, under its own ref and nonce. */
+function addSecondResult(d: string, decision: "allow" | "deny", inputs: "missing" | "altered"): void {
+  const decs = readJsonl<SignedDecisionRecord>(join(d, "decisions.jsonl"));
+  const s1 = decs.find((x) => x.claims.ref === "s1")!;
+  const refused = decision === "deny" ? { reasonCode: "no-rule", effectClass: null, effectHash: null } : {};
+  decs.push({ ...s1, claims: { ...s1.claims, ...refused, decision, ref: "t1", nonce: "t1", timestampMs: 1300 } as never });
+  resignChainAndCheckpoint(d, decs);
+  if (inputs === "missing") return;
+  const inps = readJsonl<{ ref: string; inputs: Record<string, unknown> }>(join(d, "inputs.jsonl"));
+  const row = inps.find((x) => x.ref === "s1")!;
+  inps.push({ ref: "t1", inputs: { ...row.inputs, altered: true } });
+  writeFileSync(join(d, "inputs.jsonl"), inps.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+}
 
 describe("EX2: result-of-call exemption in explain", () => {
   it("writer ledger with stored extract: all three result refs balanced and verified; thrown call keeps effect-mismatch (green pin)", async () => {
@@ -423,6 +446,46 @@ describe("EX2: result-of-call exemption in explain", () => {
         const thrown = await explain(fl, "c3", PINNED_OPTS);
         assert.equal(thrown.balanced, false);
         assert.equal(thrown.finding.code, "effect-mismatch");
+      } finally {
+        fl.close();
+      }
+    });
+  });
+
+  it("without the stored extract verify refuses the call's row and has nothing against the result records", async () => {
+    await withTempDir("verax-ex2-noext-verify-", async (dir) => {
+      await writeEx2Ledger(dir);
+      stripStoredExtracts(dir);
+      const verified = await verifyLedger(dir, {
+        publicKeyPem: KEY_R.publicKeyPem,
+        effectPublicKeyPem: KEY_X.publicKeyPem,
+        checkpointPublicKeyPem: KEY_W.publicKeyPem,
+      });
+      assert.equal(verified.ok, false);
+      assert.ok(verified.problems.some((p) => p.includes("effect attestation does not cover the row: ref c1")), verified.problems.join("; "));
+      assert.deepEqual(verified.problems.filter((p) => /\bs[123]\b/.test(p)), []);
+    });
+  });
+
+  it("a presented extract wider than the stored one: the result record is balanced when the call's row is on it, not when it is absent", async () => {
+    await withTempDir("verax-ex2-wide-", async (dir) => {
+      // Far from both edges of the presented window, where Cedulon defers.
+      await writeEx2Ledger(dir, 500_000);
+      const stored = readJsonl<LedgerEffect>(join(dir, "effects.jsonl")).map((e) => e.row);
+      const presented = (effects: EffectRow[]) =>
+        signEffectExtract(
+          { deciderId: "verax-proxy", channelId: "verax-body", windowStartMs: 0, windowEndMs: 1_000_000, effects },
+          KEY_X.privateKeyPem,
+          KEY_X.publicKeyPem,
+        );
+      const fl = new FileLedger(dir);
+      try {
+        const whole = await explain(fl, "s1", { ...PINNED_OPTS, extract: presented(stored) });
+        assert.equal(whole.finding.code, null);
+        assert.equal(whole.balanced, true);
+        const without = await explain(fl, "s1", { ...PINNED_OPTS, extract: presented(stored.filter((row) => row.ref !== "c1")) });
+        assert.equal(without.finding.code, "decision-without-effect");
+        assert.equal(without.balanced, false);
       } finally {
         fl.close();
       }
@@ -536,6 +599,9 @@ describe("EX2: result-of-call exemption in explain", () => {
             resignChainAndCheckpoint(d, decs);
           },
         },
+        { name: "second-result-inputs-missing", mutate: (d) => addSecondResult(d, "allow", "missing") },
+        { name: "second-result-inputs-altered", mutate: (d) => addSecondResult(d, "allow", "altered") },
+        { name: "second-result-deny-inputs-missing", mutate: (d) => addSecondResult(d, "deny", "missing") },
       ];
 
       for (const fault of faults) {
@@ -1625,6 +1691,46 @@ describe("One id, two things; refused records; no double count; deny findings; c
   });
 });
 
+describe("One nonce on many records", () => {
+  it("a defer and an allow with one nonce: window-coverage counts against both, and the detail names neither", async () => {
+    await withTempDir("verax-defer-nonce-", async (dir) => {
+      const row: EffectRow = { ref: "r", effectHash: sha256Canonical({ eff: "r" }), effectClass: TOOL, timestampMs: 1050 };
+      writeCustomLedger(
+        dir,
+        [
+          { ref: "r", nonce: "z", decision: "allow", ts: 1000 },
+          { ref: "s", nonce: "z", decision: "defer", ts: 20_000 },
+        ],
+        [row],
+        { checkpointStartMs: 0, checkpointEndMs: 5000, checkpointRecordsFilter: (rec) => rec.claims.timestampMs < 5000 },
+      );
+      const fl = new FileLedger(dir);
+      try {
+        for (const ref of ["r", "s"]) {
+          const res = await explain(fl, ref, PINNED_OPTS);
+          assert.equal(res.balanced, false, ref);
+          assert.equal(res.finding.detail, "id z fits more than one ref of this ledger; the finding is about one of them");
+        }
+      } finally {
+        fl.close();
+      }
+    });
+  });
+
+  it("the readings grow with the records, not with their square", () => {
+    const classify = getClassifier();
+    for (const n of [8, 64, 512]) {
+      const records = Array.from({ length: n }, (_, i) => ({ claims: { ref: `r${i}`, nonce: "z", decision: "allow" } }) as unknown as SignedDecisionRecord);
+      const findings = ["decision-without-effect", "window-coverage", "boundary-deferred"].flatMap((code) => records.map(() => ({ code, id: "z" })));
+      const readings = classify(findings, records, records, []);
+      assert.equal(readings.length, 3 * n);
+      assert.equal(readings.every((list) => list.length === n), true);
+      assert.equal(new Set(readings.flatMap((list) => [...new Set(list)].slice(0, 2))).size <= 6, true);
+      assert.equal(new Set(readings).size, 3, `${n} records`);
+    }
+  });
+});
+
 describe("No answer reads better than base 3fa2562, except the two named cases", () => {
   const effR = sha256Canonical({ eff: "r" });
   const rowR = (ts: number): EffectRow => ({ ref: "r", effectHash: effR, effectClass: TOOL, timestampMs: ts });
@@ -1766,6 +1872,17 @@ describe("No answer reads better than base 3fa2562, except the two named cases",
           rows: [rowR(1050)],
           opts: { withCheckpoint: false },
         },
+        {
+          // Signed by the pinned key and carrying another one: audit accepts it, so it counts in k.
+          name: "carried-key-s-nonce-r-no-cp",
+          specs: [
+            { ref: "r", nonce: "n1", decision: "allow" },
+            { ref: "s", nonce: "r", decision: "allow" },
+            { ref: "r", nonce: "n2", decision: "allow", carriedKey: KEY_FOREIGN.publicKeyPem },
+          ],
+          rows: [rowR(1050)],
+          opts: { withCheckpoint: false },
+        },
       ];
 
       let sawNonResultReattribution = false;
@@ -1798,9 +1915,13 @@ describe("No answer reads better than base 3fa2562, except the two named cases",
           const accepted =
             shape.pinned === false
               ? built.decisions.filter((rec) => coseDecodeRefusalHex(rec.coseHex) === null)
-              : built.decisions.filter((rec) => rec.publicKeyPem === KEY_R.publicKeyPem);
+              : built.decisions.filter((rec) => verifyDecisionRecord(rec, KEY_R.publicKeyPem));
           const readings = classify(raw.findings, accepted, built.decisions, shape.rows);
 
+          if (shape.name === "carried-key-s-nonce-r-no-cp") {
+            assert.equal(accepted.length, 3);
+            assert.equal(results.r!.code, "decision-without-effect", "the record with another carried key counts in k");
+          }
           for (const ref of ["r", "s"]) {
             const base = BASE_CROSS_ANSWERS[shape.name]![ref]!;
             const now = results[ref]!;

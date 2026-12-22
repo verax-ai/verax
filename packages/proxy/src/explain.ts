@@ -261,14 +261,15 @@ function recordRefOf(record: SignedDecisionRecord): string | null {
  * Maps every raw finding of one `audit` call (or of `checkClassicKeyRoles`) to
  * its readings from the accepted records, all decision records, the reconciled
  * rows and the count of findings — never by guessing from `id` or parsing
- * `detail`.
+ * `detail`. Findings that read the same share one list, so many records with
+ * one nonce cost one list and not one for each finding.
  */
 export function classifyAuditFindings(
   findings: readonly AuditFindingLike[],
   acceptedRecords: readonly SignedDecisionRecord[],
   allRecords: readonly SignedDecisionRecord[],
   rows: ReadonlyArray<{ ref: string }>,
-): FindingReading[][] {
+): ReadonlyArray<readonly FindingReading[]> {
   const rowCountByRef = new Map<string, number>();
   for (const row of rows) {
     if (typeof row.ref !== "string") continue;
@@ -302,15 +303,45 @@ export function classifyAuditFindings(
 
   const dweSeenById = new Map<string, number>();
 
-  const refOrRowReading = (targetRef: string): FindingReading[] => {
+  const once = (build: (id: string) => FindingReading[]): ((id: string) => readonly FindingReading[]) => {
+    const built = new Map<string, readonly FindingReading[]>();
+    return (id) => {
+      const known = built.get(id);
+      if (known) return known;
+      const list = build(id);
+      built.set(id, list);
+      return list;
+    };
+  };
+  const byRecord = (rec: SignedDecisionRecord): FindingReading => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] });
+  const refOrRowReading = once((targetRef) => {
     const allows = acceptedAllowsByRef.get(targetRef) ?? [];
     if (allows.length > 0) {
       return [{ by: "ref", ref: targetRef, records: [...allows] }];
     }
     return [{ by: "row", ref: targetRef, records: [] }];
-  };
+  });
+  const missingEffectReading = once((id) => {
+    const zeroRowAllows = (acceptedAllowsByNonce.get(id) ?? []).filter((rec) => {
+      const rRef = recordRefOf(rec);
+      return rRef === null || (rowCountByRef.get(rRef) ?? 0) === 0;
+    });
+    if (zeroRowAllows.length > 0) return zeroRowAllows.map(byRecord);
+    return [
+      { by: "ref", ref: id, records: [...(acceptedAllowsByRef.get(id) ?? [])] },
+      ...(allRecordsByNonce.get(id) ?? []).map(byRecord),
+    ];
+  });
+  const deferredReading = once((id) => {
+    const allows = acceptedAllowsByNonce.get(id) ?? [];
+    return allows.length > 0 ? allows.map(byRecord) : [{ by: "nonce", ref: null, records: [] }];
+  });
+  const recordReading = once((id) => {
+    const matches = allRecordsByNonce.get(id) ?? [];
+    return matches.length > 0 ? matches.map(byRecord) : [{ by: "nonce", ref: null, records: [] }];
+  });
 
-  return findings.map((finding): FindingReading[] => {
+  return findings.map((finding): readonly FindingReading[] => {
     if (REF_OR_ROW_CODES.has(finding.code)) {
       return refOrRowReading(finding.id);
     }
@@ -326,18 +357,7 @@ export function classifyAuditFindings(
       if (aggregateCount === 1 && seen === 0) {
         return [{ by: "ref", ref: id, records: [...allowsForRef] }];
       }
-      const nonceZeroRowAllows = (acceptedAllowsByNonce.get(id) ?? []).filter((rec) => {
-        const rRef = recordRefOf(rec);
-        return rRef === null || (rowCountByRef.get(rRef) ?? 0) === 0;
-      });
-      if (nonceZeroRowAllows.length > 0) {
-        return nonceZeroRowAllows.map((rec) => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] }));
-      }
-      const fallback: FindingReading[] = [{ by: "ref", ref: id, records: [...allowsForRef] }];
-      for (const rec of allRecordsByNonce.get(id) ?? []) {
-        fallback.push({ by: "nonce", ref: recordRefOf(rec), records: [rec] });
-      }
-      return fallback;
+      return missingEffectReading(id);
     }
 
     if (finding.code === "boundary-deferred") {
@@ -346,16 +366,9 @@ export function classifyAuditFindings(
         return refOrRowReading(rowRef);
       }
       const needRef = finding.needs?.ref;
-      const matching = (acceptedAllowsByNonce.get(finding.id) ?? []).filter((rec) =>
-        typeof needRef === "string" ? rec.claims.ref === needRef : true,
-      );
-      if (typeof needRef === "string") {
-        return [{ by: "nonce", ref: needRef, records: [...matching] }];
-      }
-      if (matching.length > 0) {
-        return matching.map((rec) => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] }));
-      }
-      return [{ by: "nonce", ref: null, records: [] }];
+      if (typeof needRef !== "string") return deferredReading(finding.id);
+      const matching = (acceptedAllowsByNonce.get(finding.id) ?? []).filter((rec) => rec.claims.ref === needRef);
+      return [{ by: "nonce", ref: needRef, records: matching }];
     }
 
     if (finding.code === "extract-scope-mismatch") {
@@ -365,11 +378,7 @@ export function classifyAuditFindings(
       return [{ by: "row", ref: null, records: [] }];
     }
 
-    const matches = allRecordsByNonce.get(finding.id) ?? [];
-    if (matches.length > 0) {
-      return matches.map((rec) => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] }));
-    }
-    return [{ by: "nonce", ref: null, records: [] }];
+    return recordReading(finding.id);
   });
 }
 
@@ -691,6 +700,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const inputsMissing =
     typeof record.claims.inputsHash === "string" && inputsDoc === null;
   let resultMismatch = false;
+  // A record whose signed inputs document cannot be read may name the same call.
+  let otherInputsUnread = false;
   if (typeof inputsDoc?.resultOf === "string") {
     const resultHashByRef = new Map<string, string>();
     const effectClassByRef = new Map<string, string>();
@@ -706,7 +717,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         rec.claims.ref === record.claims.ref
           ? inputsDoc
           : await inputsMatchingHash(inputsLog, rec.claims.ref, rec.claims.inputsHash);
-      if (other?.resultOf === inputsDoc.resultOf) namedCount += 1;
+      if (!other) otherInputsUnread = true;
+      else if (other.resultOf === inputsDoc.resultOf) namedCount += 1;
     }
     resultMismatch = resultRecordIsMismatch(
       record,
@@ -739,13 +751,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         : roleCheck.acceptedRecords !== null
           ? roleCheck.acceptedRecords
           : verifyRecordsUnderKeys(decisions, usableRecordKeys).accepted;
-  const allReadings = classifyAuditFindings(
-    allRaw,
-    acceptedRecords,
-    decisions,
-    reconciledRowsForAudit(effects, presentedExtract),
-  );
-  const validResultRecord = typeof matched?.resultOf === "string" && !resultMismatch;
+  const reconciledRows = reconciledRowsForAudit(effects, presentedExtract);
+  const allReadings = classifyAuditFindings(allRaw, acceptedRecords, decisions, reconciledRows);
+  const validResultRecord =
+    typeof matched?.resultOf === "string" &&
+    !resultMismatch &&
+    !otherInputsUnread &&
+    reconciledRows.some((row) => row?.ref === matched.resultOf);
   const uniqueRecordNonce =
     validResultRecord && decisions.filter((d) => d.claims.nonce === record.claims.nonce).length === 1;
 
@@ -784,8 +796,14 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         !isExemptResultMissingEffect(finding, readings, record, ref, validResultRecord, uniqueRecordNonce),
     );
 
-  const readingMatchesRef = (readings: readonly FindingReading[]): boolean =>
-    readings.some((r) => r.ref === ref);
+  const matchesRef = new Map<readonly FindingReading[], boolean>();
+  const readingMatchesRef = (readings: readonly FindingReading[]): boolean => {
+    const known = matchesRef.get(readings);
+    if (known !== undefined) return known;
+    const matches = readings.some((r) => r.ref === ref);
+    matchesRef.set(readings, matches);
+    return matches;
+  };
   const applicable: Array<Finding | ClassicKeyRoleFinding> = applicableEntries.map((e) => e.finding);
   const applicableWarnings: Finding[] = applicableWarningEntries.map((e) => e.finding);
   const refFindings = applicableEntries
@@ -802,6 +820,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     (pinned ? issuerFinding : null) ??
     applicableWarningEntries.find((e) => readingMatchesRef(e.readings))?.finding ??
     null;
+  // Records of more than one ref carry the finding's id: Cedulon's text names
+  // one of them, and which one it is about cannot be told.
+  const hitReadings = hit === null ? [] : (allReadings[allRaw.indexOf(hit)] ?? []);
+  const hitDetail =
+    hit !== null && new Set(hitReadings.map((r) => r.ref)).size > 1
+      ? `id ${hit.id} fits more than one ref of this ledger; the finding is about one of them`
+      : (hit?.detail ?? null);
   const prefix = decisions.slice(0, decisions.indexOf(record) + 1);
   const brk = findDecisionRecordChainBreak(prefix);
   const breakAt = brk ? (prefix[brk.index]?.claims.ref ?? null) : null;
@@ -876,7 +901,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           ? "result record does not bind to the named call the way verifyLedger requires"
           : haltedUnbound && !hit
             ? "halted effect is not bound to the same allow"
-            : (hit?.detail ?? null);
+            : hitDetail;
   const findingCount = chainBreak
     ? Math.max(refFindings.length, 1)
     : refFindings.length +
