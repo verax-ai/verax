@@ -330,6 +330,31 @@ async function checkWriters(probe: Probe, run: WriterRun): Promise<void> {
   }
 }
 
+/** A ledger of each kind with what the turn tests ask of it. */
+function openTurnLedger(kind: "memory" | "file") {
+  const ledger: MemoryLedger | FileLedger =
+    kind === "memory"
+      ? new MemoryLedger({ recordSigner: RECORD_SIGNER })
+      : new FileLedger(mkdtempSync(join(tmpdir(), "verax-seam-turn-")), { recordSigner: RECORD_SIGNER });
+  const profile = ledger.signingProfile();
+  const inputs: DecisionInputs = { principal: { brain: "p", scopes: [] }, inputs: [] };
+  const inputsHash = profile.digest(inputs);
+  return {
+    ledger,
+    profile,
+    entry: (ref: string) => ({ ref, inputs, inputsHash }),
+    /** These refs, in this order, each naming the record before it. */
+    chained: async (refs: string[]) => {
+      const rows = await ledger.decisions();
+      assert.deepEqual(rows.map((row) => row.claims.ref), refs);
+      rows.forEach((row, i) => assert.equal(row.claims.prevRecordHash, i === 0 ? null : decisionRecordHash(rows[i - 1]!)));
+    },
+    close: async () => {
+      if (ledger instanceof FileLedger) await ledger.close();
+    },
+  };
+}
+
 describe("one signing seam", () => {
   it("no ledger keeps an append that takes a record not built from its tail", () => {
     for (const ledger of [MemoryLedger, FileLedger]) {
@@ -1215,27 +1240,79 @@ describe("one signing seam", () => {
   }
 
   for (const kind of ["memory", "file"] as const) {
-    it(`two decisions written at once inside one turn are chained one after the other (${kind})`, async () => {
-      const ledger: MemoryLedger | FileLedger =
-        kind === "memory"
-          ? new MemoryLedger({ recordSigner: RECORD_SIGNER })
-          : new FileLedger(mkdtempSync(join(tmpdir(), "verax-seam-turn-")), { recordSigner: RECORD_SIGNER });
+    it(`one append at a time inside a turn: a second one begun before the first has ended is refused (${kind})`, async () => {
+      const { ledger, profile, entry, chained, close } = openTurnLedger(kind);
       try {
-        const profile = ledger.signingProfile();
-        const inputs: DecisionInputs = { principal: { brain: "p", scopes: [] }, inputs: [] };
-        const inputsHash = profile.digest(inputs);
+        const settled = await ledger.exclusive((writer) =>
+          Promise.allSettled(["one", "two"].map((ref) => writer.appendDecisionChained(profile, entry(ref), () => claimsFor(ref, entry(ref).inputsHash)))),
+        );
+        assert.deepEqual(settled.map((s) => (s.status === "fulfilled" ? s.value.ref : String(s.reason))), ["one", "Error: ledger-turn-busy"]);
         await ledger.exclusive(async (writer) => {
-          await Promise.all(["one", "two", "three"].map((ref) => writer.appendDecisionChained(profile, { ref, inputs, inputsHash }, () => claimsFor(ref, inputsHash))));
+          for (const ref of ["three", "four"]) await writer.appendDecisionChained(profile, entry(ref), () => claimsFor(ref, entry(ref).inputsHash));
         });
-        // A write the turn did not wait for still lands inside it.
-        await ledger.exclusive(async (writer) => {
-          void writer.appendDecisionChained(profile, { ref: "four", inputs, inputsHash }, () => claimsFor("four", inputsHash));
-        });
-        const rows = await ledger.decisions();
-        assert.deepEqual(rows.map((row) => row.claims.ref), ["one", "two", "three", "four"]);
-        rows.forEach((row, i) => assert.equal(row.claims.prevRecordHash, i === 0 ? null : decisionRecordHash(rows[i - 1]!)));
+        await chained(["one", "three", "four"]);
+        assert.equal(await inputsLogFor(ledger).get("two"), null, "the refused append left no inputs row");
       } finally {
-        if (ledger instanceof FileLedger) await ledger.close();
+        await close();
+      }
+    });
+
+    it(`an append from inside the append of the same turn is refused and does not wait for itself (${kind})`, { timeout: 10_000 }, async () => {
+      const { ledger, profile, entry, chained, close } = openTurnLedger(kind);
+      try {
+        await assert.rejects(
+          ledger.exclusive(async (writer) => {
+            const inputsLog = {
+              append: async () => {
+                await writer.appendDecisionChained(profile, entry("inner"), () => claimsFor("inner", entry("inner").inputsHash));
+              },
+              get: async () => null,
+            };
+            await writer.appendDecisionChained(profile, { ...entry("outer"), inputsLog }, () => claimsFor("outer", entry("outer").inputsHash));
+          }),
+          /^Error: ledger-turn-busy$/,
+        );
+        await ledger.appendDecisionChained(profile, entry("after"), () => claimsFor("after", entry("after").inputsHash));
+        await chained(["after"]);
+      } finally {
+        await close();
+      }
+    });
+
+    it(`a turn ends with the append it left running, and its writer is refused after it (${kind})`, async () => {
+      const { ledger, profile, entry, chained, close } = openTurnLedger(kind);
+      try {
+        const late: Promise<unknown>[] = [];
+        let kept: { append(ref: string): Promise<unknown> } | undefined;
+        const turn = ledger.exclusive(async (writer) => {
+          const append = (ref: string) => writer.appendDecisionChained(profile, entry(ref), () => claimsFor(ref, entry(ref).inputsHash));
+          kept = { append };
+          // Not waited for: it still ends inside the turn. What follows it does not begin there.
+          late.push(append("left").then(() => append("follows")).catch((err: unknown) => String(err)));
+        });
+        const outside = ledger.appendDecisionChained(profile, entry("outside"), () => claimsFor("outside", entry("outside").inputsHash));
+        await Promise.all([turn, outside]);
+        assert.deepEqual(await Promise.all(late), ["Error: ledger-turn-over"]);
+        await assert.rejects(kept!.append("kept"), /^Error: ledger-turn-over$/);
+        await chained(["left", "outside"]);
+      } finally {
+        await close();
+      }
+    });
+
+    it(`a turn that throws still waits for the append it left running (${kind})`, async () => {
+      const { ledger, profile, entry, chained, close } = openTurnLedger(kind);
+      try {
+        await assert.rejects(
+          ledger.exclusive(async (writer) => {
+            void writer.appendDecisionChained(profile, entry("left"), () => claimsFor("left", entry("left").inputsHash));
+            throw new Error("the turn failed");
+          }),
+          /^Error: the turn failed$/,
+        );
+        await chained(["left"]);
+      } finally {
+        await close();
       }
     });
 

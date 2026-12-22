@@ -2078,8 +2078,9 @@ written in the same turn as its decision record, after the profile,
 key, claims and inputs checks pass; an append one of those checks
 refuses writes nothing durable. A failure or a crash after the inputs
 row can leave a row no record names, which `verify` does not count as a
-fault. Appends begun together inside one `exclusive` turn are chained
-one after the other. A host that gives the proxy its own `inputsLog`
+fault. Inside one `exclusive` turn one append runs at a time: a second begun
+before the first has ended, or after the turn is over, is refused and
+writes nothing. A host that gives the proxy its own `inputsLog`
 answers for keeping the row: `verify` reports a record without one. The
 ledger stays classic (Ed25519 and SHA-256) and the files
 and line formats on disk do not change. Guard: `signing-seam`,

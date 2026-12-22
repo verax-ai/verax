@@ -627,21 +627,41 @@ function ownEntry(entry: DecisionEntry): DecisionEntry {
 }
 
 /**
- * Runs `fn` with a writer whose appends go one after the other, so two begun at
- * once are chained and not both built on one tail. The turn ends when the last
- * append begun in it has ended, also one `fn` did not wait for.
+ * Runs `fn` with a writer that takes one append at a time. A second one begun
+ * before the first has ended would be built on the same tail, and one begun from
+ * inside the first would wait for itself: both are refused and write nothing.
+ * The turn ends when `fn` has settled and the append it left running has ended;
+ * the writer is refused after that, when the queue may be another turn's.
  */
 async function inOneTurn<T>(fn: (writer: LedgerWriter) => Promise<T>, writer: LedgerWriter): Promise<T> {
-  const turn = new SerialQueue();
+  let over = false;
+  let busy = false;
+  let running: Promise<void> = Promise.resolve();
+  const one = async <R>(append: () => Promise<R>): Promise<R> => {
+    if (over) throw new Error("ledger-turn-over");
+    if (busy) throw new Error("ledger-turn-busy");
+    busy = true;
+    try {
+      const result = append();
+      running = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return await result;
+    } finally {
+      busy = false;
+    }
+  };
   try {
     return await fn({
       signingProfile: () => writer.signingProfile(),
-      appendDecisionChained: (profile, entry, build) => turn.enqueue(() => writer.appendDecisionChained(profile, entry, build)),
+      appendDecisionChained: (profile, entry, build) => one(() => writer.appendDecisionChained(profile, entry, build)),
       appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
-        turn.enqueue(() => writer.appendEffect(row, witnessClass, resultHash, externalReceipt)),
+        one(() => writer.appendEffect(row, witnessClass, resultHash, externalReceipt)),
     });
   } finally {
-    await turn.drain();
+    over = true;
+    await running;
   }
 }
 
