@@ -163,6 +163,14 @@ type CustomLedgerOpts = {
   inputs?: Array<{ ref: string; inputs: Record<string, unknown> }>;
 };
 
+/** The row a ledger writes when it refuses a second effect for the row's ref. */
+function refusedDuplicateOf(row: EffectRow, ts: number): EffectRow {
+  return makeRow(row.ref, ts, {
+    effectClass: "duplicate-effect",
+    effectHash: sha256Canonical({ refused: "duplicate-effect", ref: row.ref }),
+  });
+}
+
 function writeCustomLedger(
   dir: string,
   specs: readonly DecisionSpec[],
@@ -2366,6 +2374,99 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       });
     });
 
+    it("an extract whose body the audit refuses hides no changed effect", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-skipped-", async (dir) => {
+        const changed = makeRow("r1", 1_000, { effectHash: "0".repeat(64) });
+        writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [changed]);
+        const fl = new FileLedger(dir);
+        try {
+          assert.equal((await explain(fl, "r1", PINNED_OPTS)).balanced, false);
+          for (const extract of [{ body: {} }, { body: { effects: null } }]) {
+            const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: extract as unknown as SignedEffectExtract });
+            assert.equal(res.balanced, false, JSON.stringify(extract));
+            assert.equal(res.finding.code, "settlement-comparison-skipped", JSON.stringify(extract));
+            assert.match(res.finding.detail ?? "", /were not reconciled/);
+            assert.equal(res.trustRoot.issuerMatches, true);
+            assert.match(res.finding.summary, /1 finding\(s\) → FAIL/);
+          }
+        } finally {
+          fl.close();
+        }
+      });
+    });
+
+    it("an audit that could not run is one finding, also for a record whose nonce is its id", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      for (const nonce of ["n1", "input"]) {
+        await withTempDir("verax-p0c-input-", async (dir) => {
+          writeCustomLedger(dir, [{ ref: "r1", nonce, decision: "allow", ts: 1_000 }], [makeRow("r1", 1_000)]);
+          const fl = new FileLedger(dir);
+          try {
+            const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: {} as SignedEffectExtract });
+            assert.equal(res.finding.code, "presented-object-malformed", nonce);
+            assert.match(res.finding.summary, /1 finding\(s\) → FAIL/, nonce);
+          } finally {
+            fl.close();
+          }
+        });
+      }
+    });
+
+    it("a tool named duplicate-effect has an effect like any other", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-tool-name-", async (work) => {
+        const row = makeRow("r1", 1_000, { effectClass: "duplicate-effect" });
+        const spec: DecisionSpec = { ref: "r1", nonce: "n1", decision: "allow", ts: 1_000, effectClass: "duplicate-effect" };
+        const ask = async (name: string, rows: EffectRow[]) => {
+          const dir = join(work, name);
+          writeCustomLedger(dir, [spec], rows);
+          const fl = new FileLedger(dir);
+          try {
+            return await explain(fl, "r1", { ...PINNED_OPTS, extract: signExtract([row], 0, 5_000) });
+          } finally {
+            fl.close();
+          }
+        };
+        const sound = await ask("sound", [row]);
+        assert.equal(sound.effect?.row.effectHash, row.effectHash);
+        assert.notEqual(sound.finding.code, "extract-settlement-mismatch");
+        for (const [name, rows] of [["removed", []], ["changed", [{ ...row, effectHash: "0".repeat(64) }]]] as const) {
+          const res = await ask(name, [...rows]);
+          assert.equal(res.balanced, false, name);
+          if (name === "removed") assert.equal(res.effect, null);
+        }
+        assert.equal((await ask("removed-2", [])).finding.code, "extract-settlement-mismatch");
+      });
+    });
+
+    it("a refused duplicate's row is not the call's effect for a result record", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-result-dup-", async (dir) => {
+        await writeEx2Ledger(dir);
+        const c1 = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"))[0]!.row;
+        const from = c1.timestampMs - 1_000_000;
+        const to = c1.timestampMs + 1_000_000;
+        const fl = new FileLedger(dir);
+        try {
+          const ask = (rows: EffectRow[]) =>
+            explain(fl, "s1", { ...PINNED_OPTS, extract: signExtract(rows, from, to) });
+          assert.equal((await ask([c1])).balanced, true);
+          for (const [name, rows] of [
+            ["none", []],
+            ["another ref", [makeRow("elsewhere", c1.timestampMs)]],
+            ["refused duplicate only", [refusedDuplicateOf(c1, c1.timestampMs)]],
+          ] as const) {
+            const res = await ask([...rows]);
+            assert.equal(res.balanced, false, name);
+            assert.equal(res.finding.code, "decision-without-effect", name);
+          }
+        } finally {
+          fl.close();
+        }
+      });
+    });
+
     it("a ledger whose effects hold an entry without a row: an answer for the caller's extract, not a throw", async () => {
       delete process.env.VERAX_RECORD_PUBKEY_PIN;
       await withTempDir("verax-p0c-rowless-", async (dir) => {
@@ -2377,7 +2478,7 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
           for (const bad of [{ row: null }, {}]) {
             // FileLedger refuses to load such a line; another ledger may hold one.
             const ledger = Object.assign(Object.create(fl) as FileLedger, {
-              effects: async () => [...sound, bad as unknown as LedgerEffect],
+              effects: async () => [bad as unknown as LedgerEffect, ...sound, bad as unknown as LedgerEffect],
             });
             const res = await explain(ledger, "r1", { ...PINNED_OPTS, extract: signExtract([r1], 0, 5_000) });
             assert.notEqual(res.finding.code, "extract-settlement-mismatch", JSON.stringify(bad));
@@ -2424,7 +2525,7 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       await withTempDir("verax-p0c-second-row-", async (work) => {
         const r1 = makeRow("r1", 1_000);
         const forged = makeRow("r1", 1_000, { effectHash: sha256Text("another effect") });
-        const refused = makeRow("r1", 1_001, { effectClass: "duplicate-effect", effectHash: sha256Text("refused") });
+        const refused = refusedDuplicateOf(r1, 1_001);
         const extract = signExtract([r1], 0, 5_000);
         const ask = async (name: string, rows: EffectRow[], presented: SignedEffectExtract) => {
           const dir = join(work, name);

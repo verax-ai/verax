@@ -133,6 +133,29 @@ function auditedRows(
   return rows;
 }
 
+/**
+ * The row a ledger writes when it refuses a second effect for a ref. A tool may
+ * be called `duplicate-effect` too, so the fixed hash decides, as in `verifyLedger`.
+ */
+function isRefusedDuplicateRow(row: unknown): boolean {
+  if (row === null || typeof row !== "object") return false;
+  const { ref, effectClass, effectHash } = row as { ref?: unknown; effectClass?: unknown; effectHash?: unknown };
+  return (
+    effectClass === "duplicate-effect" &&
+    typeof ref === "string" &&
+    effectHash === sha256Canonical({ refused: "duplicate-effect", ref })
+  );
+}
+
+function isEffectRowOf(row: unknown, ref: string): boolean {
+  return (
+    row !== null &&
+    typeof row === "object" &&
+    (row as { ref?: unknown }).ref === ref &&
+    !isRefusedDuplicateRow(row)
+  );
+}
+
 function dropBoundHaltedClassMismatch(
   findings: Finding[],
   decisions: SignedDecisionRecord[],
@@ -143,7 +166,7 @@ function dropBoundHaltedClassMismatch(
   return findings.filter((finding) => {
     if (finding.code !== "effect-class-mismatch") return true;
     const record = decisions.find((d) => d.claims.ref === finding.id);
-    const effect = effects.find((e) => e.row.ref === finding.id && e.row.effectClass !== "duplicate-effect");
+    const effect = effects.find((e) => isEffectRowOf(e.row, finding.id));
     if (!record || !effect || !selfOrSameOrg(effect.witnessClass)) return true;
     return !auditedRows(effect, explainedRef, presentedExtract).every((row) => isBoundHaltedRow(row, record));
   });
@@ -467,11 +490,7 @@ function isExtractSettlementMismatch(
   }
   if (rows === null) return false;
   // A refused duplicate has a row of its own beside the effect's; it is not the effect.
-  const isEffectRow = (row: unknown): boolean =>
-    row !== null &&
-    typeof row === "object" &&
-    (row as { ref?: unknown }).ref === explainedEffectRef &&
-    (row as { effectClass?: unknown }).effectClass !== "duplicate-effect";
+  const isEffectRow = (row: unknown): boolean => isEffectRowOf(row, explainedEffectRef);
   const presentedRows = rows.filter(isEffectRow);
   if (presentedRows.length === 0) return false;
   const presentedKeys = new Set(presentedRows.map(safeDecisionRowKey));
@@ -710,8 +729,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const model = decisionModelFrom(matched);
   const modelUnverified =
     model === null && signedHash !== null && matched === null && decisionModelFrom(inputsDoc) !== null;
-  const effect =
-    effects.find((e) => e.row.ref === (resultOf ?? ref) && e.row.effectClass !== "duplicate-effect") ?? null;
+  const effect = effects.find((e) => isEffectRowOf(e.row, resultOf ?? ref)) ?? null;
   const userExtract = opts?.extract;
   const presentedExtract = userExtract ?? effect?.receipt;
   const extractPresented = Boolean(presentedExtract);
@@ -799,7 +817,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     const resultHashByRef = new Map<string, string>();
     const effectClassByRef = new Map<string, string>();
     for (const e of effects) {
-      if (e.row.effectClass === "duplicate-effect") continue;
+      if (isRefusedDuplicateRow(e.row)) continue;
       if (typeof e.resultHash === "string") resultHashByRef.set(e.row.ref, e.resultHash);
       if (typeof e.row.effectClass === "string") effectClassByRef.set(e.row.ref, e.row.effectClass);
     }
@@ -870,7 +888,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     firstBreak === null &&
     !resultMismatch &&
     !otherInputsUnread &&
-    reconciledRows.some((row) => row?.ref === matched.resultOf);
+    reconciledRows.some((row) => isEffectRowOf(row, matched.resultOf as string));
   const uniqueRecordNonce =
     validResultRecord && decisions.filter((d) => d.claims.nonce === record.claims.nonce).length === 1;
 
@@ -998,6 +1016,12 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   // An audit that could not read its input counts no record and checks nothing,
   // so nothing below may read as a pass. The explained record is always in it.
   const auditNotRun = report.counts.receipts.submitted === 0;
+  // It can also run and refuse the extract's body. Then it compares no row with
+  // any record, and a changed effect would go unseen.
+  const uncheckedFinding: Finding | null = auditNotRun
+    ? (report.findings[0] ?? null)
+    : (report.warnings.find((f) => f.code === "settlement-comparison-skipped") ?? null);
+  const effectsUnchecked = auditNotRun || uncheckedFinding !== null;
   const isLedgerOnlyReading = (readings: readonly FindingReading[]): boolean =>
     readings.length > 0 && readings.every((r) => r.ref === null);
   const recordNames = new Set<unknown>(decisions.flatMap((d) => [d.claims.nonce, d.claims.ref]));
@@ -1027,7 +1051,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       ({ finding, readings }) =>
         isLedgerOnlyReading(readings) &&
         finding !== decidedByIssuerFinding &&
-        !(auditNotRun && finding === report.findings[0]) &&
+        finding !== uncheckedFinding &&
         finding.code !== "extract-settlement-mismatch",
     )
     .map(contextEntry);
@@ -1053,7 +1077,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     !inputsMissing &&
     !resultMismatch &&
     !haltedUnbound &&
-    !auditNotRun &&
+    !effectsUnchecked &&
     !extractSettlementMismatch;
   const baseCode = chainBreak
     ? "receipt-chain-break"
@@ -1066,11 +1090,10 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           : haltedUnbound
             ? (hit?.code ?? "effect-class-mismatch")
             : (hit?.code ?? null);
-  const notRunFinding = auditNotRun ? report.findings[0] : undefined;
   const code =
     baseCode ??
-    (auditNotRun
-      ? (notRunFinding?.code ?? "presented-object-malformed")
+    (effectsUnchecked
+      ? (uncheckedFinding?.code ?? "presented-object-malformed")
       : extractSettlementMismatch
         ? "extract-settlement-mismatch"
         : null);
@@ -1086,8 +1109,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           : haltedUnbound && !hit
             ? "halted effect is not bound to the same allow"
             : (hitDetail ??
-              (auditNotRun
-                ? (notRunFinding?.detail ?? "the audit read no record")
+              (effectsUnchecked
+                ? (uncheckedFinding?.detail ?? "the audit read no record")
                 : extractSettlementMismatch
                   ? extractSettlementDetail
                   : null));
@@ -1100,7 +1123,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         (inputsMissing ? 1 : 0) +
         (resultMismatch ? 1 : 0) +
         (haltedUnbound && refFindings.length === 0 ? 1 : 0)) +
-    (auditNotRun ? 1 : 0) +
+    (effectsUnchecked && !(refFindings as readonly unknown[]).includes(uncheckedFinding) ? 1 : 0) +
     (extractSettlementMismatch ? 1 : 0);
   const guarantee = guaranteeWithConditions(report.guarantee, conditions);
   const baseBalancedSummary = balancedSummary(guarantee, conditions, report.summary);

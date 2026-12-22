@@ -2012,8 +2012,10 @@ and raw `extract-settlement-mismatch`. Findings about another ref's
 record are not listed; asking for that ref shows them. No ref can be
 asked for a record that carries none, so its findings are listed, with
 the fixed id `unnamed-record` in place of the record's nonce. So is any
-other finding whose id is not text or names a record of the ledger. When both lists are empty `auditContext` is
-absent, so a sound ledger's answer does not change. On a balanced answer
+other finding whose id is not text or names a record of the ledger; the
+codes that are never about a record keep the id `audit` gave them. When
+both lists are empty `auditContext` is absent, so a sound ledger's
+answer does not change. On a balanced answer
 with a non-empty `auditContext.findings`, the summary appends
 `; N more finding(s) about the ledger`; `auditContext.warnings` (such as
 `checkpoint-totals-redacted`) does not add to that count.
@@ -2030,8 +2032,9 @@ receipt for another ref, a receipt with no rows, or unreadable
 non-array `effects`), or (b) the presented extract is the caller's,
 carries one or more rows with ref `x`, and a ledger row with ref `x` has
 no equal among them, or the ledger holds no row for `x`. The row of a
-refused duplicate (`effectClass` `duplicate-effect`) is left out on both
-sides. A caller's extract carrying no row for `x` is not a mismatch here,
+refused duplicate (`effectClass` `duplicate-effect` with the fixed
+refusal hash `verify` asks for) is left out on both sides; the row of a
+tool that has that name is not. A caller's extract carrying no row for `x` is not a mismatch here,
 and rows for other refs are not judged. A mismatch sets `balanced` to `false`, sets
 `finding.code` to `extract-settlement-mismatch` after every existing
 code, names `x` in `finding.detail`, and adds one to the finding count.
@@ -2044,7 +2047,12 @@ and no signature. `explain` then never answers `balanced`: `finding.code`
 is `presented-object-malformed` unless an earlier code decides,
 `finding.detail` says that no report could be computed, the finding count
 grows by one, and `trustRoot.issuerMatches` is `null` where a pinned
-issuer would otherwise read as matching.
+issuer would otherwise read as matching. When `audit` runs but refuses
+the extract's body (for example one with no `effects`), it compares no
+row with any record. That is not `balanced` either: `finding.code` is
+`settlement-comparison-skipped` unless an earlier code decides, and the
+finding count grows by one. The signatures were checked, so
+`issuerMatches` keeps its meaning.
 
 For a valid result record, `explain` drops `decision-without-effect`
 for the explained ref only when the inputs log it reads (the caller's
@@ -2054,7 +2062,8 @@ document carries `resultOf`, `resultRecordIsMismatch` is false, the
 finding's reading for the explained ref is `by: "nonce"` for that
 record (an aggregate finding is never dropped), no other decision
 record of any decision carries that nonce, the named call has a row
-among the reconciled rows, every decision record of the ledger
+among the reconciled rows that is not a refused duplicate's, every
+decision record of the ledger
 verifies under the key it carries and links to the one before it, and
 the inputs document of every other record that signs one can be read (a
 second record for the same call cannot be ruled out otherwise; a record
