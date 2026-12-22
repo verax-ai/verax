@@ -1,6 +1,16 @@
-import { audit, DECISION_PROFILE, type Finding, type IssuerTrustPin } from "@cedulon/audit";
-import { findDecisionRecordChainBreak } from "@cedulon/core";
-import type { SignedDecisionRecord } from "@cedulon/core";
+import { createPublicKey } from "node:crypto";
+import {
+  AUDIT_MAX_CHECKPOINTS,
+  AUDIT_MAX_RECEIPTS,
+  AUDIT_MAX_SETTLEMENTS,
+  audit,
+  DECISION_PROFILE,
+  type Finding,
+  type IssuerTrustPin,
+} from "@cedulon/audit";
+import { verifyCheckpointUnderPin, type SignedCheckpoint } from "@cedulon/checkpoint";
+import { findDecisionRecordChainBreak, verifyDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
+import { toSpkiDer } from "@cedulon/cose";
 import {
   approvalHasAllow,
   approvalsLogFor,
@@ -14,9 +24,18 @@ import { taintOnInputs } from "./session-taint.ts";
 import { lookupResolvedBy } from "./ledger.ts";
 import { loadCheckpoints, loadParsedCheckpoints } from "./checkpoints.ts";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
-import type { ExplainOpts, ExplainPair, ExplainResult, ExplainWarning, InputsLog, Ledger, LedgerEffect } from "./types.ts";
+import type {
+  ExplainOpts,
+  ExplainPair,
+  ExplainResult,
+  ExplainTrustRoot,
+  ExplainWarning,
+  InputsLog,
+  Ledger,
+  LedgerEffect,
+} from "./types.ts";
 import { decisionModelFrom } from "./model-record.ts";
-import { resultRecordIsMismatch } from "./verify-ledger.ts";
+import { firstCheckpointKey, ledgerVerifyAcceptsKeyType, resultRecordIsMismatch } from "./verify-ledger.ts";
 
 async function pairFor(
   ledger: Ledger,
@@ -204,12 +223,170 @@ export function guaranteeWithConditions(
   return conditions.length > 0 ? "conditional" : guarantee;
 }
 
+export type ClassicKeyRoleFinding = {
+  code: "classic-key-role-mismatch";
+  id: string;
+  detail: string;
+};
+
+function isUsableCheckpointKey(pem: string | null | undefined): pem is string {
+  if (typeof pem !== "string" || pem.trim() === "") return false;
+  try {
+    const key = createPublicKey(pem);
+    return ledgerVerifyAcceptsKeyType(key.asymmetricKeyType);
+  } catch {
+    return false;
+  }
+}
+
+let classicRoleVerifications = 0;
+
+/** Read-only count of signature verifications run by `checkClassicKeyRoles`. */
+export function classicKeyRoleVerificationCount(): number {
+  return classicRoleVerifications;
+}
+
+function verifyRecordUnderRecordKeys(
+  record: SignedDecisionRecord,
+  recordKeys: readonly string[],
+): boolean {
+  for (const key of recordKeys) {
+    classicRoleVerifications += 1;
+    if (verifyDecisionRecord(record, key)) return true;
+  }
+  return false;
+}
+
+function verifyCheckpointUnderRecordKeys(
+  checkpoint: SignedCheckpoint,
+  recordKeys: readonly string[],
+): boolean {
+  for (const key of recordKeys) {
+    classicRoleVerifications += 1;
+    if (verifyCheckpointUnderPin(checkpoint, key)) return true;
+  }
+  return false;
+}
+
+/**
+ * The row count `audit` bounds on the decision profile, read the way it reads
+ * it: the `length` of `body.effects ?? []`, whether or not that is an array.
+ */
+function presentedExtractRowCount(extract: unknown): number {
+  if (!extract) return 0;
+  const body = (extract as { body?: unknown }).body;
+  if (body === undefined || body === null) return 0;
+  const rows = ((body as { effects?: unknown }).effects ?? []) as { length: number };
+  return rows.length;
+}
+
+function withinAuditBounds(
+  records: readonly SignedDecisionRecord[],
+  checkpoints: readonly SignedCheckpoint[],
+  effects: readonly LedgerEffect[],
+  presentedExtract: unknown,
+): boolean {
+  return (
+    records.length <= AUDIT_MAX_RECEIPTS &&
+    checkpoints.length <= AUDIT_MAX_CHECKPOINTS &&
+    effects.length <= AUDIT_MAX_SETTLEMENTS &&
+    presentedExtractRowCount(presentedExtract) <= AUDIT_MAX_SETTLEMENTS
+  );
+}
+
+/**
+ * Holds decision records to the record keys and checkpoints to the checkpoint
+ * key by signature alone; the key an object carries decides nothing.
+ * Returns `widen: true` only when every record verifies under at least one
+ * usable record key and every checkpoint verifies under a usable Ed25519
+ * checkpoint key. An object that fails its role and verifies under a key of
+ * the other role emits `classic-key-role-mismatch`. An object that verifies
+ * under no key emits no new finding.
+ */
+export function checkClassicKeyRoles(
+  records: readonly SignedDecisionRecord[],
+  checkpoints: readonly SignedCheckpoint[],
+  recordKeys: readonly string[],
+  checkpointKey: string | null,
+): { widen: boolean; findings: ClassicKeyRoleFinding[] } {
+  if (checkpoints.length === 0) return { widen: false, findings: [] };
+  const usableRecordKeys = recordKeys.filter((key) => typeof key === "string" && toSpkiDer(key) !== null);
+  if (usableRecordKeys.length === 0 || !isUsableCheckpointKey(checkpointKey)) {
+    return { widen: false, findings: [] };
+  }
+  let allOk = true;
+  const findings: ClassicKeyRoleFinding[] = [];
+  for (const record of records) {
+    const verifiesAsRecord = verifyRecordUnderRecordKeys(record, usableRecordKeys);
+    if (!verifiesAsRecord) {
+      allOk = false;
+      classicRoleVerifications += 1;
+      if (verifyDecisionRecord(record, checkpointKey)) {
+        findings.push({
+          code: "classic-key-role-mismatch",
+          id: record.claims.nonce,
+          detail: `decision record nonce=${record.claims.nonce} verifies under the checkpoint key instead of a pinned record key`,
+        });
+      }
+    }
+  }
+  for (const cp of checkpoints) {
+    classicRoleVerifications += 1;
+    const verifiesAsCheckpoint = verifyCheckpointUnderPin(cp, checkpointKey);
+    if (!verifiesAsCheckpoint) {
+      allOk = false;
+      if (verifyCheckpointUnderRecordKeys(cp, usableRecordKeys)) {
+        findings.push({
+          code: "classic-key-role-mismatch",
+          id: `epoch-${cp.claims.epoch}`,
+          detail: `checkpoint epoch ${cp.claims.epoch} verifies under a pinned record key instead of the checkpoint key`,
+        });
+      }
+    }
+  }
+  return { widen: allOk, findings };
+}
+
 /**
  * Re-runs the Cedulon decision profile on the whole ledger. Finding codes
- * are Cedulon's; this wrapper does not invent names. With no durable
- * checkpoint on disk, window-coverage is listed as notApplicable and
- * dropped from the finding set before balanced is computed. When
- * `checkpoints.jsonl` has at least one signed row, that finding is kept.
+ * are Cedulon's, plus `classic-key-role-mismatch` when a decision record or
+ * checkpoint verifies under the other classic role's key, and local inputs or
+ * result-record checks. With no durable checkpoint on disk, window-coverage is
+ * listed as notApplicable and dropped from the finding set before balanced is
+ * computed. When `checkpoints.jsonl` has at least one signed row, that finding
+ * is kept.
+ *
+ * Before verifying signatures in the classic key-role check, `explain` checks
+ * `@cedulon/audit`'s bounds (`AUDIT_MAX_RECEIPTS`, `AUDIT_MAX_SETTLEMENTS` on
+ * both the ledger effect list and a presented extract, `AUDIT_MAX_CHECKPOINTS`).
+ * When any count is above its bound, the role check is skipped (zero role-check
+ * signature verifications) and `audit` is called as on the base so its
+ * `audit-too-large` error is the answer.
+ *
+ * The widened issuer set is passed to `audit` only when the role check passed
+ * and every non-empty line of `checkpoints.jsonl` gave a checkpoint (on both
+ * the signed path and `reportLeftOut`). When any non-empty line gave no
+ * checkpoint, `audit` receives the record keys alone, while the roles of the
+ * checkpoints that were read are still checked and any role finding is kept.
+ *
+ * `trustRoot.checkpointSource` reports where the checkpoint key was taken from,
+ * not whether the checkpoints agreed or verified under it:
+ * - `"pinned"`: the caller supplied `checkpointPublicKeyPem` (also when that
+ *   key is unusable or a checkpoint fails under it); no in-ledger checkpoint
+ *   condition is added.
+ * - `"in-ledger"`: the key was taken from the first checkpoint row whose
+ *   carried `publicKeyPem` holds the text `BEGIN PUBLIC KEY` (also when that
+ *   key is unusable or a later checkpoint fails under it). `checkpoint key
+ *   taken from the ledger` is added to the conditions, so the guarantee is
+ *   `conditional`. Only when the role check passed does this show the
+ *   checkpoint rows agree with each other, and even then nothing shows who
+ *   signed them (a writer who can edit the state directory can replace
+ *   `checkpoints.jsonl` with rows under their own key, just as they can delete
+ *   it).
+ * - `"none"`: no checkpoint key was taken: no usable record key set, no
+ *   checkpoint read, or, with no checkpoint key pinned, no row whose carried
+ *   key holds `BEGIN PUBLIC KEY`.
+ *
  * General issuer/extract warnings and the audit guarantee are kept. A
  * self witness and each general Cedulon warning are named in the
  * condition list; "balanced" is never written alone, and "conditional"
@@ -262,23 +439,54 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   // signed path stops before the findings are built. Only the reporting
   // path (`verax explain`, `opts.reportLeftOut`) leaves that line out.
   const reportLeftOut = opts?.reportLeftOut === true;
-  let checkpoints: ReturnType<typeof loadParsedCheckpoints> = [];
+  let checkpoints: SignedCheckpoint[] = [];
   let checkpointUnread = 0;
+  let checkpointLinesSkipped = 0;
   if (typeof dir === "string") {
     if (reportLeftOut) {
       const loaded = loadCheckpoints(dir);
       checkpoints = loaded;
       checkpointUnread = loaded.unread;
+      checkpointLinesSkipped = loaded.skipped;
     } else {
-      checkpoints = loadParsedCheckpoints(dir);
+      const loaded = loadParsedCheckpoints(dir);
+      checkpoints = loaded;
+      checkpointLinesSkipped = loaded.skipped;
     }
   }
+  const usableRecordKeys = issuerKeys.filter((key) => typeof key === "string" && toSpkiDer(key) !== null);
+  const hasUsableRecordKey = usableRecordKeys.length > 0;
+  let checkpointSource: ExplainTrustRoot["checkpointSource"] = "none";
+  let chosenCheckpointKey: string | null = null;
+  if (hasUsableRecordKey && checkpoints.length > 0) {
+    const pinnedCheckpoint =
+      typeof opts?.checkpointPublicKeyPem === "string" ? opts.checkpointPublicKeyPem.trim() : "";
+    if (pinnedCheckpoint !== "") {
+      checkpointSource = "pinned";
+      chosenCheckpointKey = pinnedCheckpoint;
+    } else {
+      const taken = firstCheckpointKey(checkpoints);
+      if (taken !== null) {
+        checkpointSource = "in-ledger";
+        chosenCheckpointKey = taken;
+      }
+    }
+  }
+  const withinBounds = withinAuditBounds(decisions, checkpoints, effects, presentedExtract);
+  const roleCheck =
+    hasUsableRecordKey && checkpoints.length > 0 && withinBounds
+      ? checkClassicKeyRoles(decisions, checkpoints, issuerKeys, chosenCheckpointKey)
+      : { widen: false, findings: [] as ClassicKeyRoleFinding[] };
+  const auditIssuerTrust: IssuerTrustPin | undefined =
+    withinBounds && checkpointLinesSkipped === 0 && roleCheck.widen && issuerTrust && chosenCheckpointKey !== null
+      ? { publicKeyPem: [...issuerKeys, chosenCheckpointKey] }
+      : issuerTrust;
   const report = audit({
     receipts: decisions,
     checkpoints,
     settlements: effects.map((e) => e.row),
     profile: DECISION_PROFILE,
-    ...(issuerTrust ? { issuerTrust } : {}),
+    ...(auditIssuerTrust ? { issuerTrust: auditIssuerTrust } : {}),
     ...(presentedExtract ? { extract: presentedExtract } : {}),
     // On DECISION_PROFILE RailTrustPin pins the effect-extract signer.
     ...(thirdPartyVerified && presentedExtract === effect?.receipt
@@ -294,18 +502,21 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         ),
       ]
     : [];
-  const applicable = dropResultRecordMissingEffect(
-    dropBoundHaltedClassMismatch(
-      dropWindow ? report.findings.filter((f) => f.code !== WINDOW_COVERAGE) : report.findings,
-      decisions,
-      effects,
-      ref,
-      presentedExtract,
+  const applicable: Array<Finding | ClassicKeyRoleFinding> = [
+    ...dropResultRecordMissingEffect(
+      dropBoundHaltedClassMismatch(
+        dropWindow ? report.findings.filter((f) => f.code !== WINDOW_COVERAGE) : report.findings,
+        decisions,
+        effects,
+        ref,
+        presentedExtract,
+      ),
+      record,
+      resultOf,
+      effect,
     ),
-    record,
-    resultOf,
-    effect,
-  );
+    ...roleCheck.findings,
+  ];
   const applicableWarnings = dropResultRecordMissingEffect(
     dropBoundHaltedClassMismatch(
       dropWindow ? report.warnings.filter((f) => f.code !== WINDOW_COVERAGE) : report.warnings,
@@ -320,7 +531,9 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   );
   const refFindings = applicable.filter((f) => f.id === ref);
   const issuerFinding =
-    applicable.find((f) => f.code === "issuer-key-mismatch" || f.id === "issuer") ??
+    applicable.find(
+      (f) => f.code === "issuer-key-mismatch" || f.code === "classic-key-role-mismatch" || f.id === "issuer",
+    ) ??
     applicableWarnings.find((f) => f.code === "issuer-key-mismatch") ??
     null;
   const hit =
@@ -345,12 +558,16 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     else if (!thirdPartyVerified) conditions.push("third-party witness unpinned");
   }
   if (pinSource === "own-key") conditions.push("issuer pinned to own key");
+  if (checkpointSource === "in-ledger") conditions.push("checkpoint key taken from the ledger");
   for (const w of applicableWarnings) {
     const name = conditionName(w, extractPresented);
     if (name && !conditions.includes(name)) conditions.push(name);
   }
   const issuerMismatch = applicable.concat(applicableWarnings).some(
-    (f) => f.code === "issuer-key-mismatch" || (pinned && f.code === "unauthenticated-issuer"),
+    (f) =>
+      f.code === "issuer-key-mismatch" ||
+      f.code === "classic-key-role-mismatch" ||
+      (pinned && f.code === "unauthenticated-issuer"),
   );
   let approvalsUnread = 0;
   let approvals: ApprovalsLog;
@@ -472,6 +689,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       pinned,
       issuerMatches: pinned ? !issuerMismatch && !warnings.some((w) => w.id === "issuer") : null,
       source: pinSource,
+      checkpointSource,
     },
     ...(report.scope ? { scope: report.scope } : {}),
     ...(inputsDoc &&

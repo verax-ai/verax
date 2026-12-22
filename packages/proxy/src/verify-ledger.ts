@@ -870,7 +870,7 @@ function witnessTrustOf(
   };
 }
 
-function firstCheckpointKey(rows: readonly SignedCheckpoint[]): string | null {
+export function firstCheckpointKey(rows: readonly SignedCheckpoint[]): string | null {
   for (const row of rows) {
     if (isPublicKeyPem(row.publicKeyPem)) return row.publicKeyPem;
   }

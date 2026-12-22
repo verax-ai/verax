@@ -1900,6 +1900,54 @@ installs started with `--operator-door`) and on the panel status tab
 the main listener). An install with neither sees no notice. Nothing is
 installed.
 
+## Explain classic key roles — unreleased
+
+When a usable record key set is resolved and the ledger holds at least
+one checkpoint, `explain` checks classic key roles by signature before
+calling Cedulon's `audit`: every decision record must verify under a
+record key and every checkpoint must verify under the checkpoint key
+(`ExplainOpts.checkpointPublicKeyPem` when supplied, otherwise the key
+of the first checkpoint row whose carried `publicKeyPem` holds the text
+`BEGIN PUBLIC KEY`, usable only when it parses as an Ed25519 public
+key). Before verifying any signature in the role check, `explain`
+checks `@cedulon/audit`'s bounds (`AUDIT_MAX_RECEIPTS` = 4096 records,
+`AUDIT_MAX_SETTLEMENTS` = 4096 effect rows in the ledger list or a
+presented extract, `AUDIT_MAX_CHECKPOINTS` = 256 checkpoints): above
+any bound it skips the role check (zero role-check signature
+verifications) and calls `audit` with the record keys alone so `audit`
+answers with `audit-too-large`. Only when every role check passes and
+every non-empty line of `checkpoints.jsonl` gave a checkpoint (on both
+the signed path and `reportLeftOut`) does `audit` receive the combined
+key set in `issuerTrust`; otherwise `audit` receives the record keys
+alone, as before. A non-empty checkpoint line that gave no checkpoint
+stops the wider set without changing `unreadLines` or the CLI exit
+code, while the roles of the checkpoints that were read are still
+checked and named. An object that fails its role and verifies under a
+key of the other role produces `classic-key-role-mismatch` (`id`: the
+record's nonce or `epoch-<n>`), which makes every ref fail and sets
+`trustRoot.issuerMatches` to `false`.
+
+`ExplainTrustRoot` adds `checkpointSource` (`"pinned"`, `"in-ledger"`,
+or `"none"`). It states where the checkpoint key was taken from, not
+whether the checkpoints agreed or verified under it (it is
+`"in-ledger"` also when the key is unusable or a later checkpoint fails
+under that key). With `"in-ledger"`, `explain` adds
+`checkpoint key taken from the ledger` to the conditions, so the
+guarantee is `conditional`; only when the role check passed does that
+show the checkpoints agree with each other, and even then nothing shows
+who signed them (a writer who can edit the state directory can replace
+`checkpoints.jsonl` under a key of their own, as they can already
+delete it). With no usable record key set, no checkpoint read, or, when
+no checkpoint key is pinned, no carried key holding `BEGIN PUBLIC KEY`,
+`checkpointSource` is `"none"` and the call to `audit` is unchanged.
+
+The body's `audit.explain` tool answer includes `trustRoot`, `finding`,
+`guarantee` and `warnings` (not `balanced`), and its text is hashed
+into that call's `resultHash`. New `audit.explain` answers therefore
+differ from earlier ones, including on ledgers with no checkpoint
+because `trustRoot` carries `checkpointSource`. Records already written
+are untouched. Guard: `explain-key-roles`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

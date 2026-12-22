@@ -12,49 +12,57 @@ export function checkpointsPath(dir: string): string {
 /**
  * The checkpoint rows, for a reader that only collects them. A line with a
  * repeated member name is left out, as a torn line is, and `unread` counts
- * those so the caller can say so.
+ * those so the caller can say so. `skipped` counts every non-empty line that
+ * did not produce a checkpoint row (repeated-member lines, torn lines, and
+ * JSON lines without `claims` or a string `coseHex`) without changing `unread`.
  */
-export function loadCheckpoints(dir: string): SignedCheckpoint[] & { unread: number } {
+export function loadCheckpoints(dir: string): SignedCheckpoint[] & { unread: number; skipped: number } {
   let text: string;
   try {
     text = readFileSync(checkpointsPath(dir), "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return Object.assign([], { unread: 0 });
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return Object.assign([], { unread: 0, skipped: 0 });
     throw err;
   }
   const out: SignedCheckpoint[] = [];
   let unread = 0;
+  let skipped = 0;
   for (const line of text.split("\n")) {
     if (line === "") continue;
     if (ledgerLineVerdict(line) === "leave-out") {
       unread += 1;
+      skipped += 1;
       continue;
     }
     try {
       const row = JSON.parse(line) as SignedCheckpoint;
       if (row && typeof row === "object" && row.claims && typeof row.coseHex === "string") {
         out.push(row);
+      } else {
+        skipped += 1;
       }
     } catch {
       // skip a truncated line; the next honest row still loads
+      skipped += 1;
     }
   }
-  return Object.assign(out, { unread });
+  return Object.assign(out, { unread, skipped });
 }
 
 /**
  * The checkpoint rows for a signed explain answer. A line with a repeated
  * member name stops that answer before any finding is built. The thrown
  * message is `checkpoint-line-repeated-member:<file>:<line>`. The reporting
- * reader is `loadCheckpoints`, which leaves that line out.
+ * reader is `loadCheckpoints`, which leaves that line out. `skipped` counts
+ * every non-empty line that did not produce a checkpoint row.
  */
-export function loadParsedCheckpoints(dir: string): SignedCheckpoint[] {
+export function loadParsedCheckpoints(dir: string): SignedCheckpoint[] & { skipped: number } {
   const path = checkpointsPath(dir);
   let text: string;
   try {
     text = readFileSync(path, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return Object.assign([], { skipped: 0 });
     throw err;
   }
   const found = repeatedMemberLine(text);
@@ -64,18 +72,22 @@ export function loadParsedCheckpoints(dir: string): SignedCheckpoint[] {
     throw new Error(`checkpoint-line-repeated-member:${name}:${found}`);
   }
   const out: SignedCheckpoint[] = [];
+  let skipped = 0;
   for (const line of text.split("\n")) {
     if (line === "") continue;
     try {
       const row = JSON.parse(line) as SignedCheckpoint;
       if (row && typeof row === "object" && row.claims && typeof row.coseHex === "string") {
         out.push(row);
+      } else {
+        skipped += 1;
       }
     } catch {
       // skip a truncated line; the next honest row still loads
+      skipped += 1;
     }
   }
-  return out;
+  return Object.assign(out, { skipped });
 }
 
 function isCheckpointRow(row: unknown): row is SignedCheckpoint {
