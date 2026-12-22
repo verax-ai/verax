@@ -2094,7 +2094,11 @@ refuses to append a decision. `effectSigner` stays on `createProxy`.
 profile, an entry and a function that returns unsigned claims, and
 answers the ref, the record hash and the profile. A program with its own
 `Ledger` has to add `signingProfile()` and this
-`appendDecisionChained`, and sign the record there. Guard:
+`appendDecisionChained`, and sign the record there. A host's own
+`inputsLog.append` now runs inside the ledger's queue turn: waiting
+there for another append or `exclusive` turn of the same ledger never
+ends. `FileLedger.noteInputs` takes the inputs hash as a third
+argument. Guard:
 `signing-seam`, `ledger-close`, `approve-cli`, `signing-coverage`.
 
 ## Historical record
