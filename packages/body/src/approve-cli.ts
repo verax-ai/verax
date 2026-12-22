@@ -6,6 +6,7 @@ import {
   approvalDispatchArgs,
   approvePending,
   approvalsLogFor,
+  assertApprovalBindingLines,
   createApprovalBudgetGuard,
   enqueueApprovalCommand,
   FileLedger,
@@ -293,7 +294,17 @@ export async function runApprove(
     }
     // The prompt shows the row on disk; a running body approves its own copy.
     // Only a row the signed defer names is shown.
-    if (!boundOnDisk(stateDir)(waiting)) {
+    try {
+      await assertApprovalBindingLines(stateDir);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.startsWith("ledger-line-repeated-member:") || msg.startsWith("inputs-line-repeated-member:")) {
+        writeErr(`approve-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
+        return 1;
+      }
+      throw err;
+    }
+    if (!(await boundOnDisk(stateDir))(waiting)) {
       writeErr("approve-row-unbound\n");
       return 1;
     }

@@ -136,11 +136,20 @@ describe("attack R15", () => {
 
   it("R15-2 keeps an unreadable approval queue and refuses a linked path", async () => {
     const dir = ownerDir("verax-r15-queue-");
-    mkdirSync(join(dir, "approval-commands.processing-1"));
+    mkdirSync(join(dir, `approval-commands.processing-${Date.now()}-1`));
+    const ledger = new FileLedger(dir);
     let applied = 0;
-    await drainApprovalCommands(dir, async () => {
-      applied += 1;
-    });
+    try {
+      await drainApprovalCommands(
+        dir,
+        async () => {
+          applied += 1;
+        },
+        ledger,
+      );
+    } finally {
+      await ledger.close();
+    }
     assert.equal(applied, 0);
     const names = readdirSync(dir);
     assert.equal(
@@ -423,19 +432,23 @@ describe("attack R15", () => {
       assert.equal(result.ok, false);
       if (!result.ok) assert.equal(result.reason, "halted");
       enqueueApprovalCommand(dir, { ref: defer.claims.ref!, approverId: "op", atMs: 1, via: "cli" });
-      await drainApprovalCommands(dir, async (cmd) => {
-        await approvePending({
-          ledger: again,
-          recordSigner: signers.recordSigner,
-          now: () => Date.now(),
-          nonce: () => "allow-2",
-          ref: cmd.ref,
-          approverId: cmd.approverId,
-          via: "cli",
-          policyHash: defer.claims.policyHash,
-          approvals: approvalsLogFor(again),
-        });
-      });
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          await approvePending({
+            ledger: again,
+            recordSigner: signers.recordSigner,
+            now: () => Date.now(),
+            nonce: () => "allow-2",
+            ref: cmd.ref,
+            approverId: cmd.approverId,
+            via: "cli",
+            policyHash: defer.claims.policyHash,
+            approvals: approvalsLogFor(again),
+          });
+        },
+        again,
+      );
       const pending = loadApprovalsFromDir(dir).find((row) => row.ref === defer.claims.ref);
       assert.equal(pending?.status, "pending");
       const allows = (await again.decisions()).filter((row) => row.claims.decision === "allow");

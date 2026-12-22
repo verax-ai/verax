@@ -45,6 +45,7 @@ async function runGate(
     now: () => 100,
     writeRecord: async (opts) => {
       writes.push(opts);
+      return null;
     },
     masker,
   });
