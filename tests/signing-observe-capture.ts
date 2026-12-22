@@ -44,6 +44,7 @@ export type Observation = {
   distUnmapped: DistMapFailure | null;
   decisionWriter?: DecisionWriterAnswer | null;
   pid?: number;
+  threadId?: number;
   node: string;
 };
 

@@ -4,7 +4,7 @@
  * happen when the observation files are read, so a short-lived child such as
  * the fake transcriber does not load the TypeScript classifier.
  */
-import { MessageChannel, threadId } from "node:worker_threads";
+import { threadId } from "node:worker_threads";
 import crypto, { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { mkdirSync, openSync, writeSync } from "node:fs";
 import * as nodeModule from "node:module";
@@ -19,8 +19,13 @@ import {
 } from "./signing-observe-decision.mjs";
 import { applyProxyDecisionInsertions } from "./signing-observe-insert.mjs";
 
-const { register, syncBuiltinESMExports } = nodeModule;
-const registerHooks = nodeModule.registerHooks;
+const { registerHooks, syncBuiltinESMExports } = nodeModule;
+// `module.register` runs its hooks in another thread and does not see a module
+// loaded with `require`, so a writer could be missed without a word.
+if (typeof registerHooks !== "function") {
+  console.error(`signing-observe: Node ${process.versions.node} has no module.registerHooks; the unit run needs Node 22.15 or newer`);
+  process.exit(1);
+}
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLACES_PATH = join(ROOT, "tests", ".signing-maps", "proxy-decision-places.json");
@@ -28,8 +33,6 @@ const PATCHED = Symbol.for("verax.signing.observe.patched");
 const CHUNKS = Symbol.for("verax.signing.observe.chunks");
 const HOOKS = Symbol.for("verax.signing.observe.hooks");
 const LOADS = Symbol.for("verax.signing.observe.loads");
-const SYNC_HOOKS =
-  typeof registerHooks === "function" && process.env.VERAX_SIGNING_OBSERVE_FORCE_ASYNC_HOOKS !== "1";
 
 const observeFds = new Map();
 const loadedModules = (globalThis[LOADS] ??= []);
@@ -188,10 +191,6 @@ function recordMeta(row) {
   }
 }
 
-function rememberModuleLoad(row) {
-  loadedModules.push(row);
-}
-
 function recordModuleLoad(applied) {
   const row = {
     kind: "module-load",
@@ -205,7 +204,7 @@ function recordModuleLoad(applied) {
     reason: applied.reason,
     node: process.version,
   };
-  rememberModuleLoad(row);
+  loadedModules.push(row);
   recordMeta(row);
 }
 
@@ -270,29 +269,10 @@ setBuildOutsideSealHandler((writer, declared) => {
 
 if (!globalThis[HOOKS]) {
   globalThis[HOOKS] = true;
-  if (SYNC_HOOKS) {
-    registerHooks({
-      resolve: joseResolve,
-      load: proxyLoad,
-    });
-  } else {
-    const { port1, port2 } = new MessageChannel();
-    port1.on("message", (row) => {
-      rememberModuleLoad(row);
-    });
-    port1.unref();
-    register("./signing-observe-hooks.mjs", {
-      parentURL: import.meta.url,
-      data: {
-        enableProxyLoad: true,
-        placesPath: PLACES_PATH,
-        startedDir,
-        startedRun,
-        port: port2,
-      },
-      transferList: [port2],
-    });
-  }
+  registerHooks({
+    resolve: joseResolve,
+    load: proxyLoad,
+  });
 }
 
 if (!crypto[PATCHED]) {

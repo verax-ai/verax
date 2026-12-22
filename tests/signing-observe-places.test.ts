@@ -7,14 +7,15 @@ import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { signingCoverageMatrix } from "../packages/body/src/signing-coverage.ts";
+import { findDirectSigningCalls } from "./signing-coverage-scan.ts";
 import { applyProxyDecisionInsertions } from "./signing-observe-insert.mjs";
-import { ensureObserveMaps, observePlacesPath } from "./signing-observe-maps.ts";
+import { ensureObserveMaps, observePlacesPath, replaceFileWhole } from "./signing-observe-maps.ts";
 import {
   computeProxyDecisionPlaces,
   findAppendDecisionChainedMentions,
   type AppendMentionKind,
 } from "./signing-observe-places.ts";
-import { isSealDecisionSite } from "./signing-observe-site.ts";
+import { isSealDecisionSite, normalizePreparedKey } from "./signing-observe-site.ts";
 import { DECISION_WRITER_TABLE } from "./signing-observe-writers.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -210,73 +211,106 @@ describe("signing observe decision places and pinned mentions", () => {
     }
   });
 
-  it("prepares proxy src and dist through both registerHooks and register hook paths", () => {
+  it("uses the table the scanner computes, and knows a module under another spelling of its name", () => {
     ensureObserveMaps(root);
-    for (const mode of ["sync", "async"] as const) {
-      for (const layer of ["src", "dist"] as const) {
-        const dir = mkdtempSync(join(tmpdir(), `verax-observe-hook-${mode}-${layer}-`));
-        try {
-          const entryUrl = pathToFileURL(
-            join(root, "packages", "proxy", layer, layer === "src" ? "index.ts" : "index.js"),
-          ).href;
-          const script = [
-            `import { generateKeyPairSync } from "node:crypto";`,
-            `const m = await import(${JSON.stringify(entryUrl)});`,
-            `const key = () => { const k = generateKeyPairSync("ed25519"); return { publicKeyPem: k.publicKey.export({ type: "spki", format: "pem" }), privateKeyPem: k.privateKey.export({ type: "pkcs8", format: "pem" }) }; };`,
-            `const ledger = new m.MemoryLedger({ recordSigner: key() });`,
-            `const policy = m.loadPolicy({ version: 1, default: "deny", rules: [] });`,
-            `const proxy = m.createProxy({ policy, effectSigner: key(), ledger, now: () => 1000, nonce: () => "n1", inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }) });`,
-            `await proxy.call({ name: "memory.get", arguments: {} }, { brain: "b", scopes: new Set() });`,
-            `const p = ledger.signingProfile(); const inputs = { principal: { brain: "b", scopes: [] }, inputs: [] }; const inputsHash = p.digest(inputs); const h = "0".repeat(64);`,
-            `await ledger.appendDecisionChained(p, { ref: "t1", inputs, inputsHash }, () => ({ decider: "verax-proxy", subject: "memory.get", ref: "t1", nonce: "n-t1", timestampMs: 1, decision: "allow", reasonCode: "allow", requestHash: h, policyHash: h, inputsHash, effectHash: h, effectClass: "memory.get" }));`,
-          ].join("\n");
-          const env: NodeJS.ProcessEnv = {
-            ...process.env,
-            VERAX_SIGNING_OBSERVE_DIR: dir,
-            VERAX_SIGNING_OBSERVE_RUN_DIR: dir,
-          };
-          if (mode === "async") env.VERAX_SIGNING_OBSERVE_FORCE_ASYNC_HOOKS = "1";
-          else delete env.VERAX_SIGNING_OBSERVE_FORCE_ASYNC_HOOKS;
-          const ran = spawnSync(
-            process.execPath,
-            ["--experimental-strip-types", "--import", preloadUrl, "--input-type=module", "-e", script],
-            { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
+    assert.deepEqual(JSON.parse(readFileSync(observePlacesPath(root), "utf8")), computeProxyDecisionPlaces(root));
+    const rel = "packages/proxy/dist/proxy.js";
+    const text = readFileSync(join(root, rel), "utf8");
+    const applied = applyProxyDecisionInsertions(join(root, "packages", "Proxy", "dist", "Proxy.js"), text, observePlacesPath(root));
+    assert.ok(applied.matched);
+    assert.equal(applied.canonicalRel, rel);
+    assert.equal(applied.prepared, true, applied.reason ?? "");
+  });
+
+  it("keeps # and ? of a real path in the key of a prepared module", () => {
+    const keys = ["C:/Work#A/proxy.js", "C:/Work#A/signing-profile.js", "/srv/a?b/proxy.js", "/srv/a?c/proxy.js"].map(normalizePreparedKey);
+    assert.equal(new Set(keys).size, keys.length, JSON.stringify(keys));
+  });
+
+  it("replaces the places file whole or not at all", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-observe-replace-"));
+    try {
+      const target = join(dir, "places.json");
+      replaceFileWhole(target, "one");
+      replaceFileWhole(target, "two");
+      assert.equal(readFileSync(target, "utf8"), "two");
+      const blocked = join(dir, "blocked");
+      mkdirSync(join(blocked, "child"), { recursive: true });
+      assert.throws(() => replaceFileWhole(blocked, "three", 2));
+      assert.deepEqual(readdirSync(dir).sort(), ["blocked", "places.json"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("holds the seam's file to one signing call, since the file alone marks a decision signature", () => {
+    const calls = findDirectSigningCalls(root).filter((site) => isSealDecisionSite(site));
+    assert.deepEqual(calls.map((site) => site.function), ["sealDecision"]);
+  });
+
+  it("prepares proxy src and dist through module.registerHooks", () => {
+    ensureObserveMaps(root);
+    for (const layer of ["src", "dist"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `verax-observe-hook-${layer}-`));
+      try {
+        const entryUrl = pathToFileURL(
+          join(root, "packages", "proxy", layer, layer === "src" ? "index.ts" : "index.js"),
+        ).href;
+        const script = [
+          `import { generateKeyPairSync } from "node:crypto";`,
+          `const m = await import(${JSON.stringify(entryUrl)});`,
+          `const key = () => { const k = generateKeyPairSync("ed25519"); return { publicKeyPem: k.publicKey.export({ type: "spki", format: "pem" }), privateKeyPem: k.privateKey.export({ type: "pkcs8", format: "pem" }) }; };`,
+          `const ledger = new m.MemoryLedger({ recordSigner: key() });`,
+          `const policy = m.loadPolicy({ version: 1, default: "deny", rules: [] });`,
+          `const proxy = m.createProxy({ policy, effectSigner: key(), ledger, now: () => 1000, nonce: () => "n1", inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }) });`,
+          `await proxy.call({ name: "memory.get", arguments: {} }, { brain: "b", scopes: new Set() });`,
+          `const p = ledger.signingProfile(); const inputs = { principal: { brain: "b", scopes: [] }, inputs: [] }; const inputsHash = p.digest(inputs); const h = "0".repeat(64);`,
+          `await ledger.appendDecisionChained(p, { ref: "t1", inputs, inputsHash }, () => ({ decider: "verax-proxy", subject: "memory.get", ref: "t1", nonce: "n-t1", timestampMs: 1, decision: "allow", reasonCode: "allow", requestHash: h, policyHash: h, inputsHash, effectHash: h, effectClass: "memory.get" }));`,
+        ].join("\n");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          VERAX_SIGNING_OBSERVE_DIR: dir,
+          VERAX_SIGNING_OBSERVE_RUN_DIR: dir,
+        };
+        const ran = spawnSync(
+          process.execPath,
+          ["--experimental-strip-types", "--import", preloadUrl, "--input-type=module", "-e", script],
+          { encoding: "utf8", env, windowsHide: true, timeout: 15_000 },
+        );
+        assert.equal(ran.status, 0, `${layer}: ${ran.stderr}\n${ran.stdout}`);
+        const loadRows = readdirSync(dir)
+          .filter((name) => name.endsWith(".meta.ndjson"))
+          .flatMap((name) =>
+            readFileSync(join(dir, name), "utf8")
+              .split(/\r?\n/)
+              .filter((line) => line.trim() !== "")
+              .map((line) => JSON.parse(line) as Record<string, unknown>),
           );
-          assert.equal(ran.status, 0, `${mode}/${layer}: ${ran.stderr}\n${ran.stdout}`);
-          const loadRows = readdirSync(dir)
-            .filter((name) => name.endsWith(".meta.ndjson"))
-            .flatMap((name) =>
-              readFileSync(join(dir, name), "utf8")
-                .split(/\r?\n/)
-                .filter((line) => line.trim() !== "")
-                .map((line) => JSON.parse(line) as Record<string, unknown>),
-            );
-          const signRows = readdirSync(dir)
-            .filter((name) => name.endsWith(".jsonl"))
-            .flatMap((name) =>
-              readFileSync(join(dir, name), "utf8")
-                .split(/\r?\n/)
-                .filter((line) => line.trim() !== "")
-                .map((line) => JSON.parse(line) as Record<string, unknown>),
-            );
-          const loads = loadRows.filter((r) => r.kind === "module-load");
-          assert.ok(loads.length >= 2, `${mode}/${layer}: expected module-load rows, got ${JSON.stringify(loads)}`);
-          assert.equal(
-            loads.every((r) => r.prepared === true),
-            true,
-            `${mode}/${layer}: unprepared module: ${JSON.stringify(loads)}`,
+        const signRows = readdirSync(dir)
+          .filter((name) => name.endsWith(".jsonl"))
+          .flatMap((name) =>
+            readFileSync(join(dir, name), "utf8")
+              .split(/\r?\n/)
+              .filter((line) => line.trim() !== "")
+              .map((line) => JSON.parse(line) as Record<string, unknown>),
           );
-          const signs = signRows.filter((r) => r.kind === "sign");
-          assert.equal(signs.length, 2, `${mode}/${layer}: expected 2 signs, got ${signs.length}`);
-          assert.deepEqual(signs[0]?.decisionWriter, {
-            kind: "product",
-            writer: "packages/proxy/src/proxy.ts:381",
-            hasResultOf: false,
-          });
-          assert.deepEqual(signs[1]?.decisionWriter, { kind: "fixture" });
-        } finally {
-          rmSync(dir, { recursive: true, force: true });
-        }
+        const loads = loadRows.filter((r) => r.kind === "module-load");
+        assert.ok(loads.length >= 2, `${layer}: expected module-load rows, got ${JSON.stringify(loads)}`);
+        assert.equal(
+          loads.every((r) => r.prepared === true),
+          true,
+          `${layer}: unprepared module: ${JSON.stringify(loads)}`,
+        );
+        const signs = signRows.filter((r) => r.kind === "sign");
+        assert.equal(signs.length, 2, `${layer}: expected 2 signs, got ${signs.length}`);
+        assert.deepEqual(signs[0]?.decisionWriter, {
+          kind: "product",
+          writer: "packages/proxy/src/proxy.ts:381",
+          hasResultOf: false,
+        });
+        assert.deepEqual(signs[1]?.decisionWriter, { kind: "fixture" });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
     }
   });

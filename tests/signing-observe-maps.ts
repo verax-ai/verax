@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { threadId } from "node:worker_threads";
 
 import { computeProxyDecisionPlaces, PROXY_DECISION_MODULE_NAMES } from "./signing-observe-places.ts";
 
@@ -45,6 +46,29 @@ function placesAreCurrent(root: string): boolean {
   }
 }
 
+/**
+ * Puts `text` at `target` in one step, so a process that reads the file at the
+ * same time sees the old one or the new one. Windows can refuse the swap while
+ * another process has the file open: it is tried again, and never written in place.
+ */
+export function replaceFileWhole(target: string, text: string, attempts = 100): void {
+  const tmp = `${target}.${process.pid}.${threadId}.${Date.now()}.tmp`;
+  writeFileSync(tmp, text, "utf8");
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        renameSync(tmp, target);
+        return;
+      } catch (error) {
+        if (attempt >= attempts) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
 export function ensureObserveMaps(root: string): void {
   const mapsRoot = observeMapsRoot(root);
   if (!PACKAGES.every((name) => mapsAreCurrent(root, name))) {
@@ -66,16 +90,7 @@ export function ensureObserveMaps(root: string): void {
   }
   if (!placesAreCurrent(root)) {
     mkdirSync(mapsRoot, { recursive: true });
-    const places = computeProxyDecisionPlaces(root);
-    const target = observePlacesPath(root);
-    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(places, null, 2)}\n`, "utf8");
-    try {
-      renameSync(tmp, target);
-    } catch {
-      writeFileSync(target, `${JSON.stringify(places, null, 2)}\n`, "utf8");
-      rmSync(tmp, { force: true });
-    }
+    replaceFileWhole(observePlacesPath(root), `${JSON.stringify(computeProxyDecisionPlaces(root), null, 2)}\n`);
   }
 }
 

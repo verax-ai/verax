@@ -60,9 +60,14 @@ type RawObservation = Partial<Observation> & {
   pid?: number;
 };
 
-function pidFromFilename(name: string): number | undefined {
-  const match = /^(\d+)\.\d+\./.exec(name);
-  return match ? Number(match[1]) : undefined;
+/** Each thread loads modules and writes files of its own: `<pid>.<thread>.`. */
+function writerFromFilename(name: string): { pid?: number; threadId?: number } {
+  const match = /^(\d+)\.(\d+)\./.exec(name);
+  return match ? { pid: Number(match[1]), threadId: Number(match[2]) } : {};
+}
+
+export function observedThread(row: { pid?: number; threadId?: number }): string {
+  return `${row.pid ?? 0}.${row.threadId ?? 0}`;
 }
 
 function ownerFromRaw(
@@ -148,6 +153,7 @@ function enrich(raw: RawObservation, preparedFiles?: PreparedModuleMap): Observa
     distUnmapped: resolved.distUnmapped ?? null,
     decisionWriter,
     pid: raw.pid,
+    threadId: raw.threadId,
     node: raw.node ?? process.version,
   };
 }
@@ -174,62 +180,59 @@ export function readObserveRun(dir: string): {
 
   const moduleLoads: ModuleLoadRow[] = [];
   const buildOutsideSeal: BuildOutsideSealRow[] = [];
-  const rawObs: Array<{ raw: RawObservation; pid: number | undefined }> = [];
+  const rawObs: RawObservation[] = [];
 
   const metaNames = entries.filter((name) => name.endsWith(".meta.ndjson")).sort();
   for (const name of metaNames) {
-    const filePid = pidFromFilename(name);
+    const file = writerFromFilename(name);
     const text = readFileSync(join(dir, name), "utf8");
     for (const line of text.split(/\r?\n/)) {
       if (line.trim() === "") continue;
       const parsed = JSON.parse(line) as { kind?: string; pid?: number };
       if (parsed.kind === "module-load") {
         const row = parsed as ModuleLoadRow;
-        moduleLoads.push({ ...row, pid: row.pid ?? filePid ?? 0 });
+        moduleLoads.push({ ...file, ...row });
       } else if (parsed.kind === "decision-build-outside-seal") {
         const row = parsed as BuildOutsideSealRow;
-        buildOutsideSeal.push({ ...row, pid: row.pid ?? filePid ?? 0 });
+        buildOutsideSeal.push({ ...file, ...row });
       }
     }
   }
 
   const jsonlNames = entries.filter((name) => name.endsWith(".jsonl")).sort();
   for (const name of jsonlNames) {
-    const filePid = pidFromFilename(name);
+    const file = writerFromFilename(name);
     const text = readFileSync(join(dir, name), "utf8");
     for (const line of text.split(/\r?\n/)) {
       if (line.trim() === "") continue;
       const parsed = JSON.parse(line) as Record<string, unknown> & { kind?: string; pid?: number };
       if (parsed.kind === "module-load") {
         const row = parsed as unknown as ModuleLoadRow;
-        moduleLoads.push({ ...row, pid: row.pid ?? filePid ?? 0 });
+        moduleLoads.push({ ...file, ...row });
       } else if (parsed.kind === "decision-build-outside-seal") {
         const row = parsed as unknown as BuildOutsideSealRow;
-        buildOutsideSeal.push({ ...row, pid: row.pid ?? filePid ?? 0 });
+        buildOutsideSeal.push({ ...file, ...row });
       } else {
-        const raw = parsed as RawObservation;
-        rawObs.push({ raw: { ...raw, pid: raw.pid ?? filePid }, pid: raw.pid ?? filePid });
+        rawObs.push({ ...file, ...(parsed as RawObservation) });
       }
     }
   }
 
-  const preparedByPid = new Map<number, Map<string, string>>();
+  const preparedByThread = new Map<string, Map<string, string>>();
   const preparedAll = new Map<string, string>();
   for (const load of moduleLoads) {
     if (!load.prepared) continue;
     const key = normalizePreparedKey(load.file);
     preparedAll.set(key, load.canonicalRel);
-    let byPid = preparedByPid.get(load.pid);
-    if (!byPid) {
-      byPid = new Map<string, string>();
-      preparedByPid.set(load.pid, byPid);
-    }
-    byPid.set(key, load.canonicalRel);
+    const thread = observedThread(load);
+    const own = preparedByThread.get(thread) ?? new Map<string, string>();
+    own.set(key, load.canonicalRel);
+    preparedByThread.set(thread, own);
   }
 
   const observations: Observation[] = [];
-  for (const { raw, pid } of rawObs) {
-    const prepared = pid !== undefined ? (preparedByPid.get(pid) ?? preparedAll) : preparedAll;
+  for (const raw of rawObs) {
+    const prepared = preparedByThread.get(observedThread(raw)) ?? preparedAll;
     observations.push(enrich(raw, prepared.size > 0 ? prepared : undefined));
   }
 

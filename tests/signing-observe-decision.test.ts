@@ -52,6 +52,7 @@ import { installDecisionRuntime, wrapProductDecisionBuild } from "./signing-obse
 import { applyProxyDecisionInsertions } from "./signing-observe-insert.mjs";
 import { readObserveRun } from "./signing-observe-io.ts";
 import { ensureObserveMaps, observePlacesPath } from "./signing-observe-maps.ts";
+import { defaultDecisionWriterFor } from "./signing-observe-writers.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const preloadUrl = pathToFileURL(join(root, "tests", "signing-observe-preload.mjs")).href;
@@ -167,7 +168,37 @@ function runIsolatedChild(
 }
 
 function sealSigns(observations: readonly Observation[]): Observation[] {
-  return observations.filter((row) => row.kind === "sign" && row.owner?.path === SEAL_OWNER_PATH && row.owner.function === "sealDecision");
+  return observations.filter((row) => row.kind === "sign" && row.owner?.path === SEAL_OWNER_PATH);
+}
+
+/** One product signature for each site of each matrix row, as the unit run would have seen it. */
+function productSignsForMatrix(): Observation[] {
+  return signingCoverageMatrix().flatMap((row) =>
+    row.sites.map((site): Observation => {
+      const owner = { path: site.path, line: site.line, column: site.column, function: site.function };
+      return {
+        kind: "sign",
+        primitive: "crypto.sign",
+        algorithm: row.algorithm,
+        messageDigest: `msg-${row.recordType}-${site.line}`,
+        signatureDigest: `sig-${row.recordType}-${site.line}`,
+        ok: true,
+        site: owner,
+        owner,
+        ownerKind: "product",
+        callers: [],
+        frames: [owner],
+        product: true,
+        recordType: row.recordType,
+        bytesRecordType: row.recordType,
+        classifyHow: "bytes",
+        classifyReason: null,
+        distUnmapped: null,
+        decisionWriter: site.path === SEAL_OWNER_PATH ? defaultDecisionWriterFor(row.recordType) : null,
+        node: process.version,
+      };
+    }),
+  );
 }
 
 describe("signing observe decision writers", () => {
@@ -723,6 +754,129 @@ describe("signing observe decision writers", () => {
         JSON.stringify(checked.failures),
       );
     });
+  });
+
+  it("counts a made-up record as a fixture however sealDecision is called, up to the final matrix check", async () => {
+    const seam = await import("../packages/proxy/src/signing-profile.ts");
+    const holder = { sealDecision: seam.sealDecision };
+    const calls: Array<[string, typeof sealDecision]> = [
+      ["direct", (...args) => sealDecision(...args)],
+      ["namespace", (...args) => seam.sealDecision(...args)],
+      ["object", (...args) => holder.sealDecision(...args)],
+    ];
+    for (const [label, call] of calls) {
+      await withLocalDir(async (dir) => {
+        const profile = new MemoryLedger({ recordSigner: RECORD_SIGNER }).signingProfile();
+        const inputs: DecisionInputs = { principal: { brain: "test-brain", scopes: [] }, inputs: [] };
+        const inputsHash = profile.digest(inputs);
+        const ref = `form-${label}`;
+        call(profile, RECORD_SIGNER, { ref, inputs, inputsHash }, null, () =>
+          makeFakeClaims(ref, inputsHash, { nonce: ref, reasonCode: "allowed" }),
+        );
+        const run = readObserveRun(dir);
+        const signs = run.observations.filter((row) => row.kind === "sign");
+        assert.equal(signs.length, 1, label);
+        assert.equal(signs[0]!.owner?.path, SEAL_OWNER_PATH, label);
+        assert.equal(signs[0]!.recordType, "tool-decision", label);
+        assert.equal(signs[0]!.product, false, label);
+        assert.equal(signs[0]!.ownerKind, "fixture", label);
+        // Every row but tool-decision has its product signature; the made-up record is all there is for that one.
+        const others = productSignsForMatrix().filter((row) => row.recordType !== "tool-decision");
+        const checked = checkObservedCoverage(root, signingCoverageMatrix(), [...others, ...signs]);
+        assert.ok(
+          checked.failures.some((f) => f.reason === "matrix-row-not-observed" && f.site === "tool-decision"),
+          `${label}: ${JSON.stringify(checked.failures)}`,
+        );
+        assert.equal(checked.counts.product, others.length, label);
+        assert.equal(checked.counts.fixture, 1, label);
+      });
+    }
+  });
+
+  it("follows a writer loaded with require before any import", () => {
+    const script = `
+      import { generateKeyPairSync } from "node:crypto";
+      import { createRequire } from "node:module";
+      const require = createRequire(${JSON.stringify(pathToFileURL(join(root, "tests", "x.mjs")).href)});
+      const { createProxy } = require("../packages/proxy/dist/proxy.js");
+      const m = require("../packages/proxy/dist/index.js");
+      const key = () => {
+        const k = generateKeyPairSync("ed25519");
+        return { publicKeyPem: k.publicKey.export({ type: "spki", format: "pem" }), privateKeyPem: k.privateKey.export({ type: "pkcs8", format: "pem" }) };
+      };
+      const ledger = new m.MemoryLedger({ recordSigner: key() });
+      const proxy = createProxy({
+        policy: m.loadPolicy({ version: 1, default: "deny", rules: [] }), effectSigner: key(), ledger,
+        now: () => 1000, nonce: () => "r1", inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call({ name: "memory.get", arguments: {} }, { brain: "b", scopes: new Set() });
+    `;
+    const res = runIsolatedChild(script);
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.run.moduleLoads.some((load) => load.canonicalRel === "packages/proxy/dist/proxy.js" && load.prepared));
+    const signs = sealSigns(res.run.observations);
+    assert.equal(signs.length, 1);
+    assert.deepEqual(signs[0]!.decisionWriter, {
+      kind: "product",
+      writer: "packages/proxy/src/proxy.ts:381",
+      hasResultOf: false,
+    });
+  });
+
+  it("stops when Node cannot hook module loads, instead of missing writers", () => {
+    const strip = `data:text/javascript,import m from "node:module"; delete m.registerHooks; m.syncBuiltinESMExports();`;
+    const res = runIsolatedChild("console.log('ran');", ["--import", strip], { NODE_OPTIONS: "" });
+    assert.equal(res.status, 1, res.stdout);
+    assert.match(res.stderr, /signing-observe: .*registerHooks/);
+    assert.equal(res.stdout.includes("ran"), false);
+  });
+
+  it("refuses a decision answer on a signature that another place owns, and load rows of another thread", () => {
+    const sealSite = { path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" };
+    const testSite = { path: "packages/proxy/tests/helpers.ts", line: 10, column: 5, function: "append" };
+    const mk = (owner: typeof sealSite, ownerKind: "product" | "fixture"): Observation => ({
+      kind: "sign",
+      primitive: "crypto.sign",
+      algorithm: "Ed25519",
+      messageDigest: "m-owner",
+      signatureDigest: "s-owner",
+      ok: true,
+      site: owner,
+      owner,
+      ownerKind,
+      callers: [],
+      frames: [owner],
+      product: ownerKind === "product",
+      recordType: "tool-decision",
+      bytesRecordType: "tool-decision",
+      classifyHow: "bytes",
+      classifyReason: null,
+      distUnmapped: null,
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:381", hasResultOf: false },
+      pid: 4242,
+      threadId: 1,
+      node: process.version,
+    });
+    const load = (threadId: number) => ({
+      kind: "module-load" as const,
+      pid: 4242,
+      threadId,
+      file: "/x/packages/proxy/dist/proxy.js",
+      canonicalRel: "packages/proxy/dist/proxy.js",
+      prepared: true,
+      expectedPlaces: 2,
+      actualPlaces: 2,
+      reason: null,
+    });
+    const reasons = (item: Observation, threadId: number) =>
+      checkObservedCoverage(root, signingCoverageMatrix(), [item], undefined, undefined, "index", process.versions.node, false, {
+        moduleLoads: [load(threadId)],
+        buildOutsideSeal: [],
+      }).failures.map((f) => f.reason);
+    assert.ok(reasons(mk(testSite, "fixture"), 1).includes("decision-writer-owner-mismatch"));
+    assert.equal(reasons(mk(sealSite, "product"), 1).includes("decision-writer-owner-mismatch"), false);
+    assert.equal(reasons(mk(sealSite, "product"), 1).includes("proxy-module-load-missing"), false);
+    assert.ok(reasons(mk(sealSite, "product"), 0).includes("proxy-module-load-missing"));
   });
 
   it("keeps concurrent test appends and proxy calls separate on one ledger and on two ledgers", async () => {
@@ -1380,6 +1534,17 @@ describe("signing observe decision writers", () => {
         ["few", (places: { kind: string }[]) => places.slice(1), "place-count-mismatch"],
         ["many", (places: { kind: string }[]) => [...places, places[0]!], "place-count-mismatch"],
         ["unknown", (places: { kind: string }[]) => places.map((place) => ({ ...place, kind: "x" })), "unknown-place-kind"],
+        ["repeated", (places: { kind: string }[]) => places.map(() => places[0]!), "place-repeated"],
+        [
+          "one site twice",
+          (places: { kind: string }[]) => places.map((place) => ({ ...place, writerSite: "packages/proxy/src/proxy.ts:371" })),
+          "place-repeated",
+        ],
+        [
+          "other file",
+          (places: { kind: string }[]) => places.map((place, i) => ({ ...place, writerSite: `packages/proxy/src/ledger.ts:${i + 1}` })),
+          "invalid-place",
+        ],
       ] as const) {
         const applied = apply(name, change);
         assert.equal(applied.prepared, false, name);

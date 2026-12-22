@@ -19,7 +19,7 @@ import {
   elevatedReasonRecordTypes,
 } from "./signing-observe-environment.ts";
 import { allowedMissingRecordTypes } from "./signing-observe-runtime.ts";
-import { observeMetaOf, type ObserveRunMeta } from "./signing-observe-io.ts";
+import { observedThread, observeMetaOf, type ObserveRunMeta } from "./signing-observe-io.ts";
 import { isSealDecisionSite, ownerKindOf, siteCoord, siteKey, slashPath, type ObservedSite, type OwnerKind } from "./signing-observe-site.ts";
 import { DECISION_WRITER_TABLE, matchesDecisionWriterRule } from "./signing-observe-writers.ts";
 import { scannedSiteForOwner } from "./signing-observe-span.ts";
@@ -425,16 +425,27 @@ export function checkObservedCoverage(
     }
   }
 
-  const pidsWithModuleLoad = new Set((meta?.moduleLoads ?? []).map((row) => row.pid));
-  const missingLoadPids = new Set<number>();
+  const threadsWithModuleLoad = new Set((meta?.moduleLoads ?? []).map(observedThread));
+  const missingLoadThreads = new Set<string>();
   for (const item of observations) {
     if (item.kind !== "sign") continue;
     const resolvedOwner = ownerOf(item);
-    if (!isSealDecisionSite(resolvedOwner.owner)) continue;
-    if (item.pid !== undefined && !pidsWithModuleLoad.has(item.pid) && !missingLoadPids.has(item.pid)) {
-      missingLoadPids.add(item.pid);
+    if (!isSealDecisionSite(resolvedOwner.owner)) {
+      // An answer exists only while sealDecision runs, so its signature cannot be another place's.
+      if (item.decisionWriter) {
+        failures.push({
+          site: seenWhere(item),
+          missingRecordTypes: item.recordType ? [item.recordType] : [],
+          reason: "decision-writer-owner-mismatch",
+        });
+      }
+      continue;
+    }
+    const thread = observedThread(item);
+    if (item.pid !== undefined && !threadsWithModuleLoad.has(thread) && !missingLoadThreads.has(thread)) {
+      missingLoadThreads.add(thread);
       failures.push({
-        site: `pid:${item.pid}:${seenWhere(item)}`,
+        site: `pid:${thread}:${seenWhere(item)}`,
         missingRecordTypes: [],
         reason: "proxy-module-load-missing",
       });

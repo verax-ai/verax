@@ -294,13 +294,20 @@ export const OBSERVE_OWN_FILES = [
 
 export type PreparedModuleMap = ReadonlyMap<string, string>;
 
+/** `file` is a path: `fileURLToPath` has already dropped a URL's query and fragment. */
 export function normalizePreparedKey(file: string): string {
-  const cleaned = slashPath(file).replace(/[?#].*$/, "");
-  return process.platform === "win32" ? cleaned.toLowerCase() : cleaned;
+  const slashed = slashPath(file);
+  return process.platform === "win32" ? slashed.toLowerCase() : slashed;
 }
 
-export function isSealDecisionSite(site: Pick<ObservedSite, "path" | "function"> | null | undefined): boolean {
-  return !!site && site.path === "packages/proxy/src/signing-profile.ts" && site.function === "sealDecision";
+/**
+ * Whether a frame is the seam that signs decisions. The file decides, not the
+ * frame's function name: V8 writes `sealDecision`, `Module.sealDecision` or
+ * `Object.sealDecision` for the same code, by how it was called. A test holds
+ * the file to one signing call.
+ */
+export function isSealDecisionSite(site: Pick<ObservedSite, "path"> | null | undefined): boolean {
+  return site?.path === "packages/proxy/src/signing-profile.ts";
 }
 
 function skipObserve(root: string, path: string): boolean {
