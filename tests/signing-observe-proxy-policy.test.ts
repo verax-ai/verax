@@ -6,8 +6,8 @@
  * directory. The test reads that directory itself. They are the only product
  * signatures in this suite that do not reach the main unit run's final check:
  * two of the STATUS examples would fail that check (one is unclassified, and
- * the verax.control record is signed at the proxy site, not the halt-resume
- * family's site), and the multiline result-class-block confirmation is
+ * the verax.control record is appended by the proxy, not by the halt-resume
+ * family's writer), and the multiline result-class-block confirmation is
  * unclassified.
  *
  * The parent counts every observation in the child's directory. An unexpected
@@ -29,7 +29,7 @@ import { readObservations } from "./signing-observe-io.ts";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const preload = pathToFileURL(join(root, "tests", "signing-observe-preload.mjs")).href;
 const child = join(root, "tests", "signing-observe-proxy-policy-child.ts");
-const PROXY_SIGN_PATH = "packages/proxy/src/proxy.ts";
+const LEDGER_SIGN_PATH = "packages/proxy/src/signing-profile.ts";
 
 type Case = {
   name: string;
@@ -88,10 +88,10 @@ describe("signing observe programmatic policy", () => {
       );
       for (const row of observed) {
         if (row.kind === "sign" && (row.product || row.ownerKind === "product")) {
-          assert.equal(row.owner?.path, PROXY_SIGN_PATH, JSON.stringify({ owner: row.owner, recordType: row.recordType }));
+          assert.equal(row.owner?.path, LEDGER_SIGN_PATH, JSON.stringify({ owner: row.owner, recordType: row.recordType }));
         }
       }
-      const productSigns = observed.filter((row) => row.kind === "sign" && row.owner?.path === PROXY_SIGN_PATH);
+      const productSigns = observed.filter((row) => row.kind === "sign" && row.owner?.path === LEDGER_SIGN_PATH);
       assert.equal(observed.length, CASES.length, JSON.stringify(observed.map((row) => [row.kind, row.ownerKind, row.owner?.path, row.recordType])));
       assert.equal(productSigns.length, CASES.length, JSON.stringify(productSigns.map((row) => row.recordType)));
       const files = readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
