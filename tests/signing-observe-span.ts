@@ -11,6 +11,8 @@ import type { SigningSite } from "./signing-coverage-scan.ts";
 import type { ObservedSite } from "./signing-observe-site.ts";
 
 const SOURCE_CACHE = new Map<string, ts.SourceFile>();
+/** The innermost call at a position, per parsed source: a run observes the same few positions thousands of times. */
+const INNERMOST_CACHE = new WeakMap<ts.SourceFile, Map<string, ts.CallExpression | null>>();
 
 function sourceOf(root: string, path: string): ts.SourceFile | null {
   const key = `${root}::${path}`;
@@ -50,6 +52,20 @@ function callSpan(source: ts.SourceFile, node: ts.CallExpression): {
 }
 
 function innermostCall(source: ts.SourceFile, owner: ObservedSite): ts.CallExpression | null {
+  let byPosition = INNERMOST_CACHE.get(source);
+  if (!byPosition) {
+    byPosition = new Map();
+    INNERMOST_CACHE.set(source, byPosition);
+  }
+  const position = `${owner.line}:${owner.column}`;
+  const known = byPosition.get(position);
+  if (known !== undefined) return known;
+  const found = findInnermostCall(source, owner);
+  byPosition.set(position, found);
+  return found;
+}
+
+function findInnermostCall(source: ts.SourceFile, owner: ObservedSite): ts.CallExpression | null {
   let best: ts.CallExpression | null = null;
   let bestSize = Number.POSITIVE_INFINITY;
   const visit = (node: ts.Node): void => {
