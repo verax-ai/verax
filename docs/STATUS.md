@@ -1926,11 +1926,19 @@ write and the model refusal write do not read the deadline again:
 `approvalWriteBlocked` checks halt, the row and a resolution
 (`approvals.ts:511-538`). A retry that writes `deny`/`expired` looks
 the hold up again in that same turn before it appends
-(`proxy.ts:344-378`). When an expired record is already bound, it
-writes nothing and answers with the bound ref. An allow bound in
-between does not stop that expired write. A ledger with no `exclusive`
-method uses one serial queue kept per ledger object for those writes
-(`approvals.ts:495-504`).
+(`proxy.ts:344-378`). When that lookup returns an expired record, the
+retry appends no inputs row and no decision record. It still marks a
+pending approval row `expired`, and it answers with the bound ref after
+that update; an update that fails fails the call (`proxy.ts:1234-1237`).
+`MemoryLedger` and `FileLedger` have both `lookupResolvedBy` and
+`noteResolution`. On a ledger object of another class the lookup can
+miss a bound expired record, and a second one is written. That happens
+without `lookupResolvedBy` when the two sides use different inputs logs
+or when the approver's ref equals the held ref, and with
+`lookupResolvedBy` but no `noteResolution` (`approvals.ts:454-475`). An
+allow bound in between does not stop that expired write. A ledger with
+no `exclusive` method uses one serial queue kept per ledger object for
+those writes (`approvals.ts:495-504`).
 
 The approval cost was measured on this change as it stood before its
 last round, which reorders the ledger's in-memory updates after a
