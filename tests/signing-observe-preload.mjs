@@ -256,19 +256,22 @@ function proxyLoad(url, context, nextLoad) {
 }
 
 installDecisionRuntime();
-setBuildOutsideSealHandler((writer, declared) => {
-  recordMeta({
-    kind: "decision-build-outside-seal",
-    writer,
-    declared,
-    pid: process.pid,
-    threadId,
-    node: process.version,
-  });
-});
 
+// A second evaluation of this file (another URL of it) starts with its own
+// directory. All that is written comes from the first, so that a signature and
+// what is said about it go to the same directories.
 if (!globalThis[HOOKS]) {
   globalThis[HOOKS] = true;
+  setBuildOutsideSealHandler((writer, declared) => {
+    recordMeta({
+      kind: "decision-build-outside-seal",
+      writer,
+      declared,
+      pid: process.pid,
+      threadId,
+      node: process.version,
+    });
+  });
   registerHooks({
     resolve: joseResolve,
     load: proxyLoad,

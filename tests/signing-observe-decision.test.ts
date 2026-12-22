@@ -866,11 +866,16 @@ describe("signing observe decision writers", () => {
         const loads = (run: ReturnType<typeof readObserveRun>) => run.moduleLoads.map((load) => load.canonicalRel).sort();
         const whole = loads(res.run);
         assert.ok(whole.includes("packages/proxy/dist/signing-profile.js") && whole.includes("packages/proxy/dist/proxy.js"));
+        assert.equal(new Set(whole).size, whole.length, `${place}: a load is written once`);
         for (const [i, dir] of dirs.entries()) {
           const run = readObserveRun(dir);
           assert.deepEqual(loads(run), whole, `${place}: directory ${i}`);
           const signs = run.observations.filter((row) => row.kind === "sign");
-          assert.deepEqual(signs.map((row) => row.owner?.path), Array(i === 0 ? 2 : 1).fill(SEAL_OWNER_PATH), `${place}: directory ${i}`);
+          assert.deepEqual(
+            signs.map((row) => [row.owner?.path, row.product, row.decisionWriter?.kind]),
+            Array(i === 0 ? 2 : 1).fill([SEAL_OWNER_PATH, true, "product"]),
+            `${place}: directory ${i}`,
+          );
           const { failures } = checkObservedCoverage(root, signingCoverageMatrix(), run.observations);
           const wrong = failures.map((f) => f.reason ?? "").filter((reason) => /owner|decision-writer|proxy-module/.test(reason));
           assert.deepEqual(wrong, [], `${place}: directory ${i}`);
@@ -878,6 +883,49 @@ describe("signing observe decision writers", () => {
       } finally {
         for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("writes an early build where its signature goes, also when the preload is evaluated twice", () => {
+    const at = (path: string) => JSON.stringify(pathToFileURL(join(root, path)).href);
+    // The run directory variable is not set, so each evaluation of the preload
+    // would take its own starting directory.
+    const noRunDir = "data:text/javascript,delete process.env.VERAX_SIGNING_OBSERVE_RUN_DIR;";
+    const other = mkdtempSync(join(tmpdir(), "verax-observe-twice-"));
+    const body = `
+      await import(${at("packages/proxy/src/signing-profile.ts")});
+      process.env.VERAX_SIGNING_OBSERVE_DIR = ${JSON.stringify(other)};
+      await import(${JSON.stringify(`${preloadUrl}?again`)});
+      const { MemoryLedger } = await import(${at("packages/proxy/src/ledger.ts")});
+      const { loadPolicy } = await import(${at("packages/proxy/src/policy.ts")});
+      const { createProxy } = await import(${at("packages/proxy/src/proxy.ts")});
+      const { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } = await import(${at("packages/proxy/tests/helpers.ts")});
+      for (const nonce of ["moved", "cleared"]) {
+        if (nonce === "cleared") delete process.env.VERAX_SIGNING_OBSERVE_DIR;
+        const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
+        const saved = ledger.appendDecisionChained.bind(ledger);
+        ledger.appendDecisionChained = (p, e, b) => {
+          const early = b({ prevRecordHash: null, profile: p, notBeforeMs: null });
+          return saved(p, e, () => early);
+        };
+        const proxy = createProxy({
+          policy: loadPolicy({ version: 1, default: "deny", rules: [] }), effectSigner: EFFECT_SIGNER, ledger,
+          now: tickingNow(), nonce: queuedNonce([nonce]),
+          inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+        });
+        await proxy.call({ name: "memory.get", arguments: {} }, { brain: "b1", scopes: new Set() });
+      }
+    `;
+    try {
+      const res = runIsolatedChild(body, ["--import", noRunDir], { NODE_OPTIONS: "" });
+      assert.equal(res.status, 0, res.stderr);
+      const seen = (run: ReturnType<typeof readObserveRun>) => [sealSigns(run.observations).length, run.buildOutsideSeal.length];
+      assert.deepEqual(seen(res.run), [2, 2], "the directory the process started with");
+      assert.deepEqual(seen(readObserveRun(other)), [1, 1], "the directory chosen during the run");
+      const reasons = checkObservedCoverage(root, signingCoverageMatrix(), res.run.observations).failures.map((f) => f.reason);
+      assert.equal(reasons.filter((reason) => reason === "decision-build-outside-seal").length, 2);
+    } finally {
+      rmSync(other, { recursive: true, force: true });
     }
   });
 
