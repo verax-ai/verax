@@ -1,10 +1,12 @@
 /**
- * Approving on a ledger of a few thousand decisions must not hold the event
- * loop for the whole disk binding. A 5 ms timer runs across the approval;
- * the largest gap between samples stays under the bound below.
+ * Approving on a long ledger must not hold the event loop for the whole disk
+ * binding: the loop turns between two consecutive batches of one walk. The
+ * test counts loop turns and does not measure elapsed time, because a timer gap
+ * also measures the load of the machine. packages/proxy/perf/measure.ts reports the delay in
+ * milliseconds.
  */
 import { strict as assert } from "node:assert";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -17,16 +19,15 @@ import {
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
+import { reconcileFs } from "../packages/proxy/src/reconcile.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
-const FILL = 4800;
-/**
- * Windows fires a 5 ms interval about every 16 ms even when the loop is free.
- * After the binding yields between batches, one batch plus that timer step
- * stays under 40 ms. On 6449347 a 4800-decision approval holds the loop for
- * the whole walk, which measures about 80 ms.
- */
-const GAP_BOUND_MS = 40;
+/** The stated batch limit, 256 KiB. Written out, so a change of the source constant turns this red. */
+const BATCH_BYTES = 256 * 1024;
+/** Full batches the decisions file must exceed before the approval starts. */
+const FULL_BATCHES = 3;
+/** A get writes well over 500 bytes of decisions; more calls than this means the file is not growing. */
+const MAX_FILL = 2_000;
 
 const PUT_POLICY = {
   version: 1,
@@ -67,51 +68,64 @@ function tempDir(label: string): string {
 
 async function fillGets(
   proxy: { call: (call: { name: string; arguments: Record<string, unknown> }, principal: { brain: string; scopes: Set<string> }) => Promise<unknown> },
-  n: number,
+  dir: string,
 ): Promise<void> {
   const principal = { brain: "brain-1", scopes: new Set(["verax:memory", "verax:read", "verax:pay"]) };
-  for (let i = 0; i < n; i += 1) {
+  const file = join(dir, "decisions.jsonl");
+  let i = 0;
+  do {
     await proxy.call({ name: "memory.get", arguments: { id: `fill${i}` } }, principal);
-  }
+    i += 1;
+    assert.equal(i <= MAX_FILL, true, `${file} is still ${statSync(file).size} bytes after ${i} calls`);
+  } while (statSync(file).size <= FULL_BATCHES * BATCH_BYTES);
 }
 
-async function largestTimerGapMs(work: () => Promise<void>): Promise<number> {
-  const samples: number[] = [];
-  const timer = setInterval(() => {
-    samples.push(performance.now());
-  }, 5);
+type Batch = { bytes: number; end: number; turn: number };
+
+/** The batches of every walk `work` makes, each with the loop turn it ran in. */
+async function walksDuring(work: () => Promise<void>): Promise<Batch[][]> {
+  const walks: Batch[][] = [];
+  const open = new Map<string, Batch[]>();
+  let turn = 0;
+  let counting = true;
+  const count = (): void => {
+    turn += 1;
+    if (counting) setImmediate(count);
+  };
+  setImmediate(count);
+  const prior = reconcileFs.onBindingBatch;
+  reconcileFs.onBindingBatch = (bytes, end, text) => {
+    let walk = open.get(text);
+    // A second walk of the same text starts again from a lower index.
+    if (!walk || walk[walk.length - 1]!.end >= end) {
+      walk = [];
+      open.set(text, walk);
+      walks.push(walk);
+    }
+    walk.push({ bytes, end, turn });
+  };
   try {
-    const startedWait = performance.now();
-    while (samples.length === 0) {
-      if (performance.now() - startedWait > 2_000) throw new Error("timer-did-not-start");
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    const began = performance.now();
     await work();
-    const ended = performance.now();
-    const afterWait = performance.now();
-    while (samples[samples.length - 1]! < ended) {
-      if (performance.now() - afterWait > 2_000) throw new Error("timer-did-not-finish");
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    let from = 0;
-    for (let i = 0; i < samples.length; i += 1) {
-      if (samples[i]! <= began) from = i;
-    }
-    let last = samples.length - 1;
-    while (last > 0 && samples[last - 1]! >= ended) last -= 1;
-    let gap = 0;
-    for (let i = from + 1; i <= last; i += 1) {
-      gap = Math.max(gap, samples[i]! - samples[i - 1]!);
-    }
-    return gap;
   } finally {
-    clearInterval(timer);
+    reconcileFs.onBindingBatch = prior;
+    counting = false;
+  }
+  return walks;
+}
+
+function assertLoopTurnsBetweenBatches(walks: Batch[][]): void {
+  const longest = Math.max(0, ...walks.map((walk) => walk.length));
+  assert.equal(longest > FULL_BATCHES, true, `batches per walk: ${walks.map((walk) => walk.length).join(",")}`);
+  for (const walk of walks) {
+    for (const [i, batch] of walk.entries()) {
+      assert.equal(batch.bytes <= BATCH_BYTES, true, `batch ${i} is ${batch.bytes} bytes`);
+      if (i > 0) assert.equal(batch.turn > walk[i - 1]!.turn, true, `no loop turn before batch ${i}`);
+    }
   }
 }
 
-describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
-  it("a memory.put approval on a few thousand decisions leaves the 5 ms timer a gap under the bound", { timeout: 300_000 }, async () => {
+describe("approval event loop", { concurrency: 1 }, () => {
+  it("a memory.put approval lets the event loop turn between the batches of each binding walk", async () => {
     const dir = tempDir("put");
     const ledger = new FileLedger(dir);
     try {
@@ -125,7 +139,7 @@ describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
         nonce: () => `n${++nonce}`,
         inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
       });
-      await fillGets(proxy, FILL);
+      await fillGets(proxy, dir);
       await proxy.call(
         {
           name: "memory.put",
@@ -136,7 +150,7 @@ describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
       const defer = (await ledger.decisions()).find((row) => row.claims.ref === "hold-put");
       assert.ok(defer);
       let result: Awaited<ReturnType<typeof approvePending>> | undefined;
-      const gap = await largestTimerGapMs(async () => {
+      const walks = await walksDuring(async () => {
         result = await approvePending({
           ledger,
           recordSigner: RECORD_SIGNER,
@@ -151,13 +165,13 @@ describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
         });
       });
       assert.equal(result?.ok, true, JSON.stringify(result));
-      assert.equal(gap < GAP_BOUND_MS, true, `largest timer gap ${gap.toFixed(3)} ms`);
+      assertLoopTurnsBetweenBatches(walks);
     } finally {
       await ledger.close();
     }
   });
 
-  it("a spend approval under a daily limit on a few thousand decisions leaves the 5 ms timer a gap under the bound", { timeout: 300_000 }, async () => {
+  it("a spend approval under a daily limit lets the event loop turn between the batches of each binding walk", async () => {
     const dir = tempDir("spend");
     const ledger = new FileLedger(dir);
     try {
@@ -172,7 +186,7 @@ describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
         nonce: () => `n${++nonce}`,
         inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
       });
-      await fillGets(proxy, FILL);
+      await fillGets(proxy, dir);
       await proxy.call(
         {
           name: "spend",
@@ -183,7 +197,7 @@ describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
       const defer = (await ledger.decisions()).find((row) => row.claims.ref === "hold-spend");
       assert.ok(defer);
       let result: Awaited<ReturnType<typeof approvePending>> | undefined;
-      const gap = await largestTimerGapMs(async () => {
+      const walks = await walksDuring(async () => {
         result = await approvePending({
           ledger,
           recordSigner: RECORD_SIGNER,
@@ -204,7 +218,7 @@ describe("approval event loop", { concurrency: 1, timeout: 600_000 }, () => {
         });
       });
       assert.equal(result?.ok, true, JSON.stringify(result));
-      assert.equal(gap < GAP_BOUND_MS, true, `largest timer gap ${gap.toFixed(3)} ms`);
+      assertLoopTurnsBetweenBatches(walks);
     } finally {
       await ledger.close();
     }

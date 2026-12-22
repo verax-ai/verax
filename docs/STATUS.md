@@ -1962,8 +1962,9 @@ two runs per tree: 126353 and 50677 µs on the measured tree, 154530 and
 the measured tree, 147603 and 101303 µs on `6449347`). Both ratios are
 at most 1.1, so that target held on the means of those two runs per tree in one
 session, with that spread between runs. The
-event-loop test asserts a 5 ms timer gap under 40 ms
-(`tests/approval-event-loop.test.ts:29,154,207`). The 20 ms figure is
+event-loop test does not measure elapsed time: it asserts that the event
+loop turns between two consecutive batches of one binding walk
+(`tests/approval-event-loop.test.ts:122,168,221`). The 20 ms figure is
 the measured target above, not that assertion.
 
 Synchronous work still on the approval path: `FileInputsLog.get`,
