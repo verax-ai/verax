@@ -551,8 +551,9 @@ export function decisionIndexCount(lines: readonly LedgerIndexLine[]): number {
 
 /**
  * What the on-disk index names, or null when the file is missing. Doctor
- * compares this to the pieces; a short index is rebuilt on the next open
- * but a running body does not see the missing refs until then.
+ * compares this to the pieces; a short index is rebuilt on the next open,
+ * and a running body already holds in memory every decision it loaded or
+ * appended.
  */
 export function indexCoverage(dir: string): { refs: number; pieces: Set<string>; unreadAt: number[] } | null {
   if (!existsSync(indexPath(dir))) return null;

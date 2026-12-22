@@ -34,7 +34,7 @@ export type ResultRecordWriter = (opts: {
   effectHash: string | null;
   subject: string;
   timestampMs: number;
-}) => Promise<void>;
+}) => Promise<{ ref: string; kind: "allow" | "expired" } | null>;
 
 export type ResultMasker = typeof maskField;
 

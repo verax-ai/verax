@@ -82,7 +82,7 @@ export class FileInputsLog implements InputsLog {
       throw new Error("ledger-closed");
     }
     this.guardOwned?.();
-    const run = appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`).then(() => {
+    const run = appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`, () => {
       // Handed to the ledger in memory: the decision that follows needs the
       // principal for its index line and must not read this file back.
       this.note?.(ref, inputs);

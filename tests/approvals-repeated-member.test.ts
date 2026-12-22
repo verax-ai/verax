@@ -376,9 +376,13 @@ describe("the approvals log and the approval command queue stop on a repeated me
       const valid: ApprovalCommand = { ref: "hold-b", approverId: "op", atMs: 1, via: "cli-script" };
       writeFileSync(join(dir, "approval-commands.jsonl"), `${poison}\n${JSON.stringify(valid)}\n`);
       const seen: string[] = [];
-      await drainApprovalCommands(dir, async (cmd) => {
-        seen.push(cmd.ref);
-      });
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          seen.push(cmd.ref);
+        },
+        ledger,
+      );
       assert.deepEqual(seen, ["hold-b"]);
       const spyPoison = jsonl(join(dir, "approval-commands.poison.jsonl")) as Array<{ line: string; error: string }>;
       assert.equal(spyPoison.length, 1);

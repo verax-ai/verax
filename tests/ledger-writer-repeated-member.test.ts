@@ -245,15 +245,34 @@ function assertInputsObject(value: unknown): void {
 
 function spyAppend(ledger: FileLedger): { seen: unknown[]; reads: () => number; restore: () => void } {
   const orig = ledger.appendDecisionChained.bind(ledger);
+  const origExclusive = ledger.exclusive.bind(ledger);
   const seen: unknown[] = [];
   let reads = 0;
-  ledger.appendDecisionChained = async (build, inputs) => {
-    seen.push(inputs);
-    const counted = await countingInputs(() => orig(build, inputs));
-    reads += counted.reads;
-    return counted.result;
+  const wrap = (
+    append: FileLedger["appendDecisionChained"],
+  ): FileLedger["appendDecisionChained"] => {
+    return async (build, inputs) => {
+      seen.push(inputs);
+      const counted = await countingInputs(() => append(build, inputs));
+      reads += counted.reads;
+      return counted.result;
+    };
   };
-  return { seen, reads: () => reads, restore: () => { ledger.appendDecisionChained = orig; } };
+  ledger.appendDecisionChained = wrap(orig);
+  ledger.exclusive = async (fn) =>
+    origExclusive(async (writer) => {
+      const origWriter = writer.appendDecisionChained.bind(writer);
+      writer.appendDecisionChained = wrap(origWriter);
+      return fn(writer);
+    });
+  return {
+    seen,
+    reads: () => reads,
+    restore: () => {
+      ledger.appendDecisionChained = orig;
+      ledger.exclusive = origExclusive;
+    },
+  };
 }
 
 describe("ledger writer repeated member", { concurrency: 1 }, () => {

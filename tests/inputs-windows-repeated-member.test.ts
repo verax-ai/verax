@@ -495,35 +495,23 @@ describe("the inputs log and the window readers at a repeated member name", { co
 
     const dir = tempDir("cli-poison");
     await holdPut(dir, "d-poison");
-    const orig = distLedgerFs.readFile;
-    let line = 0;
-    distLedgerFs.readFile = (async (path: Parameters<typeof orig>[0], enc?: Parameters<typeof orig>[1]) => {
-      const name = String(path).replaceAll("\\", "/");
-      if (line === 0 && name.endsWith("/inputs.jsonl")) {
-        line = appendPoison(join(dir, "inputs.jsonl"), "plain");
-      }
-      return orig(path, enc as "utf8");
-    }) as typeof orig;
+    const line = appendPoison(join(dir, "inputs.jsonl"), "plain");
     let out = "";
     let err = "";
-    try {
-      const code = await runApprove(
-        ["approve", "--from-script", dir, "d-poison"],
-        (s) => {
-          err += s;
-        },
-        (s) => {
-          out += s;
-        },
-        undefined,
-        { elevated: () => false },
-      );
-      assert.equal(code, 1, `${out}\n${err}`);
-      assert.match(err, new RegExp(inputsName("inputs.jsonl", line)));
-      assert.equal(out, "");
-    } finally {
-      distLedgerFs.readFile = orig;
-    }
+    const code = await runApprove(
+      ["approve", "--from-script", dir, "d-poison"],
+      (s) => {
+        err += s;
+      },
+      (s) => {
+        out += s;
+      },
+      undefined,
+      { elevated: () => false },
+    );
+    assert.equal(code, 1, `${out}\n${err}`);
+    assert.match(err, new RegExp(inputsName("inputs.jsonl", line)));
+    assert.equal(out, "");
   });
 
   it("verax explain leaves the inputs line out and counts it", async () => {

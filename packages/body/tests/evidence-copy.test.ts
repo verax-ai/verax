@@ -164,7 +164,7 @@ describe("evidence copy and heartbeat", () => {
     } finally {
       ledger.close();
     }
-    // The next open rebuilds it; until then a running body knows no ref.
+    // The next open rebuilds it; a running body holds them in memory.
     unlinkSync(join(dir, "index.jsonl"));
     const idx = runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]).find((c) => c.id === "ledger-index");
     assert.equal(idx?.level, "fail", JSON.stringify(idx));

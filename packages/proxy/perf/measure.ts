@@ -17,9 +17,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
-import { approvePending } from "../src/approvals.ts";
+import { approvePending, createApprovalBudgetGuard } from "../src/approvals.ts";
 import { FileLedger } from "../src/ledger.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
@@ -60,6 +61,27 @@ const approvePolicy = loadPolicy({
     { id: "get", tool: "memory.get", requires: ["verax:read"], text: "Reads need the read scope." },
   ],
 });
+
+const spendPolicy = loadPolicy({
+  version: 1,
+  default: "deny",
+  approvalTtlMs: 86_400_000,
+  rules: [
+    {
+      id: "spend-approve",
+      tool: "spend",
+      requires: ["verax:pay"],
+      mode: "approve",
+      text: "Spends need operator approval.",
+      spend: { maxAmountMinor: 100, currency: "USD", payees: ["vendor"], dailyMaxMinor: 1_000_000 },
+    },
+    { id: "get", tool: "memory.get", requires: ["verax:read"], text: "Reads need the read scope." },
+  ],
+});
+
+function delayMaxMs(histogram: ReturnType<typeof monitorEventLoopDelay>): number {
+  return Number((histogram.max / 1e6).toFixed(3));
+}
 
 async function run(): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "verax-proxy-perf-"));
@@ -119,6 +141,8 @@ async function run(): Promise<void> {
     const approveMs: number[] = [];
     const approveCpu0 = process.cpuUsage();
     let approveWarmCpu = approveCpu0;
+    const approveDelay = monitorEventLoopDelay({ resolution: 1 });
+    approveDelay.enable();
     for (let i = 0; i < refs.length; i += 1) {
       const ref = refs[i]!;
       const t0 = performance.now();
@@ -136,9 +160,14 @@ async function run(): Promise<void> {
       });
       approveMs.push(performance.now() - t0);
       if (!out.ok) throw new Error(`approve-failed:${ref}`);
-      if (i === WARMUP - 1) approveWarmCpu = process.cpuUsage();
+      if (i === WARMUP - 1) {
+        approveWarmCpu = process.cpuUsage();
+        approveDelay.reset();
+      }
     }
+    approveDelay.disable();
     const approveCpu = process.cpuUsage(approveWarmCpu);
+    const approveDelayMaxMs = delayMaxMs(approveDelay);
 
     const at = new Date().toISOString();
     for (const [name, samples, cpu] of [
@@ -164,12 +193,104 @@ async function run(): Promise<void> {
         systemUs: Math.round(cpu.system / Math.max(1, timed.length)),
         medianMs: Number(quantile(timed, 0.5).toFixed(3)),
         p95: quantile(timed, 0.95),
+        ...(name === "approve" ? { eventLoopDelayMaxMs: approveDelayMaxMs } : {}),
         at,
       };
       const out = join(here, `last-${name}.json`);
       writeFileSync(out, `${JSON.stringify(body, null, 2)}\n`, "utf8");
       process.stdout.write(`${JSON.stringify(body)}\n`);
     }
+  } finally {
+    ledger.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  await measureSpendApprove();
+}
+
+async function measureSpendApprove(): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "verax-proxy-perf-spend-"));
+  const ledger = new FileLedger(dir);
+  const principal = { brain: "brain-1", scopes: new Set(["verax:pay", "verax:read"]) };
+  let nonce = 0;
+  const proxy = createProxy({
+    policy: spendPolicy,
+    recordSigner: RECORD_SIGNER,
+    effectSigner: EFFECT_SIGNER,
+    ledger,
+    now: tickingNow(1_000, 10),
+    nonce: () => `n${++nonce}`,
+    inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+  });
+  try {
+    for (let i = 0; i < FILL; i += 1) {
+      await proxy.call({ name: "memory.get", arguments: { id: `fill${i}` } }, principal);
+    }
+    const refs: string[] = [];
+    for (let i = 0; i < ROUNDS + WARMUP; i += 1) {
+      const ref = `perf-spend-${i}`;
+      await proxy.call(
+        {
+          name: "spend",
+          arguments: { amountMinor: 1, currency: "USD", payee: "vendor", reference: `r${i}`, _ref: ref },
+        },
+        principal,
+      );
+      refs.push(ref);
+    }
+    const decisions = await ledger.decisions();
+    const policyHashOf = (ref: string) => decisions.find((d) => d.claims.ref === ref)!.claims.policyHash;
+    const budgetGuard = createApprovalBudgetGuard({
+      policy: spendPolicy,
+      approvals: proxy.approvals,
+      now: () => 10_000,
+      ledger,
+    });
+    const approveMs: number[] = [];
+    const approveCpu0 = process.cpuUsage();
+    let approveWarmCpu = approveCpu0;
+    const approveDelay = monitorEventLoopDelay({ resolution: 1 });
+    approveDelay.enable();
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i]!;
+      const t0 = performance.now();
+      const out = await approvePending({
+        ledger,
+        recordSigner: RECORD_SIGNER,
+        now: tickingNow(10_000 + i * 1_000, 10),
+        nonce: queuedNonce([`s${i}`]),
+        ref,
+        approverId: "op",
+        via: "cli",
+        policyHash: policyHashOf(ref),
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+        budgetGuard,
+      });
+      approveMs.push(performance.now() - t0);
+      if (!out.ok) throw new Error(`approve-spend-failed:${ref}:${JSON.stringify(out)}`);
+      if (i === WARMUP - 1) {
+        approveWarmCpu = process.cpuUsage();
+        approveDelay.reset();
+      }
+    }
+    approveDelay.disable();
+    const approveCpu = process.cpuUsage(approveWarmCpu);
+    const timed = approveMs.slice(WARMUP);
+    const at = new Date().toISOString();
+    const body = {
+      key: `${process.platform}/${envTag()}/approve-spend@${FILL}`,
+      frames: timed.length,
+      stat: "user-cpu-us-per-op",
+      value: Math.round(approveCpu.user / Math.max(1, timed.length)),
+      systemUs: Math.round(approveCpu.system / Math.max(1, timed.length)),
+      medianMs: Number(quantile(timed, 0.5).toFixed(3)),
+      p95: quantile(timed, 0.95),
+      eventLoopDelayMaxMs: delayMaxMs(approveDelay),
+      at,
+    };
+    writeFileSync(join(here, "last-approve-spend.json"), `${JSON.stringify(body, null, 2)}\n`, "utf8");
+    process.stdout.write(`${JSON.stringify(body)}\n`);
   } finally {
     ledger.close();
     rmSync(dir, { recursive: true, force: true });

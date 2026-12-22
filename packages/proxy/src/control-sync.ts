@@ -163,6 +163,10 @@ export async function syncHaltControl(opts: {
       recorded.resumeFrom = history.length;
       recorded.maxAfterAck = history.length - 1;
       cursor = history.length;
+      for (let i = 0; i < history.length; i += 1) {
+        const raw = history[i]!;
+        if (ledgerLineVerdict(raw) === "leave-out") warnHistorySkip(memory, i + 1, raw);
+      }
     } else if (recorded.mismatched) {
       cursor = recorded.maxAfterAck + 1;
     } else {
