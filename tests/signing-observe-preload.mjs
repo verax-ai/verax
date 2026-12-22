@@ -35,6 +35,8 @@ const HOOKS = Symbol.for("verax.signing.observe.hooks");
 const LOADS = Symbol.for("verax.signing.observe.loads");
 
 const observeFds = new Map();
+/** How many of `loadedModules` each meta file holds. An open file says nothing about that. */
+const loadsWritten = new Map();
 const loadedModules = (globalThis[LOADS] ??= []);
 
 function requireObserveDir() {
@@ -164,20 +166,19 @@ function openFd(file) {
   return fd;
 }
 
-function ensureLoadsReplayed(dir) {
-  if (loadedModules.length === 0) return;
+/** Brings a directory's meta file up to every module load so far. The directory may be chosen, or left and used again, during the run. */
+function writeMissingLoads(dir) {
   const file = metaFile(dir);
-  if (observeFds.has(file)) return;
-  const fd = openFd(file);
-  for (const loadRow of loadedModules) {
-    writeSync(fd, `${JSON.stringify(loadRow)}\n`);
+  for (let i = loadsWritten.get(file) ?? 0; i < loadedModules.length; i += 1) {
+    writeSync(openFd(file), `${JSON.stringify(loadedModules[i])}\n`);
+    loadsWritten.set(file, i + 1);
   }
 }
 
 function record(row) {
   const line = `${JSON.stringify(row)}\n`;
   for (const dir of observeDirs()) {
-    ensureLoadsReplayed(dir);
+    writeMissingLoads(dir);
     const fd = openFd(observationFile(dir));
     writeSync(fd, line);
   }
@@ -186,8 +187,7 @@ function record(row) {
 function recordMeta(row) {
   const line = `${JSON.stringify(row)}\n`;
   for (const dir of observeDirs()) {
-    const fd = openFd(metaFile(dir));
-    writeSync(fd, line);
+    writeSync(openFd(metaFile(dir)), line);
   }
 }
 
@@ -205,7 +205,7 @@ function recordModuleLoad(applied) {
     node: process.version,
   };
   loadedModules.push(row);
-  recordMeta(row);
+  for (const dir of observeDirs()) writeMissingLoads(dir);
 }
 
 function splitCallback(args, minArity) {

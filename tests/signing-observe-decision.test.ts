@@ -823,6 +823,64 @@ describe("signing observe decision writers", () => {
     });
   });
 
+  it("gives a directory chosen during the run every module load that came before", () => {
+    const at = (path: string) => JSON.stringify(pathToFileURL(join(root, path)).href);
+    // One module is loaded before each change of directory, the rest after it.
+    // The third directory gets a signature and no load of its own, and the
+    // second is used again after that.
+    const body = (dirs: string[]) => `
+      import { generateKeyPairSync } from "node:crypto";
+      const dirs = ${JSON.stringify(dirs)};
+      const use = (i) => { process.env.VERAX_SIGNING_OBSERVE_DIR = dirs[i]; };
+      await import(${at("packages/proxy/dist/signing-profile.js")});
+      use(0);
+      const { createProxy } = await import(${at("packages/proxy/dist/proxy.js")});
+      const m = await import(${at("packages/proxy/dist/index.js")});
+      const key = () => {
+        const k = generateKeyPairSync("ed25519");
+        return { publicKeyPem: k.publicKey.export({ type: "spki", format: "pem" }), privateKeyPem: k.privateKey.export({ type: "pkcs8", format: "pem" }) };
+      };
+      let n = 0;
+      const ledger = new m.MemoryLedger({ recordSigner: key() });
+      const proxy = createProxy({
+        policy: m.loadPolicy({ version: 1, default: "deny", rules: [] }), effectSigner: key(), ledger,
+        now: () => 1000, nonce: () => "d" + (n += 1), inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      const call = () => proxy.call({ name: "memory.get", arguments: {} }, { brain: "b", scopes: new Set() });
+      await call();
+      use(1);
+      await call();
+      use(0);
+      await call();
+    `;
+    const inWorker = (script: string) => `
+      import { Worker } from "node:worker_threads";
+      const w = new Worker(new URL("data:text/javascript," + encodeURIComponent(${JSON.stringify(script)})));
+      await new Promise((done, failed) => { w.on("exit", done); w.on("error", failed); });
+    `;
+    for (const place of ["main", "worker"]) {
+      const dirs = [0, 1].map(() => mkdtempSync(join(tmpdir(), "verax-observe-moved-")));
+      try {
+        const res = runIsolatedChild(place === "main" ? body(dirs) : inWorker(body(dirs)));
+        assert.equal(res.status, 0, res.stderr);
+        const loads = (run: ReturnType<typeof readObserveRun>) => run.moduleLoads.map((load) => load.canonicalRel).sort();
+        const whole = loads(res.run);
+        assert.ok(whole.includes("packages/proxy/dist/signing-profile.js") && whole.includes("packages/proxy/dist/proxy.js"));
+        for (const [i, dir] of dirs.entries()) {
+          const run = readObserveRun(dir);
+          assert.deepEqual(loads(run), whole, `${place}: directory ${i}`);
+          const signs = run.observations.filter((row) => row.kind === "sign");
+          assert.deepEqual(signs.map((row) => row.owner?.path), Array(i === 0 ? 2 : 1).fill(SEAL_OWNER_PATH), `${place}: directory ${i}`);
+          const { failures } = checkObservedCoverage(root, signingCoverageMatrix(), run.observations);
+          const wrong = failures.map((f) => f.reason ?? "").filter((reason) => /owner|decision-writer|proxy-module/.test(reason));
+          assert.deepEqual(wrong, [], `${place}: directory ${i}`);
+        }
+      } finally {
+        for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("stops when Node cannot hook module loads, instead of missing writers", () => {
     const strip = `data:text/javascript,import m from "node:module"; delete m.registerHooks; m.syncBuiltinESMExports();`;
     const res = runIsolatedChild("console.log('ran');", ["--import", strip], { NODE_OPTIONS: "" });
