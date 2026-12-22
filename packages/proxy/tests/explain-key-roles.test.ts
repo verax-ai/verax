@@ -71,7 +71,26 @@ let cachedBaseSnapshots: BaseSnapshots | null = null;
 function baseSnapshots(): BaseSnapshots {
   if (cachedBaseSnapshots === null) {
     const path = join(here, "fixtures", "explain-key-roles-base.json");
-    cachedBaseSnapshots = JSON.parse(readFileSync(path, "utf8")) as BaseSnapshots;
+    // Parts that several results share are written once; a result names them by position.
+    const file = JSON.parse(readFileSync(path, "utf8")) as {
+      parts: Record<string, unknown[]>;
+      results: Record<string, Record<string, Record<string, unknown>>>;
+    };
+    const whole = (result: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.entries(result).map(([key, value]) => {
+          const shared = file.parts[key];
+          if (!shared) return [key, value];
+          assert.ok(typeof value === "number" && value in shared, `${key} ${String(value)}`);
+          return [key, shared[value]];
+        }),
+      );
+    cachedBaseSnapshots = Object.fromEntries(
+      Object.entries(file.results).map(([scenario, byRef]) => [
+        scenario,
+        Object.fromEntries(Object.entries(byRef).map(([ref, result]) => [ref, whole(result)])),
+      ]),
+    ) as unknown as BaseSnapshots;
   }
   return cachedBaseSnapshots;
 }
