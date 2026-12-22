@@ -630,8 +630,8 @@ function ownEntry(entry: DecisionEntry): DecisionEntry {
  * Runs `fn` with a writer that takes one append at a time. A second one begun
  * before the first has ended would be built on the same tail, and one begun from
  * inside the first would wait for itself: both are refused and write nothing.
- * The turn ends when `fn` has settled and the append it left running has ended;
- * the writer is refused after that, when the queue may be another turn's.
+ * The turn ends once `fn` is seen to have settled and the append then running has
+ * ended; the writer is refused after that, when the queue may be another turn's.
  */
 async function inOneTurn<T>(fn: (writer: LedgerWriter) => Promise<T>, writer: LedgerWriter): Promise<T> {
   let over = false;
