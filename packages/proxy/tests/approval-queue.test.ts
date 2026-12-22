@@ -371,11 +371,20 @@ describe("approval queue", () => {
   it("k: drain renames first so a later enqueue is not unlinked", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-drain-"));
     enqueueApprovalCommand(dir, { ref: "a", approverId: "op", atMs: 1 });
+    const ledger = new FileLedger(dir);
     const seen: string[] = [];
-    await drainApprovalCommands(dir, async (cmd) => {
-      seen.push(cmd.ref);
-      if (cmd.ref === "a") enqueueApprovalCommand(dir, { ref: "b", approverId: "op", atMs: 2 });
-    });
+    try {
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          seen.push(cmd.ref);
+          if (cmd.ref === "a") enqueueApprovalCommand(dir, { ref: "b", approverId: "op", atMs: 2 });
+        },
+        ledger,
+      );
+    } finally {
+      await ledger.close();
+    }
     assert.deepEqual(seen, ["a"]);
     assert.equal(existsSync(join(dir, "approval-commands.jsonl")), true);
     assert.match(readFileSync(join(dir, "approval-commands.jsonl"), "utf8"), /"ref":"b"/);
@@ -467,27 +476,40 @@ describe("approval queue", () => {
   it("n: a truncated queue line is poisoned and drain stays usable", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-poison-"));
     writeFileSync(join(dir, "approval-commands.jsonl"), '{"ref":"a","approverId":"op","atMs":1}\n{"ref":"b"', "utf8");
+    const ledger = new FileLedger(dir);
     const seen: string[] = [];
-    await drainApprovalCommands(dir, async (cmd) => {
-      seen.push(cmd.ref);
-    });
-    assert.deepEqual(seen, ["a"]);
-    const poisonPath = join(dir, "approval-commands.poison.jsonl");
-    assert.equal(existsSync(poisonPath), true);
-    const poison = readFileSync(poisonPath, "utf8")
-      .trim()
-      .split("\n")
-      .filter((line) => line !== "");
-    assert.equal(poison.length, 1);
-    const leftover = readdirSync(dir).filter((n) => n.startsWith("approval-commands"));
-    assert.equal(
-      leftover.some((n) => n.startsWith("approval-commands.processing-")),
-      false,
-    );
-    await drainApprovalCommands(dir, async (cmd) => {
-      seen.push(cmd.ref);
-    });
-    assert.deepEqual(seen, ["a"]);
+    try {
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          seen.push(cmd.ref);
+        },
+        ledger,
+      );
+      assert.deepEqual(seen, ["a"]);
+      const poisonPath = join(dir, "approval-commands.poison.jsonl");
+      assert.equal(existsSync(poisonPath), true);
+      const poison = readFileSync(poisonPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line !== "");
+      assert.equal(poison.length, 1);
+      const leftover = readdirSync(dir).filter((n) => n.startsWith("approval-commands"));
+      assert.equal(
+        leftover.some((n) => n.startsWith("approval-commands.processing-")),
+        false,
+      );
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          seen.push(cmd.ref);
+        },
+        ledger,
+      );
+      assert.deepEqual(seen, ["a"]);
+    } finally {
+      await ledger.close();
+    }
   });
 
   it("o: lazy expiry written by the proxy claims via proxy", async () => {
@@ -526,7 +548,9 @@ describe("approval queue", () => {
       // What `verax approve` leaves behind when the body holds the lock.
       enqueueApprovalCommand(dir, { ref: "d1", approverId: "op", atMs: 150, via: "cli" });
       await proxy.call(putCall, principal);
-      const inputs = await proxy.inputsLog.get("a1");
+      const allow = (await ledger.decisions()).find((row) => row.claims.reasonCode === "approved-by-operator");
+      assert.ok(allow?.claims.ref);
+      const inputs = await proxy.inputsLog.get(allow.claims.ref);
       assert.equal(inputs?.approver?.resolves, "d1");
       assert.equal(inputs?.approver?.via, "cli");
     } finally {
@@ -550,7 +574,9 @@ describe("approval queue", () => {
       await proxy.call(putCall, principal);
       enqueueApprovalCommand(dir, { ref: "d1", approverId: "op", atMs: 150 });
       await proxy.call(putCall, principal);
-      const inputs = await proxy.inputsLog.get("a1");
+      const allow = (await ledger.decisions()).find((row) => row.claims.reasonCode === "approved-by-operator");
+      assert.ok(allow?.claims.ref);
+      const inputs = await proxy.inputsLog.get(allow.claims.ref);
       assert.equal(inputs?.approver?.resolves, "d1");
       assert.equal(inputs?.approver?.via, "cli-script");
     } finally {
@@ -561,6 +587,7 @@ describe("approval queue", () => {
   it("S2-8: a busy rename writes stderr and increments a counter", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-drain-busy-"));
     enqueueApprovalCommand(dir, { ref: "a", approverId: "op", atMs: 1 });
+    const ledger = new FileLedger(dir);
     const orig = approvalFs.renameSync;
     const before = drainMetrics.renameBusy;
     const writes: string[] = [];
@@ -576,15 +603,20 @@ describe("approval queue", () => {
     };
     try {
       const seen: string[] = [];
-      await drainApprovalCommands(dir, async (cmd) => {
-        seen.push(cmd.ref);
-      });
+      await drainApprovalCommands(
+        dir,
+        async (cmd) => {
+          seen.push(cmd.ref);
+        },
+        ledger,
+      );
       assert.deepEqual(seen, []);
       assert.equal(drainMetrics.renameBusy, before + 1);
       assert.ok(writes.some((w) => /verax-drain: rename-busy EBUSY count=/.test(w)));
     } finally {
       approvalFs.renameSync = orig;
       process.stderr.write = origWrite;
+      await ledger.close();
     }
   });
 });

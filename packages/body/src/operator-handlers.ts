@@ -6,7 +6,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
-import { approvalsLogFor, approvePending, createApprovalBudgetGuard, loadApprovalsFromDir, terminalText } from "@verax-ai/proxy";
+import { approvalsLogFor, approvePending, assertApprovalBindingLines, createApprovalBudgetGuard, loadApprovalsFromDir, terminalText } from "@verax-ai/proxy";
 
 import { boundOnDisk } from "./approval-bound.ts";
 import { approvalChallenge, gateApprovalSignature } from "./approval-signature.ts";
@@ -207,7 +207,17 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
   }
   // The row on disk is what the phone showed; the body approves its own copy.
   // A row the signed defer does not name is not approved.
-  if (!boundOnDisk(stateDir)(waiting)) {
+  try {
+    await assertApprovalBindingLines(stateDir);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "";
+    if (message.startsWith("ledger-line-repeated-member:") || message.startsWith("inputs-line-repeated-member:")) {
+      send(res, 409, { error: message });
+      return;
+    }
+    throw err;
+  }
+  if (!(await boundOnDisk(stateDir))(waiting)) {
     send(res, 409, { error: "row-unbound" });
     return;
   }

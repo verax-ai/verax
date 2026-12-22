@@ -33,6 +33,7 @@ export {
   loadApprovalLinesFromDir,
 } from "./approvals.ts";
 export {
+  assertApprovalBindingLines,
   loadDecisionRefsFromDir,
   loadDecisionRequestHashesFromDir,
   loadSignedForwardedHashesFromDir,

@@ -3,9 +3,10 @@
  * name as they did: `JSON.parse` keeps the last value, and what they write
  * from it is unchanged here. The witness's anchor read, the approvals write
  * path and the inputs log are the exceptions: they stop. The halt history,
- * the alarm delivery read and the report paths leave such a line out. Each
- * test uses a line whose last value changes what the path would write if
- * the line were left out, and pins what it reads or writes.
+ * the alarm delivery read, the approval path's loaders and the report paths
+ * leave such a line out. Each test uses a line whose last value changes what
+ * the path would write if the line were left out, and pins what it reads or
+ * writes.
  */
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
@@ -115,7 +116,7 @@ describe("write and sign paths read a repeated-member line as before", () => {
     );
   });
 
-  it("the approval path's decision and inputs loaders keep the last value", () => {
+  it("the approval path's decision and inputs loaders leave a repeated member out", async () => {
     const dir = goldenCopy("approval-bound");
     const own = repeatInputsOnFirstLine(dir);
     const decisions = join(dir, "decisions.jsonl");
@@ -124,10 +125,8 @@ describe("write and sign paths read a repeated-member line as before", () => {
     assert.equal(first.claims.ref, own.ref);
     lines[0] = `{"claims":{"ref":"${own.ref}","requestHash":"junk"},${lines[0]!.slice(1)}`;
     writeLines(decisions, lines);
-    assert.equal(loadDecisionRequestHashesFromDir(dir).get(own.ref), first.claims.requestHash);
-    // The last value hashes to the decision, so the row is found and, having
-    // no forwardedHash, names none. Left out, the ref would map to null.
-    assert.equal(loadSignedForwardedHashesFromDir(dir).has(own.ref), false);
+    assert.equal((await loadDecisionRequestHashesFromDir(dir)).has(own.ref), false);
+    assert.equal((await loadSignedForwardedHashesFromDir(dir)).has(own.ref), false);
   });
 
   it("the approval write path's approvals read stops on a repeated member", () => {

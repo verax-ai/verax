@@ -46,6 +46,9 @@ const ALLOWED = new Set([
   // The agents list, the ledger API and the operator door count a line left
   // out. The write path stays on loadApprovalsFromDir.
   "loadApprovalLinesFromDir",
+  // Interactive approve and POST /api/approve stop on a repeated member in
+  // the decision or inputs files the binding loaders read.
+  "assertApprovalBindingLines",
   "loadEffectsFromDir",
   "parseChannelJsonl",
   "parseCardCsv",
