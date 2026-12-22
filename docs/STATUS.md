@@ -2083,7 +2083,12 @@ before the first has ended, or after the turn is over, is refused and
 writes nothing. A host that gives the proxy its own `inputsLog`
 answers for keeping the row: `verify` reports a record without one. The
 ledger stays classic (Ed25519 and SHA-256) and the files
-and line formats on disk do not change. Guard: `signing-seam`,
+and line formats on disk do not change.
+
+A program that calls the package directly has to change: `createProxy`
+and `approvePending` no longer take `recordSigner`, the ledger does;
+`appendDecision` is gone, and `appendDecisionChained` takes a signing
+profile, an entry and a function that builds the claims. Guard: `signing-seam`,
 `ledger-close`, `approve-cli`, `signing-coverage`.
 
 ## Historical record
