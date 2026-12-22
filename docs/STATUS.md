@@ -1992,17 +1992,20 @@ document carries `resultOf`, `resultRecordIsMismatch` is false, the
 finding's reading for the explained ref is `by: "nonce"` for that
 record (an aggregate finding is never dropped), no other decision
 record of any decision carries that nonce, the named call has a row
-among the reconciled rows, and the inputs document of every other
-record that signs one can be read (a second record for the same call
-cannot be ruled out otherwise; a record that signs one and has no ref
-counts as unread). This holds whether the extract is the
+among the reconciled rows, every decision record of the ledger
+verifies under the key it carries and links to the one before it, and
+the inputs document of every other record that signs one can be read (a
+second record for the same call cannot be ruled out otherwise; a record
+that signs one and has no ref counts as unread). One inputs row is
+enough here for records that sign the same ref and hash, since the
+document is then known; `verify` wants a row for each. This holds whether the extract is the
 stored one or one the caller presents. The earlier unused filter on
 `receipt-without-settlement` is removed. `verify` exempts result
 records by ref without requiring a unique nonce; `explain` requires a
 unique nonce on purpose because a finding keyed only by nonce cannot
 tell two records sharing that nonce apart. A finding that fits records
 of more than one ref counts against each of them, and its detail adds
-that it can be about another one. Guards: `explain-key-roles`,
+that more than one record carries the id. Guards: `explain-key-roles`,
 `explain-finding-readings`.
 
 ## Historical record

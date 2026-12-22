@@ -392,7 +392,19 @@ const BASE_EX2_FAULT_ANSWERS: Record<string, { balanced: boolean; code: string |
   "no-ref-deny-other-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
   "no-ref-defer-same-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
   "no-ref-defer-other-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "later-allow-shown-with-null-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 3 finding(s) → FAIL" },
+  "later-allow-shown-with-null-hash-no-checkpoint": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
+  "later-deny-shown-without-hash": { balanced: false, code: "decision-without-effect", summary: "audit: 3 finding(s) → FAIL" },
+  "later-record-off-the-chain": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
 };
+
+/** Shows the last record with other claims than the ones it signs. */
+function showLastRecordWith(d: string, change: (claims: Record<string, unknown>) => void): void {
+  const path = join(d, "decisions.jsonl");
+  const decs = readJsonl<SignedDecisionRecord>(path);
+  change(decs[decs.length - 1]!.claims as unknown as Record<string, unknown>);
+  writeFileSync(path, decs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+}
 
 /** Adds a signed record without a ref that signs an inputs document no log can name. */
 function addRecordWithoutRef(d: string, decision: "deny" | "defer", inputsHash: "same" | "other" | "none"): void {
@@ -532,6 +544,34 @@ describe("EX2: result-of-call exemption in explain", () => {
     });
   });
 
+  it("two records that sign the same ref and inputs, with one inputs row: the document is known and the exemption stays", async () => {
+    await withTempDir("verax-ex2-onerow-", async (dir) => {
+      await writeEx2Ledger(dir);
+      stripStoredExtracts(dir);
+      const decs = readJsonl<SignedDecisionRecord>(join(dir, "decisions.jsonl"));
+      const s1 = decs.find((x) => x.claims.ref === "s1")!;
+      const inputs = { note: "no result" };
+      for (const nonce of ["u", "v"]) {
+        decs.push({
+          ...s1,
+          claims: { ...s1.claims, decision: "deny", reasonCode: "no-rule", effectClass: null, effectHash: null, ref: "t", nonce, inputsHash: sha256Canonical(inputs), timestampMs: 1300 } as never,
+        });
+      }
+      resignChainAndCheckpoint(dir, decs);
+      const inps = readJsonl<unknown>(join(dir, "inputs.jsonl"));
+      const write = (rows: unknown[]) => writeFileSync(join(dir, "inputs.jsonl"), rows.map((x) => JSON.stringify(x)).join("\n") + "\n", "utf8");
+      for (const [rows, balanced] of [[0, false], [1, true], [2, true]] as const) {
+        write([...inps, ...Array.from({ length: rows }, () => ({ ref: "t", inputs }))]);
+        const fl = new FileLedger(dir);
+        try {
+          assert.equal((await explain(fl, "s1", PINNED_OPTS)).balanced, balanced, `${rows} row(s)`);
+        } finally {
+          fl.close();
+        }
+      }
+    });
+  });
+
   it("refused exemptions: each single fault on the no-extract ledger stays not balanced and matches base", async () => {
     await withTempDir("verax-ex2-faults-", async (work) => {
       const cleanDir = join(work, "clean");
@@ -646,6 +686,46 @@ describe("EX2: result-of-call exemption in explain", () => {
         { name: "no-ref-deny-other-hash", mutate: (d) => addRecordWithoutRef(d, "deny", "other") },
         { name: "no-ref-defer-same-hash", mutate: (d) => addRecordWithoutRef(d, "defer", "same") },
         { name: "no-ref-defer-other-hash", mutate: (d) => addRecordWithoutRef(d, "defer", "other") },
+        {
+          name: "later-allow-shown-with-null-hash",
+          mutate: (d) => {
+            addSecondResult(d, "allow", "missing");
+            showLastRecordWith(d, (claims) => {
+              claims.inputsHash = null;
+            });
+          },
+        },
+        {
+          name: "later-allow-shown-with-null-hash-no-checkpoint",
+          mutate: (d) => {
+            addSecondResult(d, "allow", "missing");
+            showLastRecordWith(d, (claims) => {
+              claims.inputsHash = null;
+            });
+            rmSync(join(d, "checkpoints.jsonl"));
+          },
+        },
+        {
+          name: "later-deny-shown-without-hash",
+          mutate: (d) => {
+            addSecondResult(d, "deny", "missing");
+            showLastRecordWith(d, (claims) => {
+              delete claims.inputsHash;
+            });
+          },
+        },
+        {
+          name: "later-record-off-the-chain",
+          mutate: (d) => {
+            addRecordWithoutRef(d, "deny", "none");
+            const path = join(d, "decisions.jsonl");
+            const decs = readJsonl<SignedDecisionRecord>(path);
+            const last = decs[decs.length - 1]!;
+            const { prevRecordHash: _prev, ...claims } = last.claims;
+            decs[decs.length - 1] = signDecisionRecord({ ...claims, prevRecordHash: "0".repeat(64) }, KEY_R.privateKeyPem, KEY_R.publicKeyPem);
+            writeFileSync(path, decs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+          },
+        },
       ];
 
       for (const fault of faults) {
@@ -1764,7 +1844,7 @@ describe("One id, two things; refused records; no double count; deny findings; c
 });
 
 describe("One nonce on many records", () => {
-  it("a defer and an allow with one nonce: window-coverage counts against both, and the detail says it can be about another", async () => {
+  it("a defer and an allow with one nonce: window-coverage counts against both, and the detail says so", async () => {
     await withTempDir("verax-defer-nonce-", async (dir) => {
       const row: EffectRow = { ref: "r", effectHash: sha256Canonical({ eff: "r" }), effectClass: TOOL, timestampMs: 1050 };
       writeCustomLedger(
@@ -1781,7 +1861,7 @@ describe("One nonce on many records", () => {
         for (const ref of ["r", "s"]) {
           const res = await explain(fl, ref, PINNED_OPTS);
           assert.equal(res.balanced, false, ref);
-          assert.match(res.finding.detail!, / \(id z fits more than one ref of this ledger, so this can be about another one\)$/);
+          assert.match(res.finding.detail!, / \(more than one record of this ledger carries the id z\)$/);
           assert.equal(res.finding.detail!.startsWith("id z"), false, "Cedulon's own text stays in front");
         }
       } finally {
@@ -1805,11 +1885,11 @@ describe("One nonce on many records", () => {
       try {
         const unpinned = await explain(fl, "a");
         assert.equal(unpinned.finding.code, "unauthenticated-issuer");
-        assert.match(unpinned.finding.detail!, /^no verifier-supplied .* \(id issuer fits more than one ref of this ledger, so this can be about another one\)$/s);
+        assert.match(unpinned.finding.detail!, /^no verifier-supplied .* \(more than one record of this ledger carries the id issuer\)$/s);
         const unreadable = await explain(fl, "c", { issuerTrust: { publicKeyPem: "not a key" } });
         assert.equal(unreadable.finding.code, "trust-key-unreadable");
         assert.match(unreadable.finding.detail!, /^no pinned issuer key could be read as a public key/);
-        assert.equal(unreadable.finding.detail!.includes("fits more than one ref"), false);
+        assert.equal(unreadable.finding.detail!.includes("more than one record"), false);
       } finally {
         fl.close();
       }

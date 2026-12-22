@@ -775,8 +775,17 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           : verifyRecordsUnderKeys(decisions, usableRecordKeys).accepted;
   const reconciledRows = reconciledRowsForAudit(effects, presentedExtract);
   const allReadings = classifyAuditFindings(allRaw, acceptedRecords, decisions, reconciledRows);
+  // What another record signs is known only when it verifies and links, so a
+  // result record's walk takes the whole ledger. The chain answer stays the
+  // one for the records up to the explained one.
+  const position = decisions.indexOf(record);
+  const firstBreak = findDecisionRecordChainBreak(
+    typeof matched?.resultOf === "string" ? decisions : decisions.slice(0, position + 1),
+  );
+  const brk = firstBreak !== null && firstBreak.index <= position ? firstBreak : null;
   const validResultRecord =
     typeof matched?.resultOf === "string" &&
+    firstBreak === null &&
     !resultMismatch &&
     !otherInputsUnread &&
     reconciledRows.some((row) => row?.ref === matched.resultOf);
@@ -842,17 +851,18 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     (pinned ? issuerFinding : null) ??
     applicableWarningEntries.find((e) => readingMatchesRef(e.readings))?.finding ??
     null;
-  // Records of more than one ref carry the finding's id: Cedulon's text can be
-  // about another of them. The text stays, since the id can also be a general
-  // one ("issuer") that a record's nonce happens to equal.
+  // Cedulon's text can be about another record that carries the same id. The
+  // text stays and the fact is added: the id can also be a general one
+  // ("issuer") that a record's nonce happens to equal.
   const hitReadings = hit === null ? [] : (allReadings[allRaw.indexOf(hit)] ?? []);
   const hitDetail =
-    hit !== null && readingMatchesRef(hitReadings) && new Set(hitReadings.map((r) => r.ref)).size > 1
-      ? `${hit.detail} (id ${hit.id} fits more than one ref of this ledger, so this can be about another one)`
+    hit !== null &&
+    readingMatchesRef(hitReadings) &&
+    new Set(hitReadings.map((r) => r.ref)).size > 1 &&
+    new Set(hitReadings.flatMap((r) => r.records)).size > 1
+      ? `${hit.detail} (more than one record of this ledger carries the id ${hit.id})`
       : (hit?.detail ?? null);
-  const prefix = decisions.slice(0, decisions.indexOf(record) + 1);
-  const brk = findDecisionRecordChainBreak(prefix);
-  const breakAt = brk ? (prefix[brk.index]?.claims.ref ?? null) : null;
+  const breakAt = brk ? (decisions[brk.index]?.claims.ref ?? null) : null;
   const chain = { intact: brk === null, breakAt };
   const witnessClass = effect?.witnessClass ?? null;
   const self = witnessClass === "self";
