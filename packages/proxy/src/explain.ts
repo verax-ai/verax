@@ -730,6 +730,12 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     let namedCount = 0;
     for (const rec of decisions) {
       if (typeof rec.claims.inputsHash !== "string") continue;
+      // The same signed hash is the same document: it names the call whether
+      // or not a row is kept for this record.
+      if (matched !== null && rec.claims.inputsHash === signedHash) {
+        namedCount += 1;
+        continue;
+      }
       // An inputs row is found by its record's ref: without one, none can be read.
       if (typeof rec.claims.ref !== "string") {
         otherInputsUnread = true;

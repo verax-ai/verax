@@ -1998,7 +1998,14 @@ the inputs document of every other record that signs one can be read (a
 second record for the same call cannot be ruled out otherwise; a record
 that signs one and has no ref counts as unread). One inputs row is
 enough here for records that sign the same ref and hash, since the
-document is then known; `verify` wants a row for each. This holds whether the extract is the
+document is then known; `verify` wants a row for each. A second
+record that signs the explained record's own `inputsHash` names the same
+call, with or without a row of its own, and the answer is
+`result-record-mismatch`. When Cedulon raises no
+`decision-without-effect` for the result record (it is a refusal, or
+the extract's window leaves it out), there is nothing to exempt, and
+another record's missing inputs document does not count against it
+here; `verify` reports the missing row. This holds whether the extract is the
 stored one or one the caller presents. The earlier unused filter on
 `receipt-without-settlement` is removed. `verify` exempts result
 records by ref without requiring a unique nonce; `explain` requires a

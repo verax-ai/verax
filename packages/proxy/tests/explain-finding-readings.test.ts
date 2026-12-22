@@ -398,6 +398,19 @@ const BASE_EX2_FAULT_ANSWERS: Record<string, { balanced: boolean; code: string |
   "later-record-off-the-chain": { balanced: false, code: "decision-without-effect", summary: "audit: 1 finding(s) → FAIL" },
 };
 
+/**
+ * Faults whose second record signs the hash of `s1`'s own document. Base has
+ * no row to read and answers `decision-without-effect`; the hash alone says
+ * that both records name one call.
+ */
+const SAME_HASH_FAULTS = new Set([
+  "second-result-inputs-missing",
+  "second-result-inputs-altered",
+  "second-result-deny-inputs-missing",
+  "no-ref-deny-same-hash",
+  "no-ref-defer-same-hash",
+]);
+
 /** Shows the last record with other claims than the ones it signs. */
 function showLastRecordWith(d: string, change: (claims: Record<string, unknown>) => void): void {
   const path = join(d, "decisions.jsonl");
@@ -572,7 +585,32 @@ describe("EX2: result-of-call exemption in explain", () => {
     });
   });
 
-  it("refused exemptions: each single fault on the no-extract ledger stays not balanced and matches base", async () => {
+  it("a second record that signs the same result document counts without a row of its own, stored extract kept (red on base)", async () => {
+    await withTempDir("verax-ex2-samehash-", async (work) => {
+      const clean = join(work, "clean");
+      await writeEx2Ledger(clean);
+      for (const [name, change] of [
+        ["allow", (d: string) => addSecondResult(d, "allow", "missing")],
+        ["deny", (d: string) => addSecondResult(d, "deny", "missing")],
+        ["no ref", (d: string) => addRecordWithoutRef(d, "deny", "same")],
+      ] as const) {
+        const d = join(work, name);
+        cpSync(clean, d, { recursive: true });
+        change(d);
+        const fl = new FileLedger(d);
+        try {
+          const res = await explain(fl, "s1", PINNED_OPTS);
+          assert.equal(res.balanced, false, name);
+          assert.equal(res.finding.code, "result-record-mismatch", name);
+          assert.equal((await explain(fl, "s2", PINNED_OPTS)).balanced, true, `${name}: another call's result record`);
+        } finally {
+          fl.close();
+        }
+      }
+    });
+  });
+
+  it("refused exemptions: each single fault on the no-extract ledger stays not balanced, with base's answer or the second result named", async () => {
     await withTempDir("verax-ex2-faults-", async (work) => {
       const cleanDir = join(work, "clean");
       await writeEx2Ledger(cleanDir);
@@ -735,7 +773,9 @@ describe("EX2: result-of-call exemption in explain", () => {
         const fl = new FileLedger(d);
         try {
           const res = await explain(fl, "s1", PINNED_OPTS);
-          const base = BASE_EX2_FAULT_ANSWERS[fault.name]!;
+          const base = SAME_HASH_FAULTS.has(fault.name)
+            ? BASE_EX2_FAULT_ANSWERS["second-result-same-call"]!
+            : BASE_EX2_FAULT_ANSWERS[fault.name]!;
           assert.equal(res.balanced, false, `${fault.name}: must stay not balanced`);
           assert.equal(res.finding.code, base.code, `${fault.name}: code should match base`);
           assert.equal(res.finding.summary, base.summary, `${fault.name}: finding count must match base`);
