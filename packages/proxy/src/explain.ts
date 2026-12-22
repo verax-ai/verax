@@ -251,6 +251,9 @@ const NON_RECORD_CODES = new Set([
   "extract-settlement-mismatch",
 ]);
 
+/** The id `auditContext` gives a finding whose own id would name a record or is no text. */
+const UNNAMED_RECORD_ID = "unnamed-record";
+
 const NON_RECORD_READING: readonly FindingReading[] = [{ by: "nonce", ref: null, records: [] }];
 
 const REF_OR_ROW_CODES = new Set([
@@ -463,20 +466,25 @@ function isExtractSettlementMismatch(
     return !rows.some((row) => safeDecisionRowKey(row) === expectedKey);
   }
   if (rows === null) return false;
-  const rowsForRef = rows.filter(
-    (row) => row !== null && typeof row === "object" && (row as { ref?: unknown }).ref === explainedEffectRef,
+  // A refused duplicate has a row of its own beside the effect's; it is not the effect.
+  const isEffectRow = (row: unknown): boolean =>
+    row !== null &&
+    typeof row === "object" &&
+    (row as { ref?: unknown }).ref === explainedEffectRef &&
+    (row as { effectClass?: unknown }).effectClass !== "duplicate-effect";
+  const presentedRows = rows.filter(isEffectRow);
+  if (presentedRows.length === 0) return false;
+  const presentedKeys = new Set(presentedRows.map(safeDecisionRowKey));
+  // The ledger writes one such row per ref, and the answer shows the first one
+  // it finds. So each of them has to be in the extract, not just one.
+  const ledgerRows = effects.map((entry) => entry.row).filter(isEffectRow);
+  return (
+    ledgerRows.length === 0 ||
+    ledgerRows.some((row) => {
+      const key = safeDecisionRowKey(row);
+      return key === null || !presentedKeys.has(key);
+    })
   );
-  if (rowsForRef.length === 0) return false;
-  const ledgerKeysForRef = new Set<string>();
-  for (const entry of effects) {
-    if (entry.row.ref !== explainedEffectRef) continue;
-    const key = safeDecisionRowKey(entry.row);
-    if (key !== null) ledgerKeysForRef.add(key);
-  }
-  return !rowsForRef.some((row) => {
-    const key = safeDecisionRowKey(row);
-    return key !== null && ledgerKeysForRef.has(key);
-  });
 }
 
 function isExemptResultMissingEffect(
@@ -987,8 +995,23 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     effect,
     effects,
   );
+  // An audit that could not read its input counts no record and checks nothing,
+  // so nothing below may read as a pass. The explained record is always in it.
+  const auditNotRun = report.counts.receipts.submitted === 0;
   const isLedgerOnlyReading = (readings: readonly FindingReading[]): boolean =>
-    readings.length > 0 && readings.every((r) => r.ref === null && r.records.length === 0);
+    readings.length > 0 && readings.every((r) => r.ref === null);
+  const recordNames = new Set<unknown>(decisions.flatMap((d) => [d.claims.nonce, d.claims.ref]));
+  const contextEntry = (entry: {
+    finding: Finding | ClassicKeyRoleFinding;
+    readings: readonly FindingReading[];
+  }): { code: string; id: string } => {
+    // A finding's id is as the record wrote it: another record's nonce, or no text at all.
+    const id: unknown = entry.finding.id;
+    const aboutNoRecord =
+      NON_RECORD_CODES.has(entry.finding.code) ||
+      (entry.readings.every((r) => r.records.length === 0) && !recordNames.has(id));
+    return { code: entry.finding.code, id: typeof id === "string" && aboutNoRecord ? id : UNNAMED_RECORD_ID };
+  };
   const decidedByIssuerFinding =
     !chainBreak &&
     !inputsMismatch &&
@@ -1004,9 +1027,10 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       ({ finding, readings }) =>
         isLedgerOnlyReading(readings) &&
         finding !== decidedByIssuerFinding &&
+        !(auditNotRun && finding === report.findings[0]) &&
         finding.code !== "extract-settlement-mismatch",
     )
-    .map(({ finding }) => ({ code: finding.code, id: finding.id }));
+    .map(contextEntry);
   const auditContextWarnings = applicableWarningEntries
     .filter(
       ({ finding, readings }) =>
@@ -1016,7 +1040,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         finding.id !== "extract" &&
         finding.code !== "extract-settlement-mismatch",
     )
-    .map(({ finding }) => ({ code: finding.code, id: finding.id }));
+    .map(contextEntry);
   const auditContext =
     auditContextFindings.length > 0 || auditContextWarnings.length > 0
       ? { findings: auditContextFindings, warnings: auditContextWarnings }
@@ -1029,6 +1053,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     !inputsMissing &&
     !resultMismatch &&
     !haltedUnbound &&
+    !auditNotRun &&
     !extractSettlementMismatch;
   const baseCode = chainBreak
     ? "receipt-chain-break"
@@ -1041,7 +1066,14 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           : haltedUnbound
             ? (hit?.code ?? "effect-class-mismatch")
             : (hit?.code ?? null);
-  const code = baseCode ?? (extractSettlementMismatch ? "extract-settlement-mismatch" : null);
+  const notRunFinding = auditNotRun ? report.findings[0] : undefined;
+  const code =
+    baseCode ??
+    (auditNotRun
+      ? (notRunFinding?.code ?? "presented-object-malformed")
+      : extractSettlementMismatch
+        ? "extract-settlement-mismatch"
+        : null);
   const extractSettlementDetail = `presented extract row for ${explainedEffectRef} does not match the ledger row`;
   const detail = chainBreak
     ? `receipt-chain-break at ${breakAt ?? "unknown"} (${brk?.reason ?? "broken"})`
@@ -1053,16 +1085,23 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           ? "result record does not bind to the named call the way verifyLedger requires"
           : haltedUnbound && !hit
             ? "halted effect is not bound to the same allow"
-            : (hitDetail ?? (extractSettlementMismatch ? extractSettlementDetail : null));
-  const findingCount = chainBreak
-    ? Math.max(refFindings.length, 1)
-    : refFindings.length +
-      (issuerMismatch && pinned ? 1 : 0) +
-      (inputsMismatch ? 1 : 0) +
-      (inputsMissing ? 1 : 0) +
-      (resultMismatch ? 1 : 0) +
-      (haltedUnbound && refFindings.length === 0 ? 1 : 0) +
-      (extractSettlementMismatch ? 1 : 0);
+            : (hitDetail ??
+              (auditNotRun
+                ? (notRunFinding?.detail ?? "the audit read no record")
+                : extractSettlementMismatch
+                  ? extractSettlementDetail
+                  : null));
+  const findingCount =
+    (chainBreak
+      ? Math.max(refFindings.length, 1)
+      : refFindings.length +
+        (issuerMismatch && pinned ? 1 : 0) +
+        (inputsMismatch ? 1 : 0) +
+        (inputsMissing ? 1 : 0) +
+        (resultMismatch ? 1 : 0) +
+        (haltedUnbound && refFindings.length === 0 ? 1 : 0)) +
+    (auditNotRun ? 1 : 0) +
+    (extractSettlementMismatch ? 1 : 0);
   const guarantee = guaranteeWithConditions(report.guarantee, conditions);
   const baseBalancedSummary = balancedSummary(guarantee, conditions, report.summary);
   const summary = balanced
@@ -1096,7 +1135,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     warnings,
     trustRoot: {
       pinned,
-      issuerMatches: pinned ? !issuerMismatch && !warnings.some((w) => w.id === "issuer") : null,
+      issuerMatches: !pinned
+        ? null
+        : issuerMismatch || warnings.some((w) => w.id === "issuer")
+          ? false
+          : auditNotRun
+            ? null
+            : true,
       source: pinSource,
       checkpointSource,
     },

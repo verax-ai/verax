@@ -2005,11 +2005,14 @@ the same checkpoint findings for both cases, so they cannot be told
 apart from those findings alone. Instead, `finding.auditContext`
 (`{ findings, warnings }`, each entry `{ code, id }` in audit order with
 repeats and no `detail`) lists the applicable findings and warnings
-whose classifier readings are all non-record (`ref: null` with no
-matched record), leaving out the finding that decides the answer through
+whose classifier readings all carry `ref: null`, leaving out the finding
+that decides the answer through
 `issuerFinding`, warnings already in `warnings` (`issuer`, `extract`),
 and raw `extract-settlement-mismatch`. Findings about another ref's
-record are not listed. When both lists are empty `auditContext` is
+record are not listed; asking for that ref shows them. No ref can be
+asked for a record that carries none, so its findings are listed, with
+the fixed id `unnamed-record` in place of the record's nonce. So is any
+other finding whose id is not text or names a record of the ledger. When both lists are empty `auditContext` is
 absent, so a sound ledger's answer does not change. On a balanced answer
 with a non-empty `auditContext.findings`, the summary appends
 `; N more finding(s) about the ledger`; `auditContext.warnings` (such as
@@ -2025,14 +2028,23 @@ mismatch when: (a) the presented extract is the effect's stored receipt
 and none of its rows equals that effect's ledger row (including a
 receipt for another ref, a receipt with no rows, or unreadable
 non-array `effects`), or (b) the presented extract is the caller's,
-carries one or more rows with ref `x`, and none equals a ledger row with
-ref `x` (including when the ledger holds no row for `x`). A caller's
-extract carrying no row for `x` is not a mismatch here, and rows for
-other refs are not judged. A mismatch sets `balanced` to `false`, sets
+carries one or more rows with ref `x`, and a ledger row with ref `x` has
+no equal among them, or the ledger holds no row for `x`. The row of a
+refused duplicate (`effectClass` `duplicate-effect`) is left out on both
+sides. A caller's extract carrying no row for `x` is not a mismatch here,
+and rows for other refs are not judged. A mismatch sets `balanced` to `false`, sets
 `finding.code` to `extract-settlement-mismatch` after every existing
 code, names `x` in `finding.detail`, and adds one to the finding count.
 `audit` still receives all ledger rows in `settlements`, so more than
 4096 rows still throw `audit-too-large`.
+
+When `audit` cannot read its input (for example an extract, stored or
+presented by the caller, with a row that is `null`), it checks no record
+and no signature. `explain` then never answers `balanced`: `finding.code`
+is `presented-object-malformed` unless an earlier code decides,
+`finding.detail` says that no report could be computed, the finding count
+grows by one, and `trustRoot.issuerMatches` is `null` where a pinned
+issuer would otherwise read as matching.
 
 For a valid result record, `explain` drops `decision-without-effect`
 for the explained ref only when the inputs log it reads (the caller's

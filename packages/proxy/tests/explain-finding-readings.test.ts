@@ -2225,7 +2225,8 @@ describe("Presented extract covering one of two records of r", () => {
         const res = await explain(fl, "r", { ...PINNED_OPTS, extract: ext });
         assert.equal(res.balanced, false);
         assert.equal(res.finding.code, "decision-without-effect");
-        assert.equal(res.finding.summary, "audit: 1 finding(s) → FAIL");
+        // The second one: the ledger's other row of r is not in the extract.
+        assert.equal(res.finding.summary, "audit: 2 finding(s) → FAIL");
       } finally {
         fl.close();
       }

@@ -458,6 +458,7 @@ export type ExplainOpts = {
 
 export type ExplainTrustRoot = {
   pinned: boolean;
+  /** `null` when no issuer is pinned, or when the audit could not read its input and checked no signature. */
   issuerMatches: boolean | null;
   source: "env" | "own-key" | null;
   checkpointSource: "pinned" | "in-ledger" | "none";

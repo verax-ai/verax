@@ -1871,7 +1871,59 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
     });
   });
 
-  it("finding about another ref or ref-less record is not listed and leaks no ref, nonce, or detail", async () => {
+  it("another record's nonce that is no text is not carried into auditContext", async () => {
+    delete process.env.VERAX_RECORD_PUBKEY_PIN;
+    for (const nonce of [{ ref: "r2", detail: "OTHERDETAIL" }, ["OTHERDETAIL"], 771_177]) {
+      await withTempDir("verax-p0c-nonce-", async (dir) => {
+        const { decisions } = writeCustomLedger(
+          dir,
+          [
+            { ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 },
+            { ref: "r2", nonce: "n2", decision: "allow", ts: 1_100 },
+          ],
+          [makeRow("r1", 1_000), makeRow("r2", 1_100)],
+          { withCheckpoint: false },
+        );
+        const changed = structuredClone(decisions[1]!) as unknown as { claims: { nonce: unknown } };
+        changed.claims.nonce = nonce;
+        writeJsonl(join(dir, "decisions.jsonl"), [decisions[0]!, changed]);
+        const fl = new FileLedger(dir);
+        try {
+          const res = await explain(fl, "r1", PINNED_OPTS);
+          const text = JSON.stringify(res.finding);
+          assert.ok(res.finding.auditContext?.findings.some((f) => f.id === "unnamed-record"), text);
+          assert.equal(/OTHERDETAIL|771177|"r2"/.test(text), false, text);
+          for (const f of [...(res.finding.auditContext?.findings ?? []), ...(res.finding.auditContext?.warnings ?? [])]) {
+            assert.equal(typeof f.id, "string", text);
+          }
+        } finally {
+          fl.close();
+        }
+      });
+    }
+  });
+
+  it("an extract row whose ref is no text gives auditContext no raw id", async () => {
+    delete process.env.VERAX_RECORD_PUBKEY_PIN;
+    await withTempDir("verax-p0c-row-ref-", async (dir) => {
+      const r1 = makeRow("r1", 1_000);
+      writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [r1], { withCheckpoint: false });
+      const fl = new FileLedger(dir);
+      try {
+        // Outside the extract window, so the audit names the row by its ref.
+        const extract = structuredClone(signExtract([r1], 0, 5_000)) as unknown as { body: { effects: unknown[] } };
+        extract.body.effects.push({ ...makeRow("x", 9_000), ref: 771_177 });
+        const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: extract as unknown as SignedEffectExtract });
+        const text = JSON.stringify(res.finding);
+        assert.ok(res.finding.auditContext?.findings.some((f) => f.id === "unnamed-record"), text);
+        assert.equal(text.includes("771177"), false, text);
+      } finally {
+        fl.close();
+      }
+    });
+  });
+
+  it("a finding about another ref is not listed, one about a record without a ref is listed unnamed, and neither leaks a ref, nonce or detail", async () => {
     delete process.env.VERAX_RECORD_PUBKEY_PIN;
     await withTempDir("verax-p0c-other-ref-", async (dir) => {
       const r1 = makeRow("r1", 1_000);
@@ -1904,7 +1956,11 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       try {
         const res = await explain(fl, "r1", PINNED_OPTS);
         assert.equal(res.balanced, true);
-        assert.equal("auditContext" in res.finding, false);
+        // No ref can be asked for that record, so no other answer shows its finding.
+        assert.deepEqual(res.finding.auditContext, {
+          findings: [{ code: "window-coverage", id: "unnamed-record" }],
+          warnings: [],
+        });
         const text = JSON.stringify(res);
         assert.equal(text.includes("other-secret-nonce-r2"), false);
         assert.equal(text.includes("other-secret-nonce-refless"), false);
@@ -2256,21 +2312,140 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
         };
         const fl = new FileLedger(dir);
         try {
-          // No row for r1: item 3 is silent, and the malformed object is named.
-          for (const rows of [[null], [5, "x", null], [undefined, []]]) {
+          // The audit reads none of these, so it checked nothing: never balanced.
+          for (const rows of [[null], [5, "x", null], [undefined, []], [null, r1], [null, { ref: "r1" }]]) {
             const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: withRows(rows) });
-            assert.equal(res.balanced, true, JSON.stringify(rows));
-            assert.ok(
-              res.finding.auditContext?.findings.some((f) => f.code === "presented-object-malformed"),
-              JSON.stringify(res.finding),
-            );
+            assert.equal(res.balanced, false, JSON.stringify(rows));
+            assert.equal(res.finding.code, "presented-object-malformed", JSON.stringify(rows));
+            assert.equal(res.trustRoot.issuerMatches, null, JSON.stringify(rows));
+            assert.match(res.finding.detail ?? "", /no report could be computed/);
+            assert.match(res.finding.summary, /FAIL/);
+            assert.equal("auditContext" in res.finding, false, JSON.stringify(res.finding));
           }
-          // A row that carries the ref and nothing else does not equal the ledger's.
-          const bare = await explain(fl, "r1", { ...PINNED_OPTS, extract: withRows([null, { ref: "r1" }]) });
-          assert.equal(bare.balanced, false);
-          assert.equal(bare.finding.code, "extract-settlement-mismatch");
+          for (const extract of [{}, withRows("text" as never)]) {
+            const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: extract as SignedEffectExtract });
+            assert.equal(res.balanced, false);
+            assert.equal(res.finding.code, "presented-object-malformed");
+          }
         } finally {
           fl.close();
+        }
+      });
+    });
+
+    it("a stored receipt the audit cannot read does not hide a record signed by another key", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-unread-receipt-", async (dir) => {
+        const r1 = makeRow("r1", 1_000);
+        const { decisions } = writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [r1], {
+          storeReceipts: true,
+          withCheckpoint: false,
+        });
+        writeJsonl(join(dir, "decisions.jsonl"), [
+          signDecisionRecord(decisions[0]!.claims, KEY_X.privateKeyPem, KEY_X.publicKeyPem),
+        ]);
+        const ask = async () => {
+          const fl = new FileLedger(dir);
+          try {
+            return await explain(fl, "r1", PINNED_OPTS);
+          } finally {
+            fl.close();
+          }
+        };
+        const readable = await ask();
+        assert.equal(readable.balanced, false);
+        assert.equal(readable.trustRoot.issuerMatches, false);
+
+        const rows = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
+        (rows[0]!.receipt as unknown as { body: { effects: unknown[] } }).body.effects = [null, rows[0]!.row];
+        writeJsonl(join(dir, "effects.jsonl"), rows);
+        const unread = await ask();
+        assert.equal(unread.balanced, false);
+        assert.equal(unread.finding.code, "presented-object-malformed");
+        assert.notEqual(unread.trustRoot.issuerMatches, true);
+      });
+    });
+
+    it("a ledger whose effects hold an entry without a row: an answer for the caller's extract, not a throw", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-rowless-", async (dir) => {
+        const r1 = makeRow("r1", 1_000);
+        writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [r1], { storeReceipts: true });
+        const fl = new FileLedger(dir);
+        try {
+          const sound = await fl.effects();
+          for (const bad of [{ row: null }, {}]) {
+            // FileLedger refuses to load such a line; another ledger may hold one.
+            const ledger = Object.assign(Object.create(fl) as FileLedger, {
+              effects: async () => [...sound, bad as unknown as LedgerEffect],
+            });
+            const res = await explain(ledger, "r1", { ...PINNED_OPTS, extract: signExtract([r1], 0, 5_000) });
+            assert.notEqual(res.finding.code, "extract-settlement-mismatch", JSON.stringify(bad));
+            assert.equal(res.effect?.row.ref, "r1");
+          }
+        } finally {
+          fl.close();
+        }
+      });
+    });
+
+    it("a mismatch adds one to the finding count when the chain is broken too", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-count-", async (work) => {
+        const count = async (name: string, row: EffectRow): Promise<number> => {
+          const dir = join(work, name);
+          const { decisions } = writeCustomLedger(
+            dir,
+            [
+              { ref: "r0", nonce: "n0", decision: "deny", ts: 900 },
+              { ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 },
+            ],
+            [row],
+            { withCheckpoint: false },
+          );
+          writeJsonl(join(dir, "decisions.jsonl"), decisions.slice(1));
+          const fl = new FileLedger(dir);
+          try {
+            const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: signExtract([makeRow("r1", 1_000)], 0, 5_000) });
+            assert.equal(res.finding.code, "receipt-chain-break", name);
+            return Number(/(\d+) finding/.exec(res.finding.summary)?.[1]);
+          } finally {
+            fl.close();
+          }
+        };
+        const base = await count("same-time", makeRow("r1", 1_000));
+        // Only the row's time differs, so the audit itself charges r1 with nothing new.
+        assert.equal(await count("other-time", makeRow("r1", 1_002)), base + 1);
+      });
+    });
+
+    it("a second row for the ref, before or after the real one, is a mismatch with the caller's extract", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-second-row-", async (work) => {
+        const r1 = makeRow("r1", 1_000);
+        const forged = makeRow("r1", 1_000, { effectHash: sha256Text("another effect") });
+        const refused = makeRow("r1", 1_001, { effectClass: "duplicate-effect", effectHash: sha256Text("refused") });
+        const extract = signExtract([r1], 0, 5_000);
+        const ask = async (name: string, rows: EffectRow[], presented: SignedEffectExtract) => {
+          const dir = join(work, name);
+          writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], rows);
+          const fl = new FileLedger(dir);
+          try {
+            return await explain(fl, "r1", { ...PINNED_OPTS, extract: presented });
+          } finally {
+            fl.close();
+          }
+        };
+        assert.notEqual((await ask("sound", [r1], extract)).finding.code, "extract-settlement-mismatch");
+        for (const [name, rows] of [["before", [forged, r1]], ["after", [r1, forged]]] as const) {
+          const res = await ask(name, [...rows], extract);
+          assert.equal(res.balanced, false, name);
+          assert.equal(res.finding.code, "extract-settlement-mismatch", name);
+        }
+        // The ledger's own row for a refused duplicate is no second effect, in either place.
+        for (const [name, presented] of [["refused-row", extract], ["refused-extract", signExtract([refused], 0, 5_000)]] as const) {
+          const res = await ask(name, [r1, refused], presented);
+          assert.notEqual(res.finding.code, "extract-settlement-mismatch", name);
         }
       });
     });
