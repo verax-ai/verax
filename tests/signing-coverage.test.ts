@@ -817,6 +817,27 @@ describe("signing coverage", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("tells two signing calls on one line apart, on the first and on a repeated look", () => {
+    const dir = writeFixture({
+      "packages/proxy/src/two-on-a-line.ts": `import { sign } from "node:crypto";\nexport function both(a: Buffer, b: Buffer, key: string): Buffer[] {\n  return [sign(null, a, key), sign(null, b, key)];\n}\n`,
+    });
+    try {
+      const [first, second, ...rest] = findDirectSigningCalls(dir);
+      assert.ok(first && second);
+      assert.equal(rest.length, 0);
+      assert.equal(first.line, second.line);
+      const at = (site: typeof first) => ({ path: site.path, line: site.line, column: site.column, function: site.function });
+      for (const look of ["first", "repeated"]) {
+        assert.equal(ownerMatchesScanned(dir, at(first), first), true, look);
+        assert.equal(ownerMatchesScanned(dir, at(second), second), true, look);
+        assert.equal(ownerMatchesScanned(dir, at(first), second), false, look);
+        assert.equal(ownerMatchesScanned(dir, at(second), first), false, look);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 function assertFound(dir: string, pred: (site: { path: string; callee: string; function: string }) => boolean): void {
