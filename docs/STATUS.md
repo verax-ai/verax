@@ -2183,8 +2183,7 @@ asked for a record that carries none, so its findings are listed, with
 the fixed id `unnamed-record` in place of the record's nonce. So is any
 other finding whose id is not text or names a record of the ledger; the
 codes that are never about a record keep the id `audit` gave them. When
-both lists are empty `auditContext` is absent, so a sound ledger's
-answer does not change. On a balanced answer
+both lists are empty `auditContext` is absent. On a balanced answer
 with a non-empty `auditContext.findings`, the summary appends
 `; N more finding(s) about the ledger`; `auditContext.warnings` (such as
 `checkpoint-totals-redacted`) does not add to that count.
