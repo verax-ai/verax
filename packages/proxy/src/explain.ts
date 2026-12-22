@@ -637,12 +637,21 @@ function verifiedAllowsOf(
   decisions: readonly SignedDecisionRecord[],
   pinnedKeys: readonly string[] | null,
 ): SignedDecisionRecord[] {
-  return decisions.filter(
-    (r) =>
-      r.claims.ref === ref &&
-      r.claims.decision === "allow" &&
-      (pinnedKeys === null ? verifyDecisionRecord(r) : pinnedKeys.some((key) => verifyDecisionRecord(r, key))),
-  );
+  const verified: SignedDecisionRecord[] = [];
+  for (const record of decisions) {
+    if (record.claims.ref !== ref || record.claims.decision !== "allow") continue;
+    if (pinnedKeys === null) {
+      if (verifyDecisionRecord(record)) verified.push(record);
+      continue;
+    }
+    for (const key of pinnedKeys) {
+      if (verifyDecisionRecord(record, key)) {
+        verified.push(record);
+        break;
+      }
+    }
+  }
+  return verified;
 }
 
 /** `allows` are the verified allows of the ref: a row binds to a signed decision or to none. */

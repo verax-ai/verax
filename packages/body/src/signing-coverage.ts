@@ -69,6 +69,14 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
         "function": "explain"
       },
       {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifiedAllowsOf"
+      },
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifyRecordUnderRecordKeys"
+      },
+      {
         "module": "packages/proxy/src/verify-ledger.ts",
         "function": "verifyLedgerUnchecked"
       }
@@ -186,6 +194,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
       }
     ],
     "verifiers": [
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifyRecordUnderRecordKeys"
+      },
       {
         "module": "packages/proxy/src/verify-ledger.ts",
         "function": "verifyLedgerUnchecked"
@@ -461,6 +473,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
         "function": "explain"
       },
       {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifyRecordUnderRecordKeys"
+      },
+      {
         "module": "packages/proxy/src/verify-ledger.ts",
         "function": "verifyLedgerUnchecked"
       }
@@ -579,6 +595,14 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
       {
         "module": "packages/proxy/src/explain.ts",
         "function": "explain"
+      },
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifiedAllowsOf"
+      },
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifyRecordUnderRecordKeys"
       },
       {
         "module": "packages/proxy/src/verify-ledger.ts",
