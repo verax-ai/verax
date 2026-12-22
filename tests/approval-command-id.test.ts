@@ -22,6 +22,7 @@ import {
   type ApprovalCommand,
 } from "../packages/proxy/src/approvals.ts";
 import { sha256Canonical } from "../packages/proxy/src/hash.ts";
+import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -29,6 +30,7 @@ import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const approvalsUrl = pathToFileURL(join(root, "packages/proxy/src/approvals.ts")).href;
+const inputsUrl = pathToFileURL(join(root, "packages/proxy/src/inputs.ts")).href;
 const ledgerUrl = pathToFileURL(join(root, "packages/proxy/src/ledger.ts")).href;
 const proxyUrl = pathToFileURL(join(root, "packages/proxy/src/proxy.ts")).href;
 const policyUrl = pathToFileURL(join(root, "packages/proxy/src/policy.ts")).href;
@@ -274,6 +276,7 @@ async function holdAndQueue(dir: string, ref: string, ttlMs = 86_400_000): Promi
 
 const CHILD_DRAIN = `
 const { FileLedger } = await import(${JSON.stringify(ledgerUrl)});
+const { inputsLogFor } = await import(${JSON.stringify(inputsUrl)});
 const { drainApprovalCommands, approvalsLogFor, approvePending } = await import(${JSON.stringify(approvalsUrl)});
 const { loadPolicy } = await import(${JSON.stringify(policyUrl)});
 const { createProxy } = await import(${JSON.stringify(proxyUrl)});
@@ -298,6 +301,15 @@ const proxy = createProxy({
   inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
   ...(refuse ? { modelIdentity: async () => ({ id: "m", digest: null, source: "declared", refusal: "model-pin-invalid:m" }) } : {}),
 });
+if (crash === "after-inputs") {
+  const log = inputsLogFor(ledger);
+  const origAppend = log.append.bind(log);
+  log.append = async (...args) => {
+    await origAppend(...args);
+    process.stdout.write("crash-after-inputs\\n");
+    process.exit(1);
+  };
+}
 if (crash === "before-decision" || crash === "after-decision") {
   const origExclusive = ledger.exclusive.bind(ledger);
   ledger.exclusive = async (fn) => origExclusive(async (writer) => {
@@ -452,6 +464,27 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
     await finishDrain(dir);
     const allows = decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator");
     assert.equal(allows.length, 1);
+  });
+
+  it("a crash between the inputs row and the decision lets the next drain write the decision once", async () => {
+    const dir = tempDir("inputs");
+    await holdAndQueue(dir, "hold-inputs");
+    const rows = () => readFileSync(join(dir, "inputs.jsonl"), "utf8").trim().split("\n").length;
+    const held = rows();
+    await crashDrain(dir, "after-inputs");
+    assert.equal(rows(), held + 1, "the inputs row of the allow is on disk");
+    assert.equal(decisionsOf(dir).filter((row) => row.decision === "allow").length, 0);
+    await finishDrain(dir);
+    const allows = decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator");
+    assert.equal(allows.length, 1);
+    const ledger = new FileLedger(dir);
+    try {
+      const allow = (await ledger.decisions()).find((row) => row.claims.reasonCode === "approved-by-operator")!;
+      const row = await inputsLogFor(ledger).get(allow.claims.ref!);
+      assert.equal(sha256Canonical(row), allow.claims.inputsHash);
+    } finally {
+      await ledger.close();
+    }
   });
 
   it("a crash after an allow and before the rest-write writes no second allow", async () => {

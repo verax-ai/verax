@@ -69,7 +69,11 @@ export type DecisionEntry = {
   inputs: DecisionInputs;
   /** The snapshot's digest of `inputs`. The claims carry the same value. */
   inputsHash: string;
-  /** Where the seam writes the inputs row. Absent: the ledger's own inputs log. */
+  /**
+   * Where the seam writes the inputs row: the log the host gave the proxy.
+   * Absent: the ledger's own inputs log. The seam cannot know that a host's log
+   * keeps the row; `verifyLedger` names a record whose row is missing.
+   */
   inputsLog?: InputsLog;
 };
 

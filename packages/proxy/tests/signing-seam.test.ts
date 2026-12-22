@@ -1214,7 +1214,127 @@ describe("one signing seam", () => {
     });
   }
 
-  it("same files: a full workload with rotation produces a verifiable ledger matching the classic format", async () => {
+  for (const kind of ["memory", "file"] as const) {
+    it(`two decisions written at once inside one turn are chained one after the other (${kind})`, async () => {
+      const ledger: MemoryLedger | FileLedger =
+        kind === "memory"
+          ? new MemoryLedger({ recordSigner: RECORD_SIGNER })
+          : new FileLedger(mkdtempSync(join(tmpdir(), "verax-seam-turn-")), { recordSigner: RECORD_SIGNER });
+      try {
+        const profile = ledger.signingProfile();
+        const inputs: DecisionInputs = { principal: { brain: "p", scopes: [] }, inputs: [] };
+        const inputsHash = profile.digest(inputs);
+        await ledger.exclusive(async (writer) => {
+          await Promise.all(["one", "two", "three"].map((ref) => writer.appendDecisionChained(profile, { ref, inputs, inputsHash }, () => claimsFor(ref, inputsHash))));
+        });
+        // A write the turn did not wait for still lands inside it.
+        await ledger.exclusive(async (writer) => {
+          void writer.appendDecisionChained(profile, { ref: "four", inputs, inputsHash }, () => claimsFor("four", inputsHash));
+        });
+        const rows = await ledger.decisions();
+        assert.deepEqual(rows.map((row) => row.claims.ref), ["one", "two", "three", "four"]);
+        rows.forEach((row, i) => assert.equal(row.claims.prevRecordHash, i === 0 ? null : decisionRecordHash(rows[i - 1]!)));
+      } finally {
+        if (ledger instanceof FileLedger) await ledger.close();
+      }
+    });
+
+    it(`inputs changed after the check are not what is written (${kind})`, async () => {
+      const ledger: MemoryLedger | FileLedger =
+        kind === "memory"
+          ? new MemoryLedger({ recordSigner: RECORD_SIGNER })
+          : new FileLedger(mkdtempSync(join(tmpdir(), "verax-seam-snap-")), { recordSigner: RECORD_SIGNER });
+      try {
+        const profile = ledger.signingProfile();
+        const inputs = { principal: "p", inputs: [], args: { id: "checked" } } as unknown as DecisionInputs & { args: { id: string } };
+        const inputsHash = profile.digest(inputs);
+        const entry = { ref: "snap", inputs, inputsHash };
+        const inner = inputsLogFor(ledger);
+        const seen: string[] = [];
+        const append = inner.append.bind(inner);
+        inner.append = async (ref, row, hash) => {
+          inputs.args.id = "changed";
+          entry.ref = "other";
+          seen.push(JSON.stringify(row));
+          return append(ref, row, hash);
+        };
+        const result = await ledger.appendDecisionChained(profile, entry, () => claimsFor("snap", inputsHash));
+        assert.equal(result.ref, "snap");
+        assert.deepEqual(seen, [JSON.stringify({ principal: "p", inputs: [], args: { id: "checked" } })]);
+        const row = await inner.get("snap");
+        assert.equal(profile.digest(row), inputsHash);
+      } finally {
+        if (ledger instanceof FileLedger) await ledger.close();
+      }
+    });
+  }
+
+  it("hold() then load() after the lock went to another instance reads no key and no file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-seam-handoff-"));
+    let loads = 0;
+    const held = FileLedger.hold(dir, {
+      loadRecordSigner: () => {
+        loads += 1;
+        return RECORD_SIGNER;
+      },
+    });
+    const lock = join(dir, "ledger.lock");
+    const mine = JSON.parse(readFileSync(lock, "utf8")) as { token: string };
+    const theirs = `${JSON.stringify({ ...mine, token: "another-instance" })}\n`;
+    writeFileSync(lock, theirs);
+    const before = readdirSync(dir).sort();
+    assert.throws(() => held.load(), /^Error: ledger-lost-lock$/);
+    assert.equal(loads, 0);
+    assert.deepEqual(readdirSync(dir).sort(), before);
+    assert.equal(readFileSync(lock, "utf8"), theirs, "the other instance keeps its lock");
+    await held.close();
+    assert.equal(readFileSync(lock, "utf8"), theirs);
+  });
+
+  it("load() whose lock goes to another instance while the files are read asks for no key", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-seam-handoff-mid-"));
+    let loads = 0;
+    const held = FileLedger.hold(dir, {
+      loadRecordSigner: () => {
+        loads += 1;
+        return RECORD_SIGNER;
+      },
+    });
+    const lock = join(dir, "ledger.lock");
+    const theirs = `${JSON.stringify({ ...(JSON.parse(readFileSync(lock, "utf8")) as object), token: "another-instance" })}\n`;
+    const inner = held as unknown as { loadCaches(): void };
+    const read = inner.loadCaches.bind(held);
+    inner.loadCaches = () => {
+      read();
+      writeFileSync(lock, theirs);
+    };
+    assert.throws(() => held.load(), /^Error: ledger-lost-lock$/);
+    assert.equal(loads, 0);
+    assert.equal(readFileSync(lock, "utf8"), theirs, "the other instance keeps its lock");
+    await held.close();
+  });
+
+  it("a host's own inputs log that keeps nothing leaves a record verify refuses", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-seam-host-log-"));
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    const profile = ledger.signingProfile();
+    const inputs: DecisionInputs = { principal: { brain: "p", scopes: [] }, inputs: [] };
+    const inputsHash = profile.digest(inputs);
+    try {
+      await ledger.appendDecisionChained(
+        profile,
+        { ref: "gone", inputs, inputsHash, inputsLog: { append: async () => {}, get: async () => null } },
+        () => claimsFor("gone", inputsHash),
+      );
+    } finally {
+      await ledger.close();
+    }
+    const verified = await verifyLedger(dir, { publicKeyPem: RECORD_SIGNER.publicKeyPem });
+    assert.equal(verified.ok, false);
+    assert.match(verified.problems.join("\n"), /inputs row missing: record 0 \(ref gone\)/);
+  });
+
+  it("a workload over every decision writer, with rotation, verifies", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-seam-full-rotate-"));
     const fixedWall = 1_700_000_000_000;
     const origNow = Date.now;

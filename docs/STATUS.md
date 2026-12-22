@@ -2075,8 +2075,13 @@ the ledger lock is taken and the ledger is loaded), and no decision
 writer holds that key or calls `inputsLog.append` or
 `signDecisionRecord`. Inside the ledger's queue turn, the inputs row is
 written in the same turn as its decision record, after the profile,
-key, claims and inputs checks pass, and a refused append writes nothing
-durable. The ledger stays classic (Ed25519 and SHA-256) and the files
+key, claims and inputs checks pass; an append one of those checks
+refuses writes nothing durable. A failure or a crash after the inputs
+row can leave a row no record names, which `verify` does not count as a
+fault. Appends begun together inside one `exclusive` turn are chained
+one after the other. A host that gives the proxy its own `inputsLog`
+answers for keeping the row: `verify` reports a record without one. The
+ledger stays classic (Ed25519 and SHA-256) and the files
 and line formats on disk do not change. Guard: `signing-seam`,
 `ledger-close`, `approve-cli`, `signing-coverage`.
 

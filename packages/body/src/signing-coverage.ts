@@ -58,7 +58,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -84,7 +84,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -110,7 +110,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -180,7 +180,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -385,7 +385,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -450,7 +450,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -476,7 +476,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -542,7 +542,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -564,7 +564,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signing-profile.ts",
-        "line": 121,
+        "line": 125,
         "column": 10,
         "function": "sealDecision"
       }
@@ -590,7 +590,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2228,
+        "line": 2266,
         "column": 10,
         "function": "signWindow"
       }

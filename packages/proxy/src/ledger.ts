@@ -616,6 +616,35 @@ function copyRecordSigner(signer: RecordSigner | undefined): RecordSigner | null
   return Object.freeze({ publicKeyPem: signer.publicKeyPem, privateKeyPem: signer.privateKeyPem });
 }
 
+/**
+ * The seam's own copy of what a writer hands it. The inputs are checked against
+ * their hash, written and indexed at three moments with waits between them; a
+ * caller that changes its object in the meantime does not change the row.
+ */
+function ownEntry(entry: DecisionEntry): DecisionEntry {
+  const { ref, inputs, inputsHash, inputsLog } = entry;
+  return { ref, inputs: structuredClone(inputs), inputsHash, ...(inputsLog ? { inputsLog } : {}) };
+}
+
+/**
+ * Runs `fn` with a writer whose appends go one after the other, so two begun at
+ * once are chained and not both built on one tail. The turn ends when the last
+ * append begun in it has ended, also one `fn` did not wait for.
+ */
+async function inOneTurn<T>(fn: (writer: LedgerWriter) => Promise<T>, writer: LedgerWriter): Promise<T> {
+  const turn = new SerialQueue();
+  try {
+    return await fn({
+      signingProfile: () => writer.signingProfile(),
+      appendDecisionChained: (profile, entry, build) => turn.enqueue(() => writer.appendDecisionChained(profile, entry, build)),
+      appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
+        turn.enqueue(() => writer.appendEffect(row, witnessClass, resultHash, externalReceipt)),
+    });
+  } finally {
+    await turn.drain();
+  }
+}
+
 export class MemoryLedger implements Ledger {
   readonly permissionCheck: PermissionCheck = "owner-only";
   effectSigner?: EffectSigner;
@@ -689,9 +718,10 @@ export class MemoryLedger implements Ledger {
     if (profile !== this.signingProfile()) throw new Error(PROFILE_CHANGED);
     const signer = this.#recordSigner;
     if (!signer) throw new Error(RECORD_SIGNER_MISSING);
+    const own = ownEntry(entry);
     const last = this._decisions[this._decisions.length - 1];
-    const signed = sealDecision(profile, signer, entry, last ? profile.identity(last) : null, build);
-    await (entry.inputsLog ?? inputsLogFor(this)).append(entry.ref, entry.inputs, entry.inputsHash);
+    const signed = sealDecision(profile, signer, own, last ? profile.identity(last) : null, build);
+    await (own.inputsLog ?? inputsLogFor(this)).append(own.ref, own.inputs, own.inputsHash);
     this._decisions.push(signed);
     const row = indexRowOf(signed);
     if (row) {
@@ -699,13 +729,13 @@ export class MemoryLedger implements Ledger {
       noteReauth(this.reauthByHash, row);
       noteCounted(this.countedAt, row);
     }
-    return { ref: entry.ref, recordHash: profile.identity(signed), profile };
+    return { ref: own.ref, recordHash: profile.identity(signed), profile };
   }
 
   /** One turn of this ledger's queue: read a cursor and append without a second writer seeing the same cursor. */
   async exclusive<T>(fn: (writer: LedgerWriter) => Promise<T>): Promise<T> {
     return this.q.enqueue(() =>
-      fn({
+      inOneTurn(fn, {
         signingProfile: () => this.signingProfile(),
         appendDecisionChained: (profile, entry, build) => this.appendDecisionChainedUnlocked(profile, entry, build),
         appendEffect: (row, witnessClass, resultHash, externalReceipt) => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
@@ -1019,10 +1049,13 @@ export class FileLedger implements Ledger {
 
   private finishLoad(): void {
     try {
+      // `hold` may have been long ago: the lock can be another instance's now.
+      this.assertLockHeld();
       this.loadCaches();
       // The key is read only once the lock is ours and the ledger is read: an
       // open the lock refuses or a `hold` alone never calls the loader.
       if (this.#loadRecordSigner) {
+        this.assertLockHeld();
         const load = this.#loadRecordSigner;
         this.#loadRecordSigner = null;
         this.#recordSigner = copyRecordSigner(load());
@@ -1560,6 +1593,10 @@ export class FileLedger implements Ledger {
 
   private assertOwned(): void {
     this.assertLoaded();
+    this.assertLockHeld();
+  }
+
+  private assertLockHeld(): void {
     if (this.lost || !this.ownsLock()) {
       this.markLost();
       throw new Error("ledger-lost-lock");
@@ -1737,20 +1774,21 @@ export class FileLedger implements Ledger {
     if (profile !== this.signingProfile()) throw new Error(PROFILE_CHANGED);
     const signer = this.#recordSigner;
     if (!signer) throw new Error(RECORD_SIGNER_MISSING);
+    const own = ownEntry(entry);
     const prev = await this.lastDecisionHashUnlocked();
-    const signed = sealDecision(profile, signer, entry, prev, build);
+    const signed = sealDecision(profile, signer, own, prev, build);
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     // A crash after this row and before the record leaves a row no record
     // names. Readers find a row from a record's ref and inputsHash, so it is never read.
     // Admit only this inputs append (not `build` or the whole turn), so a turn
     // accepted before `close` still lands its row while a `build` cannot start
     // new writes after close.
-    const inputsLog = entry.inputsLog ?? inputsLogFor(this);
-    await admitLedgerWrites(this, () => inputsLog.append(entry.ref, entry.inputs, entry.inputsHash));
+    const inputsLog = own.inputsLog ?? inputsLogFor(this);
+    await admitLedgerWrites(this, () => inputsLog.append(own.ref, own.inputs, own.inputsHash));
     const line = lineOf(signed);
     const recordHash = profile.identity(signed);
     const row = indexRowOf(signed);
-    const built = this.buildIndexForDecision(row, entry.inputs);
+    const built = this.buildIndexForDecision(row, own.inputs);
     this.assertOwned();
     await appendDurable(this.decisionsPath, line, () => {
       this.tailHash = recordHash;
@@ -1767,7 +1805,7 @@ export class FileLedger implements Ledger {
     await this.pulse("decisions.jsonl", line);
     if (built) await this.writeIndexLine(built.text);
     await this.maybeRotate();
-    return { ref: entry.ref, recordHash, profile };
+    return { ref: own.ref, recordHash, profile };
   }
 
   /** One turn of this ledger's queue: read a cursor and append without a second writer seeing the same cursor. */
@@ -1775,7 +1813,7 @@ export class FileLedger implements Ledger {
     this.assertAccepting();
     return this.q.enqueue(() =>
       admitLedgerWrites(this, () =>
-        fn({
+        inOneTurn(fn, {
           signingProfile: () => this.signingProfile(),
           appendDecisionChained: (profile, entry, build) => this.appendDecisionChainedUnlocked(profile, entry, build),
           appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
