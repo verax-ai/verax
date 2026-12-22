@@ -2042,8 +2042,9 @@ code, names `x` in `finding.detail`, and adds one to the finding count.
 4096 rows still throw `audit-too-large`.
 
 When `audit` cannot read its input (for example an extract, stored or
-presented by the caller, with a row that is `null`), it checks no record
-and no signature. `explain` then never answers `balanced`: `finding.code`
+presented by the caller, with a row that is `null` or with `effects` that
+are no list, whatever `length` they claim), it checks no record and no
+signature. `explain` then never answers `balanced`: `finding.code`
 is `presented-object-malformed` and `finding.detail` says that no report
 could be computed, unless an earlier code decides (then the detail is
 that code's and `auditContext` lists this finding), the finding count
@@ -2061,9 +2062,9 @@ for the explained ref only when the inputs log it reads (the caller's
 record's signed `inputsHash` (not a fallback row for the ref) and that
 document carries `resultOf`, `resultRecordIsMismatch` is false for the
 effect the answer shows, no other row of the call has another result
-hash or class, the
-finding's reading for the explained ref is `by: "nonce"` for that
-record (an aggregate finding is never dropped), no other decision
+hash or class (a refused duplicate's row aside, which keeps the hash of
+its own attempt), the finding's reading for the explained ref is
+`by: "nonce"` for that record (an aggregate finding is never dropped), no other decision
 record of any decision carries that nonce, the named call has a row
 among the reconciled rows that is not a refused duplicate's, every
 decision record of the ledger

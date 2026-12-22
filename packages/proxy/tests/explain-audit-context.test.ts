@@ -2425,9 +2425,7 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
           const broken = await ask();
           assert.equal(broken.finding.code, "receipt-chain-break", nonce);
           assert.match(broken.finding.summary, /2 finding\(s\) → FAIL/, nonce);
-          if (nonce !== "input") {
-            assert.deepEqual(broken.finding.auditContext?.findings, [{ code: "presented-object-malformed", id: "input" }]);
-          }
+          assert.deepEqual(broken.finding.auditContext?.findings, [{ code: "presented-object-malformed", id: "input" }], nonce);
         });
       }
     });
@@ -2518,21 +2516,32 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       });
     });
 
-    it("a stored receipt whose row count cannot be read: an answer, not a throw", async () => {
+    it("effects that are no list: an answer, not a throw, whatever their length says", async () => {
       delete process.env.VERAX_RECORD_PUBKEY_PIN;
       await withTempDir("verax-p0c-length-", async (dir) => {
         writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [makeRow("r1", 1_000)], {
           storeReceipts: true,
         });
         const rows = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
-        for (const length of [{ toString: null }, "x", null, { valueOf: null, toString: null }]) {
-          (rows[0]!.receipt as unknown as { body: { effects: unknown } }).body.effects = { length };
-          writeJsonl(join(dir, "effects.jsonl"), rows);
+        const sound = structuredClone(rows[0]!.receipt!);
+        const lengths: unknown[] = [{ toString: null }, "x", null, { valueOf: null, toString: null }, "4097", ["5000"], "1e9", 4_097, 1, 0];
+        for (const effects of [...lengths.map((length) => ({ length })), {}, "", "x", 0, 5, false, true] as unknown[]) {
+          const bad = { ...sound, body: { ...sound.body, effects } } as unknown as SignedEffectExtract;
           const fl = new FileLedger(dir);
           try {
-            const res = await explain(fl, "r1", PINNED_OPTS);
-            assert.equal(res.balanced, false, JSON.stringify(length));
-            assert.equal(res.finding.code, "presented-object-malformed", JSON.stringify(length));
+            const stored = Object.assign(Object.create(fl) as FileLedger, {
+              effects: async () => [{ ...rows[0]!, receipt: bad }],
+            });
+            for (const [name, run] of [
+              ["stored", () => explain(stored, "r1", PINNED_OPTS)],
+              ["presented", () => explain(fl, "r1", { ...PINNED_OPTS, extract: bad })],
+            ] as const) {
+              const res = await run();
+              const label = `${name} ${JSON.stringify(effects)}`;
+              assert.equal(res.balanced, false, label);
+              assert.equal(res.finding.code, "presented-object-malformed", label);
+              assert.equal(res.trustRoot.issuerMatches, null, label);
+            }
           } finally {
             fl.close();
           }

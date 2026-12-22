@@ -575,17 +575,21 @@ function verifyCheckpointUnderRecordKeys(
   return false;
 }
 
+/** Whether an extract carries `effects` that are no list. `audit` reads a missing or null one as empty. */
+function effectsAreNoList(extract: unknown): boolean {
+  const rows = (extract as { body?: { effects?: unknown } | null } | null | undefined)?.body?.effects;
+  return rows !== undefined && rows !== null && !Array.isArray(rows);
+}
+
 /**
- * The row count `audit` bounds on the decision profile, read the way it reads
- * it: the `length` of `body.effects ?? []`, whether or not that is an array.
- * A length that is no number is within no bound; `audit` says what is wrong with it.
+ * The extract as `audit` gets it. `audit` bounds on the `length` of `effects`
+ * before it looks at them, so any object with a `length` could make it throw.
+ * Effects that are no list are handed over as one unreadable row: the same
+ * refusal, as an answer.
  */
-function presentedExtractRowCount(extract: unknown): number {
-  if (!extract) return 0;
-  const body = (extract as { body?: unknown }).body;
-  if (body === undefined || body === null) return 0;
-  const { length } = ((body as { effects?: unknown }).effects ?? []) as { length?: unknown };
-  return typeof length === "number" ? length : Number.NaN;
+function extractForAudit<T extends object>(extract: T): T {
+  if (!effectsAreNoList(extract)) return extract;
+  return { ...extract, body: { ...(extract as { body?: object }).body, effects: [null] } };
 }
 
 function withinAuditBounds(
@@ -598,7 +602,8 @@ function withinAuditBounds(
     records.length <= AUDIT_MAX_RECEIPTS &&
     checkpoints.length <= AUDIT_MAX_CHECKPOINTS &&
     effects.length <= AUDIT_MAX_SETTLEMENTS &&
-    presentedExtractRowCount(presentedExtract) <= AUDIT_MAX_SETTLEMENTS
+    !effectsAreNoList(presentedExtract) &&
+    (extractEffectRows(presentedExtract)?.length ?? 0) <= AUDIT_MAX_SETTLEMENTS
   );
 }
 
@@ -801,7 +806,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     settlements: effects.map((e) => e.row),
     profile: DECISION_PROFILE,
     ...(auditIssuerTrust ? { issuerTrust: auditIssuerTrust } : {}),
-    ...(presentedExtract ? { extract: presentedExtract } : {}),
+    ...(presentedExtract ? { extract: extractForAudit(presentedExtract) } : {}),
     // On DECISION_PROFILE RailTrustPin pins the effect-extract signer.
     ...(thirdPartyVerified && presentedExtract === effect?.receipt
       ? { trust: { publicKeyPem: thirdPartyTrust!.publicKeyPem } } : {}),
@@ -884,7 +889,13 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           ? roleCheck.acceptedRecords
           : verifyRecordsUnderKeys(decisions, usableRecordKeys).accepted;
   const reconciledRows = reconciledRowsForAudit(effects, presentedExtract);
-  const allReadings = classifyAuditFindings(allRaw, acceptedRecords, decisions, reconciledRows);
+  // An audit that could not read its input counts no record and checks nothing,
+  // so nothing below may read as a pass. The explained record is always in it.
+  // Its finding is about the input, also where a record's nonce equals the id.
+  const auditNotRun = report.counts.receipts.submitted === 0;
+  const allReadings = classifyAuditFindings(allRaw, acceptedRecords, decisions, reconciledRows).map(
+    (readings, index) => (auditNotRun && index < report.findings.length ? NON_RECORD_READING : readings),
+  );
   // What another record signs is known only when it verifies and links, so a
   // result record's walk takes the whole ledger. The chain answer stays the
   // one for the records up to the explained one.
@@ -1023,10 +1034,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     effect,
     effects,
   );
-  // An audit that could not read its input counts no record and checks nothing,
-  // so nothing below may read as a pass. The explained record is always in it.
-  const auditNotRun = report.counts.receipts.submitted === 0;
-  // It can also run and refuse the extract's body. Then it compares no row with
+  // The audit can also run and refuse the extract's body. Then it compares no row with
   // any record, and a changed effect would go unseen.
   const uncheckedFinding: Finding | null = auditNotRun
     ? (report.findings[0] ?? null)
@@ -1046,7 +1054,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     // A finding's id is as the record wrote it: another record's nonce, or no text at all.
     const id: unknown = entry.finding.id;
     const aboutNoRecord =
-      NON_RECORD_CODES.has(entry.finding.code) ||
+      entry.readings === NON_RECORD_READING ||
       (entry.readings.every((r) => r.records.length === 0) && !recordNames.has(id));
     return { code: entry.finding.code, id: typeof id === "string" && aboutNoRecord ? id : UNNAMED_RECORD_ID };
   };
@@ -1128,17 +1136,15 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
                 : extractSettlementMismatch
                   ? extractSettlementDetail
                   : null));
-  // The unchecked audit's finding can carry the record's nonce as its id. It is counted once, below.
-  const refFindingCount = (refFindings as readonly unknown[]).filter((f) => f !== uncheckedFinding).length;
   const findingCount =
     (chainBreak
-      ? Math.max(refFindingCount, 1)
-      : refFindingCount +
+      ? Math.max(refFindings.length, 1)
+      : refFindings.length +
         (issuerMismatch && pinned ? 1 : 0) +
         (inputsMismatch ? 1 : 0) +
         (inputsMissing ? 1 : 0) +
         (resultMismatch ? 1 : 0) +
-        (haltedUnbound && refFindingCount === 0 ? 1 : 0)) +
+        (haltedUnbound && refFindings.length === 0 ? 1 : 0)) +
     (effectsUnchecked ? 1 : 0) +
     (extractSettlementMismatch ? 1 : 0);
   const guarantee = guaranteeWithConditions(report.guarantee, conditions);

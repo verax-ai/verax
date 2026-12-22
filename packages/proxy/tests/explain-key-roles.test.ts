@@ -1618,7 +1618,7 @@ describe("explain classic key roles", () => {
           "role check must make 0 verifications above 4096 stored third-party extract rows",
         );
 
-        // Rows that are not an array are bounded by the length `audit` reads from them
+        // Rows that are not an array are no row list, whatever length they claim: an answer, with no role check
         const extractRowsNotArray = {
           ...extractAtLimit,
           body: { ...extractAtLimit.body, effects: { length: AUDIT_MAX_SETTLEMENTS + 1 } },
@@ -1637,7 +1637,9 @@ describe("explain classic key roles", () => {
             ],
           ] as const) {
             const before = getRoleVerificationCount();
-            await assert.rejects(run, /audit-too-large: settlements 4097 > 4096/, `${name} ${reportLeftOut}`);
+            const res = await run();
+            assert.equal(res.balanced, false, `${name} ${reportLeftOut}`);
+            assert.equal(res.finding.code, "presented-object-malformed", `${name} ${reportLeftOut}`);
             assert.equal(
               getRoleVerificationCount() - before,
               0,
