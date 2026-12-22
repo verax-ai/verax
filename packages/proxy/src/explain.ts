@@ -10,7 +10,7 @@ import {
 } from "@cedulon/audit";
 import { verifyCheckpointUnderPin, type SignedCheckpoint } from "@cedulon/checkpoint";
 import { findDecisionRecordChainBreak, verifyDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
-import { toSpkiDer } from "@cedulon/cose";
+import { coseDecodeRefusalHex, toSpkiDer } from "@cedulon/cose";
 import {
   approvalHasAllow,
   approvalsLogFor,
@@ -133,20 +133,6 @@ function auditedRows(
   return rows;
 }
 
-function dropResultRecordMissingEffect(
-  findings: Finding[],
-  record: SignedDecisionRecord,
-  resultOf: string | undefined,
-  effect: LedgerEffect | null,
-): Finding[] {
-  if (typeof resultOf !== "string" || !effect || effect.row.ref !== resultOf) return findings;
-  if (typeof effect.resultHash === "string" && record.claims.requestHash !== effect.resultHash) {
-    return findings;
-  }
-  const ref = record.claims.ref;
-  return findings.filter((finding) => !(finding.id === ref && finding.code === "receipt-without-settlement"));
-}
-
 function dropBoundHaltedClassMismatch(
   findings: Finding[],
   decisions: SignedDecisionRecord[],
@@ -239,9 +225,187 @@ function isUsableCheckpointKey(pem: string | null | undefined): pem is string {
   }
 }
 
+export type FindingReading = {
+  by: "ref" | "row" | "nonce";
+  ref: string | null;
+  records: SignedDecisionRecord[];
+};
+
+export type AuditFindingLike = {
+  code: string;
+  id: string;
+  detail?: string;
+  severity?: "fail" | "warn";
+  needs?: Finding["needs"];
+};
+
+const REF_OR_ROW_CODES = new Set([
+  "duplicate-ref",
+  "effect-mismatch",
+  "effect-class-mismatch",
+  "effect-without-decision",
+  "effect-against-refusal",
+]);
+
+const ACCEPTED_REQUIRED_CODES = new Set([
+  ...REF_OR_ROW_CODES,
+  "decision-without-effect",
+  "boundary-deferred",
+]);
+
+function recordRefOf(record: SignedDecisionRecord): string | null {
+  return typeof record.claims.ref === "string" ? record.claims.ref : null;
+}
+
+/**
+ * Maps every raw finding of one `audit` call (or of `checkClassicKeyRoles`) to
+ * its readings from the accepted records, all decision records, the reconciled
+ * rows and the count of findings — never by guessing from `id` or parsing
+ * `detail`.
+ */
+export function classifyAuditFindings(
+  findings: readonly AuditFindingLike[],
+  acceptedRecords: readonly SignedDecisionRecord[],
+  allRecords: readonly SignedDecisionRecord[],
+  rows: ReadonlyArray<{ ref: string }>,
+): FindingReading[][] {
+  const rowCountByRef = new Map<string, number>();
+  for (const row of rows) {
+    if (typeof row.ref !== "string") continue;
+    rowCountByRef.set(row.ref, (rowCountByRef.get(row.ref) ?? 0) + 1);
+  }
+
+  const acceptedAllowsByRef = new Map<string, SignedDecisionRecord[]>();
+  const acceptedAllowsByNonce = new Map<string, SignedDecisionRecord[]>();
+  for (const rec of acceptedRecords) {
+    if (rec.claims.decision !== "allow") continue;
+    const rRef = recordRefOf(rec);
+    if (rRef !== null) {
+      const list = acceptedAllowsByRef.get(rRef);
+      if (list) list.push(rec);
+      else acceptedAllowsByRef.set(rRef, [rec]);
+    }
+    if (typeof rec.claims.nonce === "string") {
+      const list = acceptedAllowsByNonce.get(rec.claims.nonce);
+      if (list) list.push(rec);
+      else acceptedAllowsByNonce.set(rec.claims.nonce, [rec]);
+    }
+  }
+
+  const allRecordsByNonce = new Map<string, SignedDecisionRecord[]>();
+  for (const rec of allRecords) {
+    if (typeof rec.claims.nonce !== "string") continue;
+    const list = allRecordsByNonce.get(rec.claims.nonce);
+    if (list) list.push(rec);
+    else allRecordsByNonce.set(rec.claims.nonce, [rec]);
+  }
+
+  const dweSeenById = new Map<string, number>();
+
+  const refOrRowReading = (targetRef: string): FindingReading[] => {
+    const allows = acceptedAllowsByRef.get(targetRef) ?? [];
+    if (allows.length > 0) {
+      return [{ by: "ref", ref: targetRef, records: [...allows] }];
+    }
+    return [{ by: "row", ref: targetRef, records: [] }];
+  };
+
+  return findings.map((finding): FindingReading[] => {
+    if (REF_OR_ROW_CODES.has(finding.code)) {
+      return refOrRowReading(finding.id);
+    }
+
+    if (finding.code === "decision-without-effect") {
+      const id = finding.id;
+      const seen = dweSeenById.get(id) ?? 0;
+      dweSeenById.set(id, seen + 1);
+      const allowsForRef = acceptedAllowsByRef.get(id) ?? [];
+      const k = allowsForRef.length;
+      const m = rowCountByRef.get(id) ?? 0;
+      const aggregateCount = k > m && m > 0 ? 1 : 0;
+      if (aggregateCount === 1 && seen === 0) {
+        return [{ by: "ref", ref: id, records: [...allowsForRef] }];
+      }
+      const nonceZeroRowAllows = (acceptedAllowsByNonce.get(id) ?? []).filter((rec) => {
+        const rRef = recordRefOf(rec);
+        return rRef === null || (rowCountByRef.get(rRef) ?? 0) === 0;
+      });
+      if (nonceZeroRowAllows.length > 0) {
+        return nonceZeroRowAllows.map((rec) => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] }));
+      }
+      const fallback: FindingReading[] = [{ by: "ref", ref: id, records: [...allowsForRef] }];
+      for (const rec of allRecordsByNonce.get(id) ?? []) {
+        fallback.push({ by: "nonce", ref: recordRefOf(rec), records: [rec] });
+      }
+      return fallback;
+    }
+
+    if (finding.code === "boundary-deferred") {
+      if (finding.needs?.evidence === "receipts") {
+        const rowRef = typeof finding.needs.ref === "string" ? finding.needs.ref : finding.id;
+        return refOrRowReading(rowRef);
+      }
+      const needRef = finding.needs?.ref;
+      const matching = (acceptedAllowsByNonce.get(finding.id) ?? []).filter((rec) =>
+        typeof needRef === "string" ? rec.claims.ref === needRef : true,
+      );
+      if (typeof needRef === "string") {
+        return [{ by: "nonce", ref: needRef, records: [...matching] }];
+      }
+      if (matching.length > 0) {
+        return matching.map((rec) => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] }));
+      }
+      return [{ by: "nonce", ref: null, records: [] }];
+    }
+
+    if (finding.code === "extract-scope-mismatch") {
+      if ((rowCountByRef.get(finding.id) ?? 0) > 0) {
+        return [{ by: "row", ref: finding.id, records: [] }];
+      }
+      return [{ by: "row", ref: null, records: [] }];
+    }
+
+    const matches = allRecordsByNonce.get(finding.id) ?? [];
+    if (matches.length > 0) {
+      return matches.map((rec) => ({ by: "nonce", ref: recordRefOf(rec), records: [rec] }));
+    }
+    return [{ by: "nonce", ref: null, records: [] }];
+  });
+}
+
+function reconciledRowsForAudit(
+  effects: readonly LedgerEffect[],
+  presentedExtract: unknown,
+): ReadonlyArray<{ ref: string }> {
+  if (presentedExtract && typeof presentedExtract === "object") {
+    const body = (presentedExtract as { body?: { effects?: unknown } }).body;
+    const rows = body?.effects;
+    return Array.isArray(rows) ? (rows as ReadonlyArray<{ ref: string }>) : [];
+  }
+  return effects.map((e) => e.row);
+}
+
+function isExemptResultMissingEffect(
+  finding: AuditFindingLike,
+  readings: readonly FindingReading[],
+  record: SignedDecisionRecord,
+  explainedRef: string,
+  validResultRecord: boolean,
+  uniqueRecordNonce: boolean,
+): boolean {
+  if (!validResultRecord || !uniqueRecordNonce) return false;
+  if (finding.code !== "decision-without-effect") return false;
+  if (finding.id !== record.claims.nonce) return false;
+  const forRef = readings.filter((r) => r.ref === explainedRef);
+  return (
+    forRef.length > 0 &&
+    forRef.every((r) => r.by === "nonce" && r.records.length === 1 && r.records[0] === record)
+  );
+}
+
 let classicRoleVerifications = 0;
 
-/** Read-only count of signature verifications run by `checkClassicKeyRoles`. */
+/** Read-only count of signature verifications run by record verification and `checkClassicKeyRoles`. */
 export function classicKeyRoleVerificationCount(): number {
   return classicRoleVerifications;
 }
@@ -255,6 +419,26 @@ function verifyRecordUnderRecordKeys(
     if (verifyDecisionRecord(record, key)) return true;
   }
   return false;
+}
+
+function verifyRecordsUnderKeys(
+  records: readonly SignedDecisionRecord[],
+  usableKeys: readonly string[],
+): { accepted: SignedDecisionRecord[]; rejected: SignedDecisionRecord[] } {
+  const accepted: SignedDecisionRecord[] = [];
+  const rejected: SignedDecisionRecord[] = [];
+  if (usableKeys.length === 0) {
+    rejected.push(...records);
+    return { accepted, rejected };
+  }
+  for (const record of records) {
+    if (verifyRecordUnderRecordKeys(record, usableKeys)) {
+      accepted.push(record);
+    } else {
+      rejected.push(record);
+    }
+  }
+  return { accepted, rejected };
 }
 
 function verifyCheckpointUnderRecordKeys(
@@ -294,40 +478,28 @@ function withinAuditBounds(
   );
 }
 
-/**
- * Holds decision records to the record keys and checkpoints to the checkpoint
- * key by signature alone; the key an object carries decides nothing.
- * Returns `widen: true` only when every record verifies under at least one
- * usable record key and every checkpoint verifies under a usable Ed25519
- * checkpoint key. An object that fails its role and verifies under a key of
- * the other role emits `classic-key-role-mismatch`. An object that verifies
- * under no key emits no new finding.
- */
-export function checkClassicKeyRoles(
+function checkClassicKeyRolesDetailed(
   records: readonly SignedDecisionRecord[],
   checkpoints: readonly SignedCheckpoint[],
   recordKeys: readonly string[],
   checkpointKey: string | null,
-): { widen: boolean; findings: ClassicKeyRoleFinding[] } {
-  if (checkpoints.length === 0) return { widen: false, findings: [] };
+): { widen: boolean; findings: ClassicKeyRoleFinding[]; acceptedRecords: SignedDecisionRecord[] | null } {
+  if (checkpoints.length === 0) return { widen: false, findings: [], acceptedRecords: null };
   const usableRecordKeys = recordKeys.filter((key) => typeof key === "string" && toSpkiDer(key) !== null);
   if (usableRecordKeys.length === 0 || !isUsableCheckpointKey(checkpointKey)) {
-    return { widen: false, findings: [] };
+    return { widen: false, findings: [], acceptedRecords: null };
   }
-  let allOk = true;
+  const { accepted, rejected } = verifyRecordsUnderKeys(records, usableRecordKeys);
+  let allOk = rejected.length === 0;
   const findings: ClassicKeyRoleFinding[] = [];
-  for (const record of records) {
-    const verifiesAsRecord = verifyRecordUnderRecordKeys(record, usableRecordKeys);
-    if (!verifiesAsRecord) {
-      allOk = false;
-      classicRoleVerifications += 1;
-      if (verifyDecisionRecord(record, checkpointKey)) {
-        findings.push({
-          code: "classic-key-role-mismatch",
-          id: record.claims.nonce,
-          detail: `decision record nonce=${record.claims.nonce} verifies under the checkpoint key instead of a pinned record key`,
-        });
-      }
+  for (const record of rejected) {
+    classicRoleVerifications += 1;
+    if (verifyDecisionRecord(record, checkpointKey)) {
+      findings.push({
+        code: "classic-key-role-mismatch",
+        id: record.claims.nonce,
+        detail: `decision record nonce=${record.claims.nonce} verifies under the checkpoint key instead of a pinned record key`,
+      });
     }
   }
   for (const cp of checkpoints) {
@@ -344,7 +516,26 @@ export function checkClassicKeyRoles(
       }
     }
   }
-  return { widen: allOk, findings };
+  return { widen: allOk, findings, acceptedRecords: accepted };
+}
+
+/**
+ * Holds decision records to the record keys and checkpoints to the checkpoint
+ * key by signature alone; the key an object carries decides nothing.
+ * Returns `widen: true` only when every record verifies under at least one
+ * usable record key and every checkpoint verifies under a usable Ed25519
+ * checkpoint key. An object that fails its role and verifies under a key of
+ * the other role emits `classic-key-role-mismatch`. An object that verifies
+ * under no key emits no new finding.
+ */
+export function checkClassicKeyRoles(
+  records: readonly SignedDecisionRecord[],
+  checkpoints: readonly SignedCheckpoint[],
+  recordKeys: readonly string[],
+  checkpointKey: string | null,
+): { widen: boolean; findings: ClassicKeyRoleFinding[] } {
+  const { widen, findings } = checkClassicKeyRolesDetailed(records, checkpoints, recordKeys, checkpointKey);
+  return { widen, findings };
 }
 
 /**
@@ -475,8 +666,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const withinBounds = withinAuditBounds(decisions, checkpoints, effects, presentedExtract);
   const roleCheck =
     hasUsableRecordKey && checkpoints.length > 0 && withinBounds
-      ? checkClassicKeyRoles(decisions, checkpoints, issuerKeys, chosenCheckpointKey)
-      : { widen: false, findings: [] as ClassicKeyRoleFinding[] };
+      ? checkClassicKeyRolesDetailed(decisions, checkpoints, issuerKeys, chosenCheckpointKey)
+      : { widen: false, findings: [] as ClassicKeyRoleFinding[], acceptedRecords: null };
   const auditIssuerTrust: IssuerTrustPin | undefined =
     withinBounds && checkpointLinesSkipped === 0 && roleCheck.widen && issuerTrust && chosenCheckpointKey !== null
       ? { publicKeyPem: [...issuerKeys, chosenCheckpointKey] }
@@ -492,6 +683,39 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     ...(thirdPartyVerified && presentedExtract === effect?.receipt
       ? { trust: { publicKeyPem: thirdPartyTrust!.publicKeyPem } } : {}),
   });
+  const inputsMismatch = Boolean(
+    inputsDoc &&
+      typeof record.claims.inputsHash === "string" &&
+      sha256Canonical(inputsDoc) !== record.claims.inputsHash,
+  );
+  const inputsMissing =
+    typeof record.claims.inputsHash === "string" && inputsDoc === null;
+  let resultMismatch = false;
+  if (typeof inputsDoc?.resultOf === "string") {
+    const resultHashByRef = new Map<string, string>();
+    const effectClassByRef = new Map<string, string>();
+    for (const e of effects) {
+      if (e.row.effectClass === "duplicate-effect") continue;
+      if (typeof e.resultHash === "string") resultHashByRef.set(e.row.ref, e.resultHash);
+      if (typeof e.row.effectClass === "string") effectClassByRef.set(e.row.ref, e.row.effectClass);
+    }
+    let namedCount = 0;
+    for (const rec of decisions) {
+      if (typeof rec.claims.ref !== "string" || typeof rec.claims.inputsHash !== "string") continue;
+      const other =
+        rec.claims.ref === record.claims.ref
+          ? inputsDoc
+          : await inputsMatchingHash(inputsLog, rec.claims.ref, rec.claims.inputsHash);
+      if (other?.resultOf === inputsDoc.resultOf) namedCount += 1;
+    }
+    resultMismatch = resultRecordIsMismatch(
+      record,
+      { resultOf: inputsDoc.resultOf, resultClasses: inputsDoc.resultClasses },
+      resultHashByRef,
+      effectClassByRef,
+      namedCount,
+    );
+  }
   const dropWindow = checkpoints.length === 0;
   const dropped = dropWindow
     ? [
@@ -502,22 +726,39 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         ),
       ]
     : [];
-  const applicable: Array<Finding | ClassicKeyRoleFinding> = [
-    ...dropResultRecordMissingEffect(
-      dropBoundHaltedClassMismatch(
-        dropWindow ? report.findings.filter((f) => f.code !== WINDOW_COVERAGE) : report.findings,
-        decisions,
-        effects,
-        ref,
-        presentedExtract,
-      ),
-      record,
-      resultOf,
-      effect,
+  const rawFindings: Array<Finding | ClassicKeyRoleFinding> = [...report.findings, ...roleCheck.findings];
+  const rawWarnings: Finding[] = [...report.warnings];
+  const allRaw: AuditFindingLike[] = [...rawFindings, ...rawWarnings];
+  const needsAccepted = allRaw.some((f) => ACCEPTED_REQUIRED_CODES.has(f.code));
+  const acceptedRecords: SignedDecisionRecord[] = !needsAccepted
+    ? []
+    : auditIssuerTrust === undefined
+      ? decisions.filter((r) => coseDecodeRefusalHex(r.coseHex) === null)
+      : !hasUsableRecordKey
+        ? []
+        : roleCheck.acceptedRecords !== null
+          ? roleCheck.acceptedRecords
+          : verifyRecordsUnderKeys(decisions, usableRecordKeys).accepted;
+  const allReadings = classifyAuditFindings(
+    allRaw,
+    acceptedRecords,
+    decisions,
+    reconciledRowsForAudit(effects, presentedExtract),
+  );
+  const validResultRecord = typeof matched?.resultOf === "string" && !resultMismatch;
+  const uniqueRecordNonce =
+    validResultRecord && decisions.filter((d) => d.claims.nonce === record.claims.nonce).length === 1;
+
+  const keptReportFindings = new Set(
+    dropBoundHaltedClassMismatch(
+      dropWindow ? report.findings.filter((f) => f.code !== WINDOW_COVERAGE) : report.findings,
+      decisions,
+      effects,
+      ref,
+      presentedExtract,
     ),
-    ...roleCheck.findings,
-  ];
-  const applicableWarnings = dropResultRecordMissingEffect(
+  );
+  const keptReportWarnings = new Set(
     dropBoundHaltedClassMismatch(
       dropWindow ? report.warnings.filter((f) => f.code !== WINDOW_COVERAGE) : report.warnings,
       decisions,
@@ -525,11 +766,31 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       ref,
       presentedExtract,
     ),
-    record,
-    resultOf,
-    effect,
   );
-  const refFindings = applicable.filter((f) => f.id === ref);
+  const roleFindingsSet = new Set<Finding | ClassicKeyRoleFinding>(roleCheck.findings);
+
+  const applicableEntries = rawFindings
+    .map((finding, index) => ({ finding, readings: allReadings[index]! }))
+    .filter(
+      ({ finding, readings }) =>
+        (keptReportFindings.has(finding as Finding) || roleFindingsSet.has(finding)) &&
+        !isExemptResultMissingEffect(finding, readings, record, ref, validResultRecord, uniqueRecordNonce),
+    );
+  const applicableWarningEntries = rawWarnings
+    .map((finding, index) => ({ finding, readings: allReadings[rawFindings.length + index]! }))
+    .filter(
+      ({ finding, readings }) =>
+        keptReportWarnings.has(finding) &&
+        !isExemptResultMissingEffect(finding, readings, record, ref, validResultRecord, uniqueRecordNonce),
+    );
+
+  const readingMatchesRef = (readings: readonly FindingReading[]): boolean =>
+    readings.some((r) => r.ref === ref);
+  const applicable: Array<Finding | ClassicKeyRoleFinding> = applicableEntries.map((e) => e.finding);
+  const applicableWarnings: Finding[] = applicableWarningEntries.map((e) => e.finding);
+  const refFindings = applicableEntries
+    .filter((e) => readingMatchesRef(e.readings))
+    .map((e) => e.finding);
   const issuerFinding =
     applicable.find(
       (f) => f.code === "issuer-key-mismatch" || f.code === "classic-key-role-mismatch" || f.id === "issuer",
@@ -539,7 +800,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const hit =
     refFindings[0] ??
     (pinned ? issuerFinding : null) ??
-    applicableWarnings.find((f) => f.id === ref) ??
+    applicableWarningEntries.find((e) => readingMatchesRef(e.readings))?.finding ??
     null;
   const prefix = decisions.slice(0, decisions.indexOf(record) + 1);
   const brk = findDecisionRecordChainBreak(prefix);
@@ -579,39 +840,6 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     approvals = memory;
   } else {
     approvals = approvalsLogFor(ledger);
-  }
-  const inputsMismatch = Boolean(
-    inputsDoc &&
-      typeof record.claims.inputsHash === "string" &&
-      sha256Canonical(inputsDoc) !== record.claims.inputsHash,
-  );
-  const inputsMissing =
-    typeof record.claims.inputsHash === "string" && inputsDoc === null;
-  let resultMismatch = false;
-  if (typeof inputsDoc?.resultOf === "string") {
-    const resultHashByRef = new Map<string, string>();
-    const effectClassByRef = new Map<string, string>();
-    for (const e of effects) {
-      if (e.row.effectClass === "duplicate-effect") continue;
-      if (typeof e.resultHash === "string") resultHashByRef.set(e.row.ref, e.resultHash);
-      if (typeof e.row.effectClass === "string") effectClassByRef.set(e.row.ref, e.row.effectClass);
-    }
-    let namedCount = 0;
-    for (const rec of decisions) {
-      if (typeof rec.claims.ref !== "string" || typeof rec.claims.inputsHash !== "string") continue;
-      const other =
-        rec.claims.ref === record.claims.ref
-          ? inputsDoc
-          : await inputsMatchingHash(inputsLog, rec.claims.ref, rec.claims.inputsHash);
-      if (other?.resultOf === inputsDoc.resultOf) namedCount += 1;
-    }
-    resultMismatch = resultRecordIsMismatch(
-      record,
-      { resultOf: inputsDoc.resultOf, resultClasses: inputsDoc.resultClasses },
-      resultHashByRef,
-      effectClassByRef,
-      namedCount,
-    );
   }
   if (inputsMissing) conditions.push("inputs document missing");
   const haltedUnbound =

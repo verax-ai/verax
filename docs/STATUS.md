@@ -1946,7 +1946,56 @@ The body's `audit.explain` tool answer includes `trustRoot`, `finding`,
 into that call's `resultHash`. New `audit.explain` answers therefore
 differ from earlier ones, including on ledgers with no checkpoint
 because `trustRoot` carries `checkpointSource`. Records already written
-are untouched. Guard: `explain-key-roles`.
+are untouched.
+
+`explain` attributes each raw finding and warning of Cedulon's `audit`
+(and `classic-key-role-mismatch` from the role check) to the explained
+ref by classifying its readings from the accepted decision records, all
+decision records, the reconciled rows (the presented extract's rows
+when an extract is presented, otherwise the ledger's rows) and the
+count of findings, rather than matching `id === ref`:
+
+- **By ref or by row:** `duplicate-ref`, `effect-mismatch`,
+  `effect-class-mismatch`, `effect-without-decision` and
+  `effect-against-refusal` read `id` as the ref: by ref with the
+  accepted `allow` records of that ref when at least one exists, else
+  by row with no record (`deny` and `defer` records are never counted
+  as `allow` records). `extract-scope-mismatch` is read by row for `id`
+  when a row of the presented extract carries that ref (also when the
+  extract is refused afterwards), and with no ref otherwise.
+  `boundary-deferred` with `needs.evidence === "receipts"` reads the
+  row's ref the same way; otherwise it is read by nonce over the
+  accepted `allow` records with nonce `id` and ref `needs.ref`.
+- **By ref or by nonce (`decision-without-effect`):** when the ref `id`
+  has more accepted `allow` records than reconciled rows and at least
+  one row (`k > m > 0`), one finding with that `id` is read by ref over
+  those accepted `allow` records. Any remaining findings with that `id`
+  are read by nonce over the accepted `allow` records with nonce `id`
+  whose ref has no reconciled row (and when none matches, fail closed
+  as the ref `id` and every record with that nonce). Accepted records
+  are the records verifying under the pinned record keys (reusing what
+  the role check already verified, or verifying once lazily only when a
+  finding needs accepted records) and, with no issuer pin, every record
+  `coseDecodeRefusalHex` does not refuse.
+- **By nonce:** every other finding code (`window-coverage`,
+  `receipt-chain-break`, `issuer-key-mismatch`, `carried-key-mismatch`,
+  `classic-key-role-mismatch`, `duplicate-nonce` and the rest) is read
+  by nonce over every decision record carrying nonce `id`, accepted or
+  not and of any decision (`deny` and `defer` included); an `id` naming
+  no record yields no ref.
+
+For a valid result record, `explain` drops `decision-without-effect`
+for the explained ref only when the inputs document named by the
+record's signed `inputsHash` is on disk (not a fallback row for the
+ref) and carries `resultOf`, `resultRecordIsMismatch` is false, the
+finding's reading for the explained ref is `by: "nonce"` for that
+record (an aggregate finding is never dropped), and no other decision
+record of any decision carries that nonce. The earlier unused filter on
+`receipt-without-settlement` is removed. `verify` exempts result
+records by ref without requiring a unique nonce; `explain` requires a
+unique nonce on purpose because a finding keyed only by nonce cannot
+tell two records sharing that nonce apart. Guards: `explain-key-roles`,
+`explain-finding-readings`.
 
 ## Historical record
 
