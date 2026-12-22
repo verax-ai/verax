@@ -2090,14 +2090,27 @@ and `approvePending` no longer take `recordSigner`: the ledger takes it
 when it is constructed, and `FileLedger` takes `loadRecordSigner`
 instead (both together are refused). A ledger without a key opens and
 refuses to append a decision. `effectSigner` stays on `createProxy`.
-`appendDecision` is gone: `appendDecisionChained` takes a signing
-profile, an entry and a function that returns unsigned claims, and
-answers the ref, the record hash and the profile. A program with its own
-`Ledger` has to add `signingProfile()` and this
-`appendDecisionChained`, and sign the record there. A host's own
-`inputsLog.append` now runs inside the ledger's queue turn: waiting
-there for another append or `exclusive` turn of the same ledger never
-ends. `FileLedger.noteInputs` takes the inputs hash as a third
+
+`appendDecision` is gone. `appendDecisionChained` takes the profile
+that `signingProfile()` answers, an entry (`ref`, `inputs`,
+`inputsHash` and optionally the `inputsLog` to write to) and a
+function that is given `prevRecordHash`, `profile` and `notBeforeMs`
+and returns unsigned claims. It answers the ref, the record hash and the
+profile. `inputsHash` is `profile.digest(inputs)`. The claims carry the
+entry's `ref` and `inputsHash`, a `requestHash` and a `policyHash` in
+the profile's form, and an `effectHash` in that form or null; anything
+else is refused. The ledger sets `prevRecordHash` itself.
+
+A program with its own `Ledger` has to add `signingProfile()` and this
+`appendDecisionChained`: refuse a profile that is no longer the
+ledger's, sign the record, write its inputs row and then the record. If
+it has `exclusive`, the writer it hands out needs both methods. A
+host's own `inputsLog.append` now runs inside the ledger's queue turn
+and is given the inputs hash as a third argument. Waiting there for
+another turn of the same ledger never ends, and an append through the
+writer of the current turn is refused. `verify` reads the inputs files
+in the ledger's directory, so a host's own log has to put the rows
+there. `FileLedger.noteInputs` takes the inputs hash as a third
 argument. Guard:
 `signing-seam`, `ledger-close`, `approve-cli`, `signing-coverage`.
 
