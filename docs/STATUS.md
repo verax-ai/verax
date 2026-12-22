@@ -1977,12 +1977,62 @@ count of findings, rather than matching `id === ref`:
   the role check already verified, or verifying once lazily only when a
   finding needs accepted records) and, with no issuer pin, every record
   `coseDecodeRefusalHex` does not refuse.
+- **Never about a record:** `checkpoint-total-mismatch`,
+  `checkpoint-head-mismatch`, `checkpoint-totals-redacted`,
+  `equivocation`, `malformed-prev-checkpoint-hash`,
+  `malformed-chain-head-hash`, `retention-before-window-end`,
+  `retention-short` and `extract-settlement-mismatch` always receive one
+  non-record reading (`ref: null`), whatever records exist, so a record
+  whose nonce equals `epoch-0-count` or `extract` is not charged with
+  them. Codes that can apply to either a record or a checkpoint
+  (`window-coverage`, `issuer-key-mismatch`, `carried-key-mismatch`,
+  `classic-key-role-mismatch`) keep their nonce reading.
 - **By nonce:** every other finding code (`window-coverage`,
   `receipt-chain-break`, `issuer-key-mismatch`, `carried-key-mismatch`,
   `classic-key-role-mismatch`, `duplicate-nonce` and the rest) is read
   by nonce over every decision record carrying nonce `id`, accepted or
   not and of any decision (`deny` and `defer` included); an `id` naming
   no record yields no ref.
+
+`balanced` stays a statement about the explained ref (its record, chain
+prefix, bound effect, inputs and issuer trust), not a verdict about the
+whole ledger; `verax verify` is the check of the ledger. A checkpoint
+that no longer matches the ledger (for example after a decision is
+removed, or after a record is appended with a timestamp inside the
+checkpoint's window) does not make a ref unbalanced: `verify` allows a
+late record appended inside a checkpoint's window, and Cedulon reports
+the same checkpoint findings for both cases, so they cannot be told
+apart from those findings alone. Instead, `finding.auditContext`
+(`{ findings, warnings }`, each entry `{ code, id }` in audit order with
+repeats and no `detail`) lists the applicable findings and warnings
+whose classifier readings are all non-record (`ref: null` with no
+matched record), leaving out the finding that decides the answer through
+`issuerFinding`, warnings already in `warnings` (`issuer`, `extract`),
+and raw `extract-settlement-mismatch`. Findings about another ref's
+record are not listed. When both lists are empty `auditContext` is
+absent, so a sound ledger's answer does not change. On a balanced answer
+with a non-empty `auditContext.findings`, the summary appends
+`; N more finding(s) about the ledger`; `auditContext.warnings` (such as
+`checkpoint-totals-redacted`) does not add to that count.
+
+Because Cedulon compares a presented extract against every row of the
+ledger (so a one-row stored receipt differs from a multi-row ledger by
+construction), raw `extract-settlement-mismatch` is neither charged to
+the ref nor listed in `auditContext`. In its place `explain` compares
+the presented extract against the ledger row(s) of the explained effect
+(`x = resultOf ?? ref`) using `DECISION_PROFILE.rowKey`. It reports a
+mismatch when: (a) the presented extract is the effect's stored receipt
+and none of its rows equals that effect's ledger row (including a
+receipt for another ref, a receipt with no rows, or unreadable
+non-array `effects`), or (b) the presented extract is the caller's,
+carries one or more rows with ref `x`, and none equals a ledger row with
+ref `x` (including when the ledger holds no row for `x`). A caller's
+extract carrying no row for `x` is not a mismatch here, and rows for
+other refs are not judged. A mismatch sets `balanced` to `false`, sets
+`finding.code` to `extract-settlement-mismatch` after every existing
+code, names `x` in `finding.detail`, and adds one to the finding count.
+`audit` still receives all ledger rows in `settlements`, so more than
+4096 rows still throw `audit-too-large`.
 
 For a valid result record, `explain` drops `decision-without-effect`
 for the explained ref only when the inputs log it reads (the caller's
@@ -2013,7 +2063,7 @@ unique nonce on purpose because a finding keyed only by nonce cannot
 tell two records sharing that nonce apart. A finding that fits records
 of more than one ref counts against each of them, and its detail adds
 that more than one record carries the id. Guards: `explain-key-roles`,
-`explain-finding-readings`.
+`explain-finding-readings`, `explain-audit-context`.
 
 ## Historical record
 

@@ -184,11 +184,18 @@ function assertWholeMatchesBase(
   base: BaseExplainResult,
   expectedCheckpointSource: "pinned" | "none",
   msg?: string,
+  expectedAuditContext?: ExplainResult["finding"]["auditContext"],
 ): void {
   assert.equal((actual.trustRoot as { checkpointSource?: string }).checkpointSource, expectedCheckpointSource, msg);
   const { checkpointSource: _removed, ...actualTrustRoot } = actual.trustRoot as ExplainResult["trustRoot"] & {
     checkpointSource?: string;
   };
+  if (expectedAuditContext !== undefined) {
+    assert.deepEqual(actual.finding.auditContext, expectedAuditContext, msg);
+    const { auditContext: _ac, ...actualFinding } = actual.finding;
+    assert.deepEqual({ ...actual, trustRoot: actualTrustRoot, finding: actualFinding }, base, msg);
+    return;
+  }
   assert.deepEqual({ ...actual, trustRoot: actualTrustRoot }, base, msg);
 }
 
@@ -203,6 +210,7 @@ function assertWholeMatchesBaseInLedger(
   actual: ExplainResult,
   base: BaseExplainResult,
   msg?: string,
+  expectedAuditContext?: ExplainResult["finding"]["auditContext"],
 ): void {
   assert.equal((actual.trustRoot as { checkpointSource?: string }).checkpointSource, "in-ledger", msg);
   assert.equal(actual.guarantee, "conditional", msg);
@@ -224,6 +232,16 @@ function assertWholeMatchesBaseInLedger(
   const { label: _al, summary: _as, ...actualFindingRest } = actualFinding;
   const { guarantee: _bg, finding: baseFinding, ...baseRest } = base;
   const { label: _bl, summary: _bs, ...baseFindingRest } = baseFinding;
+  if (expectedAuditContext !== undefined) {
+    assert.deepEqual(actualFindingRest.auditContext, expectedAuditContext, msg);
+    const { auditContext: _ac, ...withoutAuditContext } = actualFindingRest;
+    assert.deepEqual(
+      { ...actualRest, trustRoot: actualTrustRoot, finding: withoutAuditContext },
+      { ...baseRest, finding: baseFindingRest },
+      msg,
+    );
+    return;
+  }
   assert.deepEqual(
     { ...actualRest, trustRoot: actualTrustRoot, finding: actualFindingRest },
     { ...baseRest, finding: baseFindingRest },
@@ -612,7 +630,13 @@ describe("explain classic key roles", () => {
     const roleCheck = getRoleCheck();
     const snaps = baseSnapshots();
 
-    async function assertMatchesBaseScenario(dir: string, scenario: string): Promise<void> {
+    async function assertMatchesBaseScenario(
+      dir: string,
+      scenario: string,
+      expectedAuditContext:
+        | ExplainResult["finding"]["auditContext"]
+        | ((ref: string) => ExplainResult["finding"]["auditContext"]),
+    ): Promise<void> {
       const expectedByRef = snaps[scenario]!;
       assert.ok(expectedByRef, `missing base snapshot ${scenario}`);
       const decs = readDecisions(dir);
@@ -628,10 +652,35 @@ describe("explain classic key roles", () => {
       });
       assert.equal(inLedger.size, Object.keys(expectedByRef).length);
       for (const [ref, base] of Object.entries(expectedByRef)) {
-        assertWholeMatchesBaseInLedger(inLedger.get(ref)!, base, `${scenario} in-ledger ${ref}`);
-        assertWholeMatchesBase(pinned.get(ref)!, base, "pinned", `${scenario} pinned ${ref}`);
+        const expectedContext =
+          typeof expectedAuditContext === "function" ? expectedAuditContext(ref) : expectedAuditContext;
+        assertWholeMatchesBaseInLedger(
+          inLedger.get(ref)!,
+          base,
+          `${scenario} in-ledger ${ref}`,
+          expectedContext,
+        );
+        assertWholeMatchesBase(
+          pinned.get(ref)!,
+          base,
+          "pinned",
+          `${scenario} pinned ${ref}`,
+          expectedContext,
+        );
       }
     }
+
+    const epoch0IssuerContext = {
+      findings: [{ code: "issuer-key-mismatch", id: "epoch-0" }],
+      warnings: [],
+    };
+    const epoch0And1IssuerContext = {
+      findings: [
+        { code: "issuer-key-mismatch", id: "epoch-0" },
+        { code: "issuer-key-mismatch", id: "epoch-1" },
+      ],
+      warnings: [],
+    };
 
     // 1. One signature byte of an early record flipped (still carries R)
     await withTempDir("verax-nobetter-1-", async (dir) => {
@@ -639,7 +688,7 @@ describe("explain classic key roles", () => {
       const decs = readDecisions(dir);
       decs[0]!.coseHex = flipLastHex(decs[0]!.coseHex);
       writeFileSync(join(dir, "decisions.jsonl"), `${decs.map((d) => JSON.stringify(d)).join("\n")}\n`);
-      await assertMatchesBaseScenario(dir, "sound_nobetter_1");
+      await assertMatchesBaseScenario(dir, "sound_nobetter_1", epoch0IssuerContext);
     });
 
     // 2. A record signed by a third key that carries R
@@ -650,7 +699,7 @@ describe("explain classic key roles", () => {
       signed.publicKeyPem = KEY_R.publicKeyPem;
       decs[1] = signed;
       writeFileSync(join(dir, "decisions.jsonl"), `${decs.map((d) => JSON.stringify(d)).join("\n")}\n`);
-      await assertMatchesBaseScenario(dir, "sound_nobetter_2");
+      await assertMatchesBaseScenario(dir, "sound_nobetter_2", epoch0IssuerContext);
     });
 
     // 3. A record signed by a third key that carries itself
@@ -659,7 +708,7 @@ describe("explain classic key roles", () => {
       const decs = readDecisions(dir);
       decs[1] = signDecisionRecord(decs[1]!.claims, KEY_T.privateKeyPem, KEY_T.publicKeyPem);
       writeFileSync(join(dir, "decisions.jsonl"), `${decs.map((d) => JSON.stringify(d)).join("\n")}\n`);
-      await assertMatchesBaseScenario(dir, "sound_nobetter_3");
+      await assertMatchesBaseScenario(dir, "sound_nobetter_3", epoch0IssuerContext);
     });
 
     // 4. Twelve records signed by a third key carrying itself
@@ -692,7 +741,17 @@ describe("explain classic key roles", () => {
       );
       const cp = signCheckpoint(cpClaims, KEY_W.privateKeyPem, KEY_W.publicKeyPem);
       writeFileSync(join(dir, "checkpoints.jsonl"), `${JSON.stringify(cp)}\n`);
-      await assertMatchesBaseScenario(dir, "sound_nobetter_4");
+      await assertMatchesBaseScenario(dir, "sound_nobetter_4", (ref) =>
+        ref.startsWith("t-")
+          ? epoch0IssuerContext
+          : {
+              findings: [
+                { code: "issuer-key-mismatch", id: "receipts" },
+                { code: "issuer-key-mismatch", id: "epoch-0" },
+              ],
+              warnings: [],
+            },
+      );
     });
 
     // 5. A checkpoint with one signature byte changed
@@ -701,7 +760,7 @@ describe("explain classic key roles", () => {
       const cp = readCheckpoints(dir)[0]!;
       cp.coseHex = flipLastHex(cp.coseHex);
       writeFileSync(join(dir, "checkpoints.jsonl"), `${JSON.stringify(cp)}\n`);
-      await assertMatchesBaseScenario(dir, "sound_nobetter_5");
+      await assertMatchesBaseScenario(dir, "sound_nobetter_5", epoch0IssuerContext);
     });
 
     // 6. A second checkpoint signed by a third key
@@ -719,7 +778,7 @@ describe("explain classic key roles", () => {
       );
       const cp1 = signCheckpoint(cp1Claims, KEY_T.privateKeyPem, KEY_T.publicKeyPem);
       writeFileSync(join(dir, "checkpoints.jsonl"), `${JSON.stringify(cp0)}\n${JSON.stringify(cp1)}\n`);
-      await assertMatchesBaseScenario(dir, "sound_nobetter_6");
+      await assertMatchesBaseScenario(dir, "sound_nobetter_6", epoch0And1IssuerContext);
     });
   });
 
@@ -889,7 +948,10 @@ describe("explain classic key roles", () => {
           checkpointPublicKeyPem: badKey,
         });
         for (const [ref, base] of Object.entries(baseFail)) {
-          assertWholeMatchesBase(res.get(ref)!, base, "pinned", `bad pinned key ${ref}`);
+          assertWholeMatchesBase(res.get(ref)!, base, "pinned", `bad pinned key ${ref}`, {
+            findings: [{ code: "issuer-key-mismatch", id: "epoch-0" }],
+            warnings: [],
+          });
         }
       }
     });
@@ -1006,7 +1068,13 @@ describe("explain classic key roles", () => {
 
       const res = await explainAllRefs(dir, { issuerTrust: { publicKeyPem: KEY_R.publicKeyPem } });
       for (const [ref, base] of Object.entries(snaps.sound_twoCpDiff!)) {
-        assertWholeMatchesBaseInLedger(res.get(ref)!, base, `twoCpDiff ${ref}`);
+        assertWholeMatchesBaseInLedger(res.get(ref)!, base, `twoCpDiff ${ref}`, {
+          findings: [
+            { code: "issuer-key-mismatch", id: "epoch-0" },
+            { code: "issuer-key-mismatch", id: "epoch-1" },
+          ],
+          warnings: [],
+        });
       }
     });
   });
@@ -1213,13 +1281,17 @@ describe("explain classic key roles", () => {
       const validLine = readFileSync(join(dir, "checkpoints.jsonl"), "utf8").trim();
       writeFileSync(join(dir, "checkpoints.jsonl"), `${validLine}\n{"coseHex":"aa"}\n`);
 
+      const epoch0IssuerContext = {
+        findings: [{ code: "issuer-key-mismatch", id: "epoch-0" }],
+        warnings: [],
+      };
       const signed = await explainAllRefs(dir, { issuerTrust: { publicKeyPem: vectorRecordKey } });
       assert.equal(signed.size, 8);
       for (const [ref, base] of Object.entries(snaps.validFull_missingClaimsLine!)) {
         const r = signed.get(ref)!;
         assert.equal(r.balanced, false, `signed ${ref}`);
         assert.equal(r.unreadLines, undefined, `signed unreadLines ${ref}`);
-        assertWholeMatchesBaseInLedger(r, base, `missing claims signed ${ref}`);
+        assertWholeMatchesBaseInLedger(r, base, `missing claims signed ${ref}`, epoch0IssuerContext);
       }
 
       const reported = await explainAllRefs(dir, {
@@ -1230,7 +1302,7 @@ describe("explain classic key roles", () => {
         const r = reported.get(ref)!;
         assert.equal(r.balanced, false, `reportLeftOut ${ref}`);
         assert.equal(r.unreadLines, undefined, `reportLeftOut unreadLines ${ref}`);
-        assertWholeMatchesBaseInLedger(r, base, `missing claims reportLeftOut ${ref}`);
+        assertWholeMatchesBaseInLedger(r, base, `missing claims reportLeftOut ${ref}`, epoch0IssuerContext);
       }
 
       // CLI exit code stays 0 (unreadLines is unaffected)
@@ -1391,9 +1463,18 @@ describe("explain classic key roles", () => {
         issuerTrust: { publicKeyPem: KEY_R.publicKeyPem },
         checkpointPublicKeyPem: KEY_W.publicKeyPem,
       });
+      const epochStringAuditContext = {
+        findings: [{ code: "issuer-key-mismatch", id: "epoch-0" }],
+        warnings: [],
+      };
       for (const [ref, base] of Object.entries(snaps.sound_epochString!)) {
-        assertWholeMatchesBaseInLedger(inLedger.get(ref)!, base, `epoch string in-ledger ${ref}`);
-        assertWholeMatchesBase(pinned.get(ref)!, base, "pinned", `epoch string pinned ${ref}`);
+        assertWholeMatchesBaseInLedger(
+          inLedger.get(ref)!,
+          base,
+          `epoch string in-ledger ${ref}`,
+          epochStringAuditContext,
+        );
+        assertWholeMatchesBase(pinned.get(ref)!, base, "pinned", `epoch string pinned ${ref}`, epochStringAuditContext);
       }
     });
   });

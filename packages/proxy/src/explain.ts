@@ -239,6 +239,20 @@ export type AuditFindingLike = {
   needs?: Finding["needs"];
 };
 
+const NON_RECORD_CODES = new Set([
+  "checkpoint-total-mismatch",
+  "checkpoint-head-mismatch",
+  "checkpoint-totals-redacted",
+  "equivocation",
+  "malformed-prev-checkpoint-hash",
+  "malformed-chain-head-hash",
+  "retention-before-window-end",
+  "retention-short",
+  "extract-settlement-mismatch",
+]);
+
+const NON_RECORD_READING: readonly FindingReading[] = [{ by: "nonce", ref: null, records: [] }];
+
 const REF_OR_ROW_CODES = new Set([
   "duplicate-ref",
   "effect-mismatch",
@@ -272,7 +286,8 @@ export function classifyAuditFindings(
 ): ReadonlyArray<readonly FindingReading[]> {
   const rowCountByRef = new Map<string, number>();
   for (const row of rows) {
-    if (typeof row.ref !== "string") continue;
+    // A caller's extract is read as it came: a row of it may be null.
+    if (typeof (row as { ref?: unknown } | null | undefined)?.ref !== "string") continue;
     rowCountByRef.set(row.ref, (rowCountByRef.get(row.ref) ?? 0) + 1);
   }
 
@@ -361,6 +376,10 @@ export function classifyAuditFindings(
   });
 
   return findings.map((finding): readonly FindingReading[] => {
+    if (NON_RECORD_CODES.has(finding.code)) {
+      return NON_RECORD_READING;
+    }
+
     if (REF_OR_ROW_CODES.has(finding.code)) {
       return refOrRowReading(finding.id);
     }
@@ -409,6 +428,55 @@ function reconciledRowsForAudit(
     return Array.isArray(rows) ? (rows as ReadonlyArray<{ ref: string }>) : [];
   }
   return effects.map((e) => e.row);
+}
+
+function safeDecisionRowKey(row: unknown): string | null {
+  if (!row || typeof row !== "object") return null;
+  try {
+    return DECISION_PROFILE.rowKey(row as Parameters<typeof DECISION_PROFILE.rowKey>[0]);
+  } catch {
+    return null;
+  }
+}
+
+function extractEffectRows(extract: unknown): readonly unknown[] | null {
+  if (!extract || typeof extract !== "object") return null;
+  const body = (extract as { body?: unknown }).body;
+  if (!body || typeof body !== "object") return null;
+  const rows = (body as { effects?: unknown }).effects;
+  return Array.isArray(rows) ? rows : null;
+}
+
+function isExtractSettlementMismatch(
+  presentedExtract: unknown,
+  fromCaller: boolean,
+  explainedEffectRef: string,
+  effect: LedgerEffect | null,
+  effects: readonly LedgerEffect[],
+): boolean {
+  if (!presentedExtract) return false;
+  const rows = extractEffectRows(presentedExtract);
+  if (!fromCaller) {
+    if (effect === null || rows === null) return true;
+    const expectedKey = safeDecisionRowKey(effect.row);
+    if (expectedKey === null) return true;
+    return !rows.some((row) => safeDecisionRowKey(row) === expectedKey);
+  }
+  if (rows === null) return false;
+  const rowsForRef = rows.filter(
+    (row) => row !== null && typeof row === "object" && (row as { ref?: unknown }).ref === explainedEffectRef,
+  );
+  if (rowsForRef.length === 0) return false;
+  const ledgerKeysForRef = new Set<string>();
+  for (const entry of effects) {
+    if (entry.row.ref !== explainedEffectRef) continue;
+    const key = safeDecisionRowKey(entry.row);
+    if (key !== null) ledgerKeysForRef.add(key);
+  }
+  return !rowsForRef.some((row) => {
+    const key = safeDecisionRowKey(row);
+    return key !== null && ledgerKeysForRef.has(key);
+  });
 }
 
 function isExemptResultMissingEffect(
@@ -911,6 +979,48 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     auditedRows(effect, ref, presentedExtract).some(
       (row) => typeof row?.effectClass === "string" && row.effectClass.endsWith(":halted") && !isBoundHaltedRow(row, record),
     );
+  const explainedEffectRef = resultOf ?? ref;
+  const extractSettlementMismatch = isExtractSettlementMismatch(
+    presentedExtract,
+    Boolean(userExtract),
+    explainedEffectRef,
+    effect,
+    effects,
+  );
+  const isLedgerOnlyReading = (readings: readonly FindingReading[]): boolean =>
+    readings.length > 0 && readings.every((r) => r.ref === null && r.records.length === 0);
+  const decidedByIssuerFinding =
+    !chainBreak &&
+    !inputsMismatch &&
+    !inputsMissing &&
+    !resultMismatch &&
+    refFindings.length === 0 &&
+    pinned &&
+    issuerFinding !== null
+      ? issuerFinding
+      : null;
+  const auditContextFindings = applicableEntries
+    .filter(
+      ({ finding, readings }) =>
+        isLedgerOnlyReading(readings) &&
+        finding !== decidedByIssuerFinding &&
+        finding.code !== "extract-settlement-mismatch",
+    )
+    .map(({ finding }) => ({ code: finding.code, id: finding.id }));
+  const auditContextWarnings = applicableWarningEntries
+    .filter(
+      ({ finding, readings }) =>
+        isLedgerOnlyReading(readings) &&
+        finding !== decidedByIssuerFinding &&
+        finding.id !== "issuer" &&
+        finding.id !== "extract" &&
+        finding.code !== "extract-settlement-mismatch",
+    )
+    .map(({ finding }) => ({ code: finding.code, id: finding.id }));
+  const auditContext =
+    auditContextFindings.length > 0 || auditContextWarnings.length > 0
+      ? { findings: auditContextFindings, warnings: auditContextWarnings }
+      : undefined;
   const balanced =
     refFindings.length === 0 &&
     !chainBreak &&
@@ -918,8 +1028,9 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     !inputsMismatch &&
     !inputsMissing &&
     !resultMismatch &&
-    !haltedUnbound;
-  const code = chainBreak
+    !haltedUnbound &&
+    !extractSettlementMismatch;
+  const baseCode = chainBreak
     ? "receipt-chain-break"
     : inputsMismatch
       ? "inputs-hash-mismatch"
@@ -930,6 +1041,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           : haltedUnbound
             ? (hit?.code ?? "effect-class-mismatch")
             : (hit?.code ?? null);
+  const code = baseCode ?? (extractSettlementMismatch ? "extract-settlement-mismatch" : null);
+  const extractSettlementDetail = `presented extract row for ${explainedEffectRef} does not match the ledger row`;
   const detail = chainBreak
     ? `receipt-chain-break at ${breakAt ?? "unknown"} (${brk?.reason ?? "broken"})`
     : inputsMismatch
@@ -940,7 +1053,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
           ? "result record does not bind to the named call the way verifyLedger requires"
           : haltedUnbound && !hit
             ? "halted effect is not bound to the same allow"
-            : hitDetail;
+            : (hitDetail ?? (extractSettlementMismatch ? extractSettlementDetail : null));
   const findingCount = chainBreak
     ? Math.max(refFindings.length, 1)
     : refFindings.length +
@@ -948,10 +1061,14 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       (inputsMismatch ? 1 : 0) +
       (inputsMissing ? 1 : 0) +
       (resultMismatch ? 1 : 0) +
-      (haltedUnbound && refFindings.length === 0 ? 1 : 0);
+      (haltedUnbound && refFindings.length === 0 ? 1 : 0) +
+      (extractSettlementMismatch ? 1 : 0);
   const guarantee = guaranteeWithConditions(report.guarantee, conditions);
+  const baseBalancedSummary = balancedSummary(guarantee, conditions, report.summary);
   const summary = balanced
-    ? balancedSummary(guarantee, conditions, report.summary)
+    ? auditContextFindings.length > 0
+      ? `${baseBalancedSummary}; ${auditContextFindings.length} more finding(s) about the ledger`
+      : baseBalancedSummary
     : `audit: ${Math.max(findingCount, 1)} finding(s) → FAIL${witnessClass === "third-party" && conditions.length > 0 ? ` (conditional: ${conditions.join("; ")})` : ""}`;
   const warnings = applicableWarnings.filter((f) => f.id === "issuer" || f.id === "extract").map(asWarning);
   if (inputsMissing) {
@@ -996,6 +1113,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       detail,
       summary,
       ...(dropped.length > 0 ? { notApplicable: dropped } : {}),
+      ...(auditContext ? { auditContext } : {}),
     },
   };
 }

@@ -421,6 +421,10 @@ export type ExplainFinding = {
   detail: string | null;
   summary: string;
   notApplicable?: string[];
+  auditContext?: {
+    findings: Array<{ code: string; id: string }>;
+    warnings: Array<{ code: string; id: string }>;
+  };
 };
 
 export type ExplainChain = {
