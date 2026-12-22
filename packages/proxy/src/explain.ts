@@ -578,13 +578,14 @@ function verifyCheckpointUnderRecordKeys(
 /**
  * The row count `audit` bounds on the decision profile, read the way it reads
  * it: the `length` of `body.effects ?? []`, whether or not that is an array.
+ * A length that is no number is within no bound; `audit` says what is wrong with it.
  */
 function presentedExtractRowCount(extract: unknown): number {
   if (!extract) return 0;
   const body = (extract as { body?: unknown }).body;
   if (body === undefined || body === null) return 0;
-  const rows = ((body as { effects?: unknown }).effects ?? []) as { length: number };
-  return rows.length;
+  const { length } = ((body as { effects?: unknown }).effects ?? []) as { length?: unknown };
+  return typeof length === "number" ? length : Number.NaN;
 }
 
 function withinAuditBounds(
@@ -816,13 +817,18 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   // A record whose signed inputs document cannot be read may name the same call.
   let otherInputsUnread = false;
   if (typeof inputsDoc?.resultOf === "string") {
+    const callRef = inputsDoc.resultOf;
+    // Held to the effect the answer shows. The ledger writes one per call, so
+    // another row of the call that says something else is a mismatch too.
     const resultHashByRef = new Map<string, string>();
     const effectClassByRef = new Map<string, string>();
-    for (const e of effects) {
-      if (isRefusedDuplicateRow(e.row)) continue;
-      if (typeof e.resultHash === "string") resultHashByRef.set(e.row.ref, e.resultHash);
-      if (typeof e.row.effectClass === "string") effectClassByRef.set(e.row.ref, e.row.effectClass);
-    }
+    if (typeof effect?.resultHash === "string") resultHashByRef.set(callRef, effect.resultHash);
+    if (typeof effect?.row.effectClass === "string") effectClassByRef.set(callRef, effect.row.effectClass);
+    const rowsDisagree = effects.some(
+      (e) =>
+        isEffectRowOf(e.row, callRef) &&
+        (e.resultHash !== effect?.resultHash || e.row.effectClass !== effect?.row.effectClass),
+    );
     let namedCount = 0;
     for (const rec of decisions) {
       if (typeof rec.claims.inputsHash !== "string") continue;
@@ -844,13 +850,15 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       if (!other) otherInputsUnread = true;
       else if (other.resultOf === inputsDoc.resultOf) namedCount += 1;
     }
-    resultMismatch = resultRecordIsMismatch(
-      record,
-      { resultOf: inputsDoc.resultOf, resultClasses: inputsDoc.resultClasses },
-      resultHashByRef,
-      effectClassByRef,
-      namedCount,
-    );
+    resultMismatch =
+      rowsDisagree ||
+      resultRecordIsMismatch(
+        record,
+        { resultOf: inputsDoc.resultOf, resultClasses: inputsDoc.resultClasses },
+        resultHashByRef,
+        effectClassByRef,
+        namedCount,
+      );
   }
   const dropWindow = checkpoints.length === 0;
   const dropped = dropWindow
@@ -1024,6 +1032,10 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     ? (report.findings[0] ?? null)
     : (report.warnings.find((f) => f.code === "settlement-comparison-skipped") ?? null);
   const effectsUnchecked = auditNotRun || uncheckedFinding !== null;
+  const decidedByUnchecked =
+    !chainBreak && !inputsMismatch && !inputsMissing && !resultMismatch && !haltedUnbound && hit === null
+      ? uncheckedFinding
+      : null;
   const isLedgerOnlyReading = (readings: readonly FindingReading[]): boolean =>
     readings.length > 0 && readings.every((r) => r.ref === null);
   const recordNames = new Set<unknown>(decisions.flatMap((d) => [d.claims.nonce, d.claims.ref]));
@@ -1053,7 +1065,7 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
       ({ finding, readings }) =>
         isLedgerOnlyReading(readings) &&
         finding !== decidedByIssuerFinding &&
-        finding !== uncheckedFinding &&
+        finding !== decidedByUnchecked &&
         finding.code !== "extract-settlement-mismatch",
     )
     .map(contextEntry);

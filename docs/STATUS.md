@@ -2006,8 +2006,8 @@ apart from those findings alone. Instead, `finding.auditContext`
 (`{ findings, warnings }`, each entry `{ code, id }` in audit order with
 repeats and no `detail`) lists the applicable findings and warnings
 whose classifier readings all carry `ref: null`, leaving out the finding
-that decides the answer through
-`issuerFinding`, warnings already in `warnings` (`issuer`, `extract`),
+that decides the answer (through `issuerFinding`, or because the audit
+could not run, see below), warnings already in `warnings` (`issuer`, `extract`),
 and raw `extract-settlement-mismatch`. Findings about another ref's
 record are not listed; asking for that ref shows them. No ref can be
 asked for a record that carries none, so its findings are listed, with
@@ -2044,8 +2044,9 @@ code, names `x` in `finding.detail`, and adds one to the finding count.
 When `audit` cannot read its input (for example an extract, stored or
 presented by the caller, with a row that is `null`), it checks no record
 and no signature. `explain` then never answers `balanced`: `finding.code`
-is `presented-object-malformed` unless an earlier code decides,
-`finding.detail` says that no report could be computed, the finding count
+is `presented-object-malformed` and `finding.detail` says that no report
+could be computed, unless an earlier code decides (then the detail is
+that code's and `auditContext` lists this finding), the finding count
 grows by one, and `trustRoot.issuerMatches` is `null` where a pinned
 issuer would otherwise read as matching. When `audit` runs but refuses
 the extract's body (for example one with no `effects`), it compares no
@@ -2058,7 +2059,9 @@ For a valid result record, `explain` drops `decision-without-effect`
 for the explained ref only when the inputs log it reads (the caller's
 `inputsLog`, else the ledger's own) has the document named by the
 record's signed `inputsHash` (not a fallback row for the ref) and that
-document carries `resultOf`, `resultRecordIsMismatch` is false, the
+document carries `resultOf`, `resultRecordIsMismatch` is false for the
+effect the answer shows, no other row of the call has another result
+hash or class, the
 finding's reading for the explained ref is `by: "nonce"` for that
 record (an aggregate finding is never dropped), no other decision
 record of any decision carries that nonce, the named call has a row

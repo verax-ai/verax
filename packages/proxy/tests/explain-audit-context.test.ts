@@ -2425,6 +2425,9 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
           const broken = await ask();
           assert.equal(broken.finding.code, "receipt-chain-break", nonce);
           assert.match(broken.finding.summary, /2 finding\(s\) → FAIL/, nonce);
+          if (nonce !== "input") {
+            assert.deepEqual(broken.finding.auditContext?.findings, [{ code: "presented-object-malformed", id: "input" }]);
+          }
         });
       }
     });
@@ -2453,6 +2456,87 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
           if (name === "removed") assert.equal(res.effect, null);
         }
         assert.equal((await ask("removed-2", [])).finding.code, "extract-settlement-mismatch");
+      });
+    });
+
+    it("a result record is held to the effect the answer shows, wherever another row of the call stands", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-result-hash-", async (dir) => {
+        await writeEx2Ledger(dir);
+        const rows = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
+        const c1 = rows.find((e) => e.row.ref === "c1")!;
+        const forged = { ...c1, resultHash: "0".repeat(64) };
+        const extract = signExtract([c1.row], 0, 5_000);
+        const ask = async (effects: LedgerEffect[], presented: boolean) => {
+          writeJsonl(join(dir, "effects.jsonl"), effects);
+          const fl = new FileLedger(dir);
+          try {
+            return await explain(fl, "s1", { ...PINNED_OPTS, ...(presented ? { extract } : {}) });
+          } finally {
+            fl.close();
+          }
+        };
+        for (const presented of [false, true]) {
+          const sound = await ask(rows, presented);
+          assert.equal(sound.balanced, true);
+          assert.equal(sound.effect?.resultHash, sound.record.claims.requestHash);
+          for (const [name, effects] of [
+            ["before", [forged, ...rows]],
+            ["after", [...rows, forged]],
+            ["alone", [forged, ...rows.filter((e) => e !== c1)]],
+          ] as const) {
+            const res = await ask([...effects], presented);
+            assert.equal(res.balanced, false, `${name} ${presented}`);
+            assert.equal(res.finding.code, "result-record-mismatch", `${name} ${presented}`);
+          }
+        }
+        const otherClass = { ...c1, row: { ...c1.row, effectClass: "other.read" } };
+        const res = await ask([...rows, otherClass], false);
+        assert.equal(res.balanced, false);
+        assert.equal(res.finding.code, "result-record-mismatch");
+      });
+    });
+
+    it("a refused second effect keeps its own result hash and changes no result record's answer", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-refused-hash-", async (dir) => {
+        await writeEx2Ledger(dir);
+        const fl = new FileLedger(dir);
+        try {
+          const c1 = (await fl.effects()).find((e) => e.row.ref === "c1")!;
+          await assert.rejects(fl.appendEffect(c1.row, "self", "0".repeat(64)), /duplicate-effect:c1/);
+          const refused = (await fl.effects()).at(-1)!;
+          assert.equal(refused.row.effectClass, "duplicate-effect");
+          assert.equal(refused.resultHash, "0".repeat(64));
+          const res = await explain(fl, "s1", PINNED_OPTS);
+          assert.notEqual(res.finding.code, "result-record-mismatch");
+          assert.equal(res.balanced, true);
+          assert.equal(res.effect?.resultHash, c1.resultHash);
+        } finally {
+          fl.close();
+        }
+      });
+    });
+
+    it("a stored receipt whose row count cannot be read: an answer, not a throw", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-length-", async (dir) => {
+        writeCustomLedger(dir, [{ ref: "r1", nonce: "n1", decision: "allow", ts: 1_000 }], [makeRow("r1", 1_000)], {
+          storeReceipts: true,
+        });
+        const rows = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
+        for (const length of [{ toString: null }, "x", null, { valueOf: null, toString: null }]) {
+          (rows[0]!.receipt as unknown as { body: { effects: unknown } }).body.effects = { length };
+          writeJsonl(join(dir, "effects.jsonl"), rows);
+          const fl = new FileLedger(dir);
+          try {
+            const res = await explain(fl, "r1", PINNED_OPTS);
+            assert.equal(res.balanced, false, JSON.stringify(length));
+            assert.equal(res.finding.code, "presented-object-malformed", JSON.stringify(length));
+          } finally {
+            fl.close();
+          }
+        }
       });
     });
 
