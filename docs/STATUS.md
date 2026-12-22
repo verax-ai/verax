@@ -2085,11 +2085,17 @@ answers for keeping the row: `verify` reports a record without one. The
 ledger stays classic (Ed25519 and SHA-256) and the files
 and line formats on disk do not change.
 
-A program that calls the package directly has to change: `createProxy`
-and `approvePending` no longer take `recordSigner`, the ledger does;
-`appendDecision` is gone, and `appendDecisionChained` takes a signing
-profile, an entry and a function that builds the claims. Guard: `signing-seam`,
-`ledger-close`, `approve-cli`, `signing-coverage`.
+A program that calls the package directly has to change. `createProxy`
+and `approvePending` no longer take `recordSigner`: the ledger takes it
+when it is constructed, and `FileLedger` takes `loadRecordSigner`
+instead (both together are refused). A ledger without a key opens and
+refuses to append a decision. `effectSigner` stays on `createProxy`.
+`appendDecision` is gone: `appendDecisionChained` takes a signing
+profile, an entry and a function that returns unsigned claims, and
+answers the ref, the record hash and the profile. A program with its own
+`Ledger` has to add `signingProfile()` and this
+`appendDecisionChained`, and sign the record there. Guard:
+`signing-seam`, `ledger-close`, `approve-cli`, `signing-coverage`.
 
 ## Historical record
 
