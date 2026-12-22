@@ -23,6 +23,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { asArray, decodeCbor, isCborMap, mapGet } from "@cedulon/cose";
+import { signingCoverageMatrix } from "../packages/body/src/signing-coverage.ts";
+import { checkObservedCoverage } from "./signing-observe-check.ts";
 import { classifySignedBytes } from "./signing-observe-classify.ts";
 import { readObservations } from "./signing-observe-io.ts";
 
@@ -116,7 +118,32 @@ describe("signing observe programmatic policy", () => {
           callers: row.callers,
         });
         assert.equal(classified.recordType, item.expect, JSON.stringify({ item, classified, observed: row.recordType }));
+        assert.deepEqual(row.decisionWriter, {
+          kind: "product",
+          writer: "packages/proxy/src/proxy.ts:381",
+          hasResultOf: false,
+        });
       }
+      const checked = checkObservedCoverage(root, signingCoverageMatrix(), observed);
+      assert.equal(checked.ok, false);
+      assert.equal(
+        checked.failures.some(
+          (f) =>
+            f.reason === "proxy-module-unprepared" ||
+            f.reason === "proxy-module-load-missing" ||
+            f.reason === "decision-writer-unknown",
+        ),
+        false,
+        JSON.stringify(checked.failures),
+      );
+      const mismatches = checked.failures.filter((f) => f.reason === "decision-writer-mismatch");
+      assert.deepEqual(
+        mismatches.flatMap((f) => f.missingRecordTypes).sort(),
+        ["halt-resume-control", "result-decision"],
+        JSON.stringify(mismatches),
+      );
+      const unclassified = checked.failures.filter((f) => f.reason === "unclassified-signature");
+      assert.equal(unclassified.length, 2, JSON.stringify(unclassified));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

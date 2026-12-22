@@ -288,7 +288,20 @@ export const OBSERVE_OWN_FILES = [
   "tests/signing-observe-als.mjs",
   "tests/signing-observe-jose.mjs",
   "tests/signing-observe-capture.ts",
+  "tests/signing-observe-decision.mjs",
+  "tests/signing-observe-insert.mjs",
 ] as const;
+
+export type PreparedModuleMap = ReadonlyMap<string, string>;
+
+export function normalizePreparedKey(file: string): string {
+  const cleaned = slashPath(file).replace(/[?#].*$/, "");
+  return process.platform === "win32" ? cleaned.toLowerCase() : cleaned;
+}
+
+export function isSealDecisionSite(site: Pick<ObservedSite, "path" | "function"> | null | undefined): boolean {
+  return !!site && site.path === "packages/proxy/src/signing-profile.ts" && site.function === "sealDecision";
+}
 
 function skipObserve(root: string, path: string): boolean {
   const slashed = slashPath(path);
@@ -323,10 +336,21 @@ export type OwnerResolution = {
   distUnmapped: DistMapFailure | null;
 };
 
-export function resolveOwner(root: string, stack: string | undefined): OwnerResolution {
+export function resolveOwner(
+  root: string,
+  stack: string | undefined,
+  preparedFiles?: PreparedModuleMap,
+): OwnerResolution {
   const frames: ObservedSite[] = [];
   let distUnmapped: DistMapFailure | null = null;
   for (const frame of parseStack(stack)) {
+    const preparedRel = preparedFiles?.get(normalizePreparedKey(frame.file));
+    if (preparedRel) {
+      const mapped = mapFrameDetailed(root, { ...frame, file: join(root, preparedRel) });
+      if (mapped.distUnmapped && !distUnmapped) distUnmapped = mapped.distUnmapped;
+      if (mapped.site) frames.push(mapped.site);
+      continue;
+    }
     if (skipDependency(frame.file) || skipObserve(root, frame.file)) continue;
     const mapped = mapFrameDetailed(root, frame);
     if (mapped.distUnmapped && !distUnmapped) distUnmapped = mapped.distUnmapped;

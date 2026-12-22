@@ -4,25 +4,35 @@
  * happen when the observation files are read, so a short-lived child such as
  * the fake transcriber does not load the TypeScript classifier.
  */
-import { threadId } from "node:worker_threads";
+import { MessageChannel, threadId } from "node:worker_threads";
 import crypto, { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { mkdirSync, openSync, writeSync } from "node:fs";
 import * as nodeModule from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { currentJoseStack } from "./signing-observe-als.mjs";
+import {
+  currentDecisionAnswer,
+  installDecisionRuntime,
+  setBuildOutsideSealHandler,
+} from "./signing-observe-decision.mjs";
+import { applyProxyDecisionInsertions } from "./signing-observe-insert.mjs";
 
 const { register, syncBuiltinESMExports } = nodeModule;
 const registerHooks = nodeModule.registerHooks;
-import { pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const PLACES_PATH = join(ROOT, "tests", ".signing-maps", "proxy-decision-places.json");
 const PATCHED = Symbol.for("verax.signing.observe.patched");
 const CHUNKS = Symbol.for("verax.signing.observe.chunks");
-const SYNC_HOOKS = typeof registerHooks === "function";
+const HOOKS = Symbol.for("verax.signing.observe.hooks");
+const LOADS = Symbol.for("verax.signing.observe.loads");
+const SYNC_HOOKS =
+  typeof registerHooks === "function" && process.env.VERAX_SIGNING_OBSERVE_FORCE_ASYNC_HOOKS !== "1";
 
 const observeFds = new Map();
+const loadedModules = (globalThis[LOADS] ??= []);
 
 function requireObserveDir() {
   const dir = process.env.VERAX_SIGNING_OBSERVE_DIR;
@@ -137,18 +147,66 @@ function observationFile(dir = observeDir()) {
   return join(dir, `${process.pid}.${threadId}.jsonl`);
 }
 
+function metaFile(dir = observeDir()) {
+  return join(dir, `${process.pid}.${threadId}.meta.ndjson`);
+}
+
+function openFd(file) {
+  let fd = observeFds.get(file);
+  if (fd === undefined) {
+    mkdirSync(dirname(file), { recursive: true });
+    fd = openSync(file, "a");
+    observeFds.set(file, fd);
+  }
+  return fd;
+}
+
+function ensureLoadsReplayed(dir) {
+  if (loadedModules.length === 0) return;
+  const file = metaFile(dir);
+  if (observeFds.has(file)) return;
+  const fd = openFd(file);
+  for (const loadRow of loadedModules) {
+    writeSync(fd, `${JSON.stringify(loadRow)}\n`);
+  }
+}
+
 function record(row) {
   const line = `${JSON.stringify(row)}\n`;
   for (const dir of observeDirs()) {
-    const file = observationFile(dir);
-    let fd = observeFds.get(file);
-    if (fd === undefined) {
-      mkdirSync(dir, { recursive: true });
-      fd = openSync(file, "a");
-      observeFds.set(file, fd);
-    }
+    ensureLoadsReplayed(dir);
+    const fd = openFd(observationFile(dir));
     writeSync(fd, line);
   }
+}
+
+function recordMeta(row) {
+  const line = `${JSON.stringify(row)}\n`;
+  for (const dir of observeDirs()) {
+    const fd = openFd(metaFile(dir));
+    writeSync(fd, line);
+  }
+}
+
+function rememberModuleLoad(row) {
+  loadedModules.push(row);
+}
+
+function recordModuleLoad(applied) {
+  const row = {
+    kind: "module-load",
+    pid: process.pid,
+    threadId,
+    file: applied.file,
+    canonicalRel: applied.canonicalRel,
+    prepared: applied.prepared,
+    expectedPlaces: applied.expectedPlaces,
+    actualPlaces: applied.actualPlaces,
+    reason: applied.reason,
+    node: process.version,
+  };
+  rememberModuleLoad(row);
+  recordMeta(row);
 }
 
 function splitCallback(args, minArity) {
@@ -171,6 +229,8 @@ function rawRow(partial) {
     stack: partial.stack ?? "",
     asyncStack,
     bytesBase64: bytes.toString("base64"),
+    decisionWriter: partial.decisionWriter ?? null,
+    pid: process.pid,
     node: process.version,
     threadId,
   };
@@ -184,12 +244,55 @@ function joseResolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 }
 
-if (SYNC_HOOKS) {
-  registerHooks({
-    resolve: joseResolve,
+function proxyLoad(url, context, nextLoad) {
+  const res = nextLoad(url, context);
+  if (res.source == null || !url.startsWith("file:")) return res;
+  const filePath = fileURLToPath(url);
+  const text = typeof res.source === "string" ? res.source : Buffer.from(res.source).toString("utf8");
+  const applied = applyProxyDecisionInsertions(filePath, text, PLACES_PATH);
+  if (!applied.matched) return res;
+  recordModuleLoad(applied);
+  if (!applied.prepared) return res;
+  return { ...res, source: applied.source };
+}
+
+installDecisionRuntime();
+setBuildOutsideSealHandler((writer, declared) => {
+  recordMeta({
+    kind: "decision-build-outside-seal",
+    writer,
+    declared,
+    pid: process.pid,
+    threadId,
+    node: process.version,
   });
-} else {
-  register("./signing-observe-hooks.mjs", import.meta.url);
+});
+
+if (!globalThis[HOOKS]) {
+  globalThis[HOOKS] = true;
+  if (SYNC_HOOKS) {
+    registerHooks({
+      resolve: joseResolve,
+      load: proxyLoad,
+    });
+  } else {
+    const { port1, port2 } = new MessageChannel();
+    port1.on("message", (row) => {
+      rememberModuleLoad(row);
+    });
+    port1.unref();
+    register("./signing-observe-hooks.mjs", {
+      parentURL: import.meta.url,
+      data: {
+        enableProxyLoad: true,
+        placesPath: PLACES_PATH,
+        startedDir,
+        startedRun,
+        port: port2,
+      },
+      transferList: [port2],
+    });
+  }
 }
 
 if (!crypto[PATCHED]) {
@@ -201,6 +304,7 @@ if (!crypto[PATCHED]) {
     const { args: callArgs, callback } = splitCallback(args, 4);
     const bytes = asBuffer(callArgs[1]) ?? Buffer.alloc(0);
     const stack = new Error("signing-observe").stack;
+    const decisionWriter = currentDecisionAnswer();
     if (callback) {
       return originalSign(...callArgs, (err, signature) => {
         const sigBuf = asBuffer(signature) ?? Buffer.alloc(0);
@@ -213,6 +317,7 @@ if (!crypto[PATCHED]) {
             ok: !err,
             bytes,
             stack,
+            decisionWriter,
           }),
         );
         callback(err, signature);
@@ -229,6 +334,7 @@ if (!crypto[PATCHED]) {
         ok: true,
         bytes,
         stack,
+        decisionWriter,
       }),
     );
     return signature;
@@ -297,6 +403,7 @@ if (!crypto[PATCHED]) {
     signProto.sign = function patchedProtoSign(key, ...rest) {
       const bytes = Buffer.concat(this[CHUNKS] ?? []);
       const stack = new Error("signing-observe").stack;
+      const decisionWriter = currentDecisionAnswer();
       const signature = originalProtoSign.call(this, key, ...rest);
       const encoding = typeof rest[0] === "string" ? rest[0] : typeof key === "object" && key && "outputEncoding" in key ? null : rest[0];
       const outputEncoding = typeof rest[0] === "string" ? rest[0] : null;
@@ -311,6 +418,7 @@ if (!crypto[PATCHED]) {
           ok: true,
           bytes,
           stack,
+          decisionWriter,
         }),
       );
       return signature;
@@ -356,6 +464,7 @@ if (!crypto[PATCHED]) {
     subtle.sign = async (algorithm, key, data) => {
       const bytes = asBuffer(data) ?? Buffer.alloc(0);
       const stack = new Error("signing-observe").stack;
+      const decisionWriter = currentDecisionAnswer();
       const signature = await originalSubtleSign(algorithm, key, data);
       const sigBuf = asBuffer(signature) ?? Buffer.alloc(0);
       record(
@@ -367,6 +476,7 @@ if (!crypto[PATCHED]) {
           ok: true,
           bytes,
           stack,
+          decisionWriter,
         }),
       );
       return signature;

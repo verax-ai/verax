@@ -673,6 +673,30 @@ describe("signing observe classifier limits", () => {
     assert.equal(classified.reason, "operator-refusal-unknown");
   });
 
+  it("classifies verax-operator deny model-unknown as approval-model-refusal by exact byte fields", async () => {
+    const ok = classifySignedBytes(
+      await signedBytes({
+        ...baseClaims,
+        decider: "verax-operator",
+        decision: "deny",
+        reasonCode: "model-unknown",
+      }),
+      { site: null, callers: [] },
+    );
+    assert.equal(ok.recordType, "approval-model-refusal");
+    assert.equal(ok.how, "bytes");
+    for (const bad of [
+      { decider: "verax-operator", decision: "deny", reasonCode: "model-unknown:extra" },
+      { decider: "verax-operator", decision: "allow", reasonCode: "model-unknown", effectHash: "d".repeat(64) },
+      { decider: "verax-operator", decision: "deny", reasonCode: "model-unknown", nonce: "other" },
+      { decider: "verax-operator", subject: "verax.halt", effectClass: "verax.control", decision: "allow", reasonCode: "halted", effectHash: "d".repeat(64) },
+    ]) {
+      const res = classifySignedBytes(await signedBytes({ ...baseClaims, ...bad }), { site: null, callers: [] });
+      assert.equal(res.recordType, null, JSON.stringify(bad));
+      assert.equal(res.reason, "operator-refusal-unknown");
+    }
+  });
+
   it("leaves a decision record that is not a known kind unclassified", async () => {
     const bytes = await signedBytes({
       ...baseClaims,

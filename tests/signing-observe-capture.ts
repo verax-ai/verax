@@ -12,7 +12,16 @@ import { pathToFileURL } from "node:url";
 
 import { currentJoseStack } from "./signing-observe-als.mjs";
 import type { ClassifyResult } from "./signing-observe-classify.ts";
+import {
+  asDecisionFixture,
+  currentDecisionAnswer,
+  installDecisionRuntime,
+  setBuildOutsideSealHandler,
+  type DecisionWriterAnswer,
+} from "./signing-observe-decision.mjs";
 import type { DistMapFailure, ObservedSite, OwnerKind } from "./signing-observe-site.ts";
+
+export { asDecisionFixture, type DecisionWriterAnswer };
 
 export type Observation = {
   kind: "sign" | "verify";
@@ -33,6 +42,8 @@ export type Observation = {
   classifyHow: ClassifyResult["how"];
   classifyReason: string | null;
   distUnmapped: DistMapFailure | null;
+  decisionWriter?: DecisionWriterAnswer | null;
+  pid?: number;
   node: string;
 };
 
@@ -158,10 +169,28 @@ function observationFile(dir = observeDir()): string {
   return join(dir, `${process.pid}.${threadId}.jsonl`);
 }
 
+function metaFile(dir = observeDir()): string {
+  return join(dir, `${process.pid}.${threadId}.meta.ndjson`);
+}
+
 function recordRaw(row: Record<string, unknown>): void {
   const line = `${JSON.stringify(row)}\n`;
   for (const dir of observeDirs()) {
     const file = observationFile(dir);
+    let fd = observeFds.get(file);
+    if (fd === undefined) {
+      mkdirSync(dir, { recursive: true });
+      fd = openSync(file, "a");
+      observeFds.set(file, fd);
+    }
+    writeSync(fd, line);
+  }
+}
+
+function recordMetaRaw(row: Record<string, unknown>): void {
+  const line = `${JSON.stringify(row)}\n`;
+  for (const dir of observeDirs()) {
+    const file = metaFile(dir);
     let fd = observeFds.get(file);
     if (fd === undefined) {
       mkdirSync(dir, { recursive: true });
@@ -187,6 +216,7 @@ function rawRow(partial: {
   ok: boolean;
   bytes: Buffer;
   stack?: string;
+  decisionWriter?: DecisionWriterAnswer | null;
 }): Record<string, unknown> {
   const bytes = partial.bytes;
   return {
@@ -199,6 +229,8 @@ function rawRow(partial: {
     stack: partial.stack ?? "",
     asyncStack: partial.primitive.startsWith("subtle.") ? currentJoseStack() : "",
     bytesBase64: bytes.toString("base64"),
+    decisionWriter: partial.decisionWriter ?? null,
+    pid: process.pid,
     node: process.version,
     threadId,
   };
@@ -217,11 +249,22 @@ function installJoseHook(): void {
 }
 
 export function installSigningObserve(): void {
+  installDecisionRuntime();
   installJoseHook();
   const require = createRequire(import.meta.url);
   const crypto = require("node:crypto") as typeof import("node:crypto") & { [PATCHED]?: boolean };
   if (crypto[PATCHED]) return;
   crypto[PATCHED] = true;
+  setBuildOutsideSealHandler((writer, declared) => {
+    recordMetaRaw({
+      kind: "decision-build-outside-seal",
+      writer,
+      declared,
+      pid: process.pid,
+      threadId,
+      node: process.version,
+    });
+  });
 
   const originalSign = crypto.sign.bind(crypto);
   const originalVerify = crypto.verify.bind(crypto);
@@ -229,6 +272,7 @@ export function installSigningObserve(): void {
     const split = splitCallback(args, 4);
     const bytes = asBuffer(split.args[1]) ?? Buffer.alloc(0);
     const stack = new Error("signing-observe").stack;
+    const decisionWriter = currentDecisionAnswer();
     if (split.callback) {
       return (originalSign as (...inner: unknown[]) => unknown)(...split.args, ((err: Error | null, signature: Buffer) => {
         const sigBuf = asBuffer(signature) ?? Buffer.alloc(0);
@@ -241,6 +285,7 @@ export function installSigningObserve(): void {
             ok: !err,
             bytes,
             stack,
+            decisionWriter,
           }),
         );
         split.callback?.(err, signature);
@@ -257,6 +302,7 @@ export function installSigningObserve(): void {
         ok: true,
         bytes,
         stack,
+        decisionWriter,
       }),
     );
     return signature;
@@ -327,6 +373,7 @@ export function installSigningObserve(): void {
     signProto.sign = function patchedProtoSign(this: { [CHUNKS]?: Buffer[] }, key: unknown, ...rest: unknown[]) {
       const bytes = Buffer.concat(this[CHUNKS] ?? []);
       const stack = new Error("signing-observe").stack;
+      const decisionWriter = currentDecisionAnswer();
       const signature = originalProtoSign.call(this, key, ...rest);
       const encoding = typeof rest[0] === "string" ? rest[0] : null;
       const sigBuf = decodeMaybe(signature, encoding) ?? Buffer.alloc(0);
@@ -339,6 +386,7 @@ export function installSigningObserve(): void {
           ok: true,
           bytes,
           stack,
+          decisionWriter,
         }),
       );
       return signature;
@@ -388,6 +436,7 @@ export function installSigningObserve(): void {
     subtle.sign = (async (algorithm: unknown, key: unknown, data: unknown) => {
       const bytes = asBuffer(data) ?? Buffer.alloc(0);
       const stack = new Error("signing-observe").stack;
+      const decisionWriter = currentDecisionAnswer();
       const signature = await originalSubtleSign(algorithm as AlgorithmIdentifier, key as CryptoKey, data as BufferSource);
       const sigBuf = asBuffer(signature) ?? Buffer.alloc(0);
       recordRaw(
@@ -399,6 +448,7 @@ export function installSigningObserve(): void {
           ok: true,
           bytes,
           stack,
+          decisionWriter,
         }),
       );
       return signature;
