@@ -1915,7 +1915,10 @@ checks `@cedulon/audit`'s bounds (`AUDIT_MAX_RECEIPTS` = 4096 records,
 presented extract, `AUDIT_MAX_CHECKPOINTS` = 256 checkpoints): above
 any bound it skips the role check (zero role-check signature
 verifications) and calls `audit` with the record keys alone so `audit`
-answers with `audit-too-large`. Only when every role check passes and
+answers with `audit-too-large`. The role check is skipped the same way
+when the extract carries `effects` that are neither a list nor `null`;
+`audit` then checks no signature either (see the audit context below).
+Only when every role check passes and
 every non-empty line of `checkpoints.jsonl` gave a checkpoint (on both
 the signed path and `reportLeftOut`) does `audit` receive the combined
 key set in `issuerTrust`; otherwise `audit` receives the record keys
@@ -1986,7 +1989,10 @@ count of findings, rather than matching `id === ref`:
   whose nonce equals `epoch-0-count` or `extract` is not charged with
   them. Codes that can apply to either a record or a checkpoint
   (`window-coverage`, `issuer-key-mismatch`, `carried-key-mismatch`,
-  `classic-key-role-mismatch`) keep their nonce reading.
+  `classic-key-role-mismatch`) keep their nonce reading. When `audit`
+  could not read its input, `explain` gives its finding the same
+  non-record reading: it is about the input, also where a record's nonce
+  equals its `id` (`input`).
 - **By nonce:** every other finding code (`window-coverage`,
   `receipt-chain-break`, `issuer-key-mismatch`, `carried-key-mismatch`,
   `classic-key-role-mismatch`, `duplicate-nonce` and the rest) is read
@@ -2043,15 +2049,15 @@ code, names `x` in `finding.detail`, and adds one to the finding count.
 
 When `audit` cannot read its input (for example an extract, stored or
 presented by the caller, with a row that is `null` or with `effects` that
-are no list, whatever `length` they claim), it checks no record and no
-signature. `explain` then never answers `balanced`: `finding.code`
+are neither a list nor `null`, whatever `length` they claim), it checks
+no record and no signature. `explain` then never answers `balanced`: `finding.code`
 is `presented-object-malformed` and `finding.detail` says that no report
 could be computed, unless an earlier code decides (then the detail is
 that code's and `auditContext` lists this finding), the finding count
 grows by one, and `trustRoot.issuerMatches` is `null` where a pinned
 issuer would otherwise read as matching. When `audit` runs but refuses
-the extract's body (for example one with no `effects`), it compares no
-row with any record. That is not `balanced` either: `finding.code` is
+the extract's body (for example one whose `effects` are missing or
+`null`), it compares no row with any record. That is not `balanced` either: `finding.code` is
 `settlement-comparison-skipped` unless an earlier code decides, and the
 finding count grows by one. The signatures were checked, so
 `issuerMatches` keeps its meaning.
