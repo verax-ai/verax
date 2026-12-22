@@ -140,11 +140,13 @@ function auditedRows(
 function isRefusedDuplicateRow(row: unknown): boolean {
   if (row === null || typeof row !== "object") return false;
   const { ref, effectClass, effectHash } = row as { ref?: unknown; effectClass?: unknown; effectHash?: unknown };
-  return (
-    effectClass === "duplicate-effect" &&
-    typeof ref === "string" &&
-    effectHash === sha256Canonical({ refused: "duplicate-effect", ref })
-  );
+  if (effectClass !== "duplicate-effect" || typeof ref !== "string") return false;
+  try {
+    return effectHash === sha256Canonical({ refused: "duplicate-effect", ref });
+  } catch {
+    // A ref with no canonical form (a lone surrogate): no ledger wrote this refusal.
+    return false;
+  }
 }
 
 function isEffectRowOf(row: unknown, ref: string): boolean {
@@ -1114,16 +1116,18 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
                 : extractSettlementMismatch
                   ? extractSettlementDetail
                   : null));
+  // The unchecked audit's finding can carry the record's nonce as its id. It is counted once, below.
+  const refFindingCount = (refFindings as readonly unknown[]).filter((f) => f !== uncheckedFinding).length;
   const findingCount =
     (chainBreak
-      ? Math.max(refFindings.length, 1)
-      : refFindings.length +
+      ? Math.max(refFindingCount, 1)
+      : refFindingCount +
         (issuerMismatch && pinned ? 1 : 0) +
         (inputsMismatch ? 1 : 0) +
         (inputsMissing ? 1 : 0) +
         (resultMismatch ? 1 : 0) +
-        (haltedUnbound && refFindings.length === 0 ? 1 : 0)) +
-    (effectsUnchecked && !(refFindings as readonly unknown[]).includes(uncheckedFinding) ? 1 : 0) +
+        (haltedUnbound && refFindingCount === 0 ? 1 : 0)) +
+    (effectsUnchecked ? 1 : 0) +
     (extractSettlementMismatch ? 1 : 0);
   const guarantee = guaranteeWithConditions(report.guarantee, conditions);
   const baseBalancedSummary = balancedSummary(guarantee, conditions, report.summary);

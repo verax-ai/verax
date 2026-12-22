@@ -2400,15 +2400,31 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       delete process.env.VERAX_RECORD_PUBKEY_PIN;
       for (const nonce of ["n1", "input"]) {
         await withTempDir("verax-p0c-input-", async (dir) => {
-          writeCustomLedger(dir, [{ ref: "r1", nonce, decision: "allow", ts: 1_000 }], [makeRow("r1", 1_000)]);
-          const fl = new FileLedger(dir);
-          try {
-            const res = await explain(fl, "r1", { ...PINNED_OPTS, extract: {} as SignedEffectExtract });
-            assert.equal(res.finding.code, "presented-object-malformed", nonce);
-            assert.match(res.finding.summary, /1 finding\(s\) → FAIL/, nonce);
-          } finally {
-            fl.close();
-          }
+          const { decisions } = writeCustomLedger(
+            dir,
+            [
+              { ref: "r0", nonce: "n0", decision: "deny", ts: 900 },
+              { ref: "r1", nonce, decision: "allow", ts: 1_000 },
+            ],
+            [makeRow("r1", 1_000)],
+            { withCheckpoint: false },
+          );
+          const ask = async () => {
+            const fl = new FileLedger(dir);
+            try {
+              return await explain(fl, "r1", { ...PINNED_OPTS, extract: {} as SignedEffectExtract });
+            } finally {
+              fl.close();
+            }
+          };
+          const whole = await ask();
+          assert.equal(whole.finding.code, "presented-object-malformed", nonce);
+          assert.match(whole.finding.summary, /1 finding\(s\) → FAIL/, nonce);
+          // The broken chain is a second one.
+          writeJsonl(join(dir, "decisions.jsonl"), decisions.slice(1));
+          const broken = await ask();
+          assert.equal(broken.finding.code, "receipt-chain-break", nonce);
+          assert.match(broken.finding.summary, /2 finding\(s\) → FAIL/, nonce);
         });
       }
     });
@@ -2437,6 +2453,26 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
           if (name === "removed") assert.equal(res.effect, null);
         }
         assert.equal((await ask("removed-2", [])).finding.code, "extract-settlement-mismatch");
+      });
+    });
+
+    it("another row whose ref has no canonical form does not stop a result record's answer", async () => {
+      delete process.env.VERAX_RECORD_PUBKEY_PIN;
+      await withTempDir("verax-p0c-surrogate-", async (dir) => {
+        await writeEx2Ledger(dir);
+        const ask = async () => {
+          const fl = new FileLedger(dir);
+          try {
+            return await explain(fl, "s1", PINNED_OPTS);
+          } finally {
+            fl.close();
+          }
+        };
+        assert.equal((await ask()).balanced, true);
+        const rows = readJsonl<LedgerEffect>(join(dir, "effects.jsonl"));
+        const row = { ref: "\ud800", effectClass: "duplicate-effect", effectHash: "0".repeat(64), timestampMs: 10_000_000 };
+        writeJsonl(join(dir, "effects.jsonl"), [...rows, { row, witnessClass: "self" }]);
+        assert.equal((await ask()).balanced, true);
       });
     });
 
