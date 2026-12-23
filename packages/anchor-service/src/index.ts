@@ -1,9 +1,17 @@
-export { loadConfig, EX_USAGE, type ServiceConfig, type LoadConfigOpts } from "./config.ts";
+export {
+  loadConfig,
+  EX_USAGE,
+  MLDSA87_RUNTIME_UNSUPPORTED,
+  type MlDsa87KeyConfig,
+  type ServiceConfig,
+  type LoadConfigOpts,
+} from "./config.ts";
 export { startService, type AppendRow, type RunningService } from "./server.ts";
 export {
   loadStore,
   appendStore,
   openStore,
+  openStoreSha512,
   parseStoreLine,
   StoreUnavailableError,
   type StoreRow,
@@ -15,6 +23,7 @@ export {
   type TornTailRecoveryStep,
   type StoreStat,
   type StoredLine,
+  type StoredLineSha512,
 } from "./store.ts";
 export {
   MERKLE_HASH,

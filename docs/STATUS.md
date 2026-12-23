@@ -291,17 +291,44 @@ Guard: `auto-anchor`. Published in 0.5.0.
 ## Hosted anchoring with a token — since 0.9.0
 
 `@verax-ai/anchor-service` (`verax-anchor-service`) is a small Transparency
-Service that speaks the same `POST /register` route the client already uses.
-It answers only callers that present a bearer token listed (by SHA-256 digest)
-in `VERAX_ANCHOR_SVC_TOKENS`. The service signs COSE receipts with the Ed25519
-key in `VERAX_ANCHOR_SVC_SIGNING_KEY` and appends leaf rows to
-`VERAX_ANCHOR_SVC_STORE`. A receipt's CWT `iat` (floored to the second) is
+Service that keeps one RFC 9162 log per instance. Without
+`VERAX_ANCHOR_SVC_SIGNING_KEY_MLDSA87`, it speaks the `POST /register` route
+the client already uses, signs COSE receipts with the Ed25519 key in
+`VERAX_ANCHOR_SVC_SIGNING_KEY`, and appends `v: 1` SHA-256 leaf rows to
+`VERAX_ANCHOR_SVC_STORE`. With `VERAX_ANCHOR_SVC_SIGNING_KEY_MLDSA87` set (a
+blank value counts as not set), it keeps a `v: 2` SHA-512 store (128-hex
+`leaf_hash` and SHA-512 `prev`), serves `POST /register-sha512` only (returning
+`404` for `/register` before reading the token, and vice versa on a SHA-256
+instance), and answers with a paired Ed25519 (`alg -8`) and ML-DSA-87
+(`alg -50`) COSE receipt over the same SHA-512 inclusion proof and `iat`. Both
+halves carry VDS value `-70512`, which is this project's own value and is not
+registered with IANA. Before taking the lock or touching the store, a SHA-512
+instance checks that the runtime supports ML-DSA-87 keys and issues and verifies
+one receipt pair over a one-leaf log in memory; a runtime without ML-DSA-87 or
+mismatched keys refuses to start and creates no file. Setting
+`VERAX_ANCHOR_SVC_SIGNING_KEY_MLDSA87` on a store with a complete `v: 1` line
+refuses to start and leaves every complete line unchanged (and likewise for a
+SHA-256 instance on a store with a complete `v: 2` line); an empty store, or a
+file with only a torn first line, opens as either kind. Both instances answer
+only callers that present a bearer token listed (by SHA-256 digest) in
+`VERAX_ANCHOR_SVC_TOKENS`. A receipt's CWT `iat` (floored to the second) is
 when that receipt was signed. A repeated registration of the same checkpoint
 gets the time of the repeat, not of the first registration, and even a first
 registration can cross a second boundary between append and signing. The
 receipt shows the entry was in the log when it was signed, during that second;
 it does not show that the ledger is complete, and the operator still chooses
 what to send. `verax verify` does not print this time yet.
+
+To serve both classic and SHA-512 logs, run two instances — each with its own
+port and its own store directory — behind the reverse proxy routing by path; to
+close the SHA-256 log, stop its instance and keep its store file (classic
+checkpoints not yet anchored still need that instance running). Deployment
+conditions the service cannot check: each instance's store must sit in a
+directory of its own outside the other's store, lock and takeover paths; the
+two store paths must never name the same file (including via links); inspect
+the store path before changing an instance's kind because an empty or missing
+file does not say which kind it was; and set any combined per-owner rate limit
+across both instances at the proxy, since each instance counts rate on its own.
 
 Deployment condition: run exactly one instance per store on one host with one
 pid namespace and a local file system. Under that shape, start takes an
@@ -343,7 +370,7 @@ line and is not written to `checkpoint-anchors.jsonl`, `witness-status.jsonl`,
 `witness.listen.json`, doctor output, or error messages. A 401 from the
 service is reported as `unauthorized`, not `unreachable`.
 
-Guards: `anchor-service`, `anchor`. The client flags are published in 0.9.0; `@verax-ai/anchor-service` is a private package and is not published to npm.
+Guards: `anchor-service`, `anchor-service-sha512`, `anchor`. The client flags are published in 0.9.0; `@verax-ai/anchor-service` is a private package and is not published to npm. The SHA-512 client request functions (`registerCheckpointSha512`, `registerStatementSha512`) exist in `packages/body/src/anchor-cli.ts` without a package entry-point export: no command calls them yet, and no ledger has a SHA-512 checkpoint yet.
 
 ## Signed start rows — since 0.5.0
 
@@ -1784,23 +1811,27 @@ record in `HYBRID_REQUIRED_REFUSAL` (`anchor-receipt-sha512`),
 with a reason for the development-issuer JWTs from `verax init --local`
 and `verax demo`. No row is `hybrid optional` in this tree.
 
-A SHA-512 Merkle tree (`MerkleLog("sha512")`), a paired-receipt issuer
+A SHA-512 Merkle tree (`MerkleLog("sha512")`), a SHA-512 store
+(`openStoreSha512`, `v: 2` lines), a paired-receipt issuer
 (`issueReceiptPair`), a paired-receipt reader
 (`verifySha512ReceiptPair`), a SHA-512 anchor entry hash
 (`anchorEntryHashSha512`), the `v: 3` anchor row types and the SHA-512
 signed-statement writer (`checkpointStatementSha512`,
-`HASH_SHA512 = -44`) exist as library functions and types in
-`@verax-ai/anchor-service` and `@verax-ai/proxy`. The reader of a
-`v: 3` row and the reader of a `-44` statement are internal to
-`@verax-ai/proxy` and not exported by it. When `verax verify` reaches
-the anchor check, it reports each well-formed `v: 3` row as
-`anchor-regime-mismatch` and the ledger fails; a directory with no
-records ends before that check. `readAnchors` keeps its classic
-behaviour: such a row is not an anchor row to it. No HTTP route
-(`/register-sha512`), no client request for a SHA-512 registration and
-no ledger with a SHA-512 checkpoint exist yet; nothing in the running
-service or CLI writes a `v: 3` row or a `-44` statement, or calls the
-pair functions yet.
+`HASH_SHA512 = -44`) exist in `@verax-ai/anchor-service` and `@verax-ai/proxy`.
+The reader of a `v: 3` row and the reader of a `-44` statement are internal to
+`@verax-ai/proxy` and not exported by it. `@verax-ai/anchor-service` serves
+`POST /register-sha512` over a `v: 2` SHA-512 store when
+`VERAX_ANCHOR_SVC_SIGNING_KEY_MLDSA87` is set (one log per instance; VDS
+`-70512` is this project's own value and not registered), and
+`packages/body/src/anchor-cli.ts` carries the client functions
+`registerCheckpointSha512` and `registerStatementSha512` (not exported from
+`@verax-ai/body`). When `verax verify` reaches the anchor check, it reports
+each well-formed `v: 3` row as `anchor-regime-mismatch` and the ledger fails;
+a directory with no records ends before that check. `readAnchors` keeps its
+classic behaviour: such a row is not an anchor row to it. No command (`verax
+anchor` or `verax witness`) calls the two new client functions yet, nothing in
+the CLI writes a `v: 3` row or a `-44` statement yet, and no ledger has a
+SHA-512 checkpoint yet.
 
 The committed matrix is the Node 24 observation. The unit runner
 preloads `tests/signing-observe-preload.mjs` in every test process and

@@ -15,9 +15,11 @@
 import { createHash, createPublicKey, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
+import { types } from "node:util";
 
 import {
   anchorEntryHash,
+  anchorEntryHashSha512,
   anchorsPath,
   appendAnchor,
   checkpointStatement,
@@ -32,7 +34,12 @@ import {
   repeatedMemberLine,
   verifyCcfReceipt,
   verifyReceipt,
+  verifySha512ReceiptPair,
   type AnchorRow,
+  type Sha512AnchorRow,
+  type Sha512DigestAnchorRow,
+  type Sha512ReceiptPairKeys as ReceiptPairKeys,
+  type Sha512StatementAnchorRow,
 } from "@verax-ai/proxy";
 import { checkpointHash } from "@cedulon/checkpoint";
 
@@ -119,7 +126,15 @@ async function boundedText(res: Response): Promise<string> {
   return (await boundedBytes(res)).toString("utf8");
 }
 
-type RegisterAnswer = { receipt_b64?: unknown; entry_hash?: unknown; leaf_index?: unknown; tree_size?: unknown };
+type RegisterAnswer = {
+  receipt_b64?: unknown;
+  pq_receipt_b64?: unknown;
+  entry_hash?: unknown;
+  leaf_index?: unknown;
+  tree_size?: unknown;
+};
+
+const SHA512_IDENTITY = /^[0-9a-f]{128}$/;
 
 /** The name a service's rows are kept under: origin and path, no trailing slash. */
 export function serviceNameOf(service: URL): string {
@@ -128,6 +143,14 @@ export function serviceNameOf(service: URL): string {
 
 export type Registered =
   | { ok: true; row: AnchorRow; checked: boolean }
+  | {
+      ok: false;
+      reason: "unreachable" | "unauthorized" | "wrong-receipt" | "receipt-unverified" | "register-answer-repeated-member";
+      message: string;
+    };
+
+export type RegisteredSha512<R extends Sha512AnchorRow = Sha512AnchorRow> =
+  | { ok: true; row: R; checked: boolean }
   | {
       ok: false;
       reason: "unreachable" | "unauthorized" | "wrong-receipt" | "receipt-unverified" | "register-answer-repeated-member";
@@ -174,27 +197,50 @@ function authHeaders(base: Record<string, string>, token: string | null): Record
   return { ...base, authorization: `Bearer ${token}` };
 }
 
-/**
- * Registers one checkpoint hash at `serviceName` and returns the row to keep.
- * Nothing is written here; the caller appends the row. With `serviceKey` the
- * receipt must verify under it, at the tree size and leaf the service named.
- * With `token` every request carries `Authorization: Bearer …`.
- */
-export async function registerCheckpoint(
-  serviceName: string,
-  hash: string,
-  serviceKey: string | null,
-  fetchImpl: typeof fetch = fetch,
-  now: () => number = Date.now,
-  token: string | null = null,
-): Promise<Registered> {
-  const entryHash = anchorEntryHash(hash, "register");
-  let answer: RegisterAnswer;
+function assertSha512ClientArgs(serviceName: unknown, identity: unknown): void {
+  if (typeof serviceName !== "string" || serviceName.trim() === "") {
+    throw new Error("anchor-service-name");
+  }
+  if (typeof identity !== "string" || !SHA512_IDENTITY.test(identity)) {
+    throw new Error("anchor-checkpoint-hash");
+  }
+}
+
+function readAtMs(now: () => number): number {
+  const atMs = now();
+  if (typeof atMs !== "number" || !Number.isSafeInteger(atMs) || atMs < 0) {
+    throw new Error("anchor-at-ms");
+  }
+  return atMs;
+}
+
+function decodeCanonicalReceipt(value: unknown): Buffer | null {
+  if (typeof value !== "string" || value === "" || value.length > MAX_RECEIPT_B64) return null;
+  const bytes = Buffer.from(value, "base64");
+  if (bytes.length < 1 || bytes.length > MAX_RECEIPT_BYTES) return null;
+  if (bytes.toString("base64") !== value) return null;
+  return bytes;
+}
+
+type RegisterPostResult =
+  | { ok: true; answer: RegisterAnswer }
+  | {
+      ok: false;
+      reason: "unreachable" | "unauthorized" | "register-answer-repeated-member";
+      message: string;
+    };
+
+async function postRegister(
+  url: string,
+  capsuleId: string,
+  fetchImpl: typeof fetch,
+  token: string | null,
+): Promise<RegisterPostResult> {
   try {
-    const res = await fetchImpl(`${serviceName}/register`, {
+    const res = await fetchImpl(url, {
       method: "POST",
       headers: authHeaders({ "content-type": "application/json", accept: "application/json" }, token),
-      body: JSON.stringify({ capsule_id: hash }),
+      body: JSON.stringify({ capsule_id: capsuleId }),
       signal: AbortSignal.timeout(15_000),
       redirect: "error",
     });
@@ -210,13 +256,35 @@ export async function registerCheckpoint(
         message: "register-answer-repeated-member",
       };
     }
-    answer = JSON.parse(text) as RegisterAnswer;
+    const parsed: unknown = JSON.parse(text);
+    // JSON `null` parses and is not an object: normalize non-objects to `{}` so
+    // callers refuse them as `wrong-receipt` instead of throwing a TypeError.
+    const answer: RegisterAnswer =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as RegisterAnswer) : {};
+    return { ok: true, answer };
   } catch (err) {
     return { ok: false, reason: "unreachable", message: err instanceof Error ? err.message : String(err) };
   }
-  // JSON `null` parses and is not an object: read through `?? {}` so it is refused below
-  // like `[]` and `{}`, not thrown as a TypeError the caller has no row for.
-  const { receipt_b64, entry_hash, leaf_index, tree_size } = (answer ?? {}) as RegisterAnswer;
+}
+
+/**
+ * Registers one checkpoint hash at `serviceName` and returns the row to keep.
+ * Nothing is written here; the caller appends the row. With `serviceKey` the
+ * receipt must verify under it, at the tree size and leaf the service named.
+ * With `token` every request carries `Authorization: Bearer …`.
+ */
+export async function registerCheckpoint(
+  serviceName: string,
+  hash: string,
+  serviceKey: string | null,
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = Date.now,
+  token: string | null = null,
+): Promise<Registered> {
+  const entryHash = anchorEntryHash(hash, "register");
+  const posted = await postRegister(`${serviceName}/register`, hash, fetchImpl, token);
+  if (!posted.ok) return posted;
+  const { receipt_b64, entry_hash, leaf_index, tree_size } = posted.answer;
   if (
     typeof receipt_b64 !== "string" ||
     receipt_b64.length > MAX_RECEIPT_B64 ||
@@ -250,6 +318,92 @@ export async function registerCheckpoint(
       treeSize: tree_size as number,
       receiptB64: receipt_b64,
       atMs: now(),
+    },
+  };
+}
+
+/**
+ * Registers one 64-octet SHA-512 checkpoint identity at
+ * `<serviceName>/register-sha512` and returns a `v: 3` digest anchor row.
+ * Never falls back to `/register`, writes nothing, and refuses any answer
+ * whose receipts are not canonical base64 (1 octet to 64 KiB) or whose
+ * position fails `0 <= leaf_index < tree_size`.
+ */
+export async function registerCheckpointSha512(
+  serviceName: string,
+  identity: string,
+  serviceKeys: ReceiptPairKeys | null,
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = Date.now,
+  token: string | null = null,
+): Promise<RegisteredSha512<Sha512DigestAnchorRow>> {
+  assertSha512ClientArgs(serviceName, identity);
+  const entryHash = anchorEntryHashSha512(identity);
+  const posted = await postRegister(`${serviceName}/register-sha512`, identity, fetchImpl, token);
+  if (!posted.ok) return posted;
+  const { receipt_b64, pq_receipt_b64, entry_hash, leaf_index, tree_size } = posted.answer;
+  const receiptBytes = decodeCanonicalReceipt(receipt_b64);
+  const pqReceiptBytes = decodeCanonicalReceipt(pq_receipt_b64);
+  if (
+    receiptBytes === null ||
+    pqReceiptBytes === null ||
+    entry_hash !== entryHash ||
+    typeof leaf_index !== "number" ||
+    typeof tree_size !== "number" ||
+    !Number.isSafeInteger(leaf_index) ||
+    !Number.isSafeInteger(tree_size) ||
+    leaf_index < 0 ||
+    leaf_index >= tree_size
+  ) {
+    return {
+      ok: false,
+      reason: "wrong-receipt",
+      message: "the service answered with a receipt for another entry, or no receipt",
+    };
+  }
+  if (serviceKeys !== null) {
+    const check = verifySha512ReceiptPair(
+      { receipt: receiptBytes, pqReceipt: pqReceiptBytes },
+      Buffer.from(entryHash, "hex"),
+      serviceKeys,
+    );
+    if (!check.ok) {
+      return {
+        ok: false,
+        reason: "receipt-unverified",
+        message: `${check.half} ${check.stage} ${check.reason}`,
+      };
+    }
+    if (check.treeSize !== tree_size) {
+      return {
+        ok: false,
+        reason: "receipt-unverified",
+        message: `receipt tree_size ${check.treeSize} differs from answer tree_size ${tree_size}`,
+      };
+    }
+    if (check.leafIndex !== leaf_index) {
+      return {
+        ok: false,
+        reason: "receipt-unverified",
+        message: `receipt leaf_index ${check.leafIndex} differs from answer leaf_index ${leaf_index}`,
+      };
+    }
+  }
+  const atMs = readAtMs(now);
+  return {
+    ok: true,
+    checked: serviceKeys !== null,
+    row: {
+      v: 3,
+      checkpointHash: identity,
+      service: serviceName,
+      route: "register",
+      entryHash,
+      leafIndex: leaf_index,
+      treeSize: tree_size,
+      receiptB64: receipt_b64 as string,
+      pqReceiptB64: pq_receipt_b64 as string,
+      atMs,
     },
   };
 }
@@ -303,21 +457,23 @@ export function entryIdFromLocation(location: string | null, serviceName: string
   return isEntryId(id) ? id : null;
 }
 
-/**
- * Registers one checkpoint's Signed Statement at `serviceName` over SCRAPI and
- * returns the row to keep. The receipt must commit to the SHA-256 of
- * `statement`; with `serviceKey` it must also verify under that key.
- */
-export async function registerStatement(
+type SubmittedStatement =
+  | { ok: true; entryId: string; receipt: Buffer; checked: boolean }
+  | {
+      ok: false;
+      reason: "unreachable" | "unauthorized" | "wrong-receipt" | "receipt-unverified";
+      message: string;
+    };
+
+async function submitStatement(
   serviceName: string,
-  hash: string,
   statement: Uint8Array,
   serviceKey: string | null,
-  fetchImpl: typeof fetch = fetch,
-  now: () => number = Date.now,
-  wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
-  token: string | null = null,
-): Promise<Registered> {
+  strictKeyCheck: boolean,
+  fetchImpl: typeof fetch,
+  wait: (ms: number) => Promise<void>,
+  token: string | null,
+): Promise<SubmittedStatement> {
   const query = `api-version=${SCRAPI_API_VERSION}`;
   let entryId: string | null;
   let receipt: Buffer | null = null;
@@ -363,21 +519,83 @@ export async function registerStatement(
   if (!readCcfReceipt(receipt, digest).ok) {
     return { ok: false, reason: "wrong-receipt", message: "the service answered with a receipt for another statement" };
   }
-  if (serviceKey && !verifyCcfReceipt(receipt, digest, serviceKey).ok) {
+  const shouldVerify = strictKeyCheck ? serviceKey !== null : Boolean(serviceKey);
+  if (shouldVerify && !verifyCcfReceipt(receipt, digest, serviceKey as string).ok) {
     return { ok: false, reason: "receipt-unverified", message: "receipt does not verify under the service key" };
   }
+  return { ok: true, entryId, receipt, checked: serviceKey !== null };
+}
+
+/**
+ * Registers one checkpoint's Signed Statement at `serviceName` over SCRAPI and
+ * returns the row to keep. The receipt must commit to the SHA-256 of
+ * `statement`; with `serviceKey` it must also verify under that key.
+ */
+export async function registerStatement(
+  serviceName: string,
+  hash: string,
+  statement: Uint8Array,
+  serviceKey: string | null,
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = Date.now,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+  token: string | null = null,
+): Promise<Registered> {
+  const submitted = await submitStatement(serviceName, statement, serviceKey, false, fetchImpl, wait, token);
+  if (!submitted.ok) return submitted;
   return {
     ok: true,
-    checked: serviceKey !== null,
+    checked: submitted.checked,
     row: {
       v: 2,
       checkpointHash: hash,
       service: serviceName,
       route: "entries",
-      entryId,
+      entryId: submitted.entryId,
       statementB64: Buffer.from(statement).toString("base64"),
-      receiptB64: receipt.toString("base64"),
+      receiptB64: submitted.receipt.toString("base64"),
       atMs: now(),
+    },
+  };
+}
+
+/**
+ * Registers one SHA-512 checkpoint's Signed Statement (`-44`, built with
+ * `checkpointStatementSha512`) over SCRAPI and returns a `v: 3` statement
+ * anchor row. The external service keeps its own hash, so its receipt is still
+ * held to the SHA-256 of `statement`'s octets. The statement is copied first:
+ * what is sent, what the receipt is held to and what the row keeps are the
+ * same octets, also when the caller changes its buffer meanwhile. Writes
+ * nothing.
+ */
+export async function registerStatementSha512(
+  serviceName: string,
+  identity: string,
+  statement: Uint8Array,
+  serviceKey: string | null,
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = Date.now,
+  wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+  token: string | null = null,
+): Promise<RegisteredSha512<Sha512StatementAnchorRow>> {
+  assertSha512ClientArgs(serviceName, identity);
+  const octets = types.isUint8Array(statement) ? Buffer.from(statement) : Buffer.alloc(0);
+  if (octets.length === 0) throw new Error("anchor-statement-empty");
+  const submitted = await submitStatement(serviceName, octets, serviceKey, true, fetchImpl, wait, token);
+  if (!submitted.ok) return submitted;
+  const atMs = readAtMs(now);
+  return {
+    ok: true,
+    checked: submitted.checked,
+    row: {
+      v: 3,
+      checkpointHash: identity,
+      service: serviceName,
+      route: "entries",
+      entryId: submitted.entryId,
+      statementB64: octets.toString("base64"),
+      receiptB64: submitted.receipt.toString("base64"),
+      atMs,
     },
   };
 }
