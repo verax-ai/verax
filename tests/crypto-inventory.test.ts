@@ -38,7 +38,7 @@ import { ML_DSA_MESSAGE_UTF8, ML_DSA_SIGNATURE_BASE64, ML_DSA_SPKI_DER_BASE64 } 
 import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { storedCoseKeyAlgorithm } from "../packages/body/src/webauthn-verify.ts";
 import { ledgerFileRead, legacyPieceRow, listPieceFiles, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
-import { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "../packages/proxy/src/signed-statement.ts";
+import { ALG_EDDSA, HASH_SHA256, HASH_SHA512, checkpointStatement, checkpointStatementSha512, readIssuerChain } from "../packages/proxy/src/signed-statement.ts";
 import {
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,
@@ -117,6 +117,7 @@ const STATIC_IDS = [
   "runtime-openssl",
   "signed-statement-alg",
   "signed-statement-hash",
+  "signed-statement-sha512-hash",
   "start-row-sig",
   "third-party-accept",
   "witness-extract-key",
@@ -155,6 +156,7 @@ const CODE_PROFILE = [
   "receipt-sha512-accept.-8",
   "signed-statement-alg",
   "signed-statement-hash",
+  "signed-statement-sha512-hash",
   "start-row-sig",
   "third-party-accept",
 ] as const;
@@ -758,6 +760,18 @@ describe("crypto inventory", () => {
     assert.equal(byId(report, "signed-statement-hash").identifier?.value, -16);
     assert.equal(byId(report, "signed-statement-hash").algorithm, "SHA-256");
     assert.equal(byId(report, "signed-statement-hash").class, "hash");
+    const statementSha512 = checkpointStatementSha512(
+      createHash("sha512").update("a checkpoint").digest("hex"),
+      readIssuerChain(chainPem),
+      fixtureEd25519Pems(),
+    );
+    const decodedSha512 = decodeSign1(statementSha512);
+    assert.equal(decodedSha512.protectedHeader.get(1), ALG_EDDSA);
+    assert.equal(decodedSha512.protectedHeader.get(258), HASH_SHA512);
+    assert.equal(HASH_SHA512, -44);
+    assert.equal(byId(report, "signed-statement-sha512-hash").identifier?.value, -44);
+    assert.equal(byId(report, "signed-statement-sha512-hash").algorithm, "SHA-512");
+    assert.equal(byId(report, "signed-statement-sha512-hash").class, "hash");
     assert.deepEqual(RECEIPT_ACCEPTANCE.map((rule) => rule.alg), [-8, -19, -7, -35]);
     for (const alg of [-8, -19, -7, -35]) {
       const row = byId(report, `receipt-accept.${alg}`);

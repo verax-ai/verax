@@ -126,9 +126,24 @@ export type {
   VerifyInputs,
   VerifyAnchors,
 } from "./verify-ledger.ts";
-export { anchorEntryHash, anchorsPath, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
-export type { AnchorRoute, AnchorRow, DigestAnchorRow, StatementAnchorRow } from "./anchors.ts";
-export { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "./signed-statement.ts";
+export { anchorEntryHash, anchorEntryHashSha512, anchorsPath, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
+export type {
+  AnchorRoute,
+  AnchorRow,
+  DigestAnchorRow,
+  Sha512AnchorRow,
+  Sha512DigestAnchorRow,
+  Sha512StatementAnchorRow,
+  StatementAnchorRow,
+} from "./anchors.ts";
+export {
+  ALG_EDDSA,
+  HASH_SHA256,
+  HASH_SHA512,
+  checkpointStatement,
+  checkpointStatementSha512,
+  readIssuerChain,
+} from "./signed-statement.ts";
 export {
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,

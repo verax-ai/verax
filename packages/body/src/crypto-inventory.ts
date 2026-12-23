@@ -27,6 +27,7 @@ import {
   ALG_EDDSA,
   CANONICAL_HASH,
   HASH_SHA256,
+  HASH_SHA512,
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,
   RECEIPT_SHA512_PAIR_ACCEPTANCE,
@@ -567,6 +568,7 @@ function syntheticRows(): CryptoInventoryRow[] {
 function codeRows(): CryptoInventoryRow[] {
   const statementAlg = namedCose(ALG_EDDSA);
   const statementHashRecognized = HASH_SHA256 === -16;
+  const statementSha512HashRecognized = HASH_SHA512 === -44;
   const ledger = acceptedKeyAlgorithm(ledgerVerifyAcceptsKeyType);
   const third = acceptedKeyAlgorithm(thirdPartyAcceptsKeyType);
   const macOk = OPERATOR_DOOR_MAC_HASH === "sha256" && OPERATOR_DOOR_MAC_KEY_BYTES === 32;
@@ -627,6 +629,19 @@ function codeRows(): CryptoInventoryRow[] {
       source: "code-constant",
       scope: "code-profile",
       reason: statementHashRecognized ? null : "hash-unrecognized",
+    }),
+    row({
+      id: "signed-statement-sha512-hash",
+      component: "signed-statement-sha512",
+      role: "payload-hash",
+      operation: "hash",
+      algorithm: statementSha512HashRecognized ? "SHA-512" : null,
+      identifier: coseIdentifier(HASH_SHA512),
+      class: classForAlgorithm(statementSha512HashRecognized ? "SHA-512" : null),
+      status: "supported",
+      source: "code-constant",
+      scope: "code-profile",
+      reason: statementSha512HashRecognized ? null : "hash-unrecognized",
     }),
     ...RECEIPT_ACCEPTANCE.map((rule) => {
       const named = namedCose(rule.alg);

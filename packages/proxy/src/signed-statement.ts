@@ -3,9 +3,11 @@
  * Transparency Service that registers statements over SCRAPI.
  *
  * The statement is a COSE Hash Envelope (draft-ietf-cose-hash-envelope): the
- * payload is the 32-octet checkpoint hash, 258 names SHA-256 and 259 the
- * preimage's type, a COSE_Sign1. Only the hash leaves the machine, as with the
- * digest route; what changes is that the witness signs it as an Issuer.
+ * payload is the checkpoint's hash, 258 names the hash and 259 the preimage's
+ * type, a COSE_Sign1. There are two kinds: 32 octets with SHA-256 (-16), and
+ * 64 octets with SHA-512 (-44) for a SHA-512 checkpoint identity. Only the hash
+ * leaves the machine, as with the digest route; what changes is that the
+ * witness signs it as an Issuer.
  *
  * The Issuer is named in the CWT claims (15) as a did:x509 over the X.509
  * chain the statement carries in x5chain (33), leaf first. The leaf must hold
@@ -28,8 +30,29 @@ const CWT_ISS = 1;
 const CWT_SUB = 2;
 export const ALG_EDDSA = -8;
 export const HASH_SHA256 = -16;
+export const HASH_SHA512 = -44;
 const PREIMAGE_TYPE = "application/cose";
 const HASH = /^[0-9a-f]{64}$/;
+const SHA512_IDENTITY = /^[0-9a-f]{128}$/;
+
+type StatementHashProfile = {
+  hashAlg: number;
+  /** Whether `value` can name a checkpoint of this kind. */
+  names: (value: unknown) => boolean;
+  hashReason: string;
+};
+
+const SHA256_PROFILE: StatementHashProfile = {
+  hashAlg: HASH_SHA256,
+  names: (value) => HASH.test(value as string),
+  hashReason: "the statement is not a SHA-256 hash envelope",
+};
+
+const SHA512_PROFILE: StatementHashProfile = {
+  hashAlg: HASH_SHA512,
+  names: (value) => typeof value === "string" && SHA512_IDENTITY.test(value),
+  hashReason: "the statement is not a SHA-512 hash envelope",
+};
 
 /** The DER certificates of a PEM chain, leaf first. A chain is a leaf and at least one CA. */
 export function readIssuerChain(pem: string): Uint8Array[] {
@@ -76,13 +99,13 @@ export function ledgerSubject(publicKeyPem: string): string {
   return `verax-ledger:${createHash("sha256").update(spki(publicKeyPem)).digest("hex")}`;
 }
 
-/** The Signed Statement for one checkpoint hash, signed by the witness key the chain's leaf holds. */
-export function checkpointStatement(
+function writeCheckpointStatement(
   checkpointHash: string,
   chain: readonly Uint8Array[],
   keys: { privateKeyPem: string; publicKeyPem: string },
+  profile: StatementHashProfile,
 ): Uint8Array {
-  if (!HASH.test(checkpointHash)) throw new Error("statement-checkpoint-hash");
+  if (!profile.names(checkpointHash)) throw new Error("statement-checkpoint-hash");
   const leafKey = new X509Certificate(chain[0]!).publicKey.export({ type: "spki", format: "der" });
   if (!leafKey.equals(spki(keys.publicKeyPem))) throw new Error("issuer-chain-leaf-key");
   const protectedBytes = encodeCbor(
@@ -96,7 +119,7 @@ export function checkpointStatement(
         ]),
       ],
       [HDR_X5CHAIN, chain.map((der) => new Uint8Array(der))],
-      [HDR_PAYLOAD_HASH_ALG, HASH_SHA256],
+      [HDR_PAYLOAD_HASH_ALG, profile.hashAlg],
       [HDR_PREIMAGE_CONTENT_TYPE, PREIMAGE_TYPE],
     ]),
   );
@@ -106,14 +129,32 @@ export function checkpointStatement(
   return new Uint8Array(Buffer.concat([Buffer.of(0xd2), encodeCbor([protectedBytes, cborMap([]), payload, signature])]));
 }
 
+/** The Signed Statement for one checkpoint hash, signed by the witness key the chain's leaf holds. */
+export function checkpointStatement(
+  checkpointHash: string,
+  chain: readonly Uint8Array[],
+  keys: { privateKeyPem: string; publicKeyPem: string },
+): Uint8Array {
+  return writeCheckpointStatement(checkpointHash, chain, keys, SHA256_PROFILE);
+}
+
+/** The Signed Statement for one 64-octet SHA-512 checkpoint identity, payload hash `-44`. */
+export function checkpointStatementSha512(
+  identity: string,
+  chain: readonly Uint8Array[],
+  keys: { privateKeyPem: string; publicKeyPem: string },
+): Uint8Array {
+  return writeCheckpointStatement(identity, chain, keys, SHA512_PROFILE);
+}
+
 export type StatementRead = { ok: true; issuer: string; subject: string } | { ok: false; reason: string };
 
-/**
- * Whether `bytes` is this ledger's Signed Statement for `checkpointHash`,
- * signed by `publicKeyPem` with a chain whose leaf holds that key. The
- * did:x509 itself is the service's to resolve when it registers the statement.
- */
-export function readCheckpointStatement(bytes: Uint8Array, checkpointHash: string, publicKeyPem: string): StatementRead {
+function readStatement(
+  bytes: Uint8Array,
+  checkpointHash: string,
+  publicKeyPem: string,
+  profile: StatementHashProfile,
+): StatementRead {
   let sign1: Sign1;
   try {
     sign1 = decodeSign1(bytes);
@@ -122,14 +163,18 @@ export function readCheckpointStatement(bytes: Uint8Array, checkpointHash: strin
   }
   const h = sign1.protectedHeader;
   if (h.get(HDR_ALG) !== ALG_EDDSA) return { ok: false, reason: "the statement is not EdDSA" };
-  if (h.get(HDR_PAYLOAD_HASH_ALG) !== HASH_SHA256) return { ok: false, reason: "the statement is not a SHA-256 hash envelope" };
+  if (h.get(HDR_PAYLOAD_HASH_ALG) !== profile.hashAlg) return { ok: false, reason: profile.hashReason };
   const cwt = h.get(HDR_CWT_CLAIMS);
   const issuer = cwt instanceof Map ? cwt.get(CWT_ISS) : undefined;
   const subject = cwt instanceof Map ? cwt.get(CWT_SUB) : undefined;
   if (typeof issuer !== "string" || !issuer.startsWith("did:x509:") || typeof subject !== "string") {
     return { ok: false, reason: "the statement names no did:x509 issuer and subject" };
   }
-  if (!HASH.test(checkpointHash) || !(sign1.payload instanceof Uint8Array) || !Buffer.from(sign1.payload).equals(Buffer.from(checkpointHash, "hex"))) {
+  if (
+    !profile.names(checkpointHash) ||
+    !(sign1.payload instanceof Uint8Array) ||
+    !Buffer.from(sign1.payload).equals(Buffer.from(checkpointHash, "hex"))
+  ) {
     return { ok: false, reason: "the statement names another checkpoint" };
   }
   let signed = false;
@@ -149,4 +194,21 @@ export function readCheckpointStatement(bytes: Uint8Array, checkpointHash: strin
     return { ok: false, reason: "the statement's x5chain leaf is not a certificate" };
   }
   return { ok: true, issuer, subject };
+}
+
+/**
+ * Whether `bytes` is this ledger's Signed Statement for `checkpointHash`,
+ * signed by `publicKeyPem` with a chain whose leaf holds that key. The
+ * did:x509 itself is the service's to resolve when it registers the statement.
+ */
+export function readCheckpointStatement(bytes: Uint8Array, checkpointHash: string, publicKeyPem: string): StatementRead {
+  return readStatement(bytes, checkpointHash, publicKeyPem, SHA256_PROFILE);
+}
+
+/**
+ * Whether `bytes` is this ledger's SHA-512 Signed Statement (`-44`) for
+ * `identity`, signed by `publicKeyPem` with a chain whose leaf holds that key.
+ */
+export function readCheckpointStatementSha512(bytes: Uint8Array, identity: string, publicKeyPem: string): StatementRead {
+  return readStatement(bytes, identity, publicKeyPem, SHA512_PROFILE);
 }

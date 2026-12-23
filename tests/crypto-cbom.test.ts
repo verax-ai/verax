@@ -428,6 +428,7 @@ describe("cyclonedx cbom", () => {
       assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:merkle-tree-sha512-hash"), true);
       assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:receipt-sha512-accept.-8"), true);
       assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:receipt-sha512-accept.-50"), true);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:signed-statement-sha512-hash"), true);
       for (const component of bom.components) {
         const props = component.cryptoProperties.algorithmProperties;
         assert.equal(typeof props?.primitive, "string", component.name);

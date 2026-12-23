@@ -1785,12 +1785,22 @@ with a reason for the development-issuer JWTs from `verax init --local`
 and `verax demo`. No row is `hybrid optional` in this tree.
 
 A SHA-512 Merkle tree (`MerkleLog("sha512")`), a paired-receipt issuer
-(`issueReceiptPair`), and a paired-receipt reader
-(`verifySha512ReceiptPair`) exist as library functions in
-`@verax-ai/anchor-service` and `@verax-ai/proxy`. No HTTP route
-(`/register-sha512`), no anchor client path, and no `v: 3` anchor row
-exist yet; nothing in the running service or CLI calls the pair
-functions yet.
+(`issueReceiptPair`), a paired-receipt reader
+(`verifySha512ReceiptPair`), a SHA-512 anchor entry hash
+(`anchorEntryHashSha512`), the `v: 3` anchor row types and the SHA-512
+signed-statement writer (`checkpointStatementSha512`,
+`HASH_SHA512 = -44`) exist as library functions and types in
+`@verax-ai/anchor-service` and `@verax-ai/proxy`. The reader of a
+`v: 3` row and the reader of a `-44` statement are internal to
+`@verax-ai/proxy` and not exported by it. When `verax verify` reaches
+the anchor check, it reports each well-formed `v: 3` row as
+`anchor-regime-mismatch` and the ledger fails; a directory with no
+records ends before that check. `readAnchors` keeps its classic
+behaviour: such a row is not an anchor row to it. No HTTP route
+(`/register-sha512`), no client request for a SHA-512 registration and
+no ledger with a SHA-512 checkpoint exist yet; nothing in the running
+service or CLI writes a `v: 3` row or a `-44` statement, or calls the
+pair functions yet.
 
 The committed matrix is the Node 24 observation. The unit runner
 preloads `tests/signing-observe-preload.mjs` in every test process and
