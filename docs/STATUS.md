@@ -1302,8 +1302,8 @@ another program or damaged:
 - the ledger manifest, the index, the decisions or effects of the active piece,
   `approvals.jsonl` or the memory log: the body does not start, and the error
   names the file, with the line for a line file;
-- `revoked-jti.jsonl`: a request with an otherwise valid bearer token is
-  refused with `401 revocation-unreadable` until the line is repaired;
+- `revoked-jti.jsonl`: a protected request with an otherwise valid bearer
+  token is refused with `401 revocation-unreadable` until the line is repaired;
 - a queued approval command: it is moved to `approval-commands.poison.jsonl`
   and not applied.
 
@@ -1316,7 +1316,7 @@ guarantee and the index cross-check, and the last line can read
 `guarantee` and `completeness`. A condition changes the exit code only with
 `--require-unconditional`. `explain`, `reconcile` and `policy rehearse` exit 1
 and print how many lines they left out when a ledger line names a member twice.
-An effect row whose class is not the one its decision allowed is now
+An ordinary effect row whose class is not the one its decision allowed is now
 `effect-class-mismatch`.
 
 **Programs that use `@verax-ai/proxy` directly.** The record key goes to the
