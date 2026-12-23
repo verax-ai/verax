@@ -132,10 +132,25 @@ export { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "./
 export {
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,
+  RECEIPT_SHA512_PAIR_ACCEPTANCE,
+  RECEIPT_SHA512_PROOF_HASH,
+  VDS_RFC9162_SHA512,
   decodeCborItem,
   decodeSign1,
+  mlDsa87Supported,
   readCcfReceipt,
   verifyCcfReceipt,
   verifyReceipt,
+  verifySha512ReceiptPair,
 } from "./transparency-receipt.ts";
-export type { CcfReceiptCheck, CcfReceiptRead, ReceiptCheck, ReceiptStage } from "./transparency-receipt.ts";
+export type {
+  CcfReceiptCheck,
+  CcfReceiptRead,
+  ReceiptCheck,
+  ReceiptPairCheck,
+  ReceiptPairHalf,
+  ReceiptPairStage,
+  ReceiptStage,
+  Sha512ReceiptPairInput,
+  Sha512ReceiptPairKeys,
+} from "./transparency-receipt.ts";

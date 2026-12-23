@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { signingCoverageMatrix, type SigningCoverageRow } from "../packages/body/src/signing-coverage.ts";
 import { checkObservedCoverage } from "./signing-observe-check.ts";
 import type { Observation } from "./signing-observe-capture.ts";
+import { allowedMissingRecordTypes } from "./signing-observe-runtime.ts";
 import { isSealDecisionSite } from "./signing-observe-site.ts";
 import { defaultDecisionWriterFor } from "./signing-observe-writers.ts";
 
@@ -54,32 +55,37 @@ function observation(partial: Partial<Observation> & Pick<Observation, "kind" | 
 function observationsFromMatrix(matrix: readonly SigningCoverageRow[]): Observation[] {
   const rows: Observation[] = [];
   for (const row of matrix) {
-    const messageDigest = `msg-${row.recordType}`;
-    const signatureDigest = `sig-${row.recordType}`;
-    for (const site of row.sites) {
+    const algorithms = row.algorithm.split("+");
+    const signPairs =
+      row.sites.length >= algorithms.length
+        ? row.sites.map((site, index) => ({ site, algorithm: algorithms[index % algorithms.length]! }))
+        : algorithms.flatMap((algorithm) => row.sites.map((site) => ({ site, algorithm })));
+    for (const { site, algorithm } of signPairs) {
       rows.push(
         observation({
           kind: "sign",
           recordType: row.recordType,
-          algorithm: row.algorithm,
-          messageDigest,
-          signatureDigest,
+          algorithm,
+          messageDigest: `msg-${row.recordType}-${algorithm}`,
+          signatureDigest: `sig-${row.recordType}-${algorithm}`,
           site: { path: site.path, line: site.line, column: site.column, function: site.function },
         }),
       );
     }
     for (const verifier of row.verifiers) {
-      rows.push(
-        observation({
-          kind: "verify",
-          recordType: row.recordType,
-          bytesRecordType: row.recordType,
-          algorithm: row.algorithm,
-          messageDigest,
-          signatureDigest,
-          site: { path: verifier.module, line: 1, column: 1, function: verifier.function },
-        }),
-      );
+      for (const algorithm of algorithms) {
+        rows.push(
+          observation({
+            kind: "verify",
+            recordType: row.recordType,
+            bytesRecordType: row.recordType,
+            algorithm,
+            messageDigest: `msg-${row.recordType}-${algorithm}`,
+            signatureDigest: `sig-${row.recordType}-${algorithm}`,
+            site: { path: verifier.module, line: 1, column: 1, function: verifier.function },
+          }),
+        );
+      }
     }
   }
   return rows;
@@ -95,10 +101,6 @@ function withoutElevatedVerifiers(observations: Observation[]): Observation[] {
         entry.function === item.owner?.function,
     );
   });
-}
-
-function withoutRecordType(observations: Observation[], recordType: string): Observation[] {
-  return observations.filter((item) => item.recordType !== recordType);
 }
 
 function check(
@@ -216,10 +218,12 @@ describe("signing observe elevated runner", () => {
     assert.equal(result.failures.length, 6, JSON.stringify(reasonsOf(result)));
   });
 
-  it("on Node 22 and an elevated runner, only the two named differences apply", () => {
-    const observations = withoutRecordType(
-      withoutElevatedVerifiers(observationsFromMatrix(signingCoverageMatrix())),
-      "pq-mldsa-self-test",
+  it("on Node 22 and an elevated runner, only the named differences apply", () => {
+    const missing = allowedMissingRecordTypes("22.24.0");
+    assert.deepEqual([...missing].sort(), ["anchor-receipt-sha512", "pq-mldsa-self-test"]);
+    assert.deepEqual([...allowedMissingRecordTypes("24.22.3")], []);
+    const observations = withoutElevatedVerifiers(observationsFromMatrix(signingCoverageMatrix())).filter(
+      (item) => !item.recordType || !missing.has(item.recordType),
     );
     const result = check(observations, { runtime: "22.24.0", elevated: true });
     assert.equal(result.ok, true, JSON.stringify(result.failures.slice(0, 12), null, 2));

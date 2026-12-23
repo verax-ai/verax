@@ -116,9 +116,18 @@ function productVerifiesOf(observations: readonly Observation[]): Observation[] 
   return observations.filter((item) => item.kind === "verify" && ownerOf(item).kind === "product" && item.ok === true);
 }
 
-function statusFromAlgorithms(algorithms: string[], recordType: string): SigningCoverageStatus {
+export function statusFromAlgorithms(
+  algorithms: string[],
+  recordType: string,
+  hybridRequired: Readonly<Record<string, unknown>> = HYBRID_REQUIRED_REFUSAL,
+): SigningCoverageStatus {
   if (recordType === "pq-mldsa-self-test" || (algorithms.includes("ML-DSA-87") && algorithms.length === 1)) return "PQ-only probe";
   if (recordType === "init-local-agent-jwt" || recordType === "demo-agent-jwt") return "not covered";
+  const hasEd25519 = algorithms.includes("Ed25519");
+  const hasMlDsa87 = algorithms.includes("ML-DSA-87");
+  if (hasEd25519 && hasMlDsa87) {
+    return Object.prototype.hasOwnProperty.call(hybridRequired, recordType) ? "hybrid required" : "hybrid optional";
+  }
   if (algorithms.some((item) => item.includes("ML-DSA") && item.includes("Ed25519"))) return "hybrid optional";
   return "classic only";
 }

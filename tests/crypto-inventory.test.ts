@@ -18,7 +18,7 @@ import type { EffectRow } from "@cedulon/effect-extract";
 import { operatorRemovalMark, signEffectAttestation } from "@verax-ai/proxy";
 import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
-import { leafHash, MerkleLog, MERKLE_HASH } from "../packages/anchor-service/src/merkle.ts";
+import { leafHash, leafHashSha512, MerkleLog, MERKLE_HASH, MERKLE_HASH_SHA512 } from "../packages/anchor-service/src/merkle.ts";
 import { issueReceipt } from "../packages/anchor-service/src/receipt.ts";
 import { renderCryptoCbom } from "../packages/body/src/crypto-cbom.ts";
 import {
@@ -39,7 +39,14 @@ import { SECRET_VALUE_RE } from "../packages/body/src/secret-pattern.ts";
 import { storedCoseKeyAlgorithm } from "../packages/body/src/webauthn-verify.ts";
 import { ledgerFileRead, legacyPieceRow, listPieceFiles, newPieceRow, writeLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
 import { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "../packages/proxy/src/signed-statement.ts";
-import { RECEIPT_ACCEPTANCE, RECEIPT_PROOF_HASH, decodeSign1, rootFromInclusion } from "../packages/proxy/src/transparency-receipt.ts";
+import {
+  RECEIPT_ACCEPTANCE,
+  RECEIPT_PROOF_HASH,
+  RECEIPT_SHA512_PAIR_ACCEPTANCE,
+  RECEIPT_SHA512_PROOF_HASH,
+  decodeSign1,
+  rootFromInclusion,
+} from "../packages/proxy/src/transparency-receipt.ts";
 
 const HOST = "sentinel-host-pqv0.invalid";
 const PATH = "sentinel-path-pqv0";
@@ -83,6 +90,8 @@ const STATIC_IDS = [
   "ledger-verify-accept",
   "memory-head-sig",
   "merkle-hash",
+  "merkle-sha512-hash",
+  "merkle-tree-sha512-hash",
   "model-incident-sig",
   "model-pin-hash",
   "operator-door-mac.enroll",
@@ -101,6 +110,8 @@ const STATIC_IDS = [
   "receipt-accept.-35",
   "receipt-accept.-7",
   "receipt-accept.-8",
+  "receipt-sha512-accept.-50",
+  "receipt-sha512-accept.-8",
   "record-key",
   "runtime-node",
   "runtime-openssl",
@@ -126,6 +137,8 @@ const CODE_PROFILE = [
   "ledger-verify-accept",
   "memory-head-sig",
   "merkle-hash",
+  "merkle-sha512-hash",
+  "merkle-tree-sha512-hash",
   "model-incident-sig",
   "model-pin-hash",
   "operator-door-mac.enroll",
@@ -138,6 +151,8 @@ const CODE_PROFILE = [
   "receipt-accept.-35",
   "receipt-accept.-7",
   "receipt-accept.-8",
+  "receipt-sha512-accept.-50",
+  "receipt-sha512-accept.-8",
   "signed-statement-alg",
   "signed-statement-hash",
   "start-row-sig",
@@ -750,6 +765,19 @@ describe("crypto inventory", () => {
       assert.equal(row.identifier?.value, alg);
       assert.notEqual(row.status, "measured");
     }
+    assert.deepEqual(RECEIPT_SHA512_PAIR_ACCEPTANCE.map((rule) => rule.alg), [-8, -50]);
+    for (const [alg, name, cls] of [
+      [-8, "EdDSA", "classical"],
+      [-50, "ML-DSA-87", "post-quantum"],
+    ] as const) {
+      const row = byId(report, `receipt-sha512-accept.${alg}`);
+      assert.equal(row.status, "supported");
+      assert.equal(row.identifier?.namespace, "COSE");
+      assert.equal(row.identifier?.value, alg);
+      assert.equal(row.algorithm, name);
+      assert.equal(row.class, cls);
+      assert.equal(row.reason, null);
+    }
     assert.equal(byId(report, "ledger-verify-accept").algorithm, "Ed25519");
     assert.equal(byId(report, "third-party-accept").algorithm, "Ed25519");
   });
@@ -766,6 +794,22 @@ describe("crypto inventory", () => {
     assert.equal(RECEIPT_PROOF_HASH, "sha256");
     assert.equal(MERKLE_HASH, "sha256");
     assert.equal(leafHash(entry).toString("hex"), rootFromInclusion(entry, 0, 1, []).toString("hex"));
+    const sha512Row = byId(report, "merkle-sha512-hash");
+    assert.equal(sha512Row.algorithm, "SHA-512");
+    assert.equal(sha512Row.class, "hash");
+    assert.equal(sha512Row.status, "supported");
+    assert.equal(sha512Row.reason, null);
+    assert.equal(RECEIPT_SHA512_PROOF_HASH, "sha512");
+    assert.equal(MERKLE_HASH_SHA512, "sha512");
+    const treeRow = byId(report, "merkle-tree-sha512-hash");
+    assert.equal(treeRow.algorithm, "SHA-512");
+    assert.equal(treeRow.component, "anchor-log-sha512");
+    assert.equal(treeRow.role, "tree");
+    assert.equal(treeRow.scope, "code-profile");
+    assert.equal(treeRow.status, "supported");
+    assert.equal(treeRow.reason, null);
+    assert.equal(new MerkleLog("sha512").hash, RECEIPT_SHA512_PROOF_HASH);
+    assert.equal(leafHashSha512(entry).length, 64);
     assert.equal(byId(report, "operator-door-mac.signin").algorithm, "HMAC-SHA256");
     assert.equal(byId(report, "operator-door-mac.signin").class, "symmetric-256");
     assert.equal(byId(report, "operator-door-mac.signin").details?.keyBytes, 32);
@@ -1786,6 +1830,20 @@ describe("crypto inventory", () => {
     const es384 = RECEIPT_ACCEPTANCE.find((rule) => rule.alg === -35);
     assert.ok(es384);
     assert.equal(Object.isFrozen(es384), true);
+    assert.equal(Object.isFrozen(RECEIPT_SHA512_PAIR_ACCEPTANCE), true);
+    assert.deepEqual(
+      RECEIPT_SHA512_PAIR_ACCEPTANCE.map((rule) => rule.alg),
+      [-8, -50],
+    );
+    for (const rule of RECEIPT_SHA512_PAIR_ACCEPTANCE) {
+      assert.equal(Object.isFrozen(rule), true, String(rule.alg));
+      assert.throws(() => {
+        (rule as { alg: number }).alg = 0;
+      });
+    }
+    assert.throws(() => {
+      (RECEIPT_SHA512_PAIR_ACCEPTANCE as unknown as { alg: number }[]).splice(0, 1);
+    });
   });
 
   it("counts execFileSync and execSync as child processes", () => {

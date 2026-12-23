@@ -16,6 +16,25 @@ export {
   type StoreStat,
   type StoredLine,
 } from "./store.ts";
-export { MerkleLog, leafHash, inclusionPath, treeHead } from "./merkle.ts";
-export { issueReceipt, publicKeyPemFromPrivate } from "./receipt.ts";
+export {
+  MERKLE_HASH,
+  MERKLE_HASH_SHA512,
+  MerkleLog,
+  leafHash,
+  leafHashSha512,
+  inclusionPath,
+  inclusionPathSha512,
+  treeHead,
+  treeHeadSha512,
+  type LogLeaf,
+  type MerkleHash,
+} from "./merkle.ts";
+export {
+  issueReceipt,
+  issueReceiptPair,
+  publicKeyPemFromPrivate,
+  type IssuedReceipt,
+  type IssuedReceiptPair,
+  type ReceiptPairKeys,
+} from "./receipt.ts";
 export { loadTokenMap, ownerForToken, bearerToken } from "./auth.ts";

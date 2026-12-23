@@ -8,6 +8,7 @@ import { decodeCbor } from "@cedulon/cose";
 
 import { ML_DSA_MESSAGE_UTF8 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import { SPAN_CLASSES } from "../packages/proxy/src/data-classes.ts";
+import { VDS_RFC9162_SHA512 } from "../packages/proxy/src/transparency-receipt.ts";
 import type { ObservedSite } from "./signing-observe-site.ts";
 
 export type ClassifyContext = {
@@ -452,6 +453,7 @@ function classifyCosePayload(protectedHeader: Uint8Array, payload: Uint8Array, c
     }
   }
   if (header.vds === 1) return { recordType: "anchor-receipt", how: "bytes", reason: null };
+  if (header.vds === VDS_RFC9162_SHA512) return { recordType: "anchor-receipt-sha512", how: "bytes", reason: null };
   if (payload.length === 32 && (header.x5chain !== undefined || header.cwt !== undefined)) {
     return { recordType: "scitt-signed-statement", how: "bytes", reason: null };
   }

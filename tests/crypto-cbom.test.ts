@@ -76,6 +76,7 @@ const PINNED: Record<string, { oid?: string; classical?: number; quantum?: numbe
   ES384: { oid: "1.2.840.10045.4.3.3", classical: 192, quantum: 0, primitive: "signature", cryptoFunctions: ["verify"] },
   RS256: { oid: "1.2.840.113549.1.1.11", quantum: 0, primitive: "signature", cryptoFunctions: ["verify"] },
   "SHA-256": { oid: "2.16.840.1.101.3.4.2.1", primitive: "hash", parameterSetIdentifier: "256", cryptoFunctions: ["digest"] },
+  "SHA-512": { oid: "2.16.840.1.101.3.4.2.3", primitive: "hash", parameterSetIdentifier: "512", cryptoFunctions: ["digest"] },
   "HMAC-SHA256": { oid: "1.2.840.113549.2.9", classical: 256, primitive: "mac", cryptoFunctions: ["tag"] },
   ec: { primitive: "unknown", cryptoFunctions: [] },
   rsa: { primitive: "unknown", cryptoFunctions: [] },
@@ -423,6 +424,10 @@ describe("cyclonedx cbom", () => {
       assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:runtime-node"), false);
       assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:runtime-openssl"), false);
       assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:merkle-hash"), true);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:merkle-sha512-hash"), true);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:merkle-tree-sha512-hash"), true);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:receipt-sha512-accept.-8"), true);
+      assert.equal(bom.components.some((component) => component["bom-ref"] === "verax:crypto:receipt-sha512-accept.-50"), true);
       for (const component of bom.components) {
         const props = component.cryptoProperties.algorithmProperties;
         assert.equal(typeof props?.primitive, "string", component.name);
@@ -451,7 +456,7 @@ describe("cyclonedx cbom", () => {
       assertComponentFacts(report, bom);
       assert.equal(validate(bom), true, JSON.stringify(validate.errors));
       const names = new Set(bom.components.map((component) => component.name));
-      for (const name of ["ec", "rsa", "Ed25519", "EdDSA", "ES256", "ES384", "RS256", "SHA-256", "HMAC-SHA256"]) {
+      for (const name of ["ec", "rsa", "Ed25519", "EdDSA", "ES256", "ES384", "RS256", "SHA-256", "SHA-512", "HMAC-SHA256", "ML-DSA-87"]) {
         assert.equal(names.has(name), true, name);
       }
     } finally {

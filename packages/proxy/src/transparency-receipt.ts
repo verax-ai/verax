@@ -15,7 +15,28 @@
  * headers, which is right for them; a receipt written by someone else's
  * service uses all three.
  */
-import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
+import { createHash, createPublicKey, verify as verifySignature, type KeyObject } from "node:crypto";
+import { types } from "node:util";
+
+/** Errors this module makes itself. They stay plain `Error` objects; the set tells them from native ones. */
+const ownErrors = new WeakSet<object>();
+function ownError(message: string): Error {
+  const err = new Error(message);
+  ownErrors.add(err);
+  return err;
+}
+const isOwnError = (err: unknown): err is Error => typeof err === "object" && err !== null && ownErrors.has(err);
+
+/**
+ * Project-local COSE Verifiable Data Structure (label 395) value for this
+ * project's own RFC 9162 SHA-512 Merkle log. Not registered with IANA and not
+ * from a private-use range (RFC 9942 defines no private-use range for VDS
+ * values). The inclusion proof stays at unprotected label 396 key -1 as part
+ * of this local profile. There is no interoperability with other RFC 9942
+ * readers; a registration of the structure and its proof type comes before any
+ * use outside this project.
+ */
+export const VDS_RFC9162_SHA512 = -70512;
 
 export class CborTag {
   readonly tag: number;
@@ -32,27 +53,27 @@ const MAX_ITEMS = 4_096;
 
 /** RFC 8949 definite-length items; floats and indefinite lengths are refused. */
 export function decodeCborItem(bytes: Uint8Array): unknown {
-  if (bytes.length > MAX_BYTES) throw new Error("cbor-too-large");
+  if (bytes.length > MAX_BYTES) throw ownError("cbor-too-large");
   let at = 0;
   let items = 0;
   const need = (n: number) => {
-    if (at + n > bytes.length) throw new Error("cbor-eof");
+    if (at + n > bytes.length) throw ownError("cbor-eof");
   };
   const length = (ai: number): number => {
     if (ai < 24) return ai;
     const size = ai === 24 ? 1 : ai === 25 ? 2 : ai === 26 ? 4 : ai === 27 ? 8 : 0;
-    if (size === 0) throw new Error("cbor-indefinite-or-reserved");
+    if (size === 0) throw ownError("cbor-indefinite-or-reserved");
     need(size);
     let n = 0n;
     for (let i = 0; i < size; i += 1) n = (n << 8n) | BigInt(bytes[at + i]!);
     at += size;
-    if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("cbor-int-too-large");
+    if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw ownError("cbor-int-too-large");
     return Number(n);
   };
   const item = (depth: number): unknown => {
-    if (depth > MAX_DEPTH) throw new Error("cbor-too-deep");
+    if (depth > MAX_DEPTH) throw ownError("cbor-too-deep");
     items += 1;
-    if (items > MAX_ITEMS) throw new Error("cbor-too-many-items");
+    if (items > MAX_ITEMS) throw ownError("cbor-too-many-items");
     need(1);
     const ib = bytes[at]!;
     at += 1;
@@ -62,7 +83,7 @@ export function decodeCborItem(bytes: Uint8Array): unknown {
       if (ai === 20) return false;
       if (ai === 21) return true;
       if (ai === 22) return null;
-      throw new Error("cbor-simple-or-float");
+      throw ownError("cbor-simple-or-float");
     }
     const n = length(ai);
     switch (major) {
@@ -79,18 +100,18 @@ export function decodeCborItem(bytes: Uint8Array): unknown {
         at += n;
         return new TextDecoder("utf-8", { fatal: true }).decode(bytes.slice(at - n, at));
       case 4: {
-        if (n > MAX_ITEMS) throw new Error("cbor-too-many-items");
+        if (n > MAX_ITEMS) throw ownError("cbor-too-many-items");
         const out: unknown[] = [];
         for (let i = 0; i < n; i += 1) out.push(item(depth + 1));
         return out;
       }
       case 5: {
-        if (n > MAX_ITEMS) throw new Error("cbor-too-many-items");
+        if (n > MAX_ITEMS) throw ownError("cbor-too-many-items");
         const out = new Map<unknown, unknown>();
         for (let i = 0; i < n; i += 1) {
           const key = item(depth + 1);
-          if (key instanceof Uint8Array || key instanceof Map || Array.isArray(key)) throw new Error("cbor-key-type");
-          if (out.has(key)) throw new Error("cbor-duplicate-key");
+          if (key instanceof Uint8Array || key instanceof Map || Array.isArray(key)) throw ownError("cbor-key-type");
+          if (out.has(key)) throw ownError("cbor-duplicate-key");
           out.set(key, item(depth + 1));
         }
         return out;
@@ -98,11 +119,11 @@ export function decodeCborItem(bytes: Uint8Array): unknown {
       case 6:
         return new CborTag(n, item(depth + 1));
       default:
-        throw new Error("cbor-major");
+        throw ownError("cbor-major");
     }
   };
   const value = item(0);
-  if (at !== bytes.length) throw new Error("cbor-trailing");
+  if (at !== bytes.length) throw ownError("cbor-trailing");
   return value;
 }
 
@@ -139,22 +160,28 @@ export type Sign1 = {
   signature: Uint8Array;
 };
 
-/** A COSE_Sign1, tagged 18 or untagged. */
-export function decodeSign1(bytes: Uint8Array): Sign1 {
+function decodeSign1Inner(bytes: Uint8Array, requireTag18: boolean): Sign1 {
   let value = decodeCborItem(bytes);
   if (value instanceof CborTag) {
-    if (value.tag !== 18) throw new Error(`cose-tag-${value.tag}`);
+    if (value.tag !== 18) throw ownError(`cose-tag-${value.tag}`);
     value = value.value;
+  } else if (requireTag18) {
+    throw ownError("cose-untagged");
   }
-  if (!Array.isArray(value) || value.length !== 4) throw new Error("cose-sign1-shape");
+  if (!Array.isArray(value) || value.length !== 4) throw ownError("cose-sign1-shape");
   const [p, u, payload, signature] = value as [unknown, unknown, unknown, unknown];
   if (!(p instanceof Uint8Array) || !(u instanceof Map) || !(signature instanceof Uint8Array)) {
-    throw new Error("cose-sign1-members");
+    throw ownError("cose-sign1-members");
   }
-  if (payload !== null && !(payload instanceof Uint8Array)) throw new Error("cose-sign1-payload");
+  if (payload !== null && !(payload instanceof Uint8Array)) throw ownError("cose-sign1-payload");
   const protectedHeader = p.length === 0 ? new Map() : decodeCborItem(p);
-  if (!(protectedHeader instanceof Map)) throw new Error("cose-protected-header");
+  if (!(protectedHeader instanceof Map)) throw ownError("cose-protected-header");
   return { protectedBytes: p, protectedHeader, unprotected: u, payload, signature };
+}
+
+/** A COSE_Sign1, tagged 18 or untagged. */
+export function decodeSign1(bytes: Uint8Array): Sign1 {
+  return decodeSign1Inner(bytes, false);
 }
 
 /**
@@ -173,8 +200,58 @@ export const RECEIPT_ACCEPTANCE: typeof RECEIPT_RULES = Object.freeze(
   RECEIPT_RULES.map((rule) => Object.freeze({ ...rule })),
 ) as unknown as typeof RECEIPT_RULES;
 
+/**
+ * COSE algorithms required for a SHA-512 receipt pair: EdDSA/Ed25519 (-8)
+ * paired with ML-DSA-87 (-50). Separate from `RECEIPT_ACCEPTANCE`.
+ */
+const RECEIPT_SHA512_PAIR_RULES = [
+  { alg: -8, keyType: "ed25519" },
+  { alg: -50, keyType: "ml-dsa-87" },
+] as const;
+
+export const RECEIPT_SHA512_PAIR_ACCEPTANCE: typeof RECEIPT_SHA512_PAIR_RULES = Object.freeze(
+  RECEIPT_SHA512_PAIR_RULES.map((rule) => Object.freeze({ ...rule })),
+) as unknown as typeof RECEIPT_SHA512_PAIR_RULES;
+
+type VdsMerkleProfile = {
+  readonly hash: "sha256" | "sha512";
+  readonly nodeBytes: number;
+  readonly vdsName: string;
+};
+
 /** Hash the local receipt inclusion proof uses (RFC 9162 SHA-256). */
 export const RECEIPT_PROOF_HASH = "sha256";
+
+/** Hash the SHA-512 receipt-pair inclusion proof uses (RFC 9162 SHA-512). */
+export const RECEIPT_SHA512_PROOF_HASH = "sha512";
+
+const VDS_MERKLE_PROFILES = new Map<number, VdsMerkleProfile>([
+  [1, Object.freeze({ hash: RECEIPT_PROOF_HASH, nodeBytes: 32, vdsName: "RFC9162_SHA256" })],
+  [VDS_RFC9162_SHA512, Object.freeze({ hash: RECEIPT_SHA512_PROOF_HASH, nodeBytes: 64, vdsName: "RFC9162_SHA512" })],
+]);
+
+// Fixed DER SPKI for an ML-DSA-87 public key (RFC 9881 OID 2.16.840.1.101.3.4.3.19,
+// 2592 zero octets). Used only to test whether node:crypto names the key type.
+const ML_DSA_87_PROBE_SPKI_PREFIX = Buffer.from("30820a32300b060960864801650304031303820a2100", "hex");
+
+let cachedMlDsa87Supported: boolean | undefined;
+
+/**
+ * True only when `node:crypto` loads the fixed ML-DSA-87 SPKI and reports
+ * `asymmetricKeyType === "ml-dsa-87"`. Does not sign, verify, generate a key,
+ * or read the Node version string.
+ */
+export function mlDsa87Supported(): boolean {
+  if (cachedMlDsa87Supported !== undefined) return cachedMlDsa87Supported;
+  try {
+    const spki = Buffer.concat([ML_DSA_87_PROBE_SPKI_PREFIX, Buffer.alloc(2592)]);
+    const key = createPublicKey({ key: spki, format: "der", type: "spki" });
+    cachedMlDsa87Supported = (key.asymmetricKeyType as string | undefined) === "ml-dsa-87";
+  } catch {
+    cachedMlDsa87Supported = false;
+  }
+  return cachedMlDsa87Supported;
+}
 
 /** COSE algorithms a receipt may use: EdDSA/Ed25519 (-8, -19), ES256 (-7), ES384 (-35). */
 export function verifyCoseSignature(alg: unknown, publicKeyPem: string, data: Buffer, signature: Uint8Array): boolean {
@@ -190,34 +267,47 @@ export function verifyCoseSignature(alg: unknown, publicKeyPem: string, data: Bu
   return false;
 }
 
-const sha256 = (...parts: Uint8Array[]) => createHash(RECEIPT_PROOF_HASH).update(Buffer.concat(parts)).digest();
+const hashWith = (hash: "sha256" | "sha512", ...parts: Uint8Array[]) =>
+  createHash(hash).update(Buffer.concat(parts)).digest();
 
-/** RFC 9162 2.1.3.2: the root an inclusion proof yields for a leaf entry. */
-export function rootFromInclusion(leafEntry: Uint8Array, leafIndex: number, treeSize: number, path: readonly Uint8Array[]): Buffer {
+const sha256 = (...parts: Uint8Array[]) => hashWith(RECEIPT_PROOF_HASH, ...parts);
+
+function rootFromInclusionForProfile(
+  leafEntry: Uint8Array,
+  leafIndex: number,
+  treeSize: number,
+  path: readonly Uint8Array[],
+  profile: VdsMerkleProfile,
+): Buffer {
   if (!Number.isSafeInteger(leafIndex) || !Number.isSafeInteger(treeSize) || leafIndex < 0 || leafIndex >= treeSize) {
-    throw new Error("inclusion-index");
+    throw ownError("inclusion-index");
   }
   let fn = leafIndex;
   let sn = treeSize - 1;
-  // RFC 9162 2.1.1: a leaf hashes as SHA-256(0x00 || entry), an interior node as SHA-256(0x01 || left || right).
-  let r = sha256(Buffer.of(0x00), leafEntry);
+  // RFC 9162 2.1.1: a leaf hashes as H(0x00 || entry), an interior node as H(0x01 || left || right).
+  let r = hashWith(profile.hash, Buffer.of(0x00), leafEntry);
   for (const p of path) {
-    if (p.length !== 32) throw new Error("inclusion-node-size");
-    if (sn === 0) throw new Error("inclusion-path-too-long");
+    if (p.length !== profile.nodeBytes) throw ownError("inclusion-node-size");
+    if (sn === 0) throw ownError("inclusion-path-too-long");
     if (fn % 2 === 1 || fn === sn) {
-      r = sha256(Buffer.of(0x01), p, r);
+      r = hashWith(profile.hash, Buffer.of(0x01), p, r);
       while (fn % 2 === 0 && fn !== 0) {
         fn = Math.floor(fn / 2);
         sn = Math.floor(sn / 2);
       }
     } else {
-      r = sha256(Buffer.of(0x01), r, p);
+      r = hashWith(profile.hash, Buffer.of(0x01), r, p);
     }
     fn = Math.floor(fn / 2);
     sn = Math.floor(sn / 2);
   }
-  if (sn !== 0) throw new Error("inclusion-path-too-short");
+  if (sn !== 0) throw ownError("inclusion-path-too-short");
   return r;
+}
+
+/** RFC 9162 2.1.3.2: the root an inclusion proof yields for a leaf entry. */
+export function rootFromInclusion(leafEntry: Uint8Array, leafIndex: number, treeSize: number, path: readonly Uint8Array[]): Buffer {
+  return rootFromInclusionForProfile(leafEntry, leafIndex, treeSize, path, VDS_MERKLE_PROFILES.get(1)!);
 }
 
 const UNDERSTOOD = new Set<unknown>([1, 395]);
@@ -228,16 +318,26 @@ export type ReceiptCheck =
   | { ok: true; root: string; treeSize: number; leafIndex: number; issuedAtSec?: number }
   | { ok: false; stage: ReceiptStage; reason: string };
 
-/**
- * Checks one receipt for one leaf entry under the service key the reader
- * holds. vds is read from the protected header only.
- */
-export function verifyReceipt(receipt: Uint8Array, leafEntry: Uint8Array, publicKeyPem: string): ReceiptCheck {
+type ParsedInclusionReceipt =
+  | { ok: true; sign1: Sign1; vds: number; treeSize: number; leafIndex: number; path: Uint8Array[] }
+  | { ok: false; stage: ReceiptStage; reason: string };
+
+function parseInclusionReceipt(
+  receipt: Uint8Array,
+  expectedVds: number,
+  requireTag18: boolean,
+  allowNativeErrorMessage: boolean,
+): ParsedInclusionReceipt {
+  const profile = VDS_MERKLE_PROFILES.get(expectedVds)!;
   let sign1: Sign1;
   try {
-    sign1 = decodeSign1(receipt);
+    sign1 = decodeSign1Inner(receipt, requireTag18);
   } catch (err) {
-    return { ok: false, stage: "receipt-decode", reason: err instanceof Error ? err.message : String(err) };
+    if (isOwnError(err)) return { ok: false, stage: "receipt-decode", reason: err.message };
+    if (allowNativeErrorMessage) {
+      return { ok: false, stage: "receipt-decode", reason: err instanceof Error ? err.message : String(err) };
+    }
+    throw err;
   }
   // RFC 9052 3.1: crit lists labels a reader must understand, is non-empty and
   // sits in the protected header. This reader understands alg and vds only.
@@ -247,7 +347,7 @@ export function verifyReceipt(receipt: Uint8Array, leafEntry: Uint8Array, public
   }
   if (sign1.unprotected.has(2)) return { ok: false, stage: "receipt-decode", reason: "crit in the unprotected header" };
   const vds = sign1.protectedHeader.get(395);
-  if (vds !== 1) return { ok: false, stage: "vds-gate", reason: `vds ${String(vds)} is not RFC9162_SHA256` };
+  if (vds !== expectedVds) return { ok: false, stage: "vds-gate", reason: `vds ${String(vds)} is not ${profile.vdsName}` };
   const vdp = sign1.unprotected.get(396);
   const proofs = vdp instanceof Map ? vdp.get(-1) : undefined;
   if (!Array.isArray(proofs) || proofs.length !== 1 || !(proofs[0] instanceof Uint8Array)) {
@@ -258,36 +358,253 @@ export function verifyReceipt(receipt: Uint8Array, leafEntry: Uint8Array, public
   try {
     proof = decodeCborItem(proofs[0]);
   } catch (err) {
-    return { ok: false, stage: "receipt-decode", reason: err instanceof Error ? err.message : String(err) };
+    if (isOwnError(err)) return { ok: false, stage: "receipt-decode", reason: err.message };
+    if (allowNativeErrorMessage) {
+      return { ok: false, stage: "receipt-decode", reason: err instanceof Error ? err.message : String(err) };
+    }
+    throw err;
   }
   if (!Array.isArray(proof) || proof.length !== 3) return { ok: false, stage: "receipt-decode", reason: "inclusion proof shape" };
   const [treeSize, leafIndex, path] = proof as [unknown, unknown, unknown];
   if (typeof treeSize !== "number" || typeof leafIndex !== "number" || !Array.isArray(path) || !path.every((p) => p instanceof Uint8Array)) {
     return { ok: false, stage: "receipt-decode", reason: "inclusion proof members" };
   }
+  return { ok: true, sign1, vds, treeSize, leafIndex, path: path as Uint8Array[] };
+}
+
+/**
+ * Checks one receipt for one leaf entry under the service key the reader
+ * holds. vds is read from the protected header only.
+ */
+export function verifyReceipt(receipt: Uint8Array, leafEntry: Uint8Array, publicKeyPem: string): ReceiptCheck {
+  const parsed = parseInclusionReceipt(receipt, 1, false, true);
+  if (!parsed.ok) return parsed;
+  const profile = VDS_MERKLE_PROFILES.get(parsed.vds)!;
   let root: Buffer;
   try {
-    root = rootFromInclusion(leafEntry, leafIndex, treeSize, path as Uint8Array[]);
+    root = rootFromInclusionForProfile(leafEntry, parsed.leafIndex, parsed.treeSize, parsed.path, profile);
   } catch (err) {
     return { ok: false, stage: "inclusion", reason: err instanceof Error ? err.message : String(err) };
   }
   let verified = false;
   try {
-    verified = verifyCoseSignature(sign1.protectedHeader.get(1), publicKeyPem, sign1Structure(sign1.protectedBytes, root), sign1.signature);
+    verified = verifyCoseSignature(
+      parsed.sign1.protectedHeader.get(1),
+      publicKeyPem,
+      sign1Structure(parsed.sign1.protectedBytes, root),
+      parsed.sign1.signature,
+    );
   } catch {
     verified = false;
   }
   if (!verified) return { ok: false, stage: "receipt-sig", reason: "signature does not verify over the rebuilt root" };
   // Optional CWT Claims (COSE header 15 / RFC 9597) with iat (CWT claim 6).
   let issuedAtSec: number | undefined;
-  const cwt = sign1.protectedHeader.get(15);
+  const cwt = parsed.sign1.protectedHeader.get(15);
   if (cwt instanceof Map) {
     const iat = cwt.get(6);
     if (typeof iat === "number" && Number.isSafeInteger(iat)) issuedAtSec = iat;
   }
   return issuedAtSec === undefined
-    ? { ok: true, root: root.toString("hex"), treeSize, leafIndex }
-    : { ok: true, root: root.toString("hex"), treeSize, leafIndex, issuedAtSec };
+    ? { ok: true, root: root.toString("hex"), treeSize: parsed.treeSize, leafIndex: parsed.leafIndex }
+    : { ok: true, root: root.toString("hex"), treeSize: parsed.treeSize, leafIndex: parsed.leafIndex, issuedAtSec };
+}
+
+export type ReceiptPairStage = ReceiptStage | "receipt-key";
+export type ReceiptPairHalf = "classic" | "pq" | "pair";
+
+export type ReceiptPairCheck =
+  | { ok: true; root: string; treeSize: number; leafIndex: number; issuedAtSec?: number }
+  | { ok: false; half: ReceiptPairHalf; stage: ReceiptPairStage; reason: string };
+
+export type Sha512ReceiptPairInput = {
+  receipt: Uint8Array;
+  pqReceipt: Uint8Array;
+};
+
+export type Sha512ReceiptPairKeys = {
+  ed25519PublicKeyPem: string;
+  mlDsa87PublicKeyPem: string;
+};
+
+type ParsedPairHalf =
+  | { ok: true; sign1: Sign1; vds: number; treeSize: number; leafIndex: number; path: Uint8Array[]; issuedAtSec?: number }
+  | { ok: false; half: "classic" | "pq"; stage: ReceiptPairStage; reason: string };
+
+function parseSha512PairHalf(raw: unknown, half: "classic" | "pq", expectedAlg: number): ParsedPairHalf {
+  if (!types.isUint8Array(raw)) {
+    return { ok: false, half, stage: "receipt-decode", reason: "receipt-not-bytes" };
+  }
+  if (raw.length > MAX_BYTES) return { ok: false, half, stage: "receipt-decode", reason: "cbor-too-large" };
+  // A copy in this realm: the decoder below tells byte strings by `instanceof Uint8Array`.
+  const parsed = parseInclusionReceipt(new Uint8Array(raw), VDS_RFC9162_SHA512, true, false);
+  if (!parsed.ok) return { ok: false, half, stage: parsed.stage, reason: parsed.reason };
+  const alg = parsed.sign1.protectedHeader.get(1);
+  if (alg !== expectedAlg) {
+    return { ok: false, half, stage: "receipt-decode", reason: `alg ${String(alg)} is not expected here` };
+  }
+  let issuedAtSec: number | undefined;
+  if (parsed.sign1.protectedHeader.has(15)) {
+    const cwt = parsed.sign1.protectedHeader.get(15);
+    if (!(cwt instanceof Map)) {
+      return { ok: false, half, stage: "receipt-decode", reason: "cwt-claims-malformed" };
+    }
+    if (cwt.has(6)) {
+      const iat = cwt.get(6);
+      if (typeof iat !== "number" || !Number.isSafeInteger(iat) || iat < 0) {
+        return { ok: false, half, stage: "receipt-decode", reason: "iat-malformed" };
+      }
+      issuedAtSec = iat;
+    }
+  }
+  return {
+    ok: true,
+    sign1: parsed.sign1,
+    vds: parsed.vds,
+    treeSize: parsed.treeSize,
+    leafIndex: parsed.leafIndex,
+    path: parsed.path,
+    issuedAtSec,
+  };
+}
+
+function proofsEqual(
+  a: { treeSize: number; leafIndex: number; path: readonly Uint8Array[] },
+  b: { treeSize: number; leafIndex: number; path: readonly Uint8Array[] },
+): boolean {
+  if (a.treeSize !== b.treeSize || a.leafIndex !== b.leafIndex || a.path.length !== b.path.length) return false;
+  for (let i = 0; i < a.path.length; i += 1) {
+    if (!Buffer.from(a.path[i]!).equals(Buffer.from(b.path[i]!))) return false;
+  }
+  return true;
+}
+
+/**
+ * Checks a paired Ed25519 + ML-DSA-87 COSE receipt over a SHA-512 RFC 9162
+ * Merkle inclusion proof for one 64-octet leaf entry. Both halves are required;
+ * malformed input never throws.
+ */
+export function verifySha512ReceiptPair(
+  pair: Sha512ReceiptPairInput,
+  leafEntry: Uint8Array,
+  keys: Sha512ReceiptPairKeys,
+): ReceiptPairCheck {
+  try {
+    if (pair === null || typeof pair !== "object" || keys === null || typeof keys !== "object") {
+      return { ok: false, half: "pair", stage: "receipt-decode", reason: "input-malformed" };
+    }
+    const receipt: unknown = (pair as { receipt?: unknown }).receipt;
+    const pqReceipt: unknown = (pair as { pqReceipt?: unknown }).pqReceipt;
+    const entry: unknown = leafEntry;
+    const ed25519PublicKeyPem: unknown = (keys as { ed25519PublicKeyPem?: unknown }).ed25519PublicKeyPem;
+    const mlDsa87PublicKeyPem: unknown = (keys as { mlDsa87PublicKeyPem?: unknown }).mlDsa87PublicKeyPem;
+
+    // Step 1: leaf entry is 64 octets.
+    if (!types.isUint8Array(entry) || entry.length !== 64) {
+      return { ok: false, half: "pair", stage: "inclusion", reason: "leaf-entry-size" };
+    }
+
+    // Steps 2, 3, 4 completely for the classic half, then for the ML-DSA half.
+    const classic = parseSha512PairHalf(receipt, "classic", RECEIPT_SHA512_PAIR_RULES[0].alg);
+    if (!classic.ok) return classic;
+    const pq = parseSha512PairHalf(pqReceipt, "pq", RECEIPT_SHA512_PAIR_RULES[1].alg);
+    if (!pq.ok) return pq;
+
+    // Step 5: equal tree size, leaf index and path (decoded values, in order).
+    if (!proofsEqual(classic, pq)) {
+      return { ok: false, half: "pair", stage: "inclusion", reason: "proof-mismatch" };
+    }
+
+    // Step 6: equal iat, or absent in both.
+    if (classic.issuedAtSec !== pq.issuedAtSec) {
+      return { ok: false, half: "pair", stage: "receipt-decode", reason: "iat-mismatch" };
+    }
+
+    // Step 7: root from the one proof, with hash and node width from the checked VDS map.
+    const profile = VDS_MERKLE_PROFILES.get(classic.vds)!;
+    let root: Buffer;
+    try {
+      root = rootFromInclusionForProfile(entry, classic.leafIndex, classic.treeSize, classic.path, profile);
+    } catch (err) {
+      if (isOwnError(err)) {
+        return { ok: false, half: "pair", stage: "inclusion", reason: err.message };
+      }
+      throw err;
+    }
+
+    // Step 8: Ed25519 public key.
+    if (typeof ed25519PublicKeyPem !== "string") {
+      return { ok: false, half: "classic", stage: "receipt-key", reason: "key-malformed" };
+    }
+    let ed25519Key: KeyObject;
+    try {
+      ed25519Key = createPublicKey(ed25519PublicKeyPem);
+    } catch {
+      return { ok: false, half: "classic", stage: "receipt-key", reason: "key-malformed" };
+    }
+    if (ed25519Key.asymmetricKeyType !== RECEIPT_SHA512_PAIR_RULES[0].keyType) {
+      return { ok: false, half: "classic", stage: "receipt-key", reason: "key-type" };
+    }
+
+    // Step 9: ML-DSA-87 runtime support and public key.
+    if (!mlDsa87Supported()) {
+      return { ok: false, half: "pq", stage: "receipt-key", reason: "ml-dsa-87-unavailable" };
+    }
+    if (typeof mlDsa87PublicKeyPem !== "string") {
+      return { ok: false, half: "pq", stage: "receipt-key", reason: "key-malformed" };
+    }
+    let mlDsa87Key: KeyObject;
+    try {
+      mlDsa87Key = createPublicKey(mlDsa87PublicKeyPem);
+    } catch {
+      return { ok: false, half: "pq", stage: "receipt-key", reason: "key-malformed" };
+    }
+    if ((mlDsa87Key.asymmetricKeyType as string | undefined) !== RECEIPT_SHA512_PAIR_RULES[1].keyType) {
+      return { ok: false, half: "pq", stage: "receipt-key", reason: "key-type" };
+    }
+
+    // Step 10: classic signature, then ML-DSA-87 signature (empty context), over the rebuilt root.
+    let classicVerified = false;
+    try {
+      classicVerified = verifySignature(
+        null,
+        sign1Structure(classic.sign1.protectedBytes, root),
+        ed25519Key,
+        classic.sign1.signature,
+      );
+    } catch {
+      classicVerified = false;
+    }
+    if (!classicVerified) {
+      return { ok: false, half: "classic", stage: "receipt-sig", reason: "signature does not verify over the rebuilt root" };
+    }
+    let pqVerified = false;
+    try {
+      pqVerified = verifySignature(
+        null,
+        sign1Structure(pq.sign1.protectedBytes, root),
+        mlDsa87Key,
+        pq.sign1.signature,
+      );
+    } catch {
+      pqVerified = false;
+    }
+    if (!pqVerified) {
+      return { ok: false, half: "pq", stage: "receipt-sig", reason: "signature does not verify over the rebuilt root" };
+    }
+
+    return classic.issuedAtSec === undefined
+      ? { ok: true, root: root.toString("hex"), treeSize: classic.treeSize, leafIndex: classic.leafIndex }
+      : {
+          ok: true,
+          root: root.toString("hex"),
+          treeSize: classic.treeSize,
+          leafIndex: classic.leafIndex,
+          issuedAtSec: classic.issuedAtSec,
+        };
+  } catch {
+    return { ok: false, half: "pair", stage: "receipt-decode", reason: "input-malformed" };
+  }
 }
 
 export type CcfReceiptCheck =

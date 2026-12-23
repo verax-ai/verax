@@ -15,6 +15,11 @@ export const RUNTIME_DIFFERENCES: readonly RuntimeDifference[] = [
     recordType: "pq-mldsa-self-test",
     reason: "node-22-stops-ml-dsa-at-key-generation",
   },
+  {
+    runtime: "22",
+    recordType: "anchor-receipt-sha512",
+    reason: "node-22-lacks-ml-dsa-87-key-type",
+  },
 ];
 
 export function runtimeMajor(version = process.versions.node): string {

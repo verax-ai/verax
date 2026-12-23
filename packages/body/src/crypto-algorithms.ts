@@ -10,8 +10,8 @@
  * (Shor, SIAM J. Comput. 26(5) 1997, https://doi.org/10.1137/S0097539795293172).
  * NIST IR 8105 states that Shor's algorithm breaks RSA, DSA, and ECC
  * (https://nvlpubs.nist.gov/nistpubs/ir/2016/NIST.IR.8105.pdf).
- * SHA-256 and HMAC-SHA256 get no quantum category: the NIST criteria use
- * SHA-256 as a reference target and do not assign either algorithm a category.
+ * SHA-256, SHA-512, and HMAC-SHA256 get no quantum category: the NIST criteria
+ * use SHA-256 as a reference target and do not assign these algorithms a category.
  *
  * `cryptoFunctions` is what this program uses the name for, in CycloneDX enum
  * order, not the operation of one row.
@@ -38,6 +38,7 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
   // FIPS 204 says that strength is not a single bit count, so classicalSecurityLevel is absent.
   // RFC 9881 section 2: id-ml-dsa-87 = 2.16.840.1.101.3.4.3.19. FIPS 204 does not print this OID.
   // The sign probe generates an ml-dsa-87 key and signs; the verify probe checks the fixed vector.
+  // The SHA-512 receipt-pair library functions also accept and verify COSE -50 when called directly.
   "ML-DSA-87": {
     class: "post-quantum",
     primitive: "signature",
@@ -132,6 +133,19 @@ export const ALGORITHM_TABLE: Readonly<Record<string, AlgorithmFact>> = {
     parameterSetIdentifier: "256",
     cryptoFunctions: ["digest"],
     oid: "2.16.840.1.101.3.4.2.1",
+  },
+  // FIPS 180-4: SHA-512 digest length is 512 bits. The CycloneDX 1.6 schema uses
+  // the bit length as parameterSetIdentifier for SHA-2 family hashes.
+  // NIST CSOR / RFC 8017 Appendix A.2.4: id-sha512 = 2.16.840.1.101.3.4.2.3.
+  // SP 800-57 Table 3 lists 256 bits for collision resistance and 512 for preimage.
+  // The hash rows use both kinds of binding, so classicalSecurityLevel is absent.
+  // The SHA-512 Merkle tree and receipt inclusion proof rows digest.
+  "SHA-512": {
+    class: "hash",
+    primitive: "hash",
+    parameterSetIdentifier: "512",
+    cryptoFunctions: ["digest"],
+    oid: "2.16.840.1.101.3.4.2.3",
   },
   // SP 800-107 Rev. 1 section 5.3.4: HMAC key strength is min(strength of K, 2C).
   // SHA-256 has C = 256, so 2C = 512. The name is emitted only when the door

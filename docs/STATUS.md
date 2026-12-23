@@ -1777,10 +1777,20 @@ controls the signature. `--json` carries the same matrix on
 The JSON field `verifiers[]` is new in 0.14.0; `schemaVersion` stays 1.
 
 Status is `classic only` for Ed25519 and ES256 record signatures,
+`hybrid required` for a record type with both Ed25519 and ML-DSA-87
+observed as separate algorithms and a named refusal of a classic-only
+record in `HYBRID_REQUIRED_REFUSAL` (`anchor-receipt-sha512`),
 `PQ-only probe` for the ML-DSA-87 self-test signature, and `not covered`
 with a reason for the development-issuer JWTs from `verax init --local`
-and `verax demo`. No row is `hybrid optional` or `hybrid required` in
-this tree: those statuses are reserved for a later hybrid signature.
+and `verax demo`. No row is `hybrid optional` in this tree.
+
+A SHA-512 Merkle tree (`MerkleLog("sha512")`), a paired-receipt issuer
+(`issueReceiptPair`), and a paired-receipt reader
+(`verifySha512ReceiptPair`) exist as library functions in
+`@verax-ai/anchor-service` and `@verax-ai/proxy`. No HTTP route
+(`/register-sha512`), no anchor client path, and no `v: 3` anchor row
+exist yet; nothing in the running service or CLI calls the pair
+functions yet.
 
 The committed matrix is the Node 24 observation. The unit runner
 preloads `tests/signing-observe-preload.mjs` in every test process and
@@ -1864,7 +1874,9 @@ The static scanner in `tests/signing-coverage-scan.ts` still lists
 direct signing sites, and its 17-form fixtures still run. Every scanned
 direct site must be observed in the unit run, or appear in
 `tests/signing-observe-unreached.ts` with the reason no test reaches it.
-Transitive CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
+The current Node 24 run covers all 26 scanned direct sites once the
+matrix is regenerated with `anchor-receipt-sha512`. Transitive
+CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
 `packages/body/src/desktop.ts` removes `NODE_OPTIONS` from desktop
 children on purpose, so the observation preload does not run there.
 `static-site-unobserved` catches a new signing site that the static
@@ -1875,13 +1887,18 @@ only in a process without the preload.
 
 After the unit files finish, `tests/signing-observe-final.ts` compares
 the matrix with the observations both ways. Node 22 stops the ML-DSA
-probe at key generation, so `crypto-inventory.ts:314` is not observed
-there; that difference is listed in `tests/signing-observe-runtime.ts`.
+probe at key generation, so `crypto-inventory.ts:317` is not observed
+there, and Node 22 does not name the ML-DSA-87 key type, so
+`issueReceiptPair` refuses before signing and `anchor-receipt-sha512`
+is not observed there either; both differences are listed in
+`tests/signing-observe-runtime.ts`.
 On an elevated runner the CLI refuses this checkout's code, so the tests
 that reach the `witness-checkpoint` and `init-local-agent-jwt` verifiers
 skip; that difference is listed in `tests/signing-observe-environment.ts`.
-Any other difference fails. `hybrid required` still needs a named
-refusal of a classic-only record.
+Any other difference fails. `hybrid required` requires both Ed25519 and
+ML-DSA-87 observed as separate algorithms and a named refusal of a
+classic-only record (`verifySha512ReceiptPair` for
+`anchor-receipt-sha512`).
 
 The separate proxy run in `tests/signing-observe-proxy-policy.test.ts`
 writes its observations to a child directory and checks them there for
@@ -1901,8 +1918,9 @@ A site includes its line and column, so a change that moves a signing
 call fails the final check until the matrix is rewritten. Rewrite it
 from a full Node 24 run that is not elevated, with `VERAX_SIGNING_OBSERVE_KEEP=1`, then
 `node --experimental-strip-types tests/signing-observe-write-matrix.ts`
-with `VERAX_SIGNING_OBSERVE_DIR` set to the kept directory, and the
-diff should show only positions. An elevated run misses the
+with `VERAX_SIGNING_OBSERVE_DIR` set to the kept directory. For a change
+that only moves calls, the diff should show only positions; a new record
+type adds its own rows. An elevated run misses the
 `witness-checkpoint` and `init-local-agent-jwt` verifiers and would
 write them out of the matrix.
 

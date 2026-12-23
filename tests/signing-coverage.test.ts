@@ -9,7 +9,7 @@ import { checkObservedCoverage } from "./signing-coverage-check.ts";
 import { findDirectSigningCalls, findSigningCalls } from "./signing-coverage-scan.ts";
 import type { Observation } from "./signing-observe-capture.ts";
 import { ownerMatchesScanned } from "./signing-observe-span.ts";
-import { countVerifierAmbiguities, matrixFromObservations, settleRecordType } from "./signing-observe-check.ts";
+import { countVerifierAmbiguities, matrixFromObservations, settleRecordType, statusFromAlgorithms } from "./signing-observe-check.ts";
 import {
   NA_VERIFIER_REASONS,
   REVIEWED_VERIFIER_AMBIGUITIES,
@@ -87,32 +87,37 @@ function matchingReviewedAmbiguity(): ReviewedVerifierAmbiguity {
 function syntheticFullCoverage(): Observation[] {
   const rows: Observation[] = [];
   for (const row of signingCoverageMatrix()) {
-    const messageDigest = `msg-${row.recordType}`;
-    const signatureDigest = `sig-${row.recordType}`;
-    for (const site of row.sites) {
+    const algorithms = row.algorithm.split("+");
+    const signPairs =
+      row.sites.length >= algorithms.length
+        ? row.sites.map((site, index) => ({ site, algorithm: algorithms[index % algorithms.length]! }))
+        : algorithms.flatMap((algorithm) => row.sites.map((site) => ({ site, algorithm })));
+    for (const { site, algorithm } of signPairs) {
       rows.push(
         observation({
           kind: "sign",
           recordType: row.recordType,
-          algorithm: row.algorithm,
-          messageDigest,
-          signatureDigest,
+          algorithm,
+          messageDigest: `msg-${row.recordType}-${algorithm}`,
+          signatureDigest: `sig-${row.recordType}-${algorithm}`,
           site: { path: site.path, line: site.line, column: site.column, function: site.function },
         }),
       );
     }
     for (const verifier of row.verifiers) {
-      rows.push(
-        observation({
-          kind: "verify",
-          recordType: row.recordType,
-          bytesRecordType: row.recordType,
-          algorithm: row.algorithm,
-          messageDigest,
-          signatureDigest,
-          site: { path: verifier.module, line: 1, column: 1, function: verifier.function },
-        }),
-      );
+      for (const algorithm of algorithms) {
+        rows.push(
+          observation({
+            kind: "verify",
+            recordType: row.recordType,
+            bytesRecordType: row.recordType,
+            algorithm,
+            messageDigest: `msg-${row.recordType}-${algorithm}`,
+            signatureDigest: `sig-${row.recordType}-${algorithm}`,
+            site: { path: verifier.module, line: 1, column: 1, function: verifier.function },
+          }),
+        );
+      }
     }
   }
   const toolSite = { path: "packages/proxy/src/signing-profile.ts", line: 125, column: 10, function: "sealDecision" };
@@ -507,6 +512,62 @@ describe("signing coverage", () => {
     ]);
     assert.equal(result.ok, false);
     assert.ok(result.failures.some((item) => item.reason === "verifier-record-type-mismatch"));
+  });
+
+  it("derives hybrid required only when Ed25519 and ML-DSA-87 are both observed separately and backed by policy", () => {
+    assert.equal(statusFromAlgorithms(["Ed25519", "ML-DSA-87"], "anchor-receipt-sha512"), "hybrid required");
+    assert.equal(statusFromAlgorithms(["Ed25519"], "anchor-receipt-sha512"), "classic only");
+    assert.equal(statusFromAlgorithms(["ML-DSA-87"], "anchor-receipt-sha512"), "PQ-only probe");
+    assert.equal(statusFromAlgorithms(["Ed25519", "ML-DSA-87"], "tool-decision"), "hybrid optional");
+    assert.equal(statusFromAlgorithms(["Ed25519", "ML-DSA-87"], "anchor-receipt-sha512", {}), "hybrid optional");
+    assert.equal(statusFromAlgorithms(["Ed25519+ML-DSA-87"], "anchor-receipt-sha512"), "hybrid optional");
+
+    const siteClassic = { path: "packages/anchor-service/src/receipt.ts", line: 102, column: 21, function: "issueReceiptPair" };
+    const sitePq = { path: "packages/anchor-service/src/receipt.ts", line: 112, column: 23, function: "issueReceiptPair" };
+    const verifySite = { path: "packages/proxy/src/transparency-receipt.ts", line: 472, column: 25, function: "verifySha512ReceiptPair" };
+    const both = matrixFromObservations(
+      [
+        observation({ kind: "sign", recordType: "anchor-receipt-sha512", algorithm: "Ed25519", messageDigest: "m1", signatureDigest: "s1", site: siteClassic }),
+        observation({ kind: "sign", recordType: "anchor-receipt-sha512", algorithm: "ML-DSA-87", messageDigest: "m2", signatureDigest: "s2", site: sitePq }),
+        observation({ kind: "verify", recordType: "anchor-receipt-sha512", algorithm: "Ed25519", messageDigest: "m1", signatureDigest: "s1", site: verifySite }),
+        observation({ kind: "verify", recordType: "anchor-receipt-sha512", algorithm: "ML-DSA-87", messageDigest: "m2", signatureDigest: "s2", site: verifySite }),
+      ],
+      [],
+    );
+    assert.equal(both.length, 1);
+    assert.equal(both[0]!.algorithm, "Ed25519+ML-DSA-87");
+    assert.equal(both[0]!.status, "hybrid required");
+
+    const onlyClassic = matrixFromObservations(
+      [observation({ kind: "sign", recordType: "anchor-receipt-sha512", algorithm: "Ed25519", messageDigest: "m1", signatureDigest: "s1", site: siteClassic })],
+      [],
+    );
+    assert.equal(onlyClassic[0]!.status, "classic only");
+
+    const onlyPq = matrixFromObservations(
+      [observation({ kind: "sign", recordType: "anchor-receipt-sha512", algorithm: "ML-DSA-87", messageDigest: "m2", signatureDigest: "s2", site: sitePq })],
+      [],
+    );
+    assert.equal(onlyPq[0]!.status, "PQ-only probe");
+
+    const unbacked = checkObservedCoverage(
+      root,
+      [
+        {
+          recordType: "tool-decision",
+          sites: [{ path: "packages/proxy/src/proxy.ts", line: 382, column: 22, function: "writeRecord" }],
+          verifiers: [],
+          verifierReason: "test",
+          algorithm: "Ed25519+ML-DSA-87",
+          status: "hybrid required",
+          reason: null,
+          policy: "record-key-always-on",
+        },
+      ],
+      [],
+    );
+    assert.equal(unbacked.ok, false);
+    assert.ok(unbacked.failures.some((item) => item.reason === "hybrid-required-unbacked"));
   });
 
   it("settles two candidate types only by the verification's own record type", () => {
