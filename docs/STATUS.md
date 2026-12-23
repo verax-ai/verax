@@ -1275,7 +1275,10 @@ which it makes on its first start. Two things follow for `verax verify` and
   so the ledger fails with `checkpoint-epoch-gap` and
   `checkpoint-epoch-equivocation: epoch 0`. `--legacy-epochs-until <endMs>`,
   with the time you noted, is your statement that the older witness wrote
-  them. The verdict is then conditional: `legacy-checkpoint-epochs`.
+  them. The verdict is then conditional. The last line names only the first
+  condition; `legacy-checkpoint-epochs` is on the guarantee line and in
+  `conditions` of `verify`, and `report --json` says
+  `verification.options.legacyEpochsApplied`.
 
 The files are as sound as they were under 0.13.1; the reader now asks for what
 it cannot see in them.
