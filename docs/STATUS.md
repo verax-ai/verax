@@ -2063,6 +2063,240 @@ installs started with `--operator-door`) and on the panel status tab
 the main listener). An install with neither sees no notice. Nothing is
 installed.
 
+## Explain classic key roles — unreleased
+
+When a usable record key set is resolved and the ledger holds at least
+one checkpoint, `explain` checks classic key roles by signature before
+calling Cedulon's `audit`: every decision record must verify under a
+record key and every checkpoint must verify under the checkpoint key
+(`ExplainOpts.checkpointPublicKeyPem` when supplied, otherwise the key
+of the first checkpoint row whose carried `publicKeyPem` holds the text
+`BEGIN PUBLIC KEY`, usable only when it parses as an Ed25519 public
+key). Before verifying any signature in the role check, `explain`
+checks `@cedulon/audit`'s bounds (`AUDIT_MAX_RECEIPTS` = 4096 records,
+`AUDIT_MAX_SETTLEMENTS` = 4096 effect rows in the ledger list or a
+presented extract, `AUDIT_MAX_CHECKPOINTS` = 256 checkpoints): above
+any bound it skips the role check (zero role-check signature
+verifications) and calls `audit` with the record keys alone so `audit`
+answers with `audit-too-large`. The role check is skipped the same way
+when the extract carries `effects` that are neither a list nor `null`;
+`audit` then checks no signature either (see the audit context below).
+Only when every role check passes and
+every non-empty line of `checkpoints.jsonl` gave a checkpoint (on both
+the signed path and `reportLeftOut`) does `audit` receive the combined
+key set in `issuerTrust`; otherwise `audit` receives the record keys
+alone, as before. A non-empty checkpoint line that gave no checkpoint
+stops the wider set without changing `unreadLines` or the CLI exit
+code, while the roles of the checkpoints that were read are still
+checked and named. An object that fails its role and verifies under a
+key of the other role produces `classic-key-role-mismatch` (`id`: the
+record's nonce or `epoch-<n>`), which makes every ref fail and sets
+`trustRoot.issuerMatches` to `false`.
+
+`ExplainTrustRoot` adds `checkpointSource` (`"pinned"`, `"in-ledger"`,
+or `"none"`). It states where the checkpoint key was taken from, not
+whether the checkpoints agreed or verified under it (it is
+`"in-ledger"` also when the key is unusable or a later checkpoint fails
+under that key). With `"in-ledger"`, `explain` adds
+`checkpoint key taken from the ledger` to the conditions, so the
+guarantee is `conditional`; only when the role check passed does that
+show the checkpoints agree with each other, and even then nothing shows
+who signed them (a writer who can edit the state directory can replace
+`checkpoints.jsonl` under a key of their own, as they can already
+delete it). With no usable record key set, no checkpoint read, or, when
+no checkpoint key is pinned, no carried key holding `BEGIN PUBLIC KEY`,
+`checkpointSource` is `"none"` and the call to `audit` is unchanged.
+
+The body's `audit.explain` tool answer includes `trustRoot`, `finding`,
+`guarantee` and `warnings` (not `balanced`), and its text is hashed
+into that call's `resultHash`. New `audit.explain` answers therefore
+differ from earlier ones, including on ledgers with no checkpoint
+because `trustRoot` carries `checkpointSource`. Records already written
+are untouched.
+
+`explain` attributes each raw finding and warning of Cedulon's `audit`
+(and `classic-key-role-mismatch` from the role check) to the explained
+ref by classifying its readings from the accepted decision records, all
+decision records, the reconciled rows (the presented extract's rows
+when an extract is presented, otherwise the ledger's rows) and the
+count of findings, rather than matching `id === ref`:
+
+- **By ref or by row:** `duplicate-ref`, `effect-mismatch`,
+  `effect-class-mismatch`, `effect-without-decision` and
+  `effect-against-refusal` read `id` as the ref: by ref with the
+  accepted `allow` records of that ref when at least one exists, else
+  by row with no record (`deny` and `defer` records are never counted
+  as `allow` records). `extract-scope-mismatch` is read by row for `id`
+  when a row of the presented extract carries that ref (also when the
+  extract is refused afterwards), and with no ref otherwise.
+  `boundary-deferred` with `needs.evidence === "receipts"` reads the
+  row's ref the same way; otherwise it is read by nonce over the
+  accepted `allow` records with nonce `id` and ref `needs.ref`.
+- **By ref or by nonce (`decision-without-effect`):** when the ref `id`
+  has more accepted `allow` records than reconciled rows and at least
+  one row (`k > m > 0`), one finding with that `id` is read by ref over
+  those accepted `allow` records. Any remaining findings with that `id`
+  are read by nonce over the accepted `allow` records with nonce `id`
+  whose ref has no reconciled row (and when none matches, fail closed
+  as the ref `id` and every record with that nonce). Accepted records
+  are the records verifying under the pinned record keys (reusing what
+  the role check already verified, or verifying once lazily only when a
+  finding needs accepted records) and, with no issuer pin, every record
+  `coseDecodeRefusalHex` does not refuse.
+- **Never about a record:** `checkpoint-total-mismatch`,
+  `checkpoint-head-mismatch`, `checkpoint-totals-redacted`,
+  `equivocation`, `malformed-prev-checkpoint-hash`,
+  `malformed-chain-head-hash`, `retention-before-window-end`,
+  `retention-short` and `extract-settlement-mismatch` always receive one
+  non-record reading (`ref: null`), whatever records exist, so a record
+  whose nonce equals `epoch-0-count` or `extract` is not charged with
+  them. Codes that can apply to either a record or a checkpoint
+  (`window-coverage`, `issuer-key-mismatch`, `carried-key-mismatch`,
+  `classic-key-role-mismatch`) keep their nonce reading. When `audit`
+  could not read its input, `explain` gives its finding the same
+  non-record reading: it is about the input, also where a record's nonce
+  equals its `id` (`input`).
+- **By nonce:** every other finding code (`window-coverage`,
+  `receipt-chain-break`, `issuer-key-mismatch`, `carried-key-mismatch`,
+  `classic-key-role-mismatch`, `duplicate-nonce` and the rest) is read
+  by nonce over every decision record carrying nonce `id`, accepted or
+  not and of any decision (`deny` and `defer` included); an `id` naming
+  no record yields no ref.
+
+`balanced` stays a statement about the explained ref (its record, chain
+prefix, bound effect, inputs and issuer trust), not a verdict about the
+whole ledger; `verax verify` is the check of the ledger. A checkpoint
+that no longer matches the ledger (for example after a decision is
+removed, or after a record is appended with a timestamp inside the
+checkpoint's window) does not make a ref unbalanced: `verify` allows a
+late record appended inside a checkpoint's window, and Cedulon reports
+the same checkpoint findings for both cases, so they cannot be told
+apart from those findings alone. Instead, `finding.auditContext`
+(`{ findings, warnings }`, each entry `{ code, id }` in audit order with
+repeats and no `detail`) lists the applicable findings and warnings
+whose classifier readings all carry `ref: null`, leaving out the finding
+that decides the answer (through `issuerFinding`, or because the audit
+could not run, see below), warnings already in `warnings` (`issuer`, `extract`),
+and raw `extract-settlement-mismatch`. Findings about another ref's
+record are not listed; asking for that ref shows them. No ref can be
+asked for a record that carries none, so its findings are listed, with
+the fixed id `unnamed-record` in place of the record's nonce. So is any
+other finding whose id is not text or names a record of the ledger; the
+codes that are never about a record keep the id `audit` gave them. When
+both lists are empty `auditContext` is absent. On a balanced answer
+with a non-empty `auditContext.findings`, the summary appends
+`; N more finding(s) about the ledger`; `auditContext.warnings` (such as
+`checkpoint-totals-redacted`) does not add to that count.
+
+Because Cedulon compares a presented extract against every row of the
+ledger (so a one-row stored receipt differs from a multi-row ledger by
+construction), raw `extract-settlement-mismatch` is neither charged to
+the ref nor listed in `auditContext`. In its place `explain` compares
+the presented extract against the ledger row(s) of the explained effect
+(`x = resultOf ?? ref`) using `DECISION_PROFILE.rowKey`. It reports a
+mismatch when: (a) the presented extract is the effect's stored receipt
+and none of its rows equals that effect's ledger row (including a
+receipt for another ref, a receipt with no rows, or unreadable
+non-array `effects`), or (b) the presented extract is the caller's,
+carries one or more rows with ref `x`, and a ledger row with ref `x` has
+no equal among them, or the ledger holds no row for `x`. The row of a
+refused duplicate (`effectClass` `duplicate-effect` with the fixed
+refusal hash `verify` asks for) is left out on both sides; the row of a
+tool that has that name is not. A caller's extract carrying no row for `x` is not a mismatch here,
+and rows for other refs are not judged. A mismatch sets `balanced` to `false`, sets
+`finding.code` to `extract-settlement-mismatch` after every existing
+code, names `x` in `finding.detail`, and adds one to the finding count.
+`audit` still receives all ledger rows in `settlements`, so more than
+4096 rows still throw `audit-too-large`.
+
+When `audit` cannot read its input (for example an extract, stored or
+presented by the caller, with a row that is `null` or with `effects` that
+are neither a list nor `null`, whatever `length` they claim), it checks
+no record and no signature. `explain` then never answers `balanced`: `finding.code`
+is `presented-object-malformed` and `finding.detail` says that no report
+could be computed, unless an earlier code decides (then the detail is
+that code's and `auditContext` lists this finding), the finding count
+grows by one, and `trustRoot.issuerMatches` is `null` where a pinned
+issuer would otherwise read as matching. When `audit` runs but refuses
+the extract's body (for example one whose `effects` are missing or
+`null`), it compares no row with any record. That is not `balanced` either: `finding.code` is
+`settlement-comparison-skipped` unless an earlier code decides, and the
+finding count grows by one. The signatures were checked, so
+`issuerMatches` keeps its meaning.
+
+For a valid result record, `explain` drops `decision-without-effect`
+for the explained ref only when the inputs log it reads (the caller's
+`inputsLog`, else the ledger's own) has the document named by the
+record's signed `inputsHash` (not a fallback row for the ref) and that
+document carries `resultOf`, `resultRecordIsMismatch` is false for the
+effect the answer shows, no other row of the call has another result
+hash or class (a refused duplicate's row aside, which keeps the hash of
+its own attempt), the finding's reading for the explained ref is
+`by: "nonce"` for that record (an aggregate finding is never dropped), no other decision
+record of any decision carries that nonce, the named call has a row
+among the reconciled rows that is not a refused duplicate's, every
+decision record of the ledger
+verifies under the key it carries and links to the one before it, and
+the inputs document of every other record that signs one can be read (a
+second record for the same call cannot be ruled out otherwise; a record
+that signs one and has no ref counts as unread). One inputs row is
+enough here for records that sign the same ref and hash, since the
+document is then known; `verify` wants a row for each. A second
+record that signs the explained record's own `inputsHash` names the same
+call, with or without a row of its own, and the answer is
+`result-record-mismatch`. When Cedulon raises no
+`decision-without-effect` for the result record (it is a refusal, or
+the extract's window leaves it out), there is nothing to exempt, and
+another record's missing inputs document does not count against it
+here; `verify` reports the missing row. This holds whether the extract is the
+stored one or one the caller presents. The earlier unused filter on
+`receipt-without-settlement` is removed. `verify` exempts result
+records by ref without requiring a unique nonce; `explain` requires a
+unique nonce on purpose because a finding keyed only by nonce cannot
+tell two records sharing that nonce apart. A finding that fits records
+of more than one ref counts against each of them, and its detail adds
+that more than one record carries the id.
+
+When the answer would otherwise be `balanced`, `explain` also checks
+the ledger's own effect rows for `x = resultOf ?? ref` (leaving out a
+refused duplicate's row, told by its fixed refusal hash), whatever
+extract the caller presented:
+
+- **One row:** more than one ledger row for `x` (equal or not) sets
+  `balanced` to `false` with `effect-mismatch` and count 1.
+- **Bound:** the single row must bind to one `allow` decision for `x`
+  whose signature verifies (under a pinned record key, or with no
+  readable pin under the key the record carries) via the shared `verifyLedger` predicates (`effectClassBinds`,
+  `haltedBindsToSameAllow`, `isThrownEffectClass`,
+  `thrownEffectClassBinds`): a non-`third-party` `:threw` row matches
+  an `allow` for `x` with non-empty `effectClass` + `:threw` (hash not
+  compared); a non-`third-party` `:halted` row matches one `allow` for
+  `x` with the row's `effectHash` and non-empty `effectClass` +
+  `:halted`; every other row, and every `third-party` row whatever its
+  class ends with, matches one `allow` for `x` with both `effectHash`
+  and exact `effectClass`. Non-text hash or class never binds, and a
+  `deny` never binds. No row for `x` is not a problem here.
+- **Stored receipt:** when the row carries a truthy stored receipt,
+  `explain` runs the same `DECISION_PROFILE.rowKey` check against it
+  even when the caller presented another extract; a mismatch sets
+  `balanced` to `false` with `extract-settlement-mismatch` and count 1.
+
+These checks replace a warning code (such as `boundary-deferred`) when
+they fire, leave already failing answers unchanged, and add nothing to
+`auditContext`. A falsy caller `extract` (`""`, `0`, `false`) is
+treated as presented instead of falling back to the stored receipt:
+the classic key-role check is skipped (zero role-check verifications)
+and `audit` receives an unreadable extract so the answer fails with
+`presented-object-malformed` (`issuerMatches: null`, counted once,
+unless an earlier code decides first). `undefined` and `null` keep
+falling back to the stored receipt, and a falsy stored receipt still
+reads as no receipt. `verify` reads every row of class
+`duplicate-effect` as a refusal, while `explain` tells a refused
+duplicate by the fixed refusal hash; `FileLedger` still keys duplicate
+refusal on class name alone, so a real tool named `duplicate-effect`
+can accumulate two rows for one allow. Guards: `explain-key-roles`,
+`explain-finding-readings`, `explain-audit-context`.
+
 ## One signing seam for decision writers — unreleased
 
 Every decision writer — the proxy, operator approvals (allow, model

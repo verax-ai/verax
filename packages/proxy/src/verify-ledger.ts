@@ -871,7 +871,7 @@ function witnessTrustOf(
   };
 }
 
-function firstCheckpointKey(rows: readonly SignedCheckpoint[]): string | null {
+export function firstCheckpointKey(rows: readonly SignedCheckpoint[]): string | null {
   for (const row of rows) {
     if (isPublicKeyPem(row.publicKeyPem)) return row.publicKeyPem;
   }
@@ -2021,15 +2021,26 @@ function isDecisionRow(row: unknown): row is SignedDecisionRecord {
   return claims !== null && typeof claims === "object";
 }
 
-function isThrownEffectClass(effectClass: string): boolean {
+export function isThrownEffectClass(effectClass: string): boolean {
   return effectClass.endsWith(":threw");
+}
+
+export function thrownEffectClassBinds(
+  effectClass: string,
+  allowedClasses: ReadonlySet<string> | undefined,
+): boolean {
+  if (!allowedClasses) return false;
+  for (const cls of allowedClasses) {
+    if (`${cls}:threw` === effectClass) return true;
+  }
+  return false;
 }
 
 /**
  * A normal row binds to an allow that carries both this hash and this class.
  * `:threw` and `:halted` are not normal rows; they have their own class rules.
  */
-function effectClassBinds(
+export function effectClassBinds(
   ref: string,
   effectHash: string,
   effectClass: string,
@@ -2088,7 +2099,7 @@ function auditScopeConditions(opts: VerifyOptions, scopeMatters: boolean): Verif
   return out;
 }
 
-function haltedBindsToSameAllow(
+export function haltedBindsToSameAllow(
   ref: string | null,
   effectHash: string | null,
   effectClass: string,
@@ -2411,15 +2422,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     const hashMatch = effectHash !== null && hashes?.has(effectHash) === true;
     if (e.witnessClass !== "third-party" && isThrownEffectClass(effectClass)) {
       const allowed = ref === null ? undefined : allowedClassesByRef.get(ref);
-      let threwOk = false;
-      if (allowed) {
-        for (const cls of allowed) {
-          if (`${cls}:threw` === effectClass) {
-            threwOk = true;
-            break;
-          }
-        }
-      }
+      const threwOk = thrownEffectClassBinds(effectClass, allowed);
       if (!threwOk) {
         effectsOrphaned += 1;
         problems.push(`thrown effect does not match an allowed decision: ref ${ref ?? "(missing)"}`);
