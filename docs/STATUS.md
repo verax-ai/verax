@@ -1265,8 +1265,9 @@ shares its key; it does not ask for independence. The conditions:
   `--third-party-key` for which no `--independence <file>` says
   `"independent": true` and names a party. The file is JSON with
   `publicKeyPem`, `party` and `independent`. A statement that says
-  `independent: false`, names no party, or disagrees with another statement for
-  the same key leaves the condition in place; it is not a refusal.
+  `independent: false`, gives a blank `party`, or disagrees with another
+  statement for the same key leaves the condition in place; it is not a
+  refusal. A file without one of the three members is refused.
 - `unauthenticated-extract`: an extract key taken from the files, not pinned.
 - `single-row-extracts-only` (MUST-DP-12): Verax signs one Effect Extract per
   effect row, with the window `[timestampMs, timestampMs + 1)`: single-row
@@ -1437,9 +1438,8 @@ write that such work queues after that moment, nor for a write the work starts
 without awaiting it through a turn's `writer` or as an approval append: that
 write's lock check refuses it with `ledger-lost-lock` when the check comes
 after the lock is gone, and the write can still land when the check came
-first. A `writer` kept from an earlier turn and used after close has started
-is not checked for `ledger-closed`: it can still write until the lock is gone,
-then fails with `ledger-lost-lock`.
+first. A `writer` kept from an earlier turn is refused with
+`ledger-turn-over` once that turn has ended, before close and after it.
 
 A `quiesce.drain()` that a caller sets and that throws or rejects ends the
 wait early: with writes queued, close then releases the lock without waiting
@@ -1579,15 +1579,14 @@ fixed field also matches that family. Measured examples: a tool named
 `tool` with `deny` and `result-class-error` classifies as a result
 decision; `tool` with `deny` and `halt-history-mismatch` is
 unclassified; a tool named `verax.control` with `deny` and
-`halt-history-mismatch` classifies as halt-resume control. Tool and
-result decisions share the signing site `proxy.ts:382:22` and the same
-verifiers, so a tool decision classified as a result passes silently.
-A tool `deny`/`expired` written through `writeRecord` signs at
-`proxy.ts:350:26`.
-The `halt-resume-control` family signs at `control-sync.ts:502:5`, so a
-record made in the proxy and classified as halt-resume control fails
-the matrix. A new kind of decision written through `writeRecord` with
-the tool family's fields cannot be told apart by its fields. A one-effect
+`halt-history-mismatch` classifies as halt-resume control. Every
+decision record is signed at one site, `sealDecision` in
+`signing-profile.ts`, so the site does not tell the kinds apart. The run
+also records which writer asked for the signature and whether that
+record's inputs carry `resultOf`, and fails when they do not belong to
+the kind the fields give (`tests/signing-observe-writers.ts`). A new
+kind of decision from the proxy's own writer, with the tool family's
+fields and no `resultOf`, still cannot be told apart. A one-effect
 window of 1 ms can match a single receipt; that case uses the observed
 writer (`signedEffectFields` or `signWindow`). Inventory self-test rows
 use the `crypto-inventory.ts` site. A product signature the classifier
@@ -1620,8 +1619,7 @@ The static scanner in `tests/signing-coverage-scan.ts` still lists
 direct signing sites, and its 17-form fixtures still run. Every scanned
 direct site must be observed in the unit run, or appear in
 `tests/signing-observe-unreached.ts` with the reason no test reaches it.
-The current Node 24 run observed all 24 scanned direct sites. Transitive
-CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
+Transitive CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
 `packages/body/src/desktop.ts` removes `NODE_OPTIONS` from desktop
 children on purpose, so the observation preload does not run there.
 `static-site-unobserved` catches a new signing site that the static
