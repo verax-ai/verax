@@ -1302,8 +1302,8 @@ another program or damaged:
 - the ledger manifest, the index, the decisions or effects of the active piece,
   `approvals.jsonl` or the memory log: the body does not start, and the error
   names the file, with the line for a line file;
-- `revoked-jti.jsonl`: every bearer request is refused with
-  `401 revocation-unreadable` until the line is repaired;
+- `revoked-jti.jsonl`: a request with an otherwise valid bearer token is
+  refused with `401 revocation-unreadable` until the line is repaired;
 - a queued approval command: it is moved to `approval-commands.poison.jsonl`
   and not applied.
 
@@ -1314,15 +1314,22 @@ A body that opens does not show that every closed piece passes: run
 guarantee and the index cross-check, and the last line can read
 `VERIFIED (conditional: …)`. `--json` adds `extractRoots`, `conditions`,
 `guarantee` and `completeness`. A condition changes the exit code only with
-`--require-unconditional`. `explain` exits 1 and prints `unread-lines: N` when
-it left a line out. An effect row whose class is not the one its decision
-allowed is now `effect-class-mismatch`.
+`--require-unconditional`. `explain`, `reconcile` and `policy rehearse` exit 1
+and print how many lines they left out when a ledger line names a member twice.
+An effect row whose class is not the one its decision allowed is now
+`effect-class-mismatch`.
 
 **Programs that use `@verax-ai/proxy` directly.** The record key goes to the
 ledger (`recordSigner` or `loadRecordSigner` of `FileLedger`), no longer to
 `createProxy` or `approvePending`. `appendDecision` is gone;
-`appendDecisionChained` takes `(profile, entry, build)`. `FileLedger.close()`
-returns a promise: await it before the directory is opened again.
+`appendDecisionChained` takes `(profile, entry, build)`. `FileLedger.close()`,
+`loadDecisionRequestHashesFromDir` and `loadSignedForwardedHashesFromDir` now
+return promises; await `close()` before the directory is opened again. A
+`Ledger` of your own needs `signingProfile()` and the new
+`appendDecisionChained`, and `createProxy` no longer takes queued approval
+commands for it: that needs a `FileLedger`. An `inputsLog` of your own is
+written inside the ledger's queue turn and must not wait for another turn of the
+same ledger.
 
 **Going back to 0.13.1.** It opens the directory. It verifies with one witness
 key, so it cannot verify a ledger with rows under both; its witness writes
