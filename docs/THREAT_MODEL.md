@@ -272,7 +272,7 @@ the directory to compare; only asking the service shows it, and `verify`
 does not ask it yet. A witness that cannot reach the service writes
 `anchor-failed` and keeps signing; the gap shows as unanchored checkpoints.
 
-Unreleased: given a certificate chain (`VERAX_ANCHOR_X5CHAIN`, or
+Since 0.9.0: given a certificate chain (`VERAX_ANCHOR_X5CHAIN`, or
 `verax anchor --x5chain`), the witness registers a Signed Statement over
 SCRAPI instead of the bare hash. The statement carries the chain, so the
 service's log keeps the names in those certificates (the leaf CN and the

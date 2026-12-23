@@ -9,10 +9,10 @@ are stated separately before the historical record. Everything under
 commit that added it, not the tree today, and an early phase says things
 that later phases replaced. Read the matrix first.
 
-## Capability matrix — 0.13.1
+## Capability matrix — 0.14.0
 
 Released on npm as `@verax-ai/body`, `@verax-ai/proxy` and
-`@verax-ai/inventory` 0.13.1, and in the MCP registry as
+`@verax-ai/inventory` 0.14.0, and in the MCP registry as
 `io.github.verax-ai/verax`. `Since` is the earliest published version
 whose tree already carried that row's guard, read off the `v0.1.1` tag
 and the `0.1.0` release commit, so a customer can tell a capability that
@@ -31,7 +31,7 @@ what that test covers, not a wider claim.
 | Retry and idempotency | 0.1.0; re-evaluation 0.1.2; crash mark 0.1.3; throw replay 0.1.4 | Eight parallel calls carrying one `_ref` run the tool once and replay the rest. A retry is evaluated against the policy and scopes in force now, not the ones that held when the call was first approved. A run is marked on disk before the tool is called and the mark is removed once the effect is written, so a body that restarts mid-run answers `outcome-unknown` rather than running an approved call a second time. A replay whose recorded effect ends in `:threw` answers `threw:<ref>` with `isError: true`, so the wire says what the ledger says rather than `allowed:`. | Tell a run that reached the tool from one that crashed before it did anything: both answer `outcome-unknown`, so an approved call can end up never running and needing a fresh approval. Protect a ledger with no directory (`MemoryLedger`), where the mark cannot be written. Survive a disk that loses the mark. | `admission` (b), `concurrency-audit` (V-06), `crash-between-allow-and-effect` |
 | Rate and daily bounds | 0.1.0; parallel-safe 0.1.2 | Rate and daily counters are taken inside the admission lock, so eight parallel calls under a limit of one write one allow. A counter that cannot be read fails closed. | Bound anything across processes or bodies. The counters are this body's. | `bounds`, `admission` (a), `concurrency-audit` (V-01) |
 | Spend authorization | 0.1.0; budget re-check 0.1.2; scoped statement ref 0.4.5; raw statement ref 0.4.6; card amounts bound to the signed request 0.6.1 | `spend` is capped by payee, amount, currency and a daily limit, always defers, and re-checks the daily budget at approval time against today's approved total. Since 0.13.0 an approved spend keeps counting after its approval TTL; only a pending row expires. The day is UTC unless the spend rule sets `dayOffsetMinutes` (integer, −720..840; 180 is UTC+3). Card CSV reconcile names matched, ghost and authorized-but-unpaid rows. Card amounts come only from a queue row bound to the signed request. Since 0.4.5 a statement `verax:` ref in the scoped form `<tenantKey>:<_ref>`, which a hold gets when the agent supplies its own `_ref` under a token with an issuer, tenant or org, is read whole; before, it was cut at the colon and the payment read as ghost. Since 0.4.6 a statement that carries the agent's own `_ref` (the form the agent is answered with) reaches that scoped hold when exactly one tenant holds the ref with an authorization; two or more are ghost `ref-ambiguous`. Before, such a row read as ghost and its payment stayed authorized-but-unpaid, while the same row with no ref matched. | Move money. The body records an authorization; a human or another system pays. | `spend`, `reconcile`, `reconcile-tenant-ref`, `concurrency-audit` (V-03) |
-| Witness | 0.1.0; automatic anchoring 0.5.0; separate extract key unreleased | `verax witness` is a second process holding its own keys: `keys/witness.private.pem` / `keys/witness.public.pem` sign checkpoints and are the key the anchoring path registers, and `keys/witness-extract.private.pem` / `keys/witness-extract.public.pem` sign every effect extract it answers (the per-row Effect Extract and the COSE attestation). The witness signs checkpoints under one key and effect extracts under another. Both are held by the Decider's operator: a second key, not a second trust domain. A same-org row's guarantee is therefore conditional (decision profile -04, MUST-DP-9). A start with only one of the two extract files is refused (`witness-extract-keys-partial`), and so is an extract key equal to the checkpoint key or to a body record or effect key the witness can read in `<stateDir>/keys` or in `VERAX_KEYS_DIR` when it is set for the witness (`witness-extract-key-not-separate`); a body key it cannot read is not compared and does not stop the start. The listen file names the extract key as `extractPublicKeyPem`, and the body checks each answer under it; a listen file without it, from an older witness, is checked under `publicKeyPem`. When it answers, the effect row is `same-org` and a durable checkpoint is signed. When it does not, the class stays `self` and the fallback is recorded. Since 0.5.0, with `VERAX_ANCHOR_SERVICE` set, it registers each checkpoint with that transparency service after answering; a failed registration is an `anchor-failed` row, is retried with the next checkpoint, and does not delay the body. | Be a third-party witness. The second process runs on the same host under the same operator, so its two keys are separate keys, not a separate trust domain. `third-party` and `regulated` are type values nothing writes. | `witness-process`, `witness-extract-key`, `auto-anchor` |
+| Witness | 0.1.0; automatic anchoring 0.5.0; separate extract key 0.14.0 | `verax witness` is a second process holding its own keys: `keys/witness.private.pem` / `keys/witness.public.pem` sign checkpoints and are the key the anchoring path registers, and `keys/witness-extract.private.pem` / `keys/witness-extract.public.pem` sign every effect extract it answers (the per-row Effect Extract and the COSE attestation). The witness signs checkpoints under one key and effect extracts under another. Both are held by the Decider's operator: a second key, not a second trust domain. A same-org row's guarantee is therefore conditional (decision profile -04, MUST-DP-9). A start with only one of the two extract files is refused (`witness-extract-keys-partial`), and so is an extract key equal to the checkpoint key or to a body record or effect key the witness can read in `<stateDir>/keys` or in `VERAX_KEYS_DIR` when it is set for the witness (`witness-extract-key-not-separate`); a body key it cannot read is not compared and does not stop the start. The listen file names the extract key as `extractPublicKeyPem`, and the body checks each answer under it; a listen file without it, from an older witness, is checked under `publicKeyPem`. When it answers, the effect row is `same-org` and a durable checkpoint is signed. When it does not, the class stays `self` and the fallback is recorded. Since 0.5.0, with `VERAX_ANCHOR_SERVICE` set, it registers each checkpoint with that transparency service after answering; a failed registration is an `anchor-failed` row, is retried with the next checkpoint, and does not delay the body. | Be a third-party witness. The second process runs on the same host under the same operator, so its two keys are separate keys, not a separate trust domain. `third-party` and `regulated` are type values nothing writes. | `witness-process`, `witness-extract-key`, `auto-anchor` |
 | Halt and revoke | 0.1.0; resume 0.4.1; signed control records 0.4.2; operator-signed resume and revocation records 0.4.4 | `verax halt` turns every further call into a signed deny. A revoked token id is refused before any record is written. Since 0.4.1 `verax resume` lifts a halt, and the panel's stop switch calls `POST /api/halt` (any operator session, `verax:audit` or `verax:approve`) and `POST /api/resume` (`verax:approve` only; the agent token carries neither). `GET /api/halt` answers whether the body is halted and who halted it. Who and when go to `halt-history.jsonl` beside the switch; the resume line is written before the halt is lifted, so a resume that cannot be recorded leaves the body halted. Since 0.4.2 a history line that names a valid action, time and actor is also copied into the ledger as a control record (subject `verax.halt` or `verax.resume`, effect class `verax.control`) signed by the body's record key, when the body opens, after `POST /api/halt` or `POST /api/resume`, or on the next call. `verax verify` then reports each halt window and fails on any allow inside one other than these control records. The "who" in that record is what the history line names: the operator session over HTTP, the OS user for the CLI, `unknown` for a switch file made or removed by hand; a halt or resume that lands while the body is reading the switch and the history can also leave one such `via: "file"` record next to its own. Before 0.4.4 the operator does not sign it. A CLI halt is absent from the ledger until the body opens or the next call. The panel reaches an installed body only through `verax desktop`, which is not released, so on an install the switch is the CLI and these doors; since 0.6.0 the operator door, when an origin is named for it, serves the same halt and resume routes to a signed-in passkey (row *Operator door*). Since 0.4.4 a halt or resume over HTTP can carry the operator's passkey assertion. The challenge is the SHA-256 of a canonical document naming the action and the SHA-256 of the newest history line (`GET /api/halt/challenge`, `GET /api/resume/challenge`), so the assertion fits only the line appended after that tail. Once an operator is registered, `POST /api/resume` without a valid assertion is refused (`resume-signature-required`, `control-signature-invalid`) and nothing is written; the panel's resume button asks for the passkey. A halt is never refused for its signature: with none it stops unsigned, and with one that does not verify it stops unsigned and answers `signatureRefused`. The assertion is kept on the history line and copied into the control record, and `verax verify` checks it against the operator public key, requiring that its tail is the line hash of the control record before it and that each challenge is used once (`control signatures signed-verified · signed-failed · unsigned-http · cli · file`; `signed-failed` above zero is not verified). Also since 0.4.4, each change to `revoked-jti.jsonl` is copied into the ledger as a signed deny with subject `verax.revoke` and effect class `verax.control`: `token-revoked` for a jti that appeared, `revoke-removed` for one that is gone from the file, which lets that token in again. The development issuer's `POST /revoke` writes the revoking session's subject and the time on the line; a line without them is recorded as `unknown`, `via: "file"`. These records are denies, so a halt window is unchanged and a verifier from 0.4.3 reads them as ordinary denies. Like a CLI halt, a revocation reaches the ledger when the body opens, after the halt doors, or on the next call that reaches the proxy. | Reach a body it cannot see. Halt is a file on this state directory. Interrupt a tool call that is already running when the switch is pressed. Record a CLI halt or resume in the ledger at the instant the command returns, or carry the operator's own signature on it; `halt-history.jsonl` itself stays a plain append-only file. Make a halt wait for a passkey. Stop someone who can write the state directory from appending an unsigned line or removing a signed one; `verify` names lines as unsigned, it does not say one was required. Halt or resume over the main listener in local mode, where operator scopes are refused; the CLI does it there, and the operator door does when one is named. Record a revocation at the instant `POST /revoke` returns; a call made with the revoked token is refused before the proxy and does not sync. | `halt-cli`, `signed-halt`, `revoke-jti`, `signed-control`, `revoke-sync` |
 | Egress allow-list | 0.1.0; mark required 0.5.0 | Under a rule marked `egress: true`, `message.send` reaches only hosts the policy names; an unlisted host is `egress-blocked` and a missing host is `egress-host-missing`. Up to 0.4.8 a `message.send` rule without the mark loads and its host is not checked; since 0.5.0 such a rule does not load, and neither does a host list no rule is marked for. | Restrict what a downstream tool server does once a call is allowed. | `egress`, `attack-r26-egress-unused` |
 | Inputs document | 0.1.0 | A `_inputs` declaration is bound into the record by `inputsHash`, on deny as well as allow. `policy.requireInputs` makes a call with no declaration a signed `deny inputs-required`. | Require declarations by default: the flag is off on the shipped policy, so a call with no `_inputs` stores `inputs: []`. | `inputs-binding`, `require-inputs` |
@@ -632,7 +632,7 @@ it into JSON text, so the agent saw the base64 bytes as text.
 ### Upgrading an installed service from 0.8.0, 0.8.1 or 0.8.2 on Windows
 
 Update the command first, in an elevated shell:
-`npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.13.1`.
+`npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.14.0`.
 `verax uninstall --keep-state` keeps the service account only from 0.8.1 on. Run
 the rest from that copy, because `--prefix` does not change `PATH`:
 `& "$env:ProgramFiles\verax-cli\verax.cmd" uninstall --keep-state`, which stops
@@ -1238,7 +1238,7 @@ starting the body.
 Reading every closed piece's effects file can make the first open after the
 upgrade slower on a large ledger.
 
-## Extract roots, the guarantee and effect completeness — unreleased
+## Extract roots, the guarantee and effect completeness — since 0.14.0
 
 `verax verify` names every key that answered for an effect row: `extractRoots`
 in `--json` and the `extract roots` line, each with its witness class, rows,
@@ -1336,7 +1336,7 @@ reaches an unconditional guarantee, since its extracts are single-row. An
 independence statement is the reader's own file: the profile can name it but
 not prove it, and Verax does not check who wrote it.
 
-## Consecutive checkpoint epochs — unreleased
+## Consecutive checkpoint epochs — since 0.14.0
 
 Decision profile -04 section 4.4 takes checkpoint epochs to be consecutive by
 construction, and two verified checkpoints for one epoch with different hashes
@@ -1390,7 +1390,7 @@ nothing about a branch shown to another reader. A piece that closed while the
 witness was down has no checkpoint, and that window is not named on its own:
 the tail is still computed from the newest checkpoint.
 
-## Ledger lines with a repeated member name — unreleased
+## Ledger lines with a repeated member name — since 0.14.0
 
 `verax verify` refuses a JSON line that repeats a member name, as
 `json-duplicate-key`. A reporting reader (`verax explain`) leaves that line
@@ -1410,7 +1410,7 @@ after the call's `allow` is written.
 A left-out revocation line still refuses every token, before any record is
 written. The refusal is named `revocation-unreadable`.
 
-## Closing the ledger and stopping the body — unreleased
+## Closing the ledger and stopping the body — since 0.14.0
 
 `FileLedger.close()` in `@verax-ai/proxy` used to remove its lock at once,
 while writes it had accepted could still be in its queue, so a second
@@ -1520,7 +1520,7 @@ file open that `appendDurable` and `readLedgerTail` use, for the reason it
 exports `diskProbe`: a caller that drives the body through the package can
 replace it in the instance the proxy uses.
 
-## Signing coverage matrix — unreleased
+## Signing coverage matrix — since 0.14.0
 
 `verax crypto` prints a signing coverage matrix beside the inventory rows.
 Each row is one record type Verax signs. The row names the observed
@@ -1529,7 +1529,7 @@ function, the product functions that successfully verified that record
 type, the algorithm in use today, a status, and the policy or flag that
 controls the signature. `--json` carries the same matrix on
 `signingCoverage`. `--probe-tls` keeps the matrix on the rebuilt report.
-The JSON field `verifiers[]` is unreleased; `schemaVersion` stays 1.
+The JSON field `verifiers[]` is new in 0.14.0; `schemaVersion` stays 1.
 
 Status is `classic only` for Ed25519 and ES256 record signatures,
 `PQ-only probe` for the ML-DSA-87 self-test signature, and `not covered`
@@ -1695,7 +1695,7 @@ write them out of the matrix.
 
 Guards: `crypto-inventory`, `crypto-tls`, `signing-coverage`.
 
-## Approvals log, the command queue and the open-time stop — unreleased
+## Approvals log, the command queue and the open-time stop — since 0.14.0
 
 A JSON line in `approvals.jsonl` that repeats a member name stops the
 open. `FileApprovalsLog` and `loadApprovalsFromDir` throw
@@ -1755,7 +1755,7 @@ inputs-log error are named there as well. The approval path's loaders
 in `reconcile.ts` are covered in the later section for the approval
 path.
 
-## Inputs log and the window readers — unreleased
+## Inputs log and the window readers — since 0.14.0
 
 A JSON line in an inputs file that repeats a member name stops
 `FileInputsLog.get`, `FileInputsLog.getMatching` and
@@ -1823,7 +1823,7 @@ a decision or inputs file (`reconcile.ts:499-557`). It does not read
 `effects.jsonl`, so a line there that repeats a member name is only
 left out.
 
-## Halt history, the revocation list, the taint-clear file and the alarm files — unreleased
+## Halt history, the revocation list, the taint-clear file and the alarm files — since 0.14.0
 
 A JSON line in `halt-history.jsonl` that repeats a member name is not
 copied into a signed control record. The control sync writes
@@ -1889,7 +1889,7 @@ that repeats a member name out. `approvalDiskBinding` runs separately
 and throws on such a line in a decision or inputs file. It does not
 read `effects.jsonl`.
 
-## Approval path binding, the command drain and queued command ids — unreleased
+## Approval path binding, the command drain and queued command ids — since 0.14.0
 
 A decision or inputs line that repeats a member name stops approving.
 On a ledger with a state directory, `approvePending` runs that
@@ -2043,7 +2043,7 @@ which stops at a repeated member name. Stored incident records are still
 parsed with `JSON.parse` in `parseStoredIncident`, and model incident
 files in `readModelIncidents`.
 
-## Update notice — unreleased
+## Update notice — since 0.14.0
 
 A request can leave only with `VERAX_UPDATE_CHECK=1`. The operator door
 page asks `GET /api/update` once after sign-in. The panel asks once per
@@ -2063,7 +2063,7 @@ installs started with `--operator-door`) and on the panel status tab
 the main listener). An install with neither sees no notice. Nothing is
 installed.
 
-## Explain classic key roles — unreleased
+## Explain classic key roles — since 0.14.0
 
 When a usable record key set is resolved and the ledger holds at least
 one checkpoint, `explain` checks classic key roles by signature before
@@ -2297,7 +2297,7 @@ refusal on class name alone, so a real tool named `duplicate-effect`
 can accumulate two rows for one allow. Guards: `explain-key-roles`,
 `explain-finding-readings`, `explain-audit-context`.
 
-## One signing seam for decision writers — unreleased
+## One signing seam for decision writers — since 0.14.0
 
 Every decision writer — the proxy, operator approvals (allow, model
 refusal and expiry), halt/resume control sync, operator passkey removal
@@ -2348,7 +2348,7 @@ there. `FileLedger.noteInputs` takes the inputs hash as a third
 argument. Guard:
 `signing-seam`, `ledger-close`, `approve-cli`, `signing-coverage`.
 
-## Memory commit and head hash schema — unreleased
+## Memory commit and head hash schema — since 0.14.0
 
 The memory store reader accepts `v: 2` commits and heads carrying `hashSchema`
 `2` (SHA-256) or `3` (SHA-512), alongside `v: 1` payloads (which mean schema
@@ -2540,8 +2540,8 @@ Each line is what the tree carries, then what stays open.
 ## Phase 4 — independent witness (this commit)
 
 `verax witness <stateDir>` is a second process. It holds
-`keys/witness.private.pem`, which signs checkpoints, and (since decision
-profile -04 A.2, unreleased) `keys/witness-extract.private.pem`, which signs
+`keys/witness.private.pem`, which signs checkpoints, and (since 0.14.0,
+decision profile -04 A.2) `keys/witness-extract.private.pem`, which signs
 each effect row it answers over loopback HTTP; before that one key signed both.
 The body never loads either file (`loadOrCreateSigners` still only has
 record + effect). A reachable witness writes `witnessClass: "same-org"`

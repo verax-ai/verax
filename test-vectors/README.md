@@ -224,7 +224,7 @@ not check inputs rows against `inputsHash` or compare checkpoint totals, and it
 passes `valid-anchored` without reading the receipt at all. Those checks and
 `--anchor-key` were added in 0.4.3.
 
-Builds after 0.4.3, unreleased as of this change, also hold every allow to an
+Versions from 0.4.4 on also hold every allow to an
 effect row, without reading the unsigned `index.jsonl`: an allow with no row
 is `decision-without-effect`, and one within five minutes of the newest record
 is reported as `boundary-deferred`, a warning, since its row may not be
