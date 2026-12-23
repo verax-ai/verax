@@ -1238,6 +1238,84 @@ starting the body.
 Reading every closed piece's effects file can make the first open after the
 upgrade slower on a large ledger.
 
+### Upgrading from 0.13.1
+
+No file is converted and no row is rewritten. The record format is the one
+0.13.1 wrote. Keep a copy of the state directory, with its keys, from before
+the upgrade.
+
+**Without a separate witness** there is no order to follow. Stop the body,
+install 0.14.0, start the body. The repeated-member rules below still apply.
+
+**With a witness,** upgrade the body and the witness in one stop: stop calls,
+stop the body, stop the witness, note the time, install 0.14.0, start the
+witness, copy `keys/witness-extract.public.pem` to where you keep the public
+keys you verify with, start the body. If they cannot stop together, upgrade the
+body first. Measured with both versions on one machine:
+
+| Witness | Body | Effect rows | Checkpoints |
+| --- | --- | --- | --- |
+| 0.13.1 | 0.14.0 | `same-org` | signed, epoch 0 |
+| 0.14.0 | 0.13.1 | `self`: the older body refuses the new key as `witness-key-mismatch` | signed |
+
+**Verifying a ledger that spans the upgrade.** The 0.13.1 witness signed effect
+rows and checkpoints with one key. The 0.14.0 witness keeps that key for
+checkpoints and signs effect rows with `keys/witness-extract.private.pem`,
+which it makes on its first start. Two things follow for `verax verify` and
+`verax report`:
+
+- Rows under both keys. If you pin keys, give both, the old one twice:
+  `--witness-key <old> --witness-key <new> --checkpoint-key <old>`, and
+  `--effect-key` when the ledger also holds `self` rows. If you pin none, both
+  are taken from the files only once a checkpoint has verified. A 0.13.1 witness
+  signs its first checkpoint when the first piece closes, at 50,000 decisions
+  or 200 MiB, so a smaller ledger fails after the upgrade with
+  `effect attestation does not cover the row` until you give both keys.
+- Two or more checkpoints from versions up to 0.13.1. Each of them has epoch 0,
+  so the ledger fails with `checkpoint-epoch-gap` and
+  `checkpoint-epoch-equivocation: epoch 0`. `--legacy-epochs-until <endMs>`,
+  with the time you noted, is your statement that the older witness wrote
+  them. The verdict is then conditional: `legacy-checkpoint-epochs`.
+
+The files are as sound as they were under 0.13.1; the reader now asks for what
+it cannot see in them.
+
+**Repeated member names.** A JSON object that names one member twice was read
+with its last value. It is now refused, or left out and counted. Verax does not
+write such lines, so this concerns files that were edited by hand, written by
+another program or damaged:
+
+- the ledger manifest, the index, the decisions or effects of the active piece,
+  `approvals.jsonl` or the memory log: the body does not start, and the error
+  names the file, with the line for a line file;
+- `revoked-jti.jsonl`: every bearer request is refused with
+  `401 revocation-unreadable` until the line is repaired;
+- a queued approval command: it is moved to `approval-commands.poison.jsonl`
+  and not applied.
+
+A body that opens does not show that every closed piece passes: run
+`verax verify`.
+
+**Scripts that read the output.** `verify` adds lines for extract roots, the
+guarantee and the index cross-check, and the last line can read
+`VERIFIED (conditional: …)`. `--json` adds `extractRoots`, `conditions`,
+`guarantee` and `completeness`. A condition changes the exit code only with
+`--require-unconditional`. `explain` exits 1 and prints `unread-lines: N` when
+it left a line out. An effect row whose class is not the one its decision
+allowed is now `effect-class-mismatch`.
+
+**Programs that use `@verax-ai/proxy` directly.** The record key goes to the
+ledger (`recordSigner` or `loadRecordSigner` of `FileLedger`), no longer to
+`createProxy` or `approvePending`. `appendDecision` is gone;
+`appendDecisionChained` takes `(profile, entry, build)`. `FileLedger.close()`
+returns a promise: await it before the directory is opened again.
+
+**Going back to 0.13.1.** It opens the directory. It verifies with one witness
+key, so it cannot verify a ledger with rows under both; its witness writes
+epoch 0 again; and it does not pick up an `approval-commands.drain-*` file that
+an interrupted run of this version left. Restoring the copy from before the
+upgrade loses every record written since.
+
 ## Extract roots, the guarantee and effect completeness — since 0.14.0
 
 `verax verify` names every key that answered for an effect row: `extractRoots`
@@ -1353,12 +1431,14 @@ non-negative integer is `checkpoint-unreadable`, as an unreadable file is.
 Rows already in the file are not rewritten, re-signed or renumbered: after a
 run of epoch-0 rows the next checkpoint is epoch 1.
 
-Upgrade the witness first, then the body. The body still sends `epoch: 0`, so a
-new body keeps getting checkpoints from an older witness, which refuses a
-request without the field (`400 window-invalid`, and the piece then closes
-without a checkpoint). An older witness still writes epoch 0 on every row, so
-each piece closed before the witness is upgraded adds another epoch-0
-checkpoint.
+Upgrade the witness and the body in one stop, or the body first
+([Upgrading from 0.13.1](#upgrading-from-0131)): a body up to 0.13.1 refuses the
+effect signature of a newer witness and signs the row itself. The body still
+sends `epoch: 0`, so a new body keeps getting checkpoints from an older
+witness, which refuses a request without the field (`400 window-invalid`, and
+the piece then closes without a checkpoint). An older witness still writes epoch
+0 on every row, so each piece closed before the witness is upgraded adds another
+epoch-0 checkpoint.
 
 `verax verify` reads the epochs of the checkpoints that verified, in chain
 order, with two checks that both always run:
