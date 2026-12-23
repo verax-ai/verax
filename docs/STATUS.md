@@ -768,14 +768,25 @@ defer has no usable reference, shares its reference with another defer,
 or its only bound answers disagree on request hash or tool), and attested
 checkpoints whose coverage overlaps the window under the same
 `[startMs, endMs)` rule with `start < end`.
-The report verifies with default options only: it does not accept key
-pins, `--operator-credentials`, `--require-anchored`, `--anchor-key` or
-`--require-signed-starts`, so anchor rows are only counted as present and
-not checked. A signature field present on an approving record is reported
+The report never accepts `--operator-credentials`, `--require-anchored`,
+`--anchor-key` or `--require-signed-starts`, so anchor rows are only
+counted as present and not checked. Since 0.14.0 it accepts
+`--legacy-epochs-until`, `--key`, `--effect-key`, `--witness-key` and
+`--checkpoint-key`, with the same names and meaning as in `verax verify`;
+without them it verifies with default options only. With any of them, the
+JSON, HTML and text forms record what the reader stated: the bound,
+whether `legacy-checkpoint-epochs` was applied, and the SHA-256 of each
+stated key's SPKI DER. A run that states none of them is byte for byte
+the earlier report. A missing or malformed value, a repeated option other
+than `--witness-key`, or a key file that is unreadable, empty, or not
+exactly one Ed25519 `PUBLIC KEY` block, exits 64 and writes nothing; the
+message names the option and the reason, not the path or the file.
+A signature field present on an approving record is reported
 as a field present, not as a verified operator signature.
 `approvals.jsonl` may be noted when malformed but never changes the
 verdict or any count. The verdict is only what `verax verify` would give
-for the whole ledger under those default options, naming each problem by
+for the whole ledger under the same options (the default options when
+none of the five is stated), naming each problem by
 its stable class only (a known class prefix from the verifier's problem
 strings, matched before a space, a colon or the end, or else
 `unclassified`; ledger refs and other detail are not the class; run
@@ -799,7 +810,7 @@ manifest or an unreadable anchors file still produces the report with
 null counts, marks the ledger as not verifying, and exits with that
 verify-failed code (no stack trace on stderr). Usage errors (unknown
 option, malformed dates, `--from` after `--to`, overwrite, `--out` inside
-the state directory) exit 64.
+the state directory, a bad value for a reader option) exit 64.
 
 What it does not show. It counts what is in the ledger. A call that never
 passed through the gate is not in it. A count is not a judgement that a
@@ -1455,7 +1466,14 @@ order, with two checks that both always run:
   of two or more linked epoch-0 checkpoints, each with `endMs` at most that
   bound, was written before the witness counted epochs; the run is then the
   condition `legacy-checkpoint-epochs`, both checks start at its last zero,
-  and a later 0 is still caught.
+  and a later 0 is still caught. Since 0.14.0 `verax report` takes the same
+  option. When `verax verify` is run without the bound, the result does not
+  verify, and the problems after approval, control and start checks are only
+  `checkpoint-epoch-gap` and `checkpoint-epoch-equivocation: epoch 0`, the
+  text output adds a note before the verdict: the same problems can also
+  mean that checkpoints were replaced or removed, and the bound is the
+  reader's statement, not proof. `--json`, the problem list, the verdict
+  line and the exit code stay as they were.
 - `legacy-checkpoint-epochs` gives how many checkpoints carry the repeated 0
   and the stated bound, and like every condition it enters `problems` only
   through `--require-unconditional`.

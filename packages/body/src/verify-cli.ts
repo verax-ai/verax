@@ -26,12 +26,13 @@
 import { readFileSync } from "node:fs";
 import { modelIncidentLine, modelIncidentRecord, readModelIncidents } from "./model-incident.ts";
 
-import { terminalLines, terminalText, verifyLedger, type VerifyResult } from "@verax-ai/proxy";
+import { terminalLines, terminalText, verifyLedger, type VerifyOptions, type VerifyResult } from "@verax-ai/proxy";
 import { verifyApprovalSignatures, type ApprovalSignatureReport } from "./approval-signature.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { verifyControlSignatures, type ControlSignatureReport } from "./control-signature.ts";
 import { directoryAccess, unreadableSentence } from "./install.ts";
 import { readStartSummary, startLines, type StartSummary } from "./heartbeat.ts";
+import { parseLegacyEpochsUntilMs, readKeyFile } from "./reader-options.ts";
 
 export const EX_VERIFY_FAILED = 1;
 
@@ -376,12 +377,17 @@ export async function completeVerify(
   };
 }
 
+/** Shown only in text, and only when a second verifyLedger run accepts the older epochs. */
+export const LEGACY_EPOCH_NOTE =
+  "Versions before 0.14.0 wrote epoch 0 on every checkpoint, so an older ledger can fail in this way. The same problems can also mean that checkpoints were replaced or removed. Compare your own upgrade records and the checkpoints you kept first. Only if they confirm that history, state the time the older witness stopped with --legacy-epochs-until <endMs>. That is your statement, not proof.";
+
 export function renderVerify(
   r: VerifyResult,
   approval: ApprovalSignatureReport = APPROVAL_NOT_CHECKED,
   control: ControlSignatureReport = CONTROL_NOT_CHECKED,
   starts?: StartSummary,
   modelIncidents: readonly string[] = [],
+  legacyEpochNote?: string,
 ): string {
   const lines: string[] = [];
   lines.push(`ledger        ${r.directory}`);
@@ -487,6 +493,10 @@ export function renderVerify(
   const codes = conditionCodes(r);
   lines.push(`guarantee     ${codes.length === 0 ? "unconditional" : `conditional: ${codes.join(", ")}`}`);
   lines.push("");
+  if (legacyEpochNote) {
+    lines.push(legacyEpochNote);
+    lines.push("");
+  }
   lines.push(verdictLine(r, approval, control));
   // Escape before the join. verify reads a ledger someone else wrote, and a
   // line break in that text must not become a line of its own.
@@ -514,18 +524,17 @@ export async function runVerify(
       out(`verify: ${flag} needs a file path`);
       return { ok: false };
     }
-    try {
-      const pem = readFileSync(path, "utf8");
-      if (pem.trim() === "") {
+    const read = readKeyFile(path);
+    if (!read.ok) {
+      if (read.reason === "empty") {
         out(`verify-key-empty: ${flag}`);
         return { ok: false };
       }
-      args.splice(at, 2);
-      return { ok: true, pem };
-    } catch {
       out(terminalText(`verify: cannot read key file ${path}`));
       return { ok: false };
     }
+    args.splice(at, 2);
+    return { ok: true, pem: read.text };
   };
   const recordKey = readKeyFlag("--key");
   if (!recordKey.ok) return EX_VERIFY_FAILED;
@@ -631,13 +640,12 @@ export async function runVerify(
   const legacyAt = args.indexOf("--legacy-epochs-until");
   if (legacyAt !== -1) {
     const raw = args[legacyAt + 1] ?? "";
-    const match = /^(-?\d+)$/.exec(raw);
-    const bound = match ? Number(match[1]) : Number.NaN;
-    if (!match || raw.startsWith("-") || !Number.isSafeInteger(bound)) {
+    const parsedBound = parseLegacyEpochsUntilMs(raw);
+    if (!parsedBound.ok) {
       out("verify: --legacy-epochs-until needs <endMs>, a whole number of milliseconds");
       return EX_VERIFY_FAILED;
     }
-    legacyEpochsUntilMs = bound;
+    legacyEpochsUntilMs = parsedBound.value;
     args.splice(legacyAt, 2);
   }
   const unconditionalAt = args.indexOf("--require-unconditional");
@@ -693,28 +701,30 @@ export async function runVerify(
   const modelIncidentLines = modelIncidents.map(modelIncidentLine);
   const modelIncidentJson = modelIncidents.map(modelIncidentRecord);
 
+  const ledgerOpts: VerifyOptions = {
+    thirdPartyPublicKeyPems,
+    ...(publicKeyPem ? { publicKeyPem } : {}),
+    ...(effectPublicKeyPem ? { effectPublicKeyPem } : {}),
+    ...(witnessPublicKeyPems.length === 1
+      ? { witnessPublicKeyPem: witnessPublicKeyPems[0] }
+      : witnessPublicKeyPems.length > 1
+        ? { witnessPublicKeyPem: witnessPublicKeyPems }
+        : {}),
+    ...(checkpointPublicKeyPem ? { checkpointPublicKeyPem } : {}),
+    ...(anchorPublicKeyPem ? { anchorPublicKeyPem } : {}),
+    ...(requireAnchored ? { requireAnchored } : {}),
+    ...(anchorGraceMs !== undefined ? { anchorGraceMs } : {}),
+    ...(independenceStatements.length > 0 ? { independenceStatements } : {}),
+    ...(requireUnconditional ? { requireUnconditional } : {}),
+    ...(statedDecider.value !== undefined ? { deciderId: statedDecider.value } : {}),
+    ...(statedChannel.value !== undefined ? { channelId: statedChannel.value } : {}),
+    ...(auditWindow !== undefined ? { auditWindow } : {}),
+    ...(legacyEpochsUntilMs !== undefined ? { legacyEpochsUntilMs } : {}),
+  };
+
   let result: VerifyResult;
   try {
-    result = await verifyLedger(dir, {
-      thirdPartyPublicKeyPems,
-      ...(publicKeyPem ? { publicKeyPem } : {}),
-      ...(effectPublicKeyPem ? { effectPublicKeyPem } : {}),
-      ...(witnessPublicKeyPems.length === 1
-        ? { witnessPublicKeyPem: witnessPublicKeyPems[0] }
-        : witnessPublicKeyPems.length > 1
-          ? { witnessPublicKeyPem: witnessPublicKeyPems }
-          : {}),
-      ...(checkpointPublicKeyPem ? { checkpointPublicKeyPem } : {}),
-      ...(anchorPublicKeyPem ? { anchorPublicKeyPem } : {}),
-      ...(requireAnchored ? { requireAnchored } : {}),
-      ...(anchorGraceMs !== undefined ? { anchorGraceMs } : {}),
-      ...(independenceStatements.length > 0 ? { independenceStatements } : {}),
-      ...(requireUnconditional ? { requireUnconditional } : {}),
-      ...(statedDecider.value !== undefined ? { deciderId: statedDecider.value } : {}),
-      ...(statedChannel.value !== undefined ? { channelId: statedChannel.value } : {}),
-      ...(auditWindow !== undefined ? { auditWindow } : {}),
-      ...(legacyEpochsUntilMs !== undefined ? { legacyEpochsUntilMs } : {}),
-    });
+    result = await verifyLedger(dir, ledgerOpts);
   } catch (err) {
     const problem = err instanceof Error ? err.message : "ledger could not be read";
     const failed: VerifyResult = {
@@ -774,6 +784,29 @@ export async function runVerify(
     requireSignedStarts,
     ...(publicKeyPem ? { pinnedPublicKeyPem: publicKeyPem } : {}),
   });
+  let legacyEpochNote: string | undefined;
+  if (!json && legacyEpochsUntilMs === undefined && !completed.result.ok) {
+    const problems = completed.result.problems;
+    const onlyLegacyEpochProblems =
+      problems.length > 0 &&
+      problems.every(
+        (problem) =>
+          problem.startsWith("checkpoint-epoch-gap: ") || problem === "checkpoint-epoch-equivocation: epoch 0",
+      );
+    if (onlyLegacyEpochProblems) {
+      try {
+        const again = await verifyLedger(dir, {
+          ...ledgerOpts,
+          legacyEpochsUntilMs: Number.MAX_SAFE_INTEGER,
+        });
+        if (again.ok && (again.conditions ?? []).some((condition) => condition.code === "legacy-checkpoint-epochs")) {
+          legacyEpochNote = LEGACY_EPOCH_NOTE;
+        }
+      } catch {
+        // The note is optional: a failed second run leaves the output unchanged.
+      }
+    }
+  }
   // attested* stay on completed.result for report; --json matches main.
   const { attestedDecisions: _ad, attestedCheckpoints: _ac, ...publicResult } = completed.result;
   const reported = {
@@ -787,7 +820,14 @@ export async function runVerify(
   out(
     json
       ? terminalLines(JSON.stringify(reported, null, 2))
-      : renderVerify(completed.result, completed.approval, completed.control, completed.starts, modelIncidentLines),
+      : renderVerify(
+          completed.result,
+          completed.approval,
+          completed.control,
+          completed.starts,
+          modelIncidentLines,
+          legacyEpochNote,
+        ),
   );
   return completed.result.ok ? 0 : EX_VERIFY_FAILED;
 }
