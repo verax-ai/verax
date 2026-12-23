@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import { signingCoverageMatrix, type SigningCoverageRow } from "../packages/body/src/signing-coverage.ts";
 import { checkObservedCoverage } from "./signing-observe-check.ts";
 import type { Observation } from "./signing-observe-capture.ts";
+import { isSealDecisionSite } from "./signing-observe-site.ts";
+import { defaultDecisionWriterFor } from "./signing-observe-writers.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -19,6 +21,14 @@ const ELEVATED_MISSING_VERIFIERS = [
 
 function observation(partial: Partial<Observation> & Pick<Observation, "kind" | "recordType">): Observation {
   const site = partial.site ?? { path: "packages/proxy/src/proxy.ts", line: 382, column: 22, function: "writeRecord" };
+  const owner = partial.owner !== undefined ? partial.owner : site;
+  const ownerKind = partial.ownerKind ?? "product";
+  const decisionWriter =
+    partial.decisionWriter !== undefined
+      ? partial.decisionWriter
+      : partial.kind === "sign" && ownerKind === "product" && isSealDecisionSite(owner)
+        ? defaultDecisionWriterFor(partial.recordType)
+        : null;
   return {
     primitive: partial.kind === "verify" ? "crypto.verify" : "crypto.sign",
     algorithm: "Ed25519",
@@ -26,14 +36,15 @@ function observation(partial: Partial<Observation> & Pick<Observation, "kind" | 
     signatureDigest: "bb",
     ok: true,
     site,
-    owner: partial.owner ?? site,
-    ownerKind: "product",
+    owner,
+    ownerKind,
     callers: [],
     product: true,
     bytesRecordType: partial.bytesRecordType !== undefined ? partial.bytesRecordType : partial.recordType,
     classifyHow: "bytes",
     classifyReason: null,
     distUnmapped: null,
+    decisionWriter,
     node: "v24.0.0",
     ...partial,
     frames: partial.frames ?? [site],

@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { signDecisionRecord } from "@cedulon/core";
 
 import { effectDescriptor, sha256Canonical } from "../src/hash.ts";
 import { FileLedger } from "../src/ledger.ts";
@@ -15,7 +14,8 @@ import { verifyLedger } from "../src/verify-ledger.ts";
 import { createControlMemory, syncHaltControl } from "../src/control-sync.ts";
 import { inputsLogFor } from "../src/inputs.ts";
 import type { LedgerWriter } from "../src/ledger.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, tickingNow } from "./helpers.ts";
+import { policyHashUnder } from "../src/signing-profile.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, appendTestRecord, tickingNow } from "./helpers.ts";
 
 const policy = loadPolicy({
   version: 1,
@@ -46,12 +46,11 @@ function inputsFor(dir: string, ref: string): DecisionInputs {
 }
 
 async function openProxy(dir: string) {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   let n = 0;
   let innerCalls = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_700_000_000_000, 10),
@@ -132,13 +131,12 @@ describe("signed halt and resume", () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-signed-halt-t4-"));
     writeFileSync(join(dir, "halted"), "", "utf8");
     writeHistory(dir, historyLine("halt", 1000));
-    let ledger = new FileLedger(dir);
+    let ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       let n = 0;
       const make = () =>
         createProxy({
           policy,
-          recordSigner: RECORD_SIGNER,
           effectSigner: EFFECT_SIGNER,
           ledger,
           now: tickingNow(1_700_000_000_000, 10),
@@ -150,7 +148,7 @@ describe("signed halt and resume", () => {
       await first.call({ name: "memory.get", arguments: { id: "b" } }, reader);
       assert.equal((await ledger.decisions()).filter((d) => d.claims.subject === "verax.halt").length, 1);
       ledger.close();
-      ledger = new FileLedger(dir);
+      ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       n = 100;
       const reopened = make();
       await reopened.syncControlRecords();
@@ -229,27 +227,20 @@ describe("signed halt and resume", () => {
       await opened.proxy.syncControlRecords();
       const effectHash = sha256Canonical(effectDescriptor("memory.get", { id: "mid" }));
       const inputs = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [] };
-      await opened.ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.get",
-            requestHash: sha256Canonical({ name: "memory.get", arguments: { id: "mid" } }),
-            policyHash: policy.hash,
-            inputsHash: sha256Canonical(inputs),
-            decision: "allow",
-            reasonCode: "allow",
-            ref: "mid-allow",
-            effectHash,
-            effectClass: "memory.get",
-            timestampMs: 40,
-            nonce: "mid-allow",
-            prevRecordHash: prev,
-          },
-          RECORD_SIGNER.privateKeyPem,
-          RECORD_SIGNER.publicKeyPem,
-        ),
-      );
+      await appendTestRecord(opened.ledger, {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: sha256Canonical({ name: "memory.get", arguments: { id: "mid" } }),
+        policyHash: policy.hash,
+        inputsHash: sha256Canonical(inputs),
+        decision: "allow",
+        reasonCode: "allow",
+        ref: "mid-allow",
+        effectHash,
+        effectClass: "memory.get",
+        timestampMs: 40,
+        nonce: "mid-allow",
+      }, inputs);
       await opened.ledger.appendEffect(
         {
           ref: "mid-allow",
@@ -294,32 +285,24 @@ describe("signed halt and resume", () => {
 
   it("T7 a deny halted outside a halt window warns and stays ok", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-signed-halt-t7w-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const inputs = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [] };
-      // The writer appends the inputs row before the record that commits to it.
-      appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: "old-halt", inputs })}\n`);
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.get",
-            requestHash: sha256Canonical({ name: "memory.get", arguments: { id: "old" } }),
-            policyHash: policy.hash,
-            inputsHash: sha256Canonical(inputs),
-            decision: "deny",
-            reasonCode: "halted",
-            ref: "old-halt",
-            effectHash: null,
-            effectClass: "memory.get",
-            timestampMs: 10,
-            nonce: "old-halt",
-            prevRecordHash: prev,
-          },
-          RECORD_SIGNER.privateKeyPem,
-          RECORD_SIGNER.publicKeyPem,
-        ),
-      );
+      // The seam writes the inputs row before the record that commits to it.
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: sha256Canonical({ name: "memory.get", arguments: { id: "old" } }),
+        policyHash: policy.hash,
+        inputsHash: sha256Canonical(inputs),
+        decision: "deny",
+        reasonCode: "halted",
+        ref: "old-halt",
+        effectHash: null,
+        effectClass: "memory.get",
+        timestampMs: 10,
+        nonce: "old-halt",
+      }, inputs);
       const result = await verifyLedger(dir);
       assert.equal(result.ok, true, JSON.stringify(result.problems));
       assert.equal(result.control.line, "control: no control records");
@@ -355,7 +338,7 @@ describe("signed halt and resume", () => {
 
   it("T9 twenty calls read decisions once and a CLI halt line is recorded without rereading", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-signed-halt-t9-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let decisionReads = 0;
     const counting = new Proxy(ledger, {
       get(target, prop) {
@@ -372,7 +355,6 @@ describe("signed halt and resume", () => {
     let n = 0;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger: counting,
       now: tickingNow(1_700_000_000_000, 10),
@@ -448,7 +430,7 @@ describe("signed halt and resume", () => {
 describe("signed halt: a halt that lands during a sync", () => {
   it("T11 a CLI halt between the switch read and the history read records no resume", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-signed-halt-t11-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let n = 0;
     let fired = false;
     try {
@@ -458,8 +440,7 @@ describe("signed halt: a halt that lands during a sync", () => {
           stateDir: dir,
           now: () => 1_700_000_000_000,
           nonce: () => `t11-${++n}`,
-          policyHash: policy.hash,
-          recordSigner: RECORD_SIGNER,
+          policyHash: (profile) => policyHashUnder(policy, profile),
           inputsLog: inputsLogFor(ledger),
           decisions: () => ledger.decisions(),
           memory: createControlMemory(),
@@ -493,27 +474,20 @@ describe("signed halt: what verify and the sync accept", () => {
       const call = { name: "verax.tool", arguments: { id: "x" } };
       const effectHash = sha256Canonical(effectDescriptor("verax.tool", { id: "x" }));
       const inputs = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [] };
-      await opened.ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "verax.tool",
-            requestHash: sha256Canonical(call),
-            policyHash: policy.hash,
-            inputsHash: sha256Canonical(inputs),
-            decision: "allow",
-            reasonCode: "allow",
-            ref: "prefixed-allow",
-            effectHash,
-            effectClass: "verax.tool",
-            timestampMs: 40,
-            nonce: "prefixed-allow",
-            prevRecordHash: prev,
-          },
-          RECORD_SIGNER.privateKeyPem,
-          RECORD_SIGNER.publicKeyPem,
-        ),
-      );
+      await appendTestRecord(opened.ledger, {
+        decider: "verax-proxy",
+        subject: "verax.tool",
+        requestHash: sha256Canonical(call),
+        policyHash: policy.hash,
+        inputsHash: sha256Canonical(inputs),
+        decision: "allow",
+        reasonCode: "allow",
+        ref: "prefixed-allow",
+        effectHash,
+        effectClass: "verax.tool",
+        timestampMs: 40,
+        nonce: "prefixed-allow",
+      }, inputs);
       const result = await verifyLedger(dir);
       assert.ok(
         result.problems.some((p) => p === "allow-while-halted prefixed-allow"),

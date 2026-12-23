@@ -68,12 +68,11 @@ function captureStderr(): { text: () => string; restore: () => void } {
 describe("drain applied results", { concurrency: 1 }, () => {
   it("a queued hash-mismatch is consumed, recorded with that result, and named on stderr", async () => {
     const dir = tempDir("mismatch");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const cap = captureStderr();
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -109,12 +108,11 @@ describe("drain applied results", { concurrency: 1 }, () => {
 
   it("a queued unknown-ref is consumed, recorded with that result, and named on stderr", async () => {
     const dir = tempDir("unknown");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const cap = captureStderr();
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

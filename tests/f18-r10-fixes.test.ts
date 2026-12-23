@@ -86,11 +86,10 @@ describe("F18 R10 fixes", () => {
   it("a thrown allow of memory.get verifies and the effect row is memory.get:threw", async () => {
     const ref = "threw-ref";
     const dir = mkdtempSync(join(tmpdir(), "verax-f18-threw-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: allowMemory(),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -118,11 +117,10 @@ describe("F18 R10 fixes", () => {
   it("spend:threw on an allow of memory.get does not bind", async () => {
     const ref = "allow-foreign";
     const dir = mkdtempSync(join(tmpdir(), "verax-f18-foreign-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: allowMemory(),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -225,11 +223,10 @@ describe("F18 R10 fixes", () => {
     try {
       // FileLedger refuses a directory other users can read (0700 on POSIX).
       mkdirSync(real, { mode: 0o700 });
-      const ledger = new FileLedger(real);
+      const ledger = new FileLedger(real, { recordSigner: RECORD_SIGNER });
       try {
         const proxy = createProxy({
           policy: loadPolicy({ version: 1, default: "deny", rules: [] }),
-          recordSigner: RECORD_SIGNER,
           effectSigner: EFFECT_SIGNER,
           ledger,
           now: tickingNow(),

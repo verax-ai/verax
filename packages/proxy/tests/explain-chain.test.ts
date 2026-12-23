@@ -4,10 +4,35 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
+import { decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
+
 import { explain } from "../src/explain.ts";
 import { inputsLogFor } from "../src/inputs.ts";
-import { MemoryLedger } from "../src/ledger.ts";
+import { CLASSIC_PROFILE } from "../src/signing-profile.ts";
+import type { Ledger, LedgerEffect } from "../src/types.ts";
 import { runGoldenScenario } from "./golden-scenario.ts";
+
+/** A read-only ledger over records and effect rows as given, a tampered signature included. */
+function recordedLedger(decisions: SignedDecisionRecord[], effects: LedgerEffect[]): Ledger {
+  return {
+    signingProfile: () => CLASSIC_PROFILE,
+    appendDecisionChained: async () => {
+      throw new Error("read-only");
+    },
+    appendEffect: async () => {
+      throw new Error("read-only");
+    },
+    decisions: async () => [...decisions],
+    effects: async () => [...effects],
+    lastDecisionHash: async () => {
+      const last = decisions.at(-1);
+      return last ? decisionRecordHash(last) : null;
+    },
+    exportExtract: async () => {
+      throw new Error("read-only");
+    },
+  };
+}
 
 function flipCoseHex(hex: string): string {
   const last = hex.slice(-1);
@@ -24,18 +49,16 @@ describe("3 ancestor chain break is visible on later refs", () => {
     const n2 = decisions.find((d) => d.claims.ref === "n2");
     assert.ok(n2);
     n2.coseHex = flipCoseHex(n2.coseHex);
-    const ledger = new MemoryLedger();
+    // The seam signs every record it writes, so the flipped record reaches
+    // explain through a ledger that only this test builds.
+    const ledger = recordedLedger(decisions, effects);
     const srcInputs = inputsLogFor(golden);
     const dstInputs = inputsLogFor(ledger);
     for (const d of decisions) {
-      await ledger.appendDecision(d);
       const ref = d.claims.ref;
       if (!ref) continue;
       const doc = await srcInputs.get(ref);
       if (doc) await dstInputs.append(ref, doc);
-    }
-    for (const e of effects) {
-      await ledger.appendEffect(e.row, e.witnessClass, e.resultHash);
     }
 
     const n3 = await explain(ledger, "n3");

@@ -1,6 +1,15 @@
 export { createProxy, LedgerDenyUnrecorded } from "./proxy.ts";
 export { clearProcessHalted, isProcessHalted, markProcessHalted, persistHaltedSwitch } from "./process-halt.ts";
 export { CANONICAL_HASH, effectDescriptor, sha256Canonical } from "./hash.ts";
+export { CLASSIC_PROFILE, fitsProfile, policyHashUnder } from "./signing-profile.ts";
+export type {
+  AppendedDecision,
+  DecisionBuild,
+  DecisionBuildContext,
+  DecisionClaims,
+  DecisionEntry,
+  SigningProfile,
+} from "./signing-profile.ts";
 export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } from "./third-party.ts";
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";
@@ -76,7 +85,7 @@ export type { CanaryListRow, CanaryMatch, CanaryNeedle, CanaryShape, StoredCanar
 export { OPERATOR_REMOVED_DIR, operatorRemovalMark } from "./operator-removal-sync.ts";
 export type { ApprovalRow, ApproveResult } from "./approvals.ts";
 export type { CardCsvOpts, ChannelRow, ReconcileReport } from "./reconcile.ts";
-export type { FileLedgerOpts, LedgerCounts, LockHolder } from "./ledger.ts";
+export type { FileLedgerOpts, LedgerCounts, LedgerSigningOpts, LockHolder } from "./ledger.ts";
 export type { ApprovalSignature, ControlSignature, OperatorRemovalInput, RevokeInput } from "./types.ts";
 export type {
   EffectSigner,

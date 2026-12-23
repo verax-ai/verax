@@ -106,11 +106,10 @@ function inputsFor(dir: string, ref: string): DecisionInputs {
 }
 
 function openHaltProxy(dir: string) {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   let n = 0;
   const proxy = createProxy({
     policy: haltPolicy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_700_000_000_000, 10),
@@ -306,11 +305,10 @@ describe("state logs leave out a repeated member name", () => {
   it("revoke sync leaves a repeated jti line out, writes no unrevoke, and the body refuses every token", async () => {
     const dir = tempDir("revoke");
     writeLines(join(dir, "revoked-jti.jsonl"), [JSON.stringify({ jti: "A" })]);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let n = 0;
     const proxy = createProxy({
       policy: haltPolicy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),
@@ -359,12 +357,11 @@ describe("state logs leave out a repeated member name", () => {
 
   it("taint clear: a repeated session line clears nothing; a later clean line still clears", async () => {
     const dir = tempDir("taint");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const seen: string[] = [];
     let n = 0;
     const proxy = createProxy({
       policy: taintPolicy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),
@@ -540,11 +537,10 @@ describe("state logs leave out a repeated member name", () => {
   it("an escaped repeated jti is left out the same way", async () => {
     const dir = tempDir("escaped");
     writeLines(join(dir, "revoked-jti.jsonl"), [JSON.stringify({ jti: "A" })]);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let n = 0;
     const proxy = createProxy({
       policy: haltPolicy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),

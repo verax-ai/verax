@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -38,14 +38,124 @@ const POLICY = {
   ],
 };
 
+/**
+ * A running body that keeps its keys outside the state directory holds the
+ * ledger lock over one pending defer. The CLI, given no VERAX_KEYS_DIR, would
+ * look for keys in `<state>/keys`.
+ */
+async function lockedByBodyWithOwnKeys(ref: string): Promise<{ dir: string; lock: FileLedger }> {
+  const dir = mkdtempSync(join(tmpdir(), "verax-approve-ownkeys-"));
+  const signers = loadOrCreateSigners(dir, mkdtempSync(join(tmpdir(), "verax-approve-bodykeys-")));
+  const lock = new FileLedger(dir, { recordSigner: signers.recordSigner });
+  const proxy = createProxy({
+    policy: loadPolicy(POLICY),
+    effectSigner: signers.effectSigner,
+    ledger: lock,
+    now: () => Date.now(),
+    nonce: () => ref,
+    inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+  });
+  await proxy.call(
+    {
+      name: "memory.put",
+      arguments: { id: "n1", body: "x", source: { kind: "t" }, validUntilMs: 9_999, _ref: ref },
+    },
+    { brain: "brain-1", scopes: new Set(["verax:memory"]) },
+  );
+  return { dir, lock };
+}
+
+/** Every file under the key directory with its bytes; null when the directory is absent. */
+function keyDirState(keysDir: string): Record<string, string> | null {
+  if (!existsSync(keysDir)) return null;
+  const out: Record<string, string> = {};
+  for (const name of readdirSync(keysDir).sort()) out[name] = readFileSync(join(keysDir, name), "base64");
+  return out;
+}
+
+/** The queued answer: exit 0, `approve-queued`, nothing on stderr, one queued command for the ref. */
+async function assertQueuedOnly(dir: string, ref: string): Promise<void> {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await runApprove(
+    ["approve", "--from-script", dir, ref],
+    (s) => err.push(s),
+    (s) => out.push(s),
+    undefined,
+    { elevated: () => false, env: {} },
+  );
+  assert.equal(err.join(""), "");
+  assert.equal(code, 0);
+  assert.equal(out.join(""), "approve-queued\n");
+  const queued = readFileSync(join(dir, "approval-commands.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as { ref: string; via?: string });
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0]!.ref, ref);
+  assert.equal(queued[0]!.via, "cli-script");
+}
+
 describe("verax approve CLI", () => {
+  it("queues on a locked ledger without creating a key in an empty key directory", async () => {
+    const { dir, lock } = await lockedByBodyWithOwnKeys("d-nokeys");
+    try {
+      const keysDir = join(dir, "keys");
+      assert.equal(keyDirState(keysDir), null);
+      await assertQueuedOnly(dir, "d-nokeys");
+      assert.equal(keyDirState(keysDir), null, "the queued approval made the key directory or a key");
+    } finally {
+      lock.close();
+    }
+  });
+
+  it("queues on a locked ledger whatever the key directory holds (empty, partial, broken, whole), and leaves it as it was", async () => {
+    // An empty directory would be populated, a partial set would be keys-partial,
+    // a broken set unreadable, and a whole set read; the queued path touches none.
+    const sets: Record<string, Record<string, string>> = {
+      empty: {},
+      partial: { "record.public.pem": "-----BEGIN PUBLIC KEY-----\nnot a key\n-----END PUBLIC KEY-----\n" },
+      broken: {
+        "record.private.pem": "not a key\n",
+        "record.public.pem": "not a key\n",
+        "effect.private.pem": "not a key\n",
+        "effect.public.pem": "not a key\n",
+      },
+    };
+    for (const [name, files] of Object.entries(sets)) {
+      const ref = `d-${name}`;
+      const { dir, lock } = await lockedByBodyWithOwnKeys(ref);
+      try {
+        const keysDir = join(dir, "keys");
+        mkdirSync(keysDir, { mode: 0o700 });
+        for (const [file, text] of Object.entries(files)) writeFileSync(join(keysDir, file), text, { mode: 0o600 });
+        const before = keyDirState(keysDir);
+        await assertQueuedOnly(dir, ref);
+        assert.deepEqual(keyDirState(keysDir), before, `${name}: the key directory changed`);
+      } finally {
+        lock.close();
+      }
+    }
+    // Whole valid key set in `<state>/keys`: queues with exit 0 and leaves every file untouched.
+    const { dir, lock } = await lockedByBodyWithOwnKeys("d-whole");
+    try {
+      const keysDir = join(dir, "keys");
+      loadOrCreateSigners(dir, keysDir);
+      const before = keyDirState(keysDir);
+      assert.ok(before && Object.keys(before).length >= 4);
+      await assertQueuedOnly(dir, "d-whole");
+      assert.deepEqual(keyDirState(keysDir), before, "whole: the key directory changed");
+    } finally {
+      lock.close();
+    }
+  });
+
   it("writes a chained allow for a pending defer", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-approve-cli-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -97,10 +207,9 @@ describe("verax approve CLI", () => {
   it("accepts a raw _ref when exactly one pending row ends with it", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-approve-raw-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -137,10 +246,9 @@ describe("verax approve CLI", () => {
   it("refuses a raw _ref when two tenants share it", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-approve-amb-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -184,10 +292,9 @@ describe("verax approve CLI", () => {
   it("refuses pay-1 when an issuer row and an issuer-less row both match, and approves nothing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-approve-exact-suffix-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -255,10 +362,9 @@ describe("verax approve CLI", () => {
       // The body writes the policy snapshot a held spend is approved under; without it the approve refuses (R16-5).
       persistPolicySnapshot(dir, loadPolicy(spendPolicy).hash, spendPolicy);
       const signers = loadOrCreateSigners(dir);
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
       const proxy = createProxy({
         policy: loadPolicy(spendPolicy),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => Date.now(),
@@ -353,10 +459,9 @@ describe("verax approve CLI", () => {
     };
     const dir = mkdtempSync(join(tmpdir(), "verax-approve-locked-"));
     const signers = loadOrCreateSigners(dir);
-    const lock = new FileLedger(dir);
+    const lock = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger: lock,
       now: () => Date.now(),

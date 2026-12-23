@@ -21,7 +21,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
 
-import type { SignedDecisionRecord } from "@cedulon/core";
+import { canonical, signDecisionRecord } from "@cedulon/core";
 
 import { listen } from "../packages/body/src/server.ts";
 import { approvePending } from "../packages/proxy/src/approvals.ts";
@@ -35,9 +35,10 @@ import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import { syncRevokeControl, createRevokeMemory } from "../packages/proxy/src/revoke-sync.ts";
 import { applyTaintClearFile, appendTaintClearLine, createTaintMemory } from "../packages/proxy/src/session-taint.ts";
+import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import { tenantKey } from "../packages/proxy/src/tenant.ts";
 import type { DecisionInputs, Ledger, Principal } from "../packages/proxy/src/types.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "../packages/proxy/tests/helpers.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, appendTestRecord, queuedNonce } from "../packages/proxy/tests/helpers.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policyFile = join(root, "packages", "proxy", "policy", "default.json");
@@ -120,35 +121,29 @@ function expectStop(dir: string, message: string): void {
   assert.equal(existsSync(join(dir, "ledger.lock")), false, message);
 }
 
-function record(i: number, prev: string | null, inputsHash = "00".repeat(32)): SignedDecisionRecord {
+function recordClaims(i: number, inputsHash = "00".repeat(32)): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "11".repeat(32),
-      inputsHash,
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `r-${i}`,
-      effectClass: "memory.get",
-      effectHash: "22".repeat(32),
-      timestampMs: 1_700_000_000_000 + i,
-      nonce: `n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "pub",
-    encoding: "cose",
-    coseHex: "ab",
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "11".repeat(32),
+    inputsHash,
+    decision: "allow",
+    reasonCode: "allow",
+    ref: `r-${i}`,
+    effectClass: "memory.get",
+    effectHash: "22".repeat(32),
+    timestampMs: 1_700_000_000_000 + i,
+    nonce: `n-${i}`,
   };
 }
 
 async function oneDecision(label: string, withEffect: boolean): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), `verax-wrm-${label}-`));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   ledger.effectSigner = EFFECT_SIGNER;
   try {
-    await ledger.appendDecisionChained((prev) => record(0, prev));
+    await appendTestRecord(ledger, recordClaims(0));
     if (withEffect) {
       await ledger.appendEffect(
         { ref: "r-0", effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: 1 },
@@ -165,16 +160,16 @@ async function oneDecision(label: string, withEffect: boolean): Promise<string> 
 /** Two closed pieces. The newer one holds an effect. The stamp names that piece. */
 async function rotatedWithEffect(label: string, retargetStamp = true): Promise<{ dir: string; effects: string; pieceId: string }> {
   const dir = mkdtempSync(join(tmpdir(), `verax-wrm-${label}-`));
-  const ledger = new FileLedger(dir, { pieceMaxRows: 1 });
+  const ledger = new FileLedger(dir, { pieceMaxRows: 1, recordSigner: RECORD_SIGNER });
   ledger.effectSigner = EFFECT_SIGNER;
   try {
-    await ledger.appendDecisionChained((prev) => record(0, prev));
+    await appendTestRecord(ledger, recordClaims(0));
     await ledger.appendEffect(
       { ref: "r-0", effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: 2 },
       "self",
       "33".repeat(32),
     );
-    await ledger.appendDecisionChained((prev) => record(1, prev));
+    await appendTestRecord(ledger, recordClaims(1));
   } finally {
     ledger.close();
   }
@@ -251,9 +246,9 @@ function spyAppend(ledger: FileLedger): { seen: unknown[]; reads: () => number; 
   const wrap = (
     append: FileLedger["appendDecisionChained"],
   ): FileLedger["appendDecisionChained"] => {
-    return async (build, inputs) => {
-      seen.push(inputs);
-      const counted = await countingInputs(() => append(build, inputs));
+    return async (profile, entry, build) => {
+      seen.push(entry.inputs);
+      const counted = await countingInputs(() => append(profile, entry, build));
       reads += counted.reads;
       return counted.result;
     };
@@ -311,8 +306,6 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
 
     it(`open stops on inputs.jsonl when the index is rebuilt (${kind})`, async () => {
       const dir = await oneDecision(`in-${kind}`, false);
-      const row: DecisionInputs = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
-      appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: "r-0", inputs: row })}\n`);
       unlinkSync(join(dir, "index.jsonl"));
       unlinkSync(join(dir, "index-format.json"));
       poisonFile(join(dir, "inputs.jsonl"), kind);
@@ -376,12 +369,11 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
 
   it("a call that already holds its inputs does not read inputs.jsonl to append the decision", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-wrm-mem-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     const policy = loadPolicy(MEMORY_POLICY);
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 1_700_000_000_000,
@@ -398,7 +390,6 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
       try {
         const expired = await approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => 1_700_000_000_000 + 86_400_000 + 1,
           nonce: queuedNonce(["exp-1"]),
           ref: "hold-1",
@@ -424,11 +415,10 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
   it("a model refusal and an allow pass the inputs object and do not read inputs.jsonl", async () => {
     async function held(ref: string): Promise<{ dir: string; ledger: FileLedger; policy: ReturnType<typeof loadPolicy>; proxy: ReturnType<typeof createProxy> }> {
       const dir = mkdtempSync(join(tmpdir(), `verax-wrm-${ref}-`));
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       const policy = loadPolicy(MEMORY_POLICY);
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_700_000_000_000,
@@ -444,7 +434,6 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
       const modelSpy = spyAppend(refused.ledger);
       const model = await approvePending({
         ledger: refused.ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 1_700_000_000_000,
         nonce: queuedNonce(["model-1"]),
         ref: "hold-model",
@@ -465,7 +454,6 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
       const allowSpy = spyAppend(allowed.ledger);
       const allow = await approvePending({
         ledger: allowed.ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => 1_700_000_000_000,
         nonce: queuedNonce(["allow-1"]),
         ref: "hold-allow",
@@ -489,15 +477,14 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
 
   it("halt, removal, revoke and taint pass the inputs object through the writer", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-wrm-sync-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     ledger.effectSigner = EFFECT_SIGNER;
     const inputsLog = inputsLogFor(ledger);
-    const policyHash = "ab".repeat(32);
+    const policyHash = () => "ab".repeat(32);
     const base = {
       stateDir: dir,
       now: () => 1_700_000_000_000,
       policyHash,
-      recordSigner: RECORD_SIGNER,
       inputsLog,
       decisions: () => ledger.decisions(),
     };
@@ -556,21 +543,20 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
 
   it("a ledger with no exclusive still receives the inputs object from the proxy", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-wrm-nox-"));
-    const inner = new FileLedger(dir);
+    const inner = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     inner.effectSigner = EFFECT_SIGNER;
     const ledger = new NoExclusive(inner);
     const seen: unknown[] = [];
     let reads = 0;
     const orig = ledger.appendDecisionChained.bind(ledger);
-    ledger.appendDecisionChained = async (build, inputs) => {
-      seen.push(inputs);
-      const counted = await countingInputs(() => orig(build, inputs));
+    ledger.appendDecisionChained = async (profile, entry, build) => {
+      seen.push(entry.inputs);
+      const counted = await countingInputs(() => orig(profile, entry, build));
       reads += counted.reads;
       return counted.result;
     };
     const proxy = createProxy({
       policy: loadPolicy({ version: 1, default: "deny", rules: [] }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       inputsLog: inputsLogFor(inner),
@@ -593,91 +579,43 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
     }
   });
 
-  it("exclusive forwards a disk handle, and a repeated inputs line stops before build", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "verax-wrm-disk-"));
-    const ledger = new FileLedger(dir);
-    const match: DecisionInputs = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
-    const hash = sha256Canonical(match);
-    const inputsPath = ledger.inputsPaths().active;
-    try {
-      appendFileSync(inputsPath, `${JSON.stringify({ ref: "r-alias", inputs: match })}\n`);
-      let builds = 0;
-      await ledger.exclusive(async (writer) => {
-        await writer.appendDecisionChained((prev) => {
-          builds += 1;
-          return record(1, prev, hash);
-        }, { ref: "r-alias", inputsHash: hash });
-      });
-      assert.equal(builds, 1);
-      assert.equal(ledger.lookupByRef(`${tenantKey({ brain: "brain-1" })}:r-1`)?.ref, "r-1");
-
-      appendFileSync(inputsPath, `${poisonLine(JSON.stringify({ ref: "r-stop", inputs: match }), "plain")}\n`);
-      const before = snapshot(dir);
-      let stopped = 0;
-      await assert.rejects(
-        () => ledger.appendDecisionChained(() => {
-          stopped += 1;
-          return record(2, null, hash);
-        }, { ref: "r-stop", inputsHash: hash }),
-        (err: unknown) => {
-          const error = err as Error;
-          assert.equal(error.name, "LedgerRepeatedMemberError");
-          assert.equal(error.message, "ledger-line-repeated-member:inputs.jsonl:2");
-          return true;
-        },
-      );
-      assert.equal(stopped, 0);
-      sameSnapshot(before, snapshot(dir), "chained disk");
-
-      const signed = record(3, null, hash);
-      signed.claims.ref = "r-stop";
-      await assert.rejects(
-        () => ledger.appendDecision(signed),
-        (err: unknown) => {
-          const error = err as Error;
-          assert.equal(error.name, "LedgerRepeatedMemberError");
-          assert.equal(error.message, "ledger-line-repeated-member:inputs.jsonl:2");
-          return true;
-        },
-      );
-      sameSnapshot(before, snapshot(dir), "signed disk");
-    } finally {
-      ledger.close();
-    }
-  });
-
-  it("the same inputs line on disk, without a repeated name, still aliases the tenant", async () => {
+  it("an inputs line on disk aliases only its matching ref on index rebuild, and a repeated line stops the inputs reader", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-wrm-alias-"));
-    const ledger = new FileLedger(dir);
     const match: DecisionInputs = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
     const hash = sha256Canonical(match);
+    // Write two decisions with the same inputsHash (r-4 and r-alias), and only
+    // one inputs line naming r-alias. Index rebuild is the remaining disk reader
+    // that resolves tenant aliases from inputs.jsonl.
+    const first = signDecisionRecord(
+      { ...recordClaims(4, hash), prevRecordHash: null },
+      RECORD_SIGNER.privateKeyPem,
+      RECORD_SIGNER.publicKeyPem,
+    );
+    const second = signDecisionRecord(
+      { ...recordClaims(5, hash), ref: "r-alias", prevRecordHash: null },
+      RECORD_SIGNER.privateKeyPem,
+      RECORD_SIGNER.publicKeyPem,
+    );
+    writeFileSync(join(dir, "decisions.jsonl"), `${canonical(first)}\n${canonical(second)}\n`);
+    writeFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: "r-alias", inputs: match })}\n`);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
-      appendFileSync(ledger.inputsPaths().active, `${JSON.stringify({ ref: "r-alias", inputs: match })}\n`);
-      await ledger.appendDecision(record(4, null, hash));
-      // record() names the ref r-4. The inputs line names r-alias, so this
-      // decision's hash matches a different ref and must not take that alias.
-      const signed = record(5, null, hash);
-      signed.claims.ref = "r-alias";
-      await ledger.appendDecision(signed);
+      assert.equal(ledger.lookupByRef(`${tenantKey({ brain: "brain-1" })}:r-4`), null);
       assert.equal(ledger.lookupByRef(`${tenantKey({ brain: "brain-1" })}:r-alias`)?.ref, "r-alias");
+
+      // A repeated-member line in inputs.jsonl stops FileInputsLog before returning a row.
+      appendFileSync(ledger.inputsPaths().active, `${poisonLine(JSON.stringify({ ref: "r-stop", inputs: match }), "plain")}\n`);
+      await assert.rejects(
+        () => inputsLogFor(ledger).get("r-stop"),
+        (err: unknown) => {
+          const error = err as Error;
+          assert.equal(error.name, "LedgerRepeatedMemberError");
+          assert.equal(error.message, "inputs-line-repeated-member:inputs.jsonl:2");
+          return true;
+        },
+      );
     } finally {
       ledger.close();
-    }
-  });
-
-  it("a whitespace-only line in the inputs file is passed over, not parsed", async () => {
-    for (const blank of ["\r", "   "]) {
-      const dir = mkdtempSync(join(tmpdir(), "verax-wrm-blank-"));
-      const ledger = new FileLedger(dir);
-      const match: DecisionInputs = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
-      const hash = sha256Canonical(match);
-      try {
-        appendFileSync(ledger.inputsPaths().active, `${JSON.stringify({ ref: "r-1", inputs: match })}\n${blank}\n`);
-        await ledger.appendDecisionChained((prev) => record(1, prev, hash), { ref: "r-1", inputsHash: hash });
-        assert.equal(ledger.lookupByRef(`${tenantKey({ brain: "brain-1" })}:r-1`)?.ref, "r-1", JSON.stringify(blank));
-      } finally {
-        ledger.close();
-      }
     }
   });
 
@@ -720,39 +658,39 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
 
   it("a clean append matches the base bytes, and a second open does not rewrite them", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-wrm-clean-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const row: DecisionInputs = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
     try {
-      await inputsLogFor(ledger).append("r-1", row);
-      await ledger.appendDecisionChained((prev) => ({
-        claims: {
-          decider: "verax-proxy",
-          subject: "memory.get",
-          requestHash: "00".repeat(32),
-          policyHash: "11".repeat(32),
-          inputsHash: sha256Canonical(row),
-          decision: "allow",
-          reasonCode: "allow",
-          ref: "r-1",
-          effectClass: "memory.get",
-          effectHash: "22".repeat(32),
-          timestampMs: 1_700_000_000_000,
-          nonce: "n-1",
-          prevRecordHash: prev,
-        },
-        publicKeyPem: "pub",
-        encoding: "cose",
-        coseHex: "ab",
-      }), row);
+      const profile = ledger.signingProfile();
+      const inputsHash = profile.digest(row);
+      const claims: DecisionClaims = {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: "00".repeat(32),
+        policyHash: "11".repeat(32),
+        inputsHash,
+        decision: "allow",
+        reasonCode: "allow",
+        ref: "r-1",
+        effectClass: "memory.get",
+        effectHash: "22".repeat(32),
+        timestampMs: 1_700_000_000_000,
+        nonce: "n-1",
+      };
+      await ledger.appendDecisionChained(profile, { ref: "r-1", inputs: row, inputsHash }, () => claims);
       assert.equal(ledger.lookupByRef(`${tenantKey({ brain: "brain-1" })}:r-1`)?.ref, "r-1");
       assert.equal(existsSync(join(dir, "effects.jsonl")), false);
+      const expectedSigned = `${canonical(
+        signDecisionRecord({ ...claims, prevRecordHash: null }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
+      )}\n`;
+      assert.equal(readFileSync(join(dir, "decisions.jsonl"), "utf8"), expectedSigned);
       const expect: Record<string, { sha256: string; len: number }> = {
-        "decisions.jsonl": { sha256: "b593d87e3cb262e9f4109b2e761c723f98a52fe9fd6baea841471b4f4314fd0d", len: 578 },
         "inputs.jsonl": { sha256: "e04ed72c945b11fa92ccb26932620a92cadc47d97ea7a1d86460250b523fd70a", len: 95 },
         "index.jsonl": { sha256: "95d313f4aab96406a26d64a8902331eaa4b269260bf12bcd548c20527643dade", len: 463 },
         "index-format.json": { sha256: "e973d5b84a04a952bd98e8555b27f4ab3bdf4ca8014617c1d480c94fa06344a6", len: 112 },
       };
       const first = new Map<string, Buffer>();
+      first.set("decisions.jsonl", readFileSync(join(dir, "decisions.jsonl")));
       for (const name of Object.keys(expect)) {
         const bytes = readFileSync(join(dir, name));
         first.set(name, bytes);
@@ -812,9 +750,9 @@ async function runWriter(
   let reads = 0;
   await ledger.exclusive(async (writer) => {
     const orig = writer.appendDecisionChained.bind(writer);
-    writer.appendDecisionChained = async (build, inputs) => {
-      seen.push(inputs);
-      const counted = await countingInputs(() => orig(build, inputs));
+    writer.appendDecisionChained = async (profile, entry, build) => {
+      seen.push(entry.inputs);
+      const counted = await countingInputs(() => orig(profile, entry, build));
       reads += counted.reads;
       return counted.result;
     };
@@ -832,8 +770,9 @@ class NoExclusive implements Ledger {
   get dir(): string {
     return this.inner.dir;
   }
-  appendDecision: Ledger["appendDecision"] = (signed) => this.inner.appendDecision(signed);
-  appendDecisionChained: Ledger["appendDecisionChained"] = (build, inputs) => this.inner.appendDecisionChained(build, inputs);
+  signingProfile: Ledger["signingProfile"] = () => this.inner.signingProfile();
+  appendDecisionChained: Ledger["appendDecisionChained"] = (profile, entry, build) =>
+    this.inner.appendDecisionChained(profile, entry, build);
   appendEffect: Ledger["appendEffect"] = (row, witnessClass, resultHash, externalReceipt) => {
     this.inner.effectSigner = this.effectSigner;
     return this.inner.appendEffect(row, witnessClass, resultHash, externalReceipt);

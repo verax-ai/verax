@@ -426,14 +426,14 @@ describe("memory integrity hardening (H1-H22)", () => {
 
       const orig = services.ledger.appendDecisionChained.bind(services.ledger);
       let injected = false;
-      (services.ledger as { appendDecisionChained: typeof orig }).appendDecisionChained = async (build) => {
+      (services.ledger as { appendDecisionChained: typeof orig }).appendDecisionChained = async (profile, entry, build) => {
         let subject = "";
         let decision = "";
-        await orig((prev) => {
-          const rec = build(prev);
-          subject = rec.claims.subject;
-          decision = rec.claims.decision;
-          return rec;
+        const appended = await orig(profile, entry, (ctx) => {
+          const claims = build(ctx);
+          subject = claims.subject;
+          decision = claims.decision;
+          return claims;
         });
         if (!injected && subject === "memory.get" && decision === "allow") {
           injected = true;
@@ -449,6 +449,7 @@ describe("memory integrity hardening (H1-H22)", () => {
           });
           assert.equal(written.ok, true, JSON.stringify(written));
         }
+        return appended;
       };
 
       const got = parse(

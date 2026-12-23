@@ -617,11 +617,10 @@ describe("signed approval", () => {
         (row) => row.claims.ref === deferRef && row.claims.decision === "defer",
       );
       assert.ok(deferRow);
-      const ledger = new FileLedger(door.stateDir);
+      const ledger = new FileLedger(door.stateDir, { recordSigner: loadOrCreateSigners(door.stateDir).recordSigner });
       try {
         const outcome = await approvePending({
           ledger,
-          recordSigner: loadOrCreateSigners(door.stateDir).recordSigner,
           now: () => Date.now(),
           nonce: () => crypto.randomUUID(),
           ref: deferRef,
@@ -680,7 +679,7 @@ describe("signed approval", () => {
   it("A9 counts a CLI approval as cli and does not expect a signature", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-signed-approval-cli-"));
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy({
         version: 1,
@@ -696,7 +695,6 @@ describe("signed approval", () => {
           },
         ],
       }),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),

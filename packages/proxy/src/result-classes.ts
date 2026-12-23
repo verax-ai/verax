@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { maskField, type SpanClass } from "@conarium-ai/mask";
 
 import { DEFAULT_SCAN_CHAR_CAP, detectorsFor, SPAN_CLASSES } from "./data-classes.ts";
-import { sha256Canonical } from "./hash.ts";
+import type { SigningProfile } from "./signing-profile.ts";
 import { terminalText } from "./policy.ts";
 import type { DecisionKind } from "@cedulon/core";
 import type {
@@ -26,6 +26,7 @@ const TRANSCRIPT_MASK_PIPELINE = "speech" as const;
 type MaskPipeline = typeof TEXT_MASK_PIPELINE | typeof TRANSCRIPT_MASK_PIPELINE;
 
 export type ResultRecordWriter = (opts: {
+  profile: SigningProfile;
   decision: DecisionKind;
   reasonCode: string;
   ref: string;
@@ -39,6 +40,12 @@ export type ResultRecordWriter = (opts: {
 export type ResultMasker = typeof maskField;
 
 export type ResultGateDeps = {
+  /**
+   * The snapshot of the call the result belongs to. Its `resultHash` was
+   * computed with it; the result record repeats that hash as its request and
+   * effect hash and signs `returnedHash` under the same profile.
+   */
+  profile: SigningProfile;
   policy: Policy;
   nonce: () => string;
   now: () => number;
@@ -401,6 +408,7 @@ export async function gateThrownError(
 
     try {
       await deps.writeRecord({
+        profile: deps.profile,
         decision,
         reasonCode,
         ref: deps.nonce(),
@@ -413,7 +421,7 @@ export async function gateThrownError(
             masked: compactCounts(masked),
             transcribed: 0,
             withheld: {},
-            returnedHash: sha256Canonical({ error: leaving }),
+            returnedHash: deps.profile.digest({ error: leaving }),
           },
         },
         effectHash: decision === "deny" ? null : resultHash,
@@ -524,11 +532,12 @@ export async function gateResultClasses(
       masked: compactCounts(masked),
       transcribed,
       withheld: compactCounts(withheld),
-      returnedHash: sha256Canonical(gated),
+      returnedHash: deps.profile.digest(gated),
     },
   };
   try {
     await deps.writeRecord({
+      profile: deps.profile,
       decision: scanFailed || blocked ? "deny" : "allow",
       reasonCode: scanFailed
         ? "result-class-error"

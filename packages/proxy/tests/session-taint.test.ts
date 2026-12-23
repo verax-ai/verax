@@ -11,6 +11,7 @@ import { explain } from "../src/explain.ts";
 import { sha256Canonical } from "../src/hash.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
+import { policyHashUnder } from "../src/signing-profile.ts";
 import {
   appendTaintClearLine,
   applyTaintClearFile,
@@ -81,7 +82,6 @@ function proxyOf(opts: {
   const seen: string[] = [];
   const proxy = createProxy({
     policy: loadPolicy(opts.policy ?? POLICY),
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger: opts.ledger,
     now: opts.now ?? tickingNow(),
@@ -100,7 +100,7 @@ const sendCall: ToolCall = { name: "message.send", arguments: { to: "a@mail.exam
 
 describe("session taint", { concurrency: 1 }, () => {
   it("holds an egress call after an untrusted read and names that call", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]) });
     const read = await proxy.call(readCall, reader);
     assert.equal(read.isError, false);
@@ -123,7 +123,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("decides the same egress call as the policy does when the session never read untrusted content", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["send-fresh"]) });
     const fresh: Principal = { ...reader, jti: "tok-2" };
     const send = await proxy.call(
@@ -140,7 +140,7 @@ describe("session taint", { concurrency: 1 }, () => {
     assert.equal(inputs?.session, "tok-2");
     assert.equal(inputs?.sessionTaint, undefined);
 
-    const bare = new MemoryLedger();
+    const bare = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const bareProxy = proxyOf({ ledger: bare, nonce: queuedNonce(["send-bare"]) });
     const noJti: Principal = { brain: "brain-1", scopes: reader.scopes };
     const bareSend = await bareProxy.proxy.call(
@@ -158,7 +158,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("runs a held call the operator approves, and the next egress call stays held", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]), now });
     await proxy.call(readCall, reader);
@@ -166,7 +166,6 @@ describe("session taint", { concurrency: 1 }, () => {
     assert.match(held.content[0]?.text ?? "", /deferred:approval-required:send-1/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["allow-1"]),
       ref: "send-1",
@@ -194,7 +193,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("lets the operator clear the taint with a signed record, and the next egress call follows the policy", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-clear-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "clear-1"]) });
       await proxy.call(readCall, reader);
@@ -220,7 +219,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("does not let a tool call clear the taint or replace its source", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "read-2", "get-1", "no-rule"]) });
     await proxy.call(readCall, reader);
     const source = decisionRecordHash((await ledger.decisions())[0]!);
@@ -236,7 +235,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("treats an unlabelled downstream tool as both labels", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, seen } = proxyOf({
       ledger,
       nonce: queuedNonce(["web-1"]),
@@ -255,7 +254,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("lets an explicit empty label replace the built-in, and sessionTaint deny refuses instead of holding", async () => {
-    const quiet = new MemoryLedger();
+    const quiet = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const labelled = proxyOf({
       ledger: quiet,
       nonce: queuedNonce(["read-1", "send-ok"]),
@@ -270,7 +269,7 @@ describe("session taint", { concurrency: 1 }, () => {
     assert.equal((await quiet.decisions()).find((d) => d.claims.ref === "send-ok")?.claims.decision, "allow");
     assert.deepEqual(labelled.seen, ["message.read", "message.send"]);
 
-    const denied = new MemoryLedger();
+    const denied = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const blocking = proxyOf({
       ledger: denied,
       nonce: queuedNonce(["read-1", "send-no"]),
@@ -289,7 +288,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("keeps a spend defer on approval-required and still names the taint source", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "pay-1"]) });
     await proxy.call(readCall, reader);
     const spent = await proxy.call(
@@ -315,7 +314,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("still denies a blocked host, and records the session on that deny", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["blocked"]) });
     const out = await proxy.call(
       { name: "message.send", arguments: { to: "a@evil.example", text: "hi" } },
@@ -332,7 +331,7 @@ describe("session taint", { concurrency: 1 }, () => {
   it("holds a long jti and a jti that contains a control character", async () => {
     const failures: string[] = [];
     for (const jti of ["j".repeat(257), "tab\there"]) {
-      const ledger = new MemoryLedger();
+      const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
       const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]) });
       const principal: Principal = { ...reader, jti };
       const read = await proxy.call(readCall, principal);
@@ -349,7 +348,7 @@ describe("session taint", { concurrency: 1 }, () => {
   it("does not track an outgoing call when no jti is present", async () => {
     const failures: string[] = [];
     for (const jti of [undefined, ""] as const) {
-      const ledger = new MemoryLedger();
+      const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
       const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["send-none"]) });
       const noJti: Principal = { brain: "brain-1", scopes: reader.scopes, ...(jti === "" ? { jti } : {}) };
       const send = await proxy.call(
@@ -371,7 +370,7 @@ describe("session taint", { concurrency: 1 }, () => {
       }
     }
     assert.deepEqual(failures, []);
-    const deniedLedger = new MemoryLedger();
+    const deniedLedger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const deniedProxy = proxyOf({
       ledger: deniedLedger,
       nonce: queuedNonce(["send-deny"]),
@@ -390,7 +389,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("does not hold one issuer because another issuer read on the same jti", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-a", "send-b"]) });
     const shared = "shared-jti";
     const a: Principal = { brain: "alice", iss: "https://issuer-a.example", scopes: reader.scopes, jti: shared };
@@ -407,7 +406,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("one clear does not open the other issuer's session", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-tenants-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const { proxy, seen } = proxyOf({
         ledger,
@@ -445,7 +444,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("skips a clear line whose atMs is not a non-negative safe integer", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-bad-at-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const errLines: string[] = [];
     const orig = process.stderr.write.bind(process.stderr);
     process.stderr.write = ((chunk: string | Uint8Array) => {
@@ -488,7 +487,7 @@ describe("session taint", { concurrency: 1 }, () => {
     assert.equal(Number.isSafeInteger(atMs), true);
     assert.equal(Number.isSafeInteger(atMs + 1), false);
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-max-at-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const errLines: string[] = [];
     const orig = process.stderr.write.bind(process.stderr);
     process.stderr.write = ((chunk: string | Uint8Array) => {
@@ -539,7 +538,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("does not sign a clear line again when its effect row throws", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-effect-throw-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const errLines: string[] = [];
     const orig = process.stderr.write.bind(process.stderr);
     process.stderr.write = ((chunk: string | Uint8Array) => {
@@ -660,7 +659,7 @@ describe("session taint", { concurrency: 1 }, () => {
       })}\n`,
       "utf8",
     );
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const { proxy } = proxyOf({ ledger, nonce: queuedNonce(["spare-1", "spare-2"]) });
       let reads = 0;
@@ -700,7 +699,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("replays a clear that finished before the read, and ignores a halted read", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-order-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let release!: () => void;
     const hold = new Promise<void>((resolve) => {
       release = resolve;
@@ -711,7 +710,6 @@ describe("session taint", { concurrency: 1 }, () => {
     });
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -731,8 +729,7 @@ describe("session taint", { concurrency: 1 }, () => {
       stateDir: dir,
       now: () => 2_000_000_000_000,
       nonce: queuedNonce(["clear-1"]),
-      policyHash: loadPolicy(POLICY).hash,
-      recordSigner: RECORD_SIGNER,
+      policyHash: (profile) => policyHashUnder(loadPolicy(POLICY), profile),
       inputsLog: proxy.inputsLog,
       ledger,
       memory: createTaintMemory(),
@@ -741,7 +738,7 @@ describe("session taint", { concurrency: 1 }, () => {
     const read = await pending;
     assert.equal(read.isError, false);
     ledger.close();
-    const restarted = new FileLedger(dir);
+    const restarted = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const next = proxyOf({ ledger: restarted, nonce: queuedNonce(["send-9"]) });
       const send = await next.proxy.call(
@@ -765,7 +762,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("does not taint a session whose approved read was only halted", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-halted-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const readApprove = {
       ...POLICY,
       rules: POLICY.rules.map((rule) => (rule.tool === "message.read" ? { ...rule, mode: "approve" as const } : rule)),
@@ -781,7 +778,6 @@ describe("session taint", { concurrency: 1 }, () => {
       assert.match(held.content[0]?.text ?? "", /deferred:approval-required:read-1/);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(),
         nonce: queuedNonce(["allow-1"]),
         ref: "read-1",
@@ -804,7 +800,7 @@ describe("session taint", { concurrency: 1 }, () => {
       assert.equal(returned, false);
       rmSync(join(dir, "halted"));
       ledger.close();
-      const restarted = new FileLedger(dir);
+      const restarted = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       try {
         const next = proxyOf({
           ledger: restarted,
@@ -828,7 +824,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("taints the session that ran an approved read, including after a restart", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-receiver-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const readApprove = {
       ...POLICY,
       rules: POLICY.rules.map((rule) => (rule.tool === "message.read" ? { ...rule, mode: "approve" as const } : rule)),
@@ -846,7 +842,6 @@ describe("session taint", { concurrency: 1 }, () => {
       assert.match(held.content[0]?.text ?? "", /deferred:approval-required:read-1/);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(),
         nonce: queuedNonce(["allow-1"]),
         ref: "read-1",
@@ -870,7 +865,7 @@ describe("session taint", { concurrency: 1 }, () => {
       assert.equal(sendA.content[0]?.text, "ok");
       assert.equal((await proxy.inputsLog.get("send-a"))?.sessionTaint, undefined);
       ledger.close();
-      const restarted = new FileLedger(dir);
+      const restarted = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       try {
         const next = proxyOf({
           ledger: restarted,
@@ -896,7 +891,7 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("stamps a clear when it is written, so a window still returns the earlier row", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-window-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const { proxy } = proxyOf({
         ledger,
@@ -910,8 +905,7 @@ describe("session taint", { concurrency: 1 }, () => {
         stateDir: dir,
         now: () => 2_000_000,
         nonce: queuedNonce(["clear-1"]),
-        policyHash: loadPolicy(POLICY).hash,
-        recordSigner: RECORD_SIGNER,
+        policyHash: (profile) => policyHashUnder(loadPolicy(POLICY), profile),
         inputsLog: proxy.inputsLog,
         ledger,
         memory: createTaintMemory(),
@@ -938,10 +932,9 @@ describe("session taint", { concurrency: 1 }, () => {
     delete (legacy as { toolLabels?: unknown }).toolLabels;
     delete (legacy as { sessionTaint?: unknown }).sessionTaint;
     delete (legacy as { unlabelledDownstream?: unknown }).unlabelledDownstream;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: legacy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -955,11 +948,10 @@ describe("session taint", { concurrency: 1 }, () => {
 
   it("taints a read whose effect is :threw", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-threw-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -972,7 +964,7 @@ describe("session taint", { concurrency: 1 }, () => {
       const threw = (await ledger.effects()).some((effect) => effect.row.effectClass === "message.read:threw");
       assert.equal(threw, true);
       ledger.close();
-      const restarted = new FileLedger(dir);
+      const restarted = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       try {
         const next = proxyOf({ ledger: restarted, nonce: queuedNonce(["send-1"]) });
         const send = await next.proxy.call(sendCall, reader);
@@ -997,11 +989,10 @@ describe("session taint", { concurrency: 1 }, () => {
       ...POLICY,
       rules: POLICY.rules.map((rule) => (rule.tool === "message.send" ? { ...rule, mode: "approve" as const } : rule)),
     };
-    const ledgerHeld = new FileLedger(dirHeld);
+    const ledgerHeld = new FileLedger(dirHeld, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(sendApprove),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: ledgerHeld,
         now: tickingNow(),
@@ -1012,7 +1003,7 @@ describe("session taint", { concurrency: 1 }, () => {
       });
       await assert.rejects(() => proxy.call(readCall, reader));
       ledgerHeld.close();
-      const restarted = new FileLedger(dirHeld);
+      const restarted = new FileLedger(dirHeld, { recordSigner: RECORD_SIGNER });
       try {
         const next = proxyOf({
           ledger: restarted,
@@ -1037,7 +1028,7 @@ describe("session taint", { concurrency: 1 }, () => {
   });
 
   it("keeps a return the retried replay did not see, and holds the next egress on that source", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let reads = 0;
     const realEffects = ledger.effects.bind(ledger);
     (ledger as { effects: typeof ledger.effects }).effects = async () => {

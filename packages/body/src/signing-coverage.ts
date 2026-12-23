@@ -57,10 +57,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "approval-allow",
     "sites": [
       {
-        "path": "packages/proxy/src/approvals.ts",
-        "line": 878,
-        "column": 7,
-        "function": "approvePendingUnlocked"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -91,10 +91,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "approval-expired-deny",
     "sites": [
       {
-        "path": "packages/proxy/src/approvals.ts",
-        "line": 736,
-        "column": 7,
-        "function": "writeExpired"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -117,10 +117,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "approval-model-refusal",
     "sites": [
       {
-        "path": "packages/proxy/src/approvals.ts",
-        "line": 819,
-        "column": 9,
-        "function": "approvePendingUnlocked"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -162,7 +162,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 458,
+        "line": 462,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -187,10 +187,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "halt-resume-control",
     "sites": [
       {
-        "path": "packages/proxy/src/control-sync.ts",
-        "line": 502,
-        "column": 5,
-        "function": "writeDecision"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -270,7 +270,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 458,
+        "line": 462,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -292,7 +292,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 480,
+        "line": 484,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -396,10 +396,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "operator-removal-decision",
     "sites": [
       {
-        "path": "packages/proxy/src/operator-removal-sync.ts",
-        "line": 188,
-        "column": 5,
-        "function": "writeRemoval"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -419,7 +419,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 480,
+        "line": 484,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -461,10 +461,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "result-decision",
     "sites": [
       {
-        "path": "packages/proxy/src/proxy.ts",
-        "line": 382,
-        "column": 22,
-        "function": "writeRecord"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -491,10 +491,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "revoke-control",
     "sites": [
       {
-        "path": "packages/proxy/src/revoke-sync.ts",
-        "line": 212,
-        "column": 5,
-        "function": "writeRevoke"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -557,10 +557,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "taint-clear-decision",
     "sites": [
       {
-        "path": "packages/proxy/src/session-taint.ts",
-        "line": 334,
-        "column": 9,
-        "function": "applyTaintClearFile"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -579,16 +579,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "recordType": "tool-decision",
     "sites": [
       {
-        "path": "packages/proxy/src/proxy.ts",
-        "line": 350,
-        "column": 26,
-        "function": "writeRecord"
-      },
-      {
-        "path": "packages/proxy/src/proxy.ts",
-        "line": 382,
-        "column": 22,
-        "function": "writeRecord"
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 125,
+        "column": 10,
+        "function": "sealDecision"
       }
     ],
     "verifiers": [
@@ -620,7 +614,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2264,
+        "line": 2286,
         "column": 10,
         "function": "signWindow"
       }

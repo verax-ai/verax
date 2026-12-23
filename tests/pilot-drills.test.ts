@@ -77,11 +77,10 @@ describe("pilot drills", () => {
   it("2 hostile tool: an inner throw is a signed :threw effect; extra fields still record", async () => {
     // Expect: throw → allow record + effectClass memory.put:threw. Extra
     // result fields are hashed into resultHash, not dropped silently.
-    const ledger = new FileLedger(mkdtempSync(join(tmpdir(), "verax-drill-hostile-")));
+    const ledger = new FileLedger(mkdtempSync(join(tmpdir(), "verax-drill-hostile-")), { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),

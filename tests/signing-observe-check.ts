@@ -19,7 +19,9 @@ import {
   elevatedReasonRecordTypes,
 } from "./signing-observe-environment.ts";
 import { allowedMissingRecordTypes } from "./signing-observe-runtime.ts";
-import { ownerKindOf, siteCoord, siteKey, slashPath, type ObservedSite, type OwnerKind } from "./signing-observe-site.ts";
+import { observedThread, observeMetaOf, type ObserveRunMeta } from "./signing-observe-io.ts";
+import { isSealDecisionSite, ownerKindOf, siteCoord, siteKey, slashPath, type ObservedSite, type OwnerKind } from "./signing-observe-site.ts";
+import { DECISION_WRITER_TABLE, matchesDecisionWriterRule } from "./signing-observe-writers.ts";
 import { scannedSiteForOwner } from "./signing-observe-span.ts";
 import { UNREACHED_DIRECT_SITES, type UnreachedSite } from "./signing-observe-unreached.ts";
 import { findDirectSigningCalls, type SigningSite } from "./signing-coverage-scan.ts";
@@ -67,12 +69,43 @@ function scannedFor(root: string, observation: Observation, scanned: SigningSite
   return scannedSiteForOwner(root, owner, scanned);
 }
 
-function productSignsOf(root: string, observations: readonly Observation[]): Observation[] {
-  return observations.filter((item) => item.kind === "sign" && ownerOf(item).kind === "product");
+function isDecisionFixture(item: Observation): boolean {
+  return item.kind === "sign" && isSealDecisionSite(ownerOf(item).owner) && item.decisionWriter?.kind === "fixture";
+}
+
+function isDecisionWriterUnknown(item: Observation): boolean {
+  if (item.kind !== "sign") return false;
+  const resolved = ownerOf(item);
+  if (resolved.kind === "unknown") return false;
+  if (!isSealDecisionSite(resolved.owner)) return false;
+  return item.decisionWriter?.kind !== "product" && item.decisionWriter?.kind !== "fixture";
+}
+
+function isProductSign(item: Observation): boolean {
+  if (item.kind !== "sign") return false;
+  if (item.product === false) return false;
+  const resolved = ownerOf(item);
+  if (resolved.kind !== "product") return false;
+  if (isSealDecisionSite(resolved.owner)) {
+    return item.decisionWriter?.kind === "product";
+  }
+  return true;
+}
+
+function isFixtureSign(item: Observation): boolean {
+  if (item.kind !== "sign") return false;
+  if (isProductSign(item)) return false;
+  if (isDecisionWriterUnknown(item)) return false;
+  const resolved = ownerOf(item);
+  return resolved.kind === "fixture" || isDecisionFixture(item);
+}
+
+function productSignsOf(_root: string, observations: readonly Observation[]): Observation[] {
+  return observations.filter(isProductSign);
 }
 
 function fixtureSignsOf(observations: readonly Observation[]): Observation[] {
-  return observations.filter((item) => item.kind === "sign" && ownerOf(item).kind === "fixture");
+  return observations.filter(isFixtureSign);
 }
 
 function unknownOwnerSignsOf(observations: readonly Observation[]): Observation[] {
@@ -204,10 +237,8 @@ export function countVerifierAmbiguities(
   reviewed: readonly ReviewedVerifierAmbiguity[] = REVIEWED_VERIFIER_AMBIGUITIES,
   lookup: ProductSignLookup = "index",
 ): VerifierAmbiguityCount {
-  const productSigns = observations.filter((item) => item.kind === "sign" && ownerOf(item).kind === "product");
-  const productVerifies = observations.filter(
-    (item) => item.kind === "verify" && ownerOf(item).kind === "product" && item.ok === true,
-  );
+  const productSigns = productSignsOf("", observations);
+  const productVerifies = productVerifiesOf(observations);
   const index = lookupIndex(productSigns, lookup);
   const counts: VerifierAmbiguityCount = { total: 0, settledByOwnType: 0, reviewed: 0, unresolved: 0 };
   for (const verify of productVerifies) {
@@ -363,6 +394,7 @@ export function checkObservedCoverage(
   lookup: ProductSignLookup = "index",
   runtimeVersion: string = process.versions.node,
   elevated: boolean = elevatedRunner,
+  meta: ObserveRunMeta | null = observeMetaOf(observations),
 ): CoverageResult {
   const failures: CoverageFailure[] = [];
   const scanned = findDirectSigningCalls(root);
@@ -371,6 +403,61 @@ export function checkObservedCoverage(
   const allowedMissing = allowedMissingRecordTypes(runtimeVersion);
   const allowedElevatedVerifiers = allowedMissingElevatedVerifiers(elevated);
   const elevatedReasonTypes = elevatedReasonRecordTypes(elevated);
+
+  if (meta) {
+    for (const load of meta.moduleLoads) {
+      if (!load.prepared) {
+        failures.push({
+          site: `${load.file} (${load.reason ?? "unprepared"}: ${load.actualPlaces}/${load.expectedPlaces})`,
+          missingRecordTypes: [],
+          reason: "proxy-module-unprepared",
+        });
+      }
+    }
+    for (const row of meta.buildOutsideSeal) {
+      if (!row.declared) {
+        failures.push({
+          site: row.writer,
+          missingRecordTypes: [],
+          reason: "decision-build-outside-seal",
+        });
+      }
+    }
+  }
+
+  const threadsWithModuleLoad = new Set((meta?.moduleLoads ?? []).map(observedThread));
+  const missingLoadThreads = new Set<string>();
+  for (const item of observations) {
+    if (item.kind !== "sign") continue;
+    const resolvedOwner = ownerOf(item);
+    if (!isSealDecisionSite(resolvedOwner.owner)) {
+      // An answer exists only while sealDecision runs, so its signature cannot be another place's.
+      if (item.decisionWriter) {
+        failures.push({
+          site: seenWhere(item),
+          missingRecordTypes: item.recordType ? [item.recordType] : [],
+          reason: "decision-writer-owner-mismatch",
+        });
+      }
+      continue;
+    }
+    const thread = observedThread(item);
+    if (item.pid !== undefined && !threadsWithModuleLoad.has(thread) && !missingLoadThreads.has(thread)) {
+      missingLoadThreads.add(thread);
+      failures.push({
+        site: `pid:${thread}:${seenWhere(item)}`,
+        missingRecordTypes: [],
+        reason: "proxy-module-load-missing",
+      });
+    }
+    if (isDecisionWriterUnknown(item)) {
+      failures.push({
+        site: seenWhere(item),
+        missingRecordTypes: item.recordType ? [item.recordType] : [],
+        reason: "decision-writer-unknown",
+      });
+    }
+  }
 
   const productSigns = productSignsOf(root, observations);
   const fixtureSigns = fixtureSignsOf(observations);
@@ -420,6 +507,15 @@ export function checkObservedCoverage(
         missingRecordTypes: [],
         reason: "unclassified-signature",
       });
+    } else if (isSealDecisionSite(ownerOf(sign).owner)) {
+      const dw = sign.decisionWriter;
+      if (!dw || dw.kind !== "product" || !matchesDecisionWriterRule(sign.recordType, dw.writer, dw.hasResultOf)) {
+        failures.push({
+          site: `${seenWhere(sign)} writer=${dw?.kind === "product" ? dw.writer : "none"} resultOf=${dw?.kind === "product" ? String(dw.hasResultOf) : "none"}`,
+          missingRecordTypes: [sign.recordType],
+          reason: "decision-writer-mismatch",
+        });
+      }
     }
   }
 
@@ -571,6 +667,18 @@ export function checkObservedCoverage(
   for (const row of observed) {
     if (!matrixByType.has(row.recordType) && !allowedMissing.has(row.recordType)) {
       failures.push({ site: row.recordType, missingRecordTypes: [row.recordType], reason: "observed-row-missing-from-matrix" });
+    }
+  }
+
+  if (matrix.some((row) => row.sites.some((site) => isSealDecisionSite(site)))) {
+    for (const rule of DECISION_WRITER_TABLE) {
+      if (!observedByType.has(rule.recordType) && !matrixByType.has(rule.recordType) && !allowedMissing.has(rule.recordType)) {
+        failures.push({
+          site: rule.recordType,
+          missingRecordTypes: [rule.recordType],
+          reason: "decision-writer-type-not-observed",
+        });
+      }
     }
   }
 

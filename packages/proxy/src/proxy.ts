@@ -1,6 +1,6 @@
 import { CANARY_FINDING, haltForCanary, loadActiveCanaries, markCanaryHalted, matchCanary, writeCanaryIncident } from "./canary.ts";
 import { isProxyHalted, persistHaltedSwitch } from "./process-halt.ts";
-import { decisionRecordHash, signDecisionRecord } from "@cedulon/core";
+import { decisionRecordHash } from "@cedulon/core";
 import type { DecisionKind } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
 import {
@@ -21,6 +21,7 @@ import { diskProbe } from "./disk.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "./in-flight-log.ts";
 import { effectDescriptor, sha256Canonical } from "./hash.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
+import { policyHashUnder, type DecisionClaims, type SigningProfile } from "./signing-profile.ts";
 import { modelForDecision } from "./model-record.ts";
 import { controlUnchanged, createControlMemory, syncHaltControl } from "./control-sync.ts";
 import { createOperatorRemovalMemory, operatorRemovalUnchanged, syncOperatorRemovalControl } from "./operator-removal-sync.ts";
@@ -314,6 +315,8 @@ export function createProxy(deps: ProxyDeps) {
   }
 
   async function writeRecord(opts: {
+    /** The call's snapshot. `requestHash` and `effectHash` were computed with it. */
+    profile: SigningProfile;
     decision: DecisionKind;
     reasonCode: string;
     ref: string;
@@ -332,7 +335,9 @@ export function createProxy(deps: ProxyDeps) {
         : null;
     const model = modelForDecision(view);
     const inputs = model ? { ...opts.inputs, model } : opts.inputs;
-    const inputsHash = sha256Canonical(inputs);
+    const profile = opts.profile;
+    const inputsHash = profile.digest(inputs);
+    const policyHash = policyHashUnder(deps.policy, profile);
     const resolves = opts.inputs.approver?.resolves;
     const writeExpired = opts.reasonCode === "expired" && typeof resolves === "string" && resolves !== "";
     const noteBound = (): void => {
@@ -341,70 +346,44 @@ export function createProxy(deps: ProxyDeps) {
         opts.reasonCode === "expired" ? "expired" : opts.decision === "allow" ? "allow" : null;
       if (kind) noteResolution(deps.ledger, opts.inputs.approver.resolves, { ref: opts.ref, kind });
     };
+    const buildClaims = (): DecisionClaims => ({
+      decider: opts.decider ?? "verax-proxy",
+      subject: opts.subject,
+      requestHash: opts.requestHash,
+      policyHash,
+      inputsHash,
+      decision: opts.decision,
+      reasonCode: opts.reasonCode,
+      ref: opts.ref,
+      effectHash: opts.effectHash,
+      // The class of effect this decision names, in this channel's own
+      // vocabulary: the call it decided about. An allow must carry one, and
+      // a refusal names what it refused, so the audit can hold a decision
+      // and an effect row to the same word.
+      effectClass: opts.subject,
+      timestampMs: opts.timestampMs,
+      nonce: opts.ref,
+    });
     if (writeExpired) {
-      return withResolutionWrite(deps.ledger, async (appendDecision) => {
+      return withResolutionWrite(deps.ledger, async (writer) => {
         const hit = await lookupHoldResolution(deps.ledger, inputsLog, resolves);
         if (hit?.kind === "expired") return hit;
-        await inputsLog.append(opts.ref, inputs);
-        await appendDecision((prevRecordHash) => {
-          const signed = signDecisionRecord(
-            {
-              decider: opts.decider ?? "verax-proxy",
-              subject: opts.subject,
-              requestHash: opts.requestHash,
-              policyHash: deps.policy.hash,
-              inputsHash,
-              decision: opts.decision,
-              reasonCode: opts.reasonCode,
-              ref: opts.ref,
-              effectHash: opts.effectHash,
-              // The class of effect this decision names, in this channel's own
-              // vocabulary: the call it decided about. An allow must carry one, and
-              // a refusal names what it refused, so the audit can hold a decision
-              // and an effect row to the same word.
-              effectClass: opts.subject,
-              timestampMs: opts.timestampMs,
-              nonce: opts.ref,
-              prevRecordHash,
-            },
-            deps.recordSigner.privateKeyPem,
-            deps.recordSigner.publicKeyPem,
-          );
-          signedHashByRef.set(opts.ref, decisionRecordHash(signed));
-          return signed;
-        }, inputs);
+        const appended = await writer.appendDecisionChained(
+          profile,
+          { ref: opts.ref, inputs, inputsHash, inputsLog },
+          buildClaims,
+        );
+        signedHashByRef.set(opts.ref, appended.recordHash);
         noteBound();
         return null;
       });
     }
-    await inputsLog.append(opts.ref, inputs);
-    await deps.ledger.appendDecisionChained((prevRecordHash) => {
-      const signed = signDecisionRecord(
-        {
-          decider: opts.decider ?? "verax-proxy",
-          subject: opts.subject,
-          requestHash: opts.requestHash,
-          policyHash: deps.policy.hash,
-          inputsHash,
-          decision: opts.decision,
-          reasonCode: opts.reasonCode,
-          ref: opts.ref,
-          effectHash: opts.effectHash,
-          // The class of effect this decision names, in this channel's own
-          // vocabulary: the call it decided about. An allow must carry one, and
-          // a refusal names what it refused, so the audit can hold a decision
-          // and an effect row to the same word.
-          effectClass: opts.subject,
-          timestampMs: opts.timestampMs,
-          nonce: opts.ref,
-          prevRecordHash,
-        },
-        deps.recordSigner.privateKeyPem,
-        deps.recordSigner.publicKeyPem,
-      );
-      signedHashByRef.set(opts.ref, decisionRecordHash(signed));
-      return signed;
-    }, inputs);
+    const appended = await deps.ledger.appendDecisionChained(
+      profile,
+      { ref: opts.ref, inputs, inputsHash, inputsLog },
+      buildClaims,
+    );
+    signedHashByRef.set(opts.ref, appended.recordHash);
     noteBound();
     return null;
   }
@@ -435,6 +414,7 @@ export function createProxy(deps: ProxyDeps) {
   }
 
   async function spendReauth(
+    profile: SigningProfile,
     requestHash: string,
     inputs: DecisionInputs,
     timestampMs: number,
@@ -444,6 +424,7 @@ export function createProxy(deps: ProxyDeps) {
     if (existingReauth) return denied("spend-reauth-required", existingReauth);
     const ref = deps.nonce();
     await writeRecord({
+      profile,
       decision: "deny",
       reasonCode: "spend-reauth-required",
       ref,
@@ -460,12 +441,13 @@ export function createProxy(deps: ProxyDeps) {
   // that ref without a primary effect (retry would answer outcome-unknown)
   // and must not leave a start mark for a run that never started.
   async function recordHaltedAfterAllow(
+    profile: SigningProfile,
     allowRef: string,
     dispatchedCall: ToolCall,
     principal: Principal,
     effectRecorded?: { ok: boolean },
   ): Promise<ToolResult> {
-    const dispatchedHash = sha256Canonical(effectDescriptor(dispatchedCall.name, dispatchedCall.arguments));
+    const dispatchedHash = profile.digest(effectDescriptor(dispatchedCall.name, dispatchedCall.arguments));
     const row: EffectRow = {
       ref: allowRef,
       effectHash: dispatchedHash,
@@ -474,7 +456,7 @@ export function createProxy(deps: ProxyDeps) {
       actor: principal.brain,
     };
     try {
-      await deps.ledger.appendEffect(row, "self", sha256Canonical({ halted: true }));
+      await deps.ledger.appendEffect(row, "self", profile.digest({ halted: true }));
       if (effectRecorded) effectRecorded.ok = true;
     } catch {
       // Still refuse the run. A missing effect keeps the start mark, so a
@@ -528,8 +510,7 @@ export function createProxy(deps: ProxyDeps) {
       stateDir,
       now: deps.now,
       nonce: deps.nonce,
-      policyHash: deps.policy.hash,
-      recordSigner: deps.recordSigner,
+      policyHash: (profile: SigningProfile) => policyHashUnder(deps.policy, profile),
       inputsLog,
       ledger: deps.ledger,
       memory: taintMemory,
@@ -549,6 +530,7 @@ export function createProxy(deps: ProxyDeps) {
   }
 
   async function runInner(
+    profile: SigningProfile,
     call: ToolCall,
     principal: Principal,
     ref: string,
@@ -558,20 +540,21 @@ export function createProxy(deps: ProxyDeps) {
   ): Promise<ToolResult> {
     const dispatchedName = call.name;
     const dispatchedArgs = deepFreeze(structuredClone(call.arguments));
-    const dispatchedHash = sha256Canonical(effectDescriptor(dispatchedName, dispatchedArgs));
-    const thrownHash = sha256Canonical(effectDescriptor(dispatchedName, dispatchedArgs, true));
+    // The effect and result digests are the call's: the same snapshot as its allow.
+    const dispatchedHash = profile.digest(effectDescriptor(dispatchedName, dispatchedArgs));
+    const thrownHash = profile.digest(effectDescriptor(dispatchedName, dispatchedArgs, true));
     const frozenCall: ToolCall = Object.freeze({
       name: dispatchedName,
       arguments: dispatchedArgs,
     });
     let result: ToolResult;
     if (stateDir && isProxyHalted(stateDir)) {
-      return recordHaltedAfterAllow(ref, frozenCall, principal, effectRecorded);
+      return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded);
     }
     try {
       result = await deps.inner(frozenCall, principal, ref, bound);
     } catch (err) {
-      const resultHash = sha256Canonical(thrownPayload(err));
+      const resultHash = profile.digest(thrownPayload(err));
       const row = {
         ref,
         effectHash: thrownHash,
@@ -590,6 +573,7 @@ export function createProxy(deps: ProxyDeps) {
       // Without result classes the tool's own error leaves, untouched and not awaited.
       if (!deps.policy.resultClasses && !deps.policy.media) throw err;
       const gated = await gateThrownError(err, dispatchedName, ref, resultHash, principal, {
+        profile,
         policy: deps.policy,
         nonce: deps.nonce,
         now: deps.now,
@@ -606,7 +590,7 @@ export function createProxy(deps: ProxyDeps) {
       ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
     } as EffectRow;
     const { effectReceipt, ...normalResult } = result;
-    const resultHash = sha256Canonical(normalResult);
+    const resultHash = profile.digest(normalResult);
     const signedRow = effectReceipt?.body?.effects?.[0];
     const external = effectReceipt?.body?.effects?.length === 1 && signedRow?.ref === ref &&
       signedRow.effectHash === dispatchedHash && signedRow.effectClass === dispatchedName;
@@ -622,6 +606,7 @@ export function createProxy(deps: ProxyDeps) {
     }
     await noteReturnedTaint(ref, taintMark);
     return gateResultClasses(normalResult, dispatchedName, ref, resultHash, principal, {
+      profile,
       policy: deps.policy,
       nonce: deps.nonce,
       now: deps.now,
@@ -705,6 +690,7 @@ export function createProxy(deps: ProxyDeps) {
   }
 
   async function signedRetryDeny(
+    profile: SigningProfile,
     reasonCode: string,
     requestHash: string,
     inputs: DecisionInputs,
@@ -714,6 +700,7 @@ export function createProxy(deps: ProxyDeps) {
   ): Promise<ToolResult> {
     const denyRef = deps.nonce();
     const bound = await writeRecord({
+      profile,
       decision: "deny",
       reasonCode,
       ref: denyRef,
@@ -742,6 +729,7 @@ export function createProxy(deps: ProxyDeps) {
     | { kind: "wait"; work: Promise<ToolResult>; replayRef: string };
 
   function launchInner(
+    profile: SigningProfile,
     dispatchedCall: ToolCall,
     principal: Principal,
     allowRef: string,
@@ -763,12 +751,13 @@ export function createProxy(deps: ProxyDeps) {
       unrecordedRelease.add(flightKey);
     }
     const effectRecorded = { ok: false };
-    const work = runInner(dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
+    const work = runInner(profile, dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
     inFlight.set(flightKey, work);
     return { kind: "run", work, key: flightKey, replayRef: allowRef, effectRecorded };
   }
 
   async function retryPolicyDeny(
+    profile: SigningProfile,
     dispatchedCall: ToolCall,
     principal: Principal,
     requestHash: string,
@@ -789,6 +778,7 @@ export function createProxy(deps: ProxyDeps) {
     if (verdict.decision !== "deny") return null;
     const denyRef = deps.nonce();
     const bound = await writeRecord({
+      profile,
       decision: "deny",
       reasonCode: verdict.reasonCode,
       ref: denyRef,
@@ -827,8 +817,7 @@ export function createProxy(deps: ProxyDeps) {
           stateDir,
           now: deps.now,
           nonce: deps.nonce,
-          policyHash: deps.policy.hash,
-          recordSigner: deps.recordSigner,
+          policyHash: (profile: SigningProfile) => policyHashUnder(deps.policy, profile),
           inputsLog,
           decisions: () => (read ??= deps.ledger.decisions()),
           writer,
@@ -844,7 +833,8 @@ export function createProxy(deps: ProxyDeps) {
       } else {
         await controlQueue.enqueue(() =>
           run({
-            appendDecisionChained: (build, inputs) => deps.ledger.appendDecisionChained(build, inputs),
+            signingProfile: () => deps.ledger.signingProfile(),
+            appendDecisionChained: (profile, entry, build) => deps.ledger.appendDecisionChained(profile, entry, build),
             appendEffect: (row, witnessClass, resultHash, externalReceipt) => deps.ledger.appendEffect(row, witnessClass, resultHash, externalReceipt),
           }),
         );
@@ -909,7 +899,6 @@ export function createProxy(deps: ProxyDeps) {
               if (!defer || defer.decision !== "defer") return { ok: false, reason: "unknown-ref" };
               return await approvePending({
                 ledger: deps.ledger,
-                recordSigner: deps.recordSigner,
                 now: deps.now,
                 nonce: deps.nonce,
                 ref: cmd.ref,
@@ -932,9 +921,12 @@ export function createProxy(deps: ProxyDeps) {
       const dispatched = toolCallOf(call);
       const tooDeep =
         deps.policy.dataClasses !== undefined && argumentDepth(call.arguments) > MAX_ARGUMENT_DEPTH;
+      // The call's one snapshot, taken before its first signed digest. Every
+      // record this call writes, and its effect and result rows, use it.
+      const profile = deps.ledger.signingProfile();
       const requestHash = tooDeep
-        ? sha256Canonical({ name: dispatched.name, tooDeep: true })
-        : sha256Canonical(dispatched);
+        ? profile.digest({ name: dispatched.name, tooDeep: true })
+        : profile.digest(dispatched);
       const timestampMs = deps.now();
       const resolved = await resolveInputs(call, principal, timestampMs);
       // A class in `_inputs` must not reach disk on the halt or disk-low
@@ -951,6 +943,7 @@ export function createProxy(deps: ProxyDeps) {
         if (!stateDir || !isProxyHalted(stateDir)) return null;
         const ref = deps.nonce();
         await writeRecord({
+          profile,
           decision: "deny",
           reasonCode: "halted",
           ref,
@@ -967,6 +960,7 @@ export function createProxy(deps: ProxyDeps) {
         if (!view?.refusal) return null;
         const ref = deps.nonce();
         await writeRecord({
+          profile,
           decision: "deny",
           reasonCode: view.refusal,
           ref,
@@ -986,6 +980,7 @@ export function createProxy(deps: ProxyDeps) {
         if (!loaded.ok) {
           const ref = deps.nonce();
           await writeRecord({
+            profile,
             decision: "deny",
             reasonCode: loaded.reason,
             ref,
@@ -1003,6 +998,7 @@ export function createProxy(deps: ProxyDeps) {
         if (matched === "too-wide") {
           const ref = deps.nonce();
           await writeRecord({
+            profile,
             decision: "deny",
             reasonCode: "canary-unscanned",
             ref,
@@ -1046,6 +1042,7 @@ export function createProxy(deps: ProxyDeps) {
         const ref = deps.nonce();
         try {
           await writeRecord({
+            profile,
             decision: "deny",
             reasonCode: CANARY_FINDING,
             ref,
@@ -1073,6 +1070,7 @@ export function createProxy(deps: ProxyDeps) {
       if (stateDir && diskProbe.freeBytes(stateDir) < deps.policy.limits.diskFreeBytes) {
         const ref = deps.nonce();
         await writeRecordOrUnrecorded({
+          profile,
           decision: "deny",
           reasonCode: "ledger-disk-low",
           ref,
@@ -1110,6 +1108,7 @@ export function createProxy(deps: ProxyDeps) {
           const reasonCode = "data-class-unscanned";
           const ref = deps.nonce();
           await writeRecord({
+            profile,
             decision: "deny",
             reasonCode,
             ref,
@@ -1126,6 +1125,7 @@ export function createProxy(deps: ProxyDeps) {
           if (metaReason) {
             const ref = deps.nonce();
             await writeRecord({
+              profile,
               decision: "deny",
               reasonCode: metaReason,
               ref,
@@ -1141,6 +1141,7 @@ export function createProxy(deps: ProxyDeps) {
         if (given === "invalid") {
           const ref = deps.nonce();
           await writeRecord({
+            profile,
             decision: "deny",
             reasonCode: "ref-invalid",
             ref,
@@ -1167,6 +1168,7 @@ export function createProxy(deps: ProxyDeps) {
             if (existing.requestHash !== requestHash) {
               const ref = deps.nonce();
               await writeRecord({
+                profile,
                 decision: "deny",
                 reasonCode: "ref-reuse",
                 ref,
@@ -1219,6 +1221,7 @@ export function createProxy(deps: ProxyDeps) {
               const expireHeld = async (): Promise<AdmissionPlan> => {
                 const expireRef = deps.nonce();
                 const bound = await writeRecord({
+                  profile,
                   decision: "deny",
                   reasonCode: "expired",
                   ref: expireRef,
@@ -1300,6 +1303,7 @@ export function createProxy(deps: ProxyDeps) {
                 return {
                   kind: "done",
                   result: await signedRetryDeny(
+                    profile,
                     "policy-changed",
                     requestHash,
                     resolved.inputs,
@@ -1320,6 +1324,7 @@ export function createProxy(deps: ProxyDeps) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       "hash-mismatch",
                       requestHash,
                       resolved.inputs,
@@ -1359,6 +1364,7 @@ export function createProxy(deps: ProxyDeps) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       "principal-mismatch",
                       requestHash,
                       resolved.inputs,
@@ -1380,10 +1386,11 @@ export function createProxy(deps: ProxyDeps) {
                 if (allow.subject === "spend") {
                   return {
                     kind: "done",
-                    result: await spendReauth(requestHash, resolved.inputs, timestampMs, call.name),
+                    result: await spendReauth(profile, requestHash, resolved.inputs, timestampMs, call.name),
                   };
                 }
                 const policyDeny = await retryPolicyDeny(
+                  profile,
                   dispatched,
                   principal,
                   requestHash,
@@ -1406,6 +1413,7 @@ export function createProxy(deps: ProxyDeps) {
                 ) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
+                    profile,
                     decision: "deny",
                     reasonCode: "outcome-unknown",
                     ref: unknownRef,
@@ -1437,6 +1445,7 @@ export function createProxy(deps: ProxyDeps) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       "input-invalid",
                       requestHash,
                       resolved.inputs,
@@ -1451,6 +1460,7 @@ export function createProxy(deps: ProxyDeps) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       "inputs-changed",
                       requestHash,
                       resolved.inputs,
@@ -1469,6 +1479,7 @@ export function createProxy(deps: ProxyDeps) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       gated.reasonCode,
                       requestHash,
                       resolved.inputs,
@@ -1484,6 +1495,7 @@ export function createProxy(deps: ProxyDeps) {
                 ) {
                   const denyRef = deps.nonce();
                   await writeRecord({
+                    profile,
                     decision: "deny",
                     reasonCode: "tenant-mismatch",
                     ref: denyRef,
@@ -1506,11 +1518,12 @@ export function createProxy(deps: ProxyDeps) {
                 const signedDispatch = await signedApprovalDispatch(deps.ledger, inputsLog, heldRef, existing);
                 if (
                   signedDispatch === null ||
-                  sha256Canonical({ name: toRun.name, arguments: toRun.arguments }) !== signedDispatch.hash
+                  profile.digest({ name: toRun.name, arguments: toRun.arguments }) !== signedDispatch.hash
                 ) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       "hash-mismatch",
                       requestHash,
                       resolved.inputs,
@@ -1526,6 +1539,7 @@ export function createProxy(deps: ProxyDeps) {
                     return {
                       kind: "done",
                       result: await signedRetryDeny(
+                        profile,
                         classGated.reasonCode,
                         requestHash,
                         resolved.inputs,
@@ -1537,12 +1551,13 @@ export function createProxy(deps: ProxyDeps) {
                   }
                   if (classGated.action === "forward") {
                     const snapHash = snap
-                      ? approvalDispatchHash(snap)
-                      : sha256Canonical({ name: dispatched.name, arguments: dispatched.arguments });
+                      ? approvalDispatchHash(snap, profile)
+                      : profile.digest({ name: dispatched.name, arguments: dispatched.arguments });
                     if (snapHash !== classGated.dataClasses.forwardedHash) {
                       return {
                         kind: "done",
                         result: await signedRetryDeny(
+                          profile,
                           "data-class-changed",
                           requestHash,
                           resolved.inputs,
@@ -1559,7 +1574,7 @@ export function createProxy(deps: ProxyDeps) {
                 if (stateDir && isProxyHalted(stateDir)) {
                   return {
                     kind: "done",
-                    result: await recordHaltedAfterAllow(allow.ref, toRun, principal),
+                    result: await recordHaltedAfterAllow(profile, allow.ref, toRun, principal),
                   };
                 }
                 const liveJti = typeof principal.jti === "string" && principal.jti.length > 0 ? principal.jti : undefined;
@@ -1568,11 +1583,12 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                const started = launchInner(toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
+                const started = launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
                 if (!started) {
                   return {
                     kind: "done",
                     result: await signedRetryDeny(
+                      profile,
                       "in-flight-unwritable",
                       requestHash,
                       resolved.inputs,
@@ -1596,10 +1612,11 @@ export function createProxy(deps: ProxyDeps) {
               if (existing.subject === "spend") {
                 return {
                   kind: "done",
-                  result: await spendReauth(requestHash, resolved.inputs, timestampMs, call.name),
+                  result: await spendReauth(profile, requestHash, resolved.inputs, timestampMs, call.name),
                 };
               }
               const policyDeny = await retryPolicyDeny(
+                profile,
                 dispatched,
                 principal,
                 requestHash,
@@ -1613,6 +1630,7 @@ export function createProxy(deps: ProxyDeps) {
               if (flying) return { kind: "wait", work: flying, replayRef: existing.ref };
               const denyRef = deps.nonce();
               await writeRecord({
+                profile,
                 decision: "deny",
                 reasonCode: "outcome-unknown",
                 ref: denyRef,
@@ -1739,6 +1757,7 @@ export function createProxy(deps: ProxyDeps) {
           if (occupied) {
             const denyRef = deps.nonce();
             await writeRecord({
+              profile,
               decision: "deny",
               reasonCode: "ref-reuse",
               ref: denyRef,
@@ -1757,12 +1776,13 @@ export function createProxy(deps: ProxyDeps) {
         const shown = minted ? ref : given;
         const allow = decision === "allow";
         await writeRecord({
+          profile,
           decision,
           reasonCode,
           ref,
           requestHash,
           inputs: recordInputs,
-          effectHash: allow ? sha256Canonical(effectDescriptor(forwarded.name, forwarded.arguments)) : null,
+          effectHash: allow ? profile.digest(effectDescriptor(forwarded.name, forwarded.arguments)) : null,
           subject: call.name,
           timestampMs,
           modelView,
@@ -1802,11 +1822,11 @@ export function createProxy(deps: ProxyDeps) {
           return { kind: "done", result: denied(reasonCode, shown, call) };
         }
         if (stateDir && isProxyHalted(stateDir)) {
-          return { kind: "done", result: await recordHaltedAfterAllow(ref, forwarded, principal) };
+          return { kind: "done", result: await recordHaltedAfterAllow(profile, ref, forwarded, principal) };
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        const started = launchInner(forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        const started = launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
         if (!started) {
           return { kind: "done", result: denied("in-flight-unwritable", ref) };
         }

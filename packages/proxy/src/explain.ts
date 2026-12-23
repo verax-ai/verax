@@ -44,6 +44,7 @@ import {
   resultRecordIsMismatch,
   thrownEffectClassBinds,
 } from "./verify-ledger.ts";
+import { CLASSIC_PROFILE } from "./signing-profile.ts";
 
 async function pairFor(
   ledger: Ledger,
@@ -978,6 +979,8 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
         resultHashByRef,
         effectClassByRef,
         namedCount,
+        // Every record is classic until a ledger holds a transition record.
+        CLASSIC_PROFILE,
       );
   }
   const dropWindow = checkpoints.length === 0;

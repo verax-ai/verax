@@ -259,10 +259,9 @@ describe("attack R16", () => {
   it("R16-5 a spend with no loadable policy is refused when not elevated", async () => {
     const dir = ownerDir("verax-r16-nopolicy-");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(spendDoc(false)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -307,11 +306,10 @@ describe("attack R16", () => {
     let clock = beforeMidnight;
     const dir = ownerDir("verax-r16-hash-");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     let n = 0;
     const proxy = createProxy({
       policy: loadPolicy(capped),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => clock,
@@ -372,10 +370,9 @@ describe("attack R16", () => {
     // A held call, not a hand-written row: the prompt shows only a row the
     // signed defer names.
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(spendDoc(false)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -407,10 +404,9 @@ describe("attack R16", () => {
   it("R16-8 a non-spend prompt shows arguments and wants yes, and a non-integer spend amount is refused", async () => {
     const dir = ownerDir("verax-r16-yes-");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(MEMORY_POLICY),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -456,10 +452,9 @@ describe("attack R16", () => {
 
     const spendDir = ownerDir("verax-r16-fraction-");
     const spendSigners = loadOrCreateSigners(spendDir);
-    const spendLedger = new FileLedger(spendDir);
+    const spendLedger = new FileLedger(spendDir, { recordSigner: spendSigners.recordSigner });
     const spendProxy = createProxy({
       policy: loadPolicy(spendDoc(false)),
-      recordSigner: spendSigners.recordSigner,
       effectSigner: spendSigners.effectSigner,
       ledger: spendLedger,
       now: () => Date.now(),
@@ -522,10 +517,9 @@ describe("attack R16", () => {
   it("R16-8b a row edited on disk is refused before the prompt shows it", async () => {
     const dir = ownerDir("verax-r16-edited-");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(MEMORY_POLICY),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -697,7 +691,7 @@ describe("attack R16", () => {
   it("R16-11 a pinned effect key with a same-org row needs a pinned witness key, and the reverse", async () => {
     const dir = ownerDir("verax-r16-pin-");
     const witness = ed25519();
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let witnessed = 0;
     let issued = 0;
     ledger.remoteWitness = async (row, resultHash) => {
@@ -709,7 +703,6 @@ describe("attack R16", () => {
     try {
       const proxy = createProxy({
         policy: loadPolicy(GET_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_700_000_000_000,

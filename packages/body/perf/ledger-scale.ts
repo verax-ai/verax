@@ -99,7 +99,7 @@ async function generate(): Promise<{ genMs: number; perDecisionMs: number }> {
     };
   }) as unknown as typeof open;
 
-  const ledger = new FileLedger(dir, PIECE_ROWS ? { pieceMaxRows: PIECE_ROWS } : undefined);
+  const ledger = new FileLedger(dir, PIECE_ROWS ? { recordSigner, pieceMaxRows: PIECE_ROWS } : { recordSigner });
   ledger.effectSigner = effectSigner;
   const policy = loadPolicy(POLICY);
   const startMs = Date.now() - DAYS * 86_400_000;
@@ -108,7 +108,6 @@ async function generate(): Promise<{ genMs: number; perDecisionMs: number }> {
   let n = 0;
   const proxy = createProxy({
     policy,
-    recordSigner,
     effectSigner,
     ledger,
     now: () => vnow,

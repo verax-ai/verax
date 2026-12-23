@@ -1,13 +1,12 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { signDecisionRecord } from "@cedulon/core";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
-import { sha256Canonical } from "./hash.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
-import type { DecisionInputs, InputsLog, RecordSigner, RevokeInput } from "./types.ts";
+import type { PolicyHashOf } from "./signing-profile.ts";
+import type { DecisionInputs, InputsLog, RevokeInput } from "./types.ts";
 
 /**
  * Same file as `packages/body/src/revoke.ts` and the issuer's `POST /revoke`.
@@ -55,8 +54,7 @@ export async function syncRevokeControl(opts: {
   stateDir: string;
   now: () => number;
   nonce: () => string;
-  policyHash: string;
-  recordSigner: RecordSigner;
+  policyHash: PolicyHashOf;
   inputsLog: InputsLog;
   decisions: () => Promise<SignedDecisionRecord[]>;
   memory: RevokeMemory;
@@ -193,8 +191,7 @@ async function replay(opts: {
 async function writeRevoke(
   opts: {
     nonce: () => string;
-    policyHash: string;
-    recordSigner: RecordSigner;
+    policyHash: PolicyHashOf;
     inputsLog: InputsLog;
     writer: LedgerWriter;
   },
@@ -206,28 +203,27 @@ async function writeRevoke(
     inputs: [],
     revoke,
   };
-  const inputsHash = sha256Canonical(inputs);
-  await opts.inputsLog.append(ref, inputs);
-  await opts.writer.appendDecisionChained((prevRecordHash) =>
-    signDecisionRecord(
-      {
-        decider: "verax-proxy",
-        subject: SUBJECT,
-        requestHash: sha256Canonical(revoke),
-        policyHash: opts.policyHash,
-        inputsHash,
-        decision: "deny",
-        reasonCode: revoke.action === "revoke" ? "token-revoked" : "revoke-removed",
-        ref,
-        effectHash: null,
-        effectClass: CONTROL_EFFECT,
-        timestampMs: revoke.atMs,
-        nonce: ref,
-        prevRecordHash,
-      },
-      opts.recordSigner.privateKeyPem,
-      opts.recordSigner.publicKeyPem,
-    ),
-    inputs,
+  // Every signed digest comes from one snapshot, taken before the first of them.
+  const profile = opts.writer.signingProfile();
+  const inputsHash = profile.digest(inputs);
+  const requestHash = profile.digest(revoke);
+  const policyHash = opts.policyHash(profile);
+  await opts.writer.appendDecisionChained(
+    profile,
+    { ref, inputs, inputsHash, inputsLog: opts.inputsLog },
+    () => ({
+      decider: "verax-proxy",
+      subject: SUBJECT,
+      requestHash,
+      policyHash,
+      inputsHash,
+      decision: "deny",
+      reasonCode: revoke.action === "revoke" ? "token-revoked" : "revoke-removed",
+      ref,
+      effectHash: null,
+      effectClass: CONTROL_EFFECT,
+      timestampMs: revoke.atMs,
+      nonce: ref,
+    }),
   );
 }

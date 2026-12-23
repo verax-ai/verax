@@ -39,11 +39,10 @@ function listeningPort(getStderr: () => string, ms = 8_000): Promise<string> {
  */
 async function deniedMemoryLedger(ref: string, effectClass?: string): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "verax-r10-deny-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy({ version: 1, default: "deny", rules: [] }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

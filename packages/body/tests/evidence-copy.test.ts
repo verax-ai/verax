@@ -122,7 +122,7 @@ describe("evidence copy and heartbeat", () => {
 
   it("7: a truncated closed-piece copy fails even when the other piece matches", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-copy-piece-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 2 });
+    const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 2 });
     try {
       await putOn(ledger, "p1");
       await putOn(ledger, "p2");
@@ -143,7 +143,7 @@ describe("evidence copy and heartbeat", () => {
 
   it("ledger-index is ok when the index names every decision", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-index-ok-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 50 });
+    const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 50 });
     try {
       await putOn(ledger, "i1");
       await putOn(ledger, "i2");
@@ -157,7 +157,7 @@ describe("evidence copy and heartbeat", () => {
 
   it("ledger-index fails when decisions exist and the index file is missing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-index-missing-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 50 });
+    const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 50 });
     try {
       await putOn(ledger, "m1");
       await putOn(ledger, "m2");
@@ -173,7 +173,7 @@ describe("evidence copy and heartbeat", () => {
 
   it("ledger-index fails when a decision line is dropped from the index", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-index-short-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 50 });
+    const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 50 });
     try {
       await putOn(ledger, "s1");
       await putOn(ledger, "s2");
@@ -196,7 +196,7 @@ describe("evidence copy and heartbeat", () => {
 
   it("ledger-index fails when an index row names a piece the manifest does not", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-index-ghost-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 50 });
+    const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 50 });
     try {
       await putOn(ledger, "g1");
       await putOn(ledger, "g2");
@@ -221,7 +221,6 @@ async function putOn(ledger: FileLedger, ref: string): Promise<void> {
   const policy = loadPolicy(readFileSync(policyFile, "utf8"));
   const proxy = createProxy({
     policy,
-    recordSigner: keys,
     effectSigner: keys,
     ledger,
     now: () => 9_000,

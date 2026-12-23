@@ -208,7 +208,7 @@ describe("signed explain and the witness request stop on a repeated member", { c
     const ref = decisionRef(refDir);
     const stop = "checkpoint-line-repeated-member:checkpoints.jsonl:1";
     const cleanDir = copyLedger("explain-clean");
-    const cleanLedger = new FileLedger(cleanDir);
+    const cleanLedger = new FileLedger(cleanDir, { recordSigner: RECORD_SIGNER });
     let cleanNames: string[] = [];
     const cleanBytes = new Map<string, Buffer>();
     try {
@@ -217,7 +217,6 @@ describe("signed explain and the witness request stop on a repeated member", { c
       const before = snapshot(cleanDir);
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: cleanLedger,
         now: tickingNow(1_700_000_000_000, 10),
@@ -235,12 +234,11 @@ describe("signed explain and the witness request stop on a repeated member", { c
       cleanLedger.close();
     }
     const again = copyLedger("explain-clean-2");
-    const againLedger = new FileLedger(again);
+    const againLedger = new FileLedger(again, { recordSigner: RECORD_SIGNER });
     try {
       const before = snapshot(again);
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: againLedger,
         now: tickingNow(1_700_000_000_000, 10),
@@ -284,7 +282,7 @@ describe("signed explain and the witness request stop on a repeated member", { c
         const dir = copyLedger(`explain-${kind}`);
         const original = readFileSync(join(dir, "checkpoints.jsonl"));
         writeFileSync(join(dir, "checkpoints.jsonl"), poisonText(original.toString("utf8"), kind));
-        const ledger = new FileLedger(dir);
+        const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
         const before = snapshot(dir);
         try {
           await assert.rejects(
@@ -293,7 +291,6 @@ describe("signed explain and the witness request stop on a repeated member", { c
           );
           const proxy = createProxy({
             policy,
-            recordSigner: RECORD_SIGNER,
             effectSigner: EFFECT_SIGNER,
             ledger,
             now: tickingNow(1_700_000_000_000, 10),

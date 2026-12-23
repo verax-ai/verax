@@ -14,8 +14,6 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
-import { signDecisionRecord } from "@cedulon/core";
-import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { runVerify } from "../../body/src/verify-cli.ts";
 import { approvePending } from "../src/approvals.ts";
@@ -25,7 +23,8 @@ import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import type { ToolResult } from "../src/types.ts";
 import { verifyLedger } from "../src/verify-ledger.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "./helpers.ts";
+import type { DecisionClaims } from "../src/signing-profile.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, appendTestRecord, queuedNonce } from "./helpers.ts";
 
 /**
  * 0.12.0 kept an index whose decision count matched. That index can say
@@ -78,26 +77,21 @@ function samePath(a: string, b: string): boolean {
   return resolve(a).toLowerCase() === resolve(b).toLowerCase();
 }
 
-function signedDeny(prev: string | null, i: number): SignedDecisionRecord {
-  return signDecisionRecord(
-    {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: null,
-      decision: "deny",
-      reasonCode: "scope-missing",
-      ref: `rotate-${i}`,
-      effectHash: null,
-      effectClass: "memory.get",
-      timestampMs: 1_700_000_000_010 + i,
-      nonce: `rotate-n-${i}`,
-      prevRecordHash: prev,
-    },
-    RECORD_SIGNER.privateKeyPem,
-    RECORD_SIGNER.publicKeyPem,
-  );
+function signedDeny(i: number): DecisionClaims {
+  return {
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: null,
+    decision: "deny",
+    reasonCode: "scope-missing",
+    ref: `rotate-${i}`,
+    effectHash: null,
+    effectClass: "memory.get",
+    timestampMs: 1_700_000_000_010 + i,
+    nonce: `rotate-n-${i}`,
+  };
 }
 
 function pieceWith(dir: string, kind: "decisions" | "effects", needle: string) {
@@ -132,10 +126,9 @@ async function buildAllow(pieceMaxRows: number, closeEffectPiece: boolean): Prom
     return { content: [{ type: "text", text: "ok" }], isError: false };
   };
   const policy = loadPolicy(MEMORY_POLICY);
-  const ledger = new FileLedger(dir, { pieceMaxRows });
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows });
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: () => 1_700_000_000_000,
@@ -148,7 +141,6 @@ async function buildAllow(pieceMaxRows: number, closeEffectPiece: boolean): Prom
     assert.match(textOf(held), /deferred:approval-required:hold-cross/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => 1_700_000_000_000,
       nonce: queuedNonce([ALLOW]),
       ref: HOLD,
@@ -163,7 +155,7 @@ async function buildAllow(pieceMaxRows: number, closeEffectPiece: boolean): Prom
     assert.equal(textOf(first), "ok");
     assert.equal(ran.n, 1);
     if (closeEffectPiece) {
-      await ledger.appendDecisionChained((prev) => signedDeny(prev, 1));
+      await appendTestRecord(ledger, signedDeny(1));
     }
     const allowPiece = pieceWith(dir, "decisions", ALLOW);
     const effectPiece = pieceWith(dir, "effects", ALLOW);
@@ -264,7 +256,7 @@ function openCountingPaths(
     return orig(path, ...(rest as []));
   }) as typeof ledgerFs.readFileSync;
   try {
-    const ledger = new FileLedger(dir, { pieceMaxRows });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows });
     return { ledger, reads };
   } finally {
     ledgerFs.readFileSync = orig;
@@ -274,7 +266,6 @@ function openCountingPaths(
 async function retry(built: Built, ledger: FileLedger): Promise<string> {
   const proxy = createProxy({
     policy: built.policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: () => 1_700_000_000_000,
@@ -286,7 +277,7 @@ async function retry(built: Built, ledger: FileLedger): Promise<string> {
 }
 
 async function expectReplay(built: Built): Promise<void> {
-  const again = new FileLedger(built.dir, { pieceMaxRows: built.pieceMaxRows });
+  const again = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: built.pieceMaxRows });
   try {
     const text = await retry(built, again);
     assert.equal(built.ran.n, 1, "retry ran the tool a second time");
@@ -392,11 +383,10 @@ async function runCalls(
   calls: readonly { tool: "memory.get" | "memory.put"; ref: string }[],
   now: () => number,
 ): Promise<void> {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy(READ_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now,
@@ -442,7 +432,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
   it("repairs a 0.12.0 index by appending, and the retry replays", async () => {
     const built = await closedStaleCrossPiece();
     const before = indexBytes(built.dir);
-    const again = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const again = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     try {
       const text = await retry(built, again);
       assert.equal(built.ran.n, 1, "retry ran the tool a second time");
@@ -478,7 +468,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     assert.equal(before.code, 1, before.verdict);
     assert.match(before.text, /index names \d+ record\(s\) the ledger no longer holds/);
     const bytes = indexBytes(built.dir);
-    const opened = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const opened = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     opened.close();
     const after = await verifySnapshot(built.dir);
     assert.equal(after.code, 1, after.verdict);
@@ -503,7 +493,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
 
   it("repairs a rewrite that leaves the old stamp in place", async () => {
     const built = await closedStaleCrossPiece();
-    const first = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const first = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     first.close();
     const stamp = readFileSync(join(built.dir, STAMP));
     rewriteIndexHasNoEffect(built.dir, ALLOW, false);
@@ -546,7 +536,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     let again: FileLedger | undefined;
     const stderr = captureStderr(() => {
       assert.doesNotThrow(() => {
-        again = new FileLedger(built.dir, { pieceMaxRows: 1 });
+        again = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
       });
     });
     assert.ok(again, "open did not return a ledger");
@@ -567,7 +557,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     rewriteIndexHasNoEffect(built.dir, ALLOW, true);
     writeBoundStamp(built.dir);
     assert.equal(pieceWith(built.dir, "effects", ALLOW)!.closed, false);
-    const opened = new FileLedger(built.dir, { pieceMaxRows: 4 });
+    const opened = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 4 });
     try {
       assert.equal(
         readLedgerIndex(built.dir).some((line) => line.ref === ALLOW && line.kind === "effect"),
@@ -580,7 +570,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
       const need = 4 - have;
       assert.ok(need > 0, `piece already full (${have})`);
       for (let i = 0; i < need; i += 1) {
-        await opened.appendDecisionChained((prev) => signedDeny(prev, 10 + i));
+        await appendTestRecord(opened, signedDeny(10 + i));
       }
       assert.equal(pieceWith(built.dir, "effects", ALLOW)!.closed, true, "effect piece did not close");
     } finally {
@@ -608,7 +598,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
       stderr = captureStderr(() => {
         assert.throws(
           () => {
-            const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
+            const ledger = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
             ledger.close();
           },
           (err: unknown) => {
@@ -623,7 +613,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     }
     assert.equal(existsSync(join(built.dir, STAMP)), false, "stamp was written after an unreadable effects file");
     assert.equal(stderr.includes("index repair unreadable"), false, `stderr=${JSON.stringify(stderr)}`);
-    const again = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const again = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     again.close();
   });
 
@@ -634,7 +624,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     unlinkSync(missing!.effects);
     assert.throws(
       () => {
-        const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
+        const ledger = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
         ledger.close();
       },
       (err: unknown) => {
@@ -652,7 +642,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     for (const piece of quiet) {
       if (existsSync(piece.effects)) unlinkSync(piece.effects);
     }
-    const ledger = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     ledger.close();
   });
 
@@ -692,7 +682,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     const built = await closedStaleCrossPiece();
     const before = await verifySnapshot(built.dir);
     assert.equal(before.code, 0, before.text);
-    const opened = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const opened = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     opened.close();
     const after = await verifySnapshot(built.dir);
     assert.equal(after.code, 0, after.text);
@@ -701,15 +691,15 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
 
   it("scans only the pieces closed since the last open, then none", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-idx-fresh-"));
-    const opened = new FileLedger(dir, { pieceMaxRows: 1 });
+    const opened = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     opened.close();
-    const grew = new FileLedger(dir, { pieceMaxRows: 1 });
-    await grew.appendDecisionChained((prev) => signedDeny(prev, 1));
+    const grew = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
+    await appendTestRecord(grew, signedDeny(1));
     grew.close();
-    const caughtUp = new FileLedger(dir, { pieceMaxRows: 1 });
+    const caughtUp = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     caughtUp.close();
-    const grewAgain = new FileLedger(dir, { pieceMaxRows: 1 });
-    await grewAgain.appendDecisionChained((prev) => signedDeny(prev, 2));
+    const grewAgain = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
+    await appendTestRecord(grewAgain, signedDeny(2));
     grewAgain.close();
     const closed = listPieceFiles(dir).filter((piece) => piece.closed);
     assert.equal(closed.length, 2, `closed pieces: ${closed.map((piece) => piece.id).join(",")}`);
@@ -745,7 +735,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     const index = join(built.dir, "index.jsonl");
     const before = readFileSync(index);
     appendFileSync(index, torn, "utf8");
-    const repaired = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const repaired = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     repaired.close();
     const kept = readFileSync(index);
     assert.ok(kept.subarray(0, before.length).equals(before), "bytes before the fragment were not kept");
@@ -768,9 +758,9 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     } finally {
       second.ledger.close();
     }
-    const runtime = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const runtime = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     try {
-      await runtime.appendDecisionChained((prev) => signedDeny(prev, 77));
+      await appendTestRecord(runtime, signedDeny(77));
       const text = readFileSync(index, "utf8");
       assert.equal(text.includes(torn), false, "torn fragment came back");
       const lines = text.split("\n");
@@ -838,7 +828,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     assert.equal(row.kind, "effect");
     assert.equal(row.ref, "eff");
     writeFileSync(index, original.subarray(0, original.length - 1));
-    const opened = new FileLedger(dir);
+    const opened = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       assert.equal(opened.hasPrimaryEffect("eff"), true, "hasPrimaryEffect did not come from the index line");
       const after = readFileSync(index);
@@ -864,7 +854,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     const garbage = Buffer.from("not json at all");
     assert.equal(garbage.includes(0x0a), false, "the fixture has a newline");
     writeFileSync(indexFile(dir), garbage);
-    const opened = new FileLedger(dir);
+    const opened = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     opened.close();
     const rebuilt = readFileSync(indexFile(dir));
     assert.equal(rebuilt.includes(garbage), false, "unparseable bytes were kept");
@@ -902,7 +892,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     assert.equal(last.kind, "deny", "the line before the fragment is not a decision");
     assert.equal(last.ref, "nope");
     appendFileSync(index, TORN_FRAGMENT, "utf8");
-    const opened = new FileLedger(dir);
+    const opened = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     opened.close();
     const after = readFileSync(index);
     assert.ok(after.subarray(0, good.length).equals(good), "bytes before the torn fragment are not a prefix");
@@ -914,7 +904,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
     const effect = pieceWith(built.dir, "effects", ALLOW);
     assert.ok(effect, "effect piece missing");
     assert.equal(effect!.closed, true, "effect piece was not closed");
-    const opened = new FileLedger(built.dir, { pieceMaxRows: 1 });
+    const opened = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     opened.close();
     const line = readLedgerIndex(built.dir).find((row) => row.ref === ALLOW && row.kind === "effect");
     assert.ok(line, "repair did not append an effect line");
@@ -948,7 +938,7 @@ describe("index format: append-only repair", { concurrency: 1 }, () => {
       return orig(path, ...(rest as []));
     }) as typeof ledgerFs.readFileSync;
     try {
-      const ledger = new FileLedger(built.dir, { pieceMaxRows: 1, lockBeatMs: 60_000 });
+      const ledger = new FileLedger(built.dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1, lockBeatMs: 60_000 });
       ledger.close();
     } finally {
       ledgerFs.readFileSync = orig;

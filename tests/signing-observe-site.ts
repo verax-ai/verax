@@ -288,7 +288,27 @@ export const OBSERVE_OWN_FILES = [
   "tests/signing-observe-als.mjs",
   "tests/signing-observe-jose.mjs",
   "tests/signing-observe-capture.ts",
+  "tests/signing-observe-decision.mjs",
+  "tests/signing-observe-insert.mjs",
 ] as const;
+
+export type PreparedModuleMap = ReadonlyMap<string, string>;
+
+/** `file` is a path: `fileURLToPath` has already dropped a URL's query and fragment. */
+export function normalizePreparedKey(file: string): string {
+  const slashed = slashPath(file);
+  return process.platform === "win32" ? slashed.toLowerCase() : slashed;
+}
+
+/**
+ * Whether a frame is the seam that signs decisions. The file decides, not the
+ * frame's function name: V8 writes `sealDecision`, `Module.sealDecision` or
+ * `Object.sealDecision` for the same code, by how it was called. A test holds
+ * the file to one signing call.
+ */
+export function isSealDecisionSite(site: Pick<ObservedSite, "path"> | null | undefined): boolean {
+  return site?.path === "packages/proxy/src/signing-profile.ts";
+}
 
 function skipObserve(root: string, path: string): boolean {
   const slashed = slashPath(path);
@@ -323,10 +343,21 @@ export type OwnerResolution = {
   distUnmapped: DistMapFailure | null;
 };
 
-export function resolveOwner(root: string, stack: string | undefined): OwnerResolution {
+export function resolveOwner(
+  root: string,
+  stack: string | undefined,
+  preparedFiles?: PreparedModuleMap,
+): OwnerResolution {
   const frames: ObservedSite[] = [];
   let distUnmapped: DistMapFailure | null = null;
   for (const frame of parseStack(stack)) {
+    const preparedRel = preparedFiles?.get(normalizePreparedKey(frame.file));
+    if (preparedRel) {
+      const mapped = mapFrameDetailed(root, { ...frame, file: join(root, preparedRel) });
+      if (mapped.distUnmapped && !distUnmapped) distUnmapped = mapped.distUnmapped;
+      if (mapped.site) frames.push(mapped.site);
+      continue;
+    }
     if (skipDependency(frame.file) || skipObserve(root, frame.file)) continue;
     const mapped = mapFrameDetailed(root, frame);
     if (mapped.distUnmapped && !distUnmapped) distUnmapped = mapped.distUnmapped;

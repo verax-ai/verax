@@ -167,11 +167,10 @@ async function addCanary(dir: string, extra: string[] = []): Promise<{ id: strin
 }
 
 function openGate(dir: string, policy: unknown = POLICY, nonces: readonly string[] = ["canary-ref"]) {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   let inner = 0;
   const proxy = createProxy({
     policy: loadPolicy(policy),
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_700_000_000_000, 10),
@@ -1084,14 +1083,13 @@ describe("canary credentials", () => {
   it("a failed decision record write still halts", async () => {
     const dir = temp("verax-canary-eio-");
     const { value } = writeCanary(dir, { label: "desk" });
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     (ledger as unknown as { appendDecisionChained: () => Promise<void> }).appendDecisionChained = async () => {
       throw Object.assign(new Error("EIO"), { code: "EIO" });
     };
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),

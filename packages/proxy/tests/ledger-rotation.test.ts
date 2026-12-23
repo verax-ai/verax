@@ -10,37 +10,31 @@ import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { approvePending, approvalsLogFor } from "../src/approvals.ts";
 import { writeFileAtomic } from "../src/atomic-write.ts";
-import { sha256Canonical } from "../src/hash.ts";
 import { inputsLogFor } from "../src/inputs.ts";
 import { FileLedger, ledgerFs, lookupDecisionByRef } from "../src/ledger.ts";
 import { LEGACY_PIECE_ID, listPieceFiles, readLedgerManifest } from "../src/ledger-manifest.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import { tenantKey } from "../src/tenant.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
+import type { DecisionClaims } from "../src/signing-profile.ts";
+import { EFFECT_SIGNER, RECORD_SIGNER, appendTestRecord, queuedNonce, tickingNow } from "./helpers.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
-function record(i: number, prev: string | null): SignedDecisionRecord {
+function record(i: number): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: "00".repeat(32),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `r-${i}`,
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs: 1_700_000_000_000 + i * 1000,
-      nonce: `n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-    encoding: "cose",
-    coseHex: i.toString(16).padStart(128, "0"),
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: "00".repeat(32),
+    decision: "allow",
+    reasonCode: "allow",
+    ref: `r-${i}`,
+    effectClass: "memory.get",
+    effectHash: "11".repeat(32),
+    timestampMs: 1_700_000_000_000 + i * 1000,
+    nonce: `n-${i}`,
   };
 }
 
@@ -77,11 +71,11 @@ describe("ledger rotation", () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-chain-"));
     // A piece closes on the row that fills it, so two rows fill legacy and
     // the third is the opening row of the piece that took its place.
-    const ledger = new FileLedger(dir, { pieceMaxRows: 2 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
     try {
-      await ledger.appendDecisionChained((prev) => record(0, prev));
-      await ledger.appendDecisionChained((prev) => record(1, prev));
-      await ledger.appendDecisionChained((prev) => record(2, prev));
+      await appendTestRecord(ledger, record(0));
+      await appendTestRecord(ledger, record(1));
+      await appendTestRecord(ledger, record(2));
       const closed = lastJsonl<SignedDecisionRecord>(join(dir, "decisions.jsonl"));
       assert.equal(closed.claims.ref, "r-1");
       const pieces = listPieceFiles(dir).filter((p) => p.id !== LEGACY_PIECE_ID);
@@ -96,10 +90,9 @@ describe("ledger rotation", () => {
 
   it("3: a defer in a closed piece is found by lookupByRef and approved onto the active piece", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-approve-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     const proxy = createProxy({
       policy: loadPolicy(APPROVE_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 1000),
@@ -115,14 +108,13 @@ describe("ledger rotation", () => {
       throw err;
     }
 
-    const again = new FileLedger(dir, { pieceMaxRows: 50 });
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 50 });
     try {
       const found = await lookupDecisionByRef(again, "defer-1");
       assert.ok(found);
       assert.equal(found!.decision, "defer");
       const outcome = await approvePending({
         ledger: again,
-        recordSigner: RECORD_SIGNER,
         now: () => 1_700_000_010_000,
         nonce: () => "allow-1",
         ref: "defer-1",
@@ -153,10 +145,9 @@ describe("ledger rotation", () => {
 
   it("4: same tenant and same _ref after a close is ref-reuse, not a third defer", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-reuse-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     const proxy = createProxy({
       policy: loadPolicy(APPROVE_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 1000),
@@ -171,10 +162,9 @@ describe("ledger rotation", () => {
       throw err;
     }
 
-    const again = new FileLedger(dir, { pieceMaxRows: 50 });
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 50 });
     const proxy2 = createProxy({
       policy: loadPolicy(APPROVE_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger: again,
       now: tickingNow(1_700_000_100_000, 1000),
@@ -197,10 +187,10 @@ describe("ledger rotation", () => {
 
   it("5: a new instance's loadCaches reads 0 bytes from a closed decisions.jsonl", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-boot-"));
-    const writer = new FileLedger(dir, { pieceMaxRows: 2 });
+    const writer = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
     try {
-      await writer.appendDecisionChained((prev) => record(0, prev));
-      await writer.appendDecisionChained((prev) => record(1, prev));
+      await appendTestRecord(writer, record(0));
+      await appendTestRecord(writer, record(1));
     } finally {
       writer.close();
     }
@@ -237,7 +227,7 @@ describe("ledger rotation", () => {
     }) as typeof ledgerFs.open;
     let reader: FileLedger | undefined;
     try {
-      reader = new FileLedger(dir);
+      reader = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       assert.equal(closedBytes, 0, `closed decisions.jsonl was read: ${closedBytes} bytes`);
       assert.equal(reader.counts()?.decisions, 2);
       assert.equal(reader.counts()?.activeDecisions, 0);
@@ -251,14 +241,14 @@ describe("ledger rotation", () => {
 
   it("8: an append queued with rotation lands on the new piece and does not throw ledger-lost-lock", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-queue-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 2 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
     try {
       // All three are queued before the first is written; the second fills
       // legacy and closes it inside its queue turn, the third must land on
       // the piece that close opened.
-      const p1 = ledger.appendDecisionChained((prev) => record(0, prev));
-      const p2 = ledger.appendDecisionChained((prev) => record(1, prev));
-      const p3 = ledger.appendDecisionChained((prev) => record(2, prev));
+      const p1 = appendTestRecord(ledger, record(0));
+      const p2 = appendTestRecord(ledger, record(1));
+      const p3 = appendTestRecord(ledger, record(2));
       await Promise.all([p1, p2, p3]);
       const manifest = readLedgerManifest(dir);
       assert.ok(manifest);
@@ -280,10 +270,10 @@ describe("ledger rotation", () => {
 
   it("2: a window that crosses a close names both pieces and sets more", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-window-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 30 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 30 });
     try {
       for (let i = 0; i < 60; i += 1) {
-        await ledger.appendDecisionChained((prev) => record(i, prev));
+        await appendTestRecord(ledger, record(i));
       }
       const from = 1_700_000_000_000 + 20 * 1000;
       const to = 1_700_000_000_000 + 41 * 1000;
@@ -309,10 +299,10 @@ describe("ledger rotation", () => {
       const fh = await open(path, flags);
       return { write: (data: string) => fh.write(data), sync: async () => undefined, close: () => fh.close() };
     }) as unknown as typeof open;
-    const ledger = new FileLedger(dir, { pieceMaxRows: 10000 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 10000 });
     try {
       for (let i = 0; i < 5000; i += 1) {
-        await ledger.appendDecisionChained((prev) => record(i, prev));
+        await appendTestRecord(ledger, record(i));
       }
     } finally {
       ledgerFs.open = realOpen;
@@ -359,10 +349,10 @@ describe("ledger rotation", () => {
 
   it("6: after a close at 50, counts keep lifetime 50 and activeDecisions 0", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-counts-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 50 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 50 });
     try {
       for (let i = 0; i < 50; i += 1) {
-        await ledger.appendDecisionChained((prev) => record(i, prev));
+        await appendTestRecord(ledger, record(i));
       }
       const counted = ledger.counts();
       assert.equal(counted?.decisions, 50);
@@ -375,11 +365,11 @@ describe("ledger rotation", () => {
 
   it("7: a truncated closed copy is stale even when the open piece copy matches", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-doctor-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 2 });
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
     try {
-      await ledger.appendDecisionChained((prev) => record(0, prev));
-      await ledger.appendDecisionChained((prev) => record(1, prev));
-      await ledger.appendDecisionChained((prev) => record(2, prev));
+      await appendTestRecord(ledger, record(0));
+      await appendTestRecord(ledger, record(1));
+      await appendTestRecord(ledger, record(2));
     } finally {
       ledger.close();
     }
@@ -437,12 +427,12 @@ describe("ledger rotation", () => {
     // check and names no real piece.
     const ledgerDir = mkdtempSync(join(tmpdir(), "verax-rot-inplace-"));
     const legacyPath = join(ledgerDir, "decisions.jsonl");
-    const ledger = new FileLedger(ledgerDir, { pieceMaxRows: 1 });
+    const ledger = new FileLedger(ledgerDir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     try {
-      await ledger.appendDecisionChained((prev) => record(0, prev));
+      await appendTestRecord(ledger, record(0));
       const beforeClose = readFileSync(legacyPath, "utf8");
       assert.ok(beforeClose.length > 0);
-      await ledger.appendDecisionChained((prev) => record(1, prev));
+      await appendTestRecord(ledger, record(1));
       assert.ok(existsSync(legacyPath), "legacy decisions.jsonl left the root");
       assert.equal(readFileSync(legacyPath, "utf8"), beforeClose);
       const opened = listPieceFiles(ledgerDir).find((p) => p.id !== LEGACY_PIECE_ID);
@@ -456,9 +446,9 @@ describe("ledger rotation", () => {
 
   it("10: a torn last index line is skipped and the index rebuilt from the pieces", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-torn-"));
-    const writer = new FileLedger(dir, { pieceMaxRows: 2 });
+    const writer = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
     try {
-      for (let i = 0; i < 3; i += 1) await writer.appendDecisionChained((prev) => record(i, prev));
+      for (let i = 0; i < 3; i += 1) await appendTestRecord(writer, record(i));
     } finally {
       writer.close();
     }
@@ -466,7 +456,7 @@ describe("ledger rotation", () => {
     const whole = readFileSync(indexFile, "utf8");
     // A crash between the write and the close leaves the last line half written.
     writeFileSync(indexFile, whole.slice(0, whole.length - 20));
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       for (let i = 0; i < 3; i += 1) assert.ok(again.lookupByRef("r-" + i), "missing after the torn index: r-" + i);
       const rebuilt = readFileSync(indexFile, "utf8").split("\n").filter((l) => l !== "");
@@ -478,20 +468,18 @@ describe("ledger rotation", () => {
 
   it("11: an index padded by effect lines but short on decisions is rebuilt", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-padded-"));
-    const writer = new FileLedger(dir, { pieceMaxRows: 50 });
+    const writer = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 50 });
     try {
       for (let i = 0; i < 4; i += 1) {
-        await writer.appendDecisionChained((prev) => record(i, prev));
+        await appendTestRecord(writer, record(i));
         await writer.appendEffect(
           { ref: "r-" + i, effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: 1_700_000_000_000 + i * 1000 },
           "self",
           "33".repeat(32),
         );
       }
-      await writer.appendDecisionChained((prev) => {
-        const base = record(4, prev);
-        return { ...base, claims: { ...base.claims, decision: "defer", reasonCode: "approval-required" } };
-      });
+      // A real signature: a defer carries no effect hash.
+      await appendTestRecord(writer, { ...record(4), decision: "defer", reasonCode: "approval-required", effectHash: null });
     } finally {
       writer.close();
     }
@@ -503,7 +491,7 @@ describe("ledger rotation", () => {
     const kept = lines.filter((l) => (JSON.parse(l) as { ref: string }).ref !== "r-4");
     assert.equal(kept.length, lines.length - 1);
     writeFileSync(indexFile, kept.join("\n") + "\n");
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const found = again.lookupByRef("r-4");
       assert.ok(found, "the defer dropped from a padded index was not rebuilt");
@@ -515,33 +503,30 @@ describe("ledger rotation", () => {
 
   it("12: a corrupt manifest refuses to open instead of hiding the pieces", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-corrupt-"));
-    const writer = new FileLedger(dir, { pieceMaxRows: 1 });
+    const writer = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1 });
     try {
-      await writer.appendDecisionChained((prev) => record(0, prev));
-      await writer.appendDecisionChained((prev) => record(1, prev));
+      await appendTestRecord(writer, record(0));
+      await appendTestRecord(writer, record(1));
     } finally {
       writer.close();
     }
     // Opening as a single legacy piece here would chain new rows onto a
     // closed file and hide every piece the manifest named.
     writeFileSync(join(dir, "ledger-manifest.json"), "{ not json", "utf8");
-    assert.throws(() => new FileLedger(dir), /ledger-manifest/);
+    assert.throws(() => new FileLedger(dir, { recordSigner: RECORD_SIGNER }), /ledger-manifest/);
     // The failed open must not leave the lock behind for the next one.
     writeFileSync(join(dir, "ledger-manifest.json"), "", "utf8");
-    assert.throws(() => new FileLedger(dir), /ledger-manifest/);
+    assert.throws(() => new FileLedger(dir, { recordSigner: RECORD_SIGNER }), /ledger-manifest/);
   });
 
   it("13: a restart does not double the counted work of decisions that had effects", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-counted-"));
     const now = Date.now();
-    const stamped = (i: number, prev: string | null): SignedDecisionRecord => {
-      const base = record(i, prev);
-      return { ...base, claims: { ...base.claims, timestampMs: now - 1000 * (10 - i) } };
-    };
-    const writer = new FileLedger(dir, { pieceMaxRows: 50 });
+    const stamped = (i: number): DecisionClaims => ({ ...record(i), timestampMs: now - 1000 * (10 - i) });
+    const writer = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 50 });
     try {
       for (let i = 0; i < 5; i += 1) {
-        await writer.appendDecisionChained((prev) => stamped(i, prev));
+        await appendTestRecord(writer, stamped(i));
         await writer.appendEffect(
           { ref: "r-" + i, effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: now },
           "self",
@@ -554,7 +539,7 @@ describe("ledger rotation", () => {
     }
     // The daily and per-minute limits read these counts; a doubled count
     // after a restart would hit dailyMax at half the real number.
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       assert.equal(again.countedTimes().length, 5, "counted work doubled after the restart");
     } finally {
@@ -564,8 +549,7 @@ describe("ledger rotation", () => {
 
   it("14: the index line of an append does not read inputs.jsonl back", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-inputs-read-"));
-    const ledger = new FileLedger(dir, { pieceMaxRows: 1000 });
-    const inputs = inputsLogFor(ledger);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 1000 });
     const inputsPath = join(dir, "inputs.jsonl");
     const origRead = ledgerFs.readFile.bind(ledgerFs);
     const origReadSync = ledgerFs.readFileSync.bind(ledgerFs);
@@ -597,8 +581,8 @@ describe("ledger rotation", () => {
       return fh;
     }) as typeof ledgerFs.open;
     try {
-      // Each call writes its inputs row and then its decision, the way the
-      // proxy does. Reading the inputs file back per append made the write
+      // Each call hands its inputs row to the seam, which writes it and then
+      // the decision. Reading the inputs file back per append made the write
       // path grow with the piece.
       for (let i = 0; i < 200; i += 1) {
         // The alias is this row only when the decision names its hash. That
@@ -606,11 +590,7 @@ describe("ledger rotation", () => {
         // the inputs file. A different hash is not this call, so it is not
         // an alias.
         const row = { principal: { brain: "brain-1", scopes: ["verax:memory"] }, inputs: [] };
-        await inputs.append("r-" + i, row);
-        await ledger.appendDecisionChained((prev) => {
-          const signed = record(i, prev);
-          return { ...signed, claims: { ...signed.claims, inputsHash: sha256Canonical(row) } };
-        });
+        await appendTestRecord(ledger, record(i), row);
       }
       assert.equal(inputsBytes, 0, "inputs.jsonl read back during appends: " + inputsBytes + " bytes");
       assert.equal(ledger.lookupByRef(tenantKey({ brain: "brain-1" }) + ":r-199")?.ref, "r-199", "tenant key still indexed");

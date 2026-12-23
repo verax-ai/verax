@@ -2,15 +2,15 @@ import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { decisionRecordHash, signDecisionRecord } from "@cedulon/core";
+import { decisionRecordHash } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
-import { sha256Canonical } from "./hash.ts";
 import { inputsMatchingHash, readInputsIndex } from "./inputs.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
+import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
 import { tenantKey } from "./tenant.ts";
-import type { DecisionInputs, InputsLog, Ledger, RecordSigner } from "./types.ts";
+import type { DecisionInputs, InputsLog, Ledger } from "./types.ts";
 
 /** One token. The body refuses a call whose JWT has no `jti`. Any other `jti` stays. */
 export const TAINT_CLEAR_FILE = "taint-clear.jsonl";
@@ -197,8 +197,8 @@ function storedSession(inputs: DecisionInputs): { id: string; jti: string } | nu
   return { id, jti: inputs.session };
 }
 
-function clearRequestHash(line: ClearLine): string {
-  return sha256Canonical({ action: "taint-clear", session: line.session, by: line.by, via: line.via, atMs: line.atMs });
+function clearRequestHash(line: ClearLine, profile: SigningProfile): string {
+  return profile.digest({ action: "taint-clear", session: line.session, by: line.by, via: line.via, atMs: line.atMs });
 }
 
 /**
@@ -301,8 +301,7 @@ export async function applyTaintClearFile(opts: {
   stateDir: string;
   now: () => number;
   nonce: () => string;
-  policyHash: string;
-  recordSigner: RecordSigner;
+  policyHash: PolicyHashOf;
   inputsLog: InputsLog;
   ledger: Ledger;
   memory: TaintMemory;
@@ -312,7 +311,10 @@ export async function applyTaintClearFile(opts: {
   // hide an earlier row from a window read.
   for (const line of readClearLines(opts.stateDir, opts.memory.clearWarned)) {
     const writtenAt = opts.now();
-    const requestHash = clearRequestHash(line);
+    // One snapshot per clear, before its first signed digest. `recorded` holds
+    // each clear's requestHash as it was signed.
+    const profile = opts.ledger.signingProfile();
+    const requestHash = clearRequestHash(line, profile);
     if (opts.memory.recorded.has(requestHash)) continue;
     try {
       const ref = opts.nonce();
@@ -321,36 +323,32 @@ export async function applyTaintClearFile(opts: {
         inputs: [],
         taintClear: { session: line.session, by: line.by, via: line.via, atMs: line.atMs },
       };
-      const inputsHash = sha256Canonical(inputs);
-      const effectHash = sha256Canonical({
+      const inputsHash = profile.digest(inputs);
+      const effectHash = profile.digest({
         action: "taint-clear",
         session: line.session,
         by: line.by,
         via: line.via,
         atMs: line.atMs,
       });
-      await opts.inputsLog.append(ref, inputs);
-      await opts.ledger.appendDecisionChained((prevRecordHash) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: TAINT_CLEAR_SUBJECT,
-            requestHash,
-            policyHash: opts.policyHash,
-            inputsHash,
-            decision: "allow",
-            reasonCode: TAINT_CLEAR_REASON,
-            ref,
-            effectHash,
-            effectClass: CONTROL_EFFECT,
-            timestampMs: writtenAt,
-            nonce: ref,
-            prevRecordHash,
-          },
-          opts.recordSigner.privateKeyPem,
-          opts.recordSigner.publicKeyPem,
-        ),
-        inputs,
+      const policyHash = opts.policyHash(profile);
+      await opts.ledger.appendDecisionChained(
+        profile,
+        { ref, inputs, inputsHash, inputsLog: opts.inputsLog },
+        () => ({
+          decider: "verax-proxy",
+          subject: TAINT_CLEAR_SUBJECT,
+          requestHash,
+          policyHash,
+          inputsHash,
+          decision: "allow",
+          reasonCode: TAINT_CLEAR_REASON,
+          ref,
+          effectHash,
+          effectClass: CONTROL_EFFECT,
+          timestampMs: writtenAt,
+          nonce: ref,
+        }),
       );
       // Seen before the effect row. A throw there must not sign this line again.
       opts.memory.recorded.add(requestHash);

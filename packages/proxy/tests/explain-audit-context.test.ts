@@ -250,13 +250,12 @@ function writeCustomLedger(
 }
 
 async function writeEx2Ledger(dir: string): Promise<void> {
-  const fl = new FileLedger(dir);
+  const fl = new FileLedger(dir, { recordSigner: KEY_R });
   try {
     const clock = [1000, 1000, 1010, 1100, 1100, 1110];
     const nonces = ["c1", "s1", "c2", "s2"];
     const proxy = createProxy({
       policy: EX2_POLICY,
-      recordSigner: KEY_R,
       effectSigner: KEY_X,
       ledger: fl,
       now: () => {
@@ -3662,14 +3661,13 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
           ],
         }),
       );
-      const fl = new FileLedger(dir);
+      const fl = new FileLedger(dir, { recordSigner: KEY_R });
       try {
         let clock = 1_000;
         const nonces = ["d1", "a1", "r-try-1", "r-try-2"];
         let runs = 0;
         const proxy = createProxy({
           policy: dupPolicy,
-          recordSigner: KEY_R,
           effectSigner: KEY_X,
           ledger: fl,
           now: () => (clock += 10),
@@ -3687,7 +3685,6 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
 
         const approved = await approvePending({
           ledger: fl,
-          recordSigner: KEY_R,
           now: () => (clock += 10),
           nonce: () => "a1",
           ref: "d1",

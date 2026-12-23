@@ -228,7 +228,6 @@ function openProxy(
   let n = 0;
   return createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(),
@@ -259,7 +258,7 @@ describe("model pin", () => {
     if (!parsed.ok) return;
     for (const row of parsed.value.agents) assert.equal("model" in row, false);
 
-    const bare = new MemoryLedger();
+    const bare = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const bareProxy = openProxy(bare);
     const bareResult = await bareProxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("agent-1"));
     assert.equal(bareResult.isError, false);
@@ -270,7 +269,7 @@ describe("model pin", () => {
     copyFileSync(samplePath, file);
     const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
     await gate.assertStart();
-    const gated = new MemoryLedger();
+    const gated = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let ran = 0;
     const gatedProxy = openProxy(gated, (brain) => gate.identity(brain), () => {
       ran += 1;
@@ -366,7 +365,7 @@ describe("model pin", () => {
     const view = await gate.identity("brain-1");
     assert.deepEqual(view, { id: "hosted-1", digest: null, source: "declared", refusal: null });
 
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => gate.identity(brain));
     const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
     assert.equal(result.isError, false);
@@ -389,7 +388,7 @@ describe("model pin", () => {
       },
     });
     await gate.assertStart();
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => gate.identity(brain));
     const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
     assert.equal(result.isError, false);
@@ -443,7 +442,7 @@ describe("model pin", () => {
     assert.equal(incident.payload.measured, createHash("sha256").update("hellp").digest("hex"));
 
     let ran = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => gate.identity(brain), () => {
       ran += 1;
     });
@@ -484,7 +483,7 @@ describe("model pin", () => {
     await gate.assertStart();
     assert.equal(hashes, 1);
 
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let ran = 0;
     const proxy = openProxy(ledger, (brain) => gate.identity(brain), () => {
       ran += 1;
@@ -595,7 +594,7 @@ describe("model pin", () => {
     await gate.assertStart();
 
     const ledgerDir = temp();
-    const ledger = new FileLedger(ledgerDir);
+    const ledger = new FileLedger(ledgerDir, { recordSigner: RECORD_SIGNER });
     ledgers.push(ledger);
     const proxy = openProxy(ledger, (brain) => gate.identity(brain));
     const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
@@ -716,7 +715,7 @@ describe("model pin", () => {
     await assert.rejects(() => gate.assertStart(), /model-roster-invalid:json/);
 
     let ran = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => gate.identity(brain), () => {
       ran += 1;
     });
@@ -753,7 +752,7 @@ describe("model pin", () => {
     await gate.assertStart();
 
     let ran = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => gate.identity(brain), () => {
       ran += 1;
     });
@@ -893,7 +892,7 @@ describe("model pin", () => {
     const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
     await gate.assertStart();
     rmSync(weights);
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => gate.identity(brain));
     const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
     assert.equal(result.isError, true);
@@ -915,7 +914,7 @@ describe("model pin", () => {
     const gate = createModelGate({ inventoryFile: file, stateDir: temp() });
     await gate.assertStart();
     const ledgerDir = temp();
-    const ledger = new FileLedger(ledgerDir);
+    const ledger = new FileLedger(ledgerDir, { recordSigner: RECORD_SIGNER });
     ledgers.push(ledger);
     const proxy = openProxy(ledger, (brain) => gate.identity(brain));
     const result = await proxy.call({ name: "memory.get", arguments: { id: "item-1" } }, readScope("brain-1"));
@@ -977,13 +976,12 @@ describe("model pin c4", () => {
     const policyPath = join(stateDir, "policy.json");
     writeFileSync(policyPath, JSON.stringify(spendPolicy));
     const signers = loadOrCreateSigners(stateDir);
-    const ledger = new FileLedger(stateDir);
+    const ledger = new FileLedger(stateDir, { recordSigner: signers.recordSigner });
     ledgers.push(ledger);
     const gate = createModelGate({ inventoryFile: roster, stateDir });
     if (opts.breakRoster === "none" || opts.breakManifest) await gate.assertStart();
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -1133,11 +1131,10 @@ describe("model pin c5", () => {
     const gate = createModelGate({ inventoryFile: roster, stateDir });
     await gate.assertStart();
     let nowMs = 1_700_000_000_000;
-    const ledger = new FileLedger(stateDir);
+    const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER });
     ledgers.push(ledger);
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => nowMs,
@@ -1170,7 +1167,6 @@ describe("model pin c5", () => {
     nowMs += 31;
     const expired = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => nowMs,
       nonce: () => "exp-1",
       ref: "pay-1",
@@ -1290,7 +1286,7 @@ describe("model pin c8", () => {
     assert.match(view?.refusal ?? "", /model-roster-invalid:json/);
 
     let ran = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = openProxy(ledger, (brain) => restarted.identity(brain), () => {
       ran += 1;
     });
@@ -1316,13 +1312,12 @@ describe("model pin c8", () => {
     const policyPath = join(stateDir, "policy.json");
     writeFileSync(policyPath, JSON.stringify(spendPolicy));
     const signers = loadOrCreateSigners(stateDir);
-    const ledger = new FileLedger(stateDir);
+    const ledger = new FileLedger(stateDir, { recordSigner: signers.recordSigner });
     ledgers.push(ledger);
     const gate = createModelGate({ inventoryFile: roster, stateDir });
     await gate.assertStart();
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -1444,7 +1439,7 @@ describe("model pin c8", () => {
     const policyPath = join(stateDir, "policy.json");
     writeFileSync(policyPath, JSON.stringify(spendPolicy));
     const signers = loadOrCreateSigners(stateDir);
-    const ledger = new FileLedger(stateDir);
+    const ledger = new FileLedger(stateDir, { recordSigner: signers.recordSigner });
     ledgers.push(ledger);
     const gate = createModelGate({ inventoryFile: roster, stateDir, ...signers.recordSigner });
     await gate.assertStart();
@@ -1452,7 +1447,6 @@ describe("model pin c8", () => {
     let ran = 0;
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -1746,13 +1740,12 @@ describe("model pin c9", () => {
     applyPin(roster, "brain-1", named);
     const stateDir = temp();
     const signers = loadOrCreateSigners(stateDir);
-    const ledger = new FileLedger(stateDir);
+    const ledger = new FileLedger(stateDir, { recordSigner: signers.recordSigner });
     ledgers.push(ledger);
     const gate = createModelGate({ inventoryFile: roster, stateDir });
     await gate.assertStart();
     const proxy = createProxy({
       policy: loadPolicy(spendPolicy),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -1783,7 +1776,6 @@ describe("model pin c9", () => {
       assert.ok(defer);
       const outcome = await approvePending({
         ledger: again,
-        recordSigner: signers.recordSigner,
         now: () => Date.now(),
         nonce: () => "allow-1",
         ref: "pay-1",

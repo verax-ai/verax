@@ -95,8 +95,9 @@ class NoExclusive implements Ledger {
   get dir(): string {
     return this.inner.dir;
   }
-  appendDecision: Ledger["appendDecision"] = (signed) => this.inner.appendDecision(signed);
-  appendDecisionChained: Ledger["appendDecisionChained"] = (build, inputs) => this.inner.appendDecisionChained(build, inputs);
+  signingProfile: Ledger["signingProfile"] = () => this.inner.signingProfile();
+  appendDecisionChained: Ledger["appendDecisionChained"] = (profile, entry, build) =>
+    this.inner.appendDecisionChained(profile, entry, build);
   appendEffect: Ledger["appendEffect"] = (row, witnessClass, resultHash, externalReceipt) => {
     this.inner.effectSigner = this.effectSigner;
     return this.inner.appendEffect(row, witnessClass, resultHash, externalReceipt);
@@ -128,12 +129,11 @@ async function withHook<T>(hook: (path: string) => Promise<void>, work: () => Pr
 describe("approval wait points", { concurrency: 1 }, () => {
   it("a proxy resolve during the binding answers already-resolved and writes no second record", async () => {
     const dir = tempDir("resolved");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let nowMs = 10_000;
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => nowMs,
@@ -150,7 +150,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
       }, () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => nowMs,
           nonce: () => "allow-late",
           ref: "hold-1",
@@ -174,12 +173,11 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("a row whose time passes during the binding writes exactly one deny/expired record", async () => {
     const dir = tempDir("ttl");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let nowMs = 10_000;
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => nowMs,
@@ -194,7 +192,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
       }, () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => nowMs,
           nonce: () => "expire-1",
           ref: "hold-1",
@@ -218,11 +215,10 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("a body halted during the binding writes no allow", async () => {
     const dir = tempDir("halt");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -237,7 +233,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
       }, () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => Date.now(),
           nonce: () => "allow-halt",
           ref: "hold-1",
@@ -258,11 +253,10 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("a drain that loses the ledger lock during the binding writes nothing and leaves the command", async () => {
     const dir = tempDir("lock");
-    const setup = new FileLedger(dir);
+    const setup = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: setup,
         now: () => Date.now(),
@@ -277,10 +271,9 @@ describe("approval wait points", { concurrency: 1 }, () => {
     const beforeInputs = readFileSync(join(dir, "inputs.jsonl"), "utf8");
     const beforeApprovals = readFileSync(join(dir, "approvals.jsonl"), "utf8");
     const beforeDecisions = readFileSync(join(dir, "decisions.jsonl"), "utf8");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => Date.now(),
@@ -301,7 +294,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
             if (!defer || defer.claims.decision !== "defer") return { ok: false as const, reason: "unknown-ref" };
             return await approvePending({
               ledger,
-              recordSigner: RECORD_SIGNER,
               now: () => Date.now(),
               nonce: () => "allow-drain",
               ref: cmd.ref,
@@ -330,11 +322,10 @@ describe("approval wait points", { concurrency: 1 }, () => {
       await ledger.close();
       if (existsSync(join(dir, "ledger.lock"))) unlinkSync(join(dir, "ledger.lock"));
     }
-    const again = new FileLedger(dir);
+    const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxyAgain = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: again,
         now: () => Date.now(),
@@ -348,7 +339,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
           if (!defer || defer.claims.decision !== "defer") return { ok: false as const, reason: "unknown-ref" };
           return await approvePending({
             ledger: again,
-            recordSigner: RECORD_SIGNER,
             now: () => Date.now(),
             nonce: () => "allow-later",
             ref: cmd.ref,
@@ -370,12 +360,11 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("a proxy resolution queued between the binding and the write leaves one resolution record", async () => {
     const dir = tempDir("queued-resolve");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let nowMs = 10_000;
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => nowMs,
@@ -388,7 +377,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
       const inputsBefore = jsonl(join(dir, "inputs.jsonl")).length;
       const result = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => nowMs,
         nonce: () => "allow-late",
         ref: "hold-1",
@@ -417,14 +405,13 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("an approval expired between the retry read and the proxy write leaves one expired record", async () => {
     const dir = tempDir("retry-write");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let nowMs = 10_000;
     let holdDone = false;
     let retryIdentity = 0;
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => nowMs,
@@ -438,7 +425,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
             assert.ok(defer);
             await approvePending({
               ledger,
-              recordSigner: RECORD_SIGNER,
               now: () => nowMs,
               nonce: () => "expire-op",
               ref: "hold-1",
@@ -469,14 +455,13 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("a ledger with no exclusive still leaves one expired when both sides expire the same hold", async () => {
     const dir = tempDir("no-exclusive");
-    const inner = new FileLedger(dir);
+    const inner = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     inner.effectSigner = EFFECT_SIGNER;
     const ledger = new NoExclusive(inner);
     let nowMs = 10_000;
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         inputsLog: inputsLogFor(inner),
@@ -494,16 +479,15 @@ describe("approval wait points", { concurrency: 1 }, () => {
       });
       let appends = 0;
       const orig = ledger.appendDecisionChained.bind(ledger);
-      ledger.appendDecisionChained = async (build, inputs) => {
+      ledger.appendDecisionChained = async (profile, entry, build) => {
         appends += 1;
         if (appends === 1) await held;
-        return orig(build, inputs);
+        return orig(profile, entry, build);
       };
       const inputsBefore = jsonl(join(dir, "inputs.jsonl")).length;
       const retry = proxy.call(putCall, principal);
       const approve = approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => nowMs,
         nonce: () => "expire-op",
         ref: "hold-1",
@@ -535,11 +519,10 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("two approvals of the same ref at once write exactly one allow", async () => {
     const dir = tempDir("twice");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -552,7 +535,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
       const approve = (nonce: string) =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => Date.now(),
           nonce: () => nonce,
           ref: "hold-1",
@@ -573,11 +555,10 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("the same queued command applied twice writes one record", async () => {
     const dir = tempDir("cmd-twice");
-    const setup = new FileLedger(dir);
+    const setup = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger: setup,
         now: () => Date.now(),
@@ -599,7 +580,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
     const applyOnce = async (ledger: FileLedger) => {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -613,7 +593,6 @@ describe("approval wait points", { concurrency: 1 }, () => {
           if (!defer || defer.claims.decision !== "defer") return { ok: false as const, reason: "unknown-ref" };
           return await approvePending({
             ledger,
-            recordSigner: RECORD_SIGNER,
             now: () => Date.now(),
             nonce: () => "allow-cmd",
             ref: queued.ref,
@@ -628,14 +607,14 @@ describe("approval wait points", { concurrency: 1 }, () => {
         ledger,
       );
     };
-    const first = new FileLedger(dir);
+    const first = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       await applyOnce(first);
     } finally {
       await first.close();
     }
     writeFileSync(join(dir, "approval-commands.jsonl"), `${JSON.stringify(cmd)}\n`);
-    const second = new FileLedger(dir);
+    const second = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       await applyOnce(second);
     } finally {
@@ -646,11 +625,10 @@ describe("approval wait points", { concurrency: 1 }, () => {
 
   it("a file that grows during the binding read is answered from the returned bytes", async () => {
     const dir = tempDir("grow");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify({ ...POLICY, approvalTtlMs: 86_400_000 })),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

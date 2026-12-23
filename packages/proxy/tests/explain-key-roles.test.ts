@@ -149,11 +149,10 @@ async function writeSoundLedger(
   const recordSigner = opts?.recordSigner ?? KEY_R;
   const effectSigner = opts?.effectSigner ?? recordSigner;
   const checkpointSigner = opts?.checkpointSigner === undefined ? KEY_W : opts.checkpointSigner;
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner });
   try {
     const proxy = createProxy({
       policy,
-      recordSigner,
       effectSigner,
       ledger,
       now: tickingNow(1_000, 10),

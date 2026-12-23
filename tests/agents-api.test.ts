@@ -13,14 +13,15 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { DecisionKind, SignedDecisionRecord } from "@cedulon/core";
+import type { DecisionKind } from "@cedulon/core";
 
 import { listen } from "../packages/body/src/server.ts";
 import { approvalsLogFor } from "../packages/proxy/src/approvals.ts";
 import { sha256Canonical } from "../packages/proxy/src/hash.ts";
-import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, ledgerFs } from "../packages/proxy/src/ledger.ts";
+import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import type { DecisionInputs } from "../packages/proxy/src/types.ts";
+import { RECORD_SIGNER, appendTestRecord } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -35,26 +36,21 @@ function inputsOf(brain: string, i: number): DecisionInputs {
   };
 }
 
-function record(i: number, brain: string, decision: DecisionKind, timestampMs: number, prev: string | null): SignedDecisionRecord {
+function record(i: number, brain: string, decision: DecisionKind, timestampMs: number): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: decision === "defer" ? "spend" : "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: sha256Canonical(inputsOf(brain, i)),
-      decision,
-      reasonCode: decision === "allow" ? "allow" : decision === "deny" ? "scope-missing" : "approval-required",
-      ref: `r-${i}`,
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs,
-      nonce: `n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-    encoding: "cose",
-    coseHex: i.toString(16).padStart(128, "0"),
+    decider: "verax-proxy",
+    subject: decision === "defer" ? "spend" : "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: sha256Canonical(inputsOf(brain, i)),
+    decision,
+    reasonCode: decision === "allow" ? "allow" : decision === "deny" ? "scope-missing" : "approval-required",
+    ref: `r-${i}`,
+    effectClass: "memory.get",
+    // A real signature: only an allow carries an effect hash.
+    effectHash: decision === "allow" ? "11".repeat(32) : null,
+    timestampMs,
+    nonce: `n-${i}`,
   };
 }
 
@@ -67,14 +63,12 @@ async function buildLedger(dir: string, rows: Fixture, pendingFor: { brain: stri
     const fh = await open(path, flags);
     return { write: (data: string) => fh.write(data), sync: async () => undefined, close: () => fh.close() };
   }) as unknown as typeof open;
-  const ledger = new FileLedger(dir);
-  const inputs = inputsLogFor(ledger);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   const approvals = approvalsLogFor(ledger);
   try {
     for (let i = 0; i < rows.length; i += 1) {
       const row = rows[i]!;
-      await inputs.append(`r-${i}`, inputsOf(row.brain, i));
-      await ledger.appendDecisionChained((prev) => record(i, row.brain, row.decision, row.atMs, prev));
+      await appendTestRecord(ledger, record(i, row.brain, row.decision, row.atMs), inputsOf(row.brain, i));
     }
     await approvals.append({
       ref: pendingFor.ref,

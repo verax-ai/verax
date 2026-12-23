@@ -6,8 +6,8 @@
  * directory. The test reads that directory itself. They are the only product
  * signatures in this suite that do not reach the main unit run's final check:
  * two of the STATUS examples would fail that check (one is unclassified, and
- * the verax.control record is signed at the proxy site, not the halt-resume
- * family's site), and the multiline result-class-block confirmation is
+ * the verax.control record is appended by the proxy, not by the halt-resume
+ * family's writer), and the multiline result-class-block confirmation is
  * unclassified.
  *
  * The parent counts every observation in the child's directory. An unexpected
@@ -23,13 +23,15 @@ import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { asArray, decodeCbor, isCborMap, mapGet } from "@cedulon/cose";
+import { signingCoverageMatrix } from "../packages/body/src/signing-coverage.ts";
+import { checkObservedCoverage } from "./signing-observe-check.ts";
 import { classifySignedBytes } from "./signing-observe-classify.ts";
 import { readObservations } from "./signing-observe-io.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const preload = pathToFileURL(join(root, "tests", "signing-observe-preload.mjs")).href;
 const child = join(root, "tests", "signing-observe-proxy-policy-child.ts");
-const PROXY_SIGN_PATH = "packages/proxy/src/proxy.ts";
+const LEDGER_SIGN_PATH = "packages/proxy/src/signing-profile.ts";
 
 type Case = {
   name: string;
@@ -88,10 +90,10 @@ describe("signing observe programmatic policy", () => {
       );
       for (const row of observed) {
         if (row.kind === "sign" && (row.product || row.ownerKind === "product")) {
-          assert.equal(row.owner?.path, PROXY_SIGN_PATH, JSON.stringify({ owner: row.owner, recordType: row.recordType }));
+          assert.equal(row.owner?.path, LEDGER_SIGN_PATH, JSON.stringify({ owner: row.owner, recordType: row.recordType }));
         }
       }
-      const productSigns = observed.filter((row) => row.kind === "sign" && row.owner?.path === PROXY_SIGN_PATH);
+      const productSigns = observed.filter((row) => row.kind === "sign" && row.owner?.path === LEDGER_SIGN_PATH);
       assert.equal(observed.length, CASES.length, JSON.stringify(observed.map((row) => [row.kind, row.ownerKind, row.owner?.path, row.recordType])));
       assert.equal(productSigns.length, CASES.length, JSON.stringify(productSigns.map((row) => row.recordType)));
       const files = readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
@@ -116,7 +118,32 @@ describe("signing observe programmatic policy", () => {
           callers: row.callers,
         });
         assert.equal(classified.recordType, item.expect, JSON.stringify({ item, classified, observed: row.recordType }));
+        assert.deepEqual(row.decisionWriter, {
+          kind: "product",
+          writer: "packages/proxy/src/proxy.ts:381",
+          hasResultOf: false,
+        });
       }
+      const checked = checkObservedCoverage(root, signingCoverageMatrix(), observed);
+      assert.equal(checked.ok, false);
+      assert.equal(
+        checked.failures.some(
+          (f) =>
+            f.reason === "proxy-module-unprepared" ||
+            f.reason === "proxy-module-load-missing" ||
+            f.reason === "decision-writer-unknown",
+        ),
+        false,
+        JSON.stringify(checked.failures),
+      );
+      const mismatches = checked.failures.filter((f) => f.reason === "decision-writer-mismatch");
+      assert.deepEqual(
+        mismatches.flatMap((f) => f.missingRecordTypes).sort(),
+        ["halt-resume-control", "result-decision"],
+        JSON.stringify(mismatches),
+      );
+      const unclassified = checked.failures.filter((f) => f.reason === "unclassified-signature");
+      assert.equal(unclassified.length, 2, JSON.stringify(unclassified));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

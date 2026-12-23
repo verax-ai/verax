@@ -14,12 +14,12 @@ import {
   totalsFromDecisionRecords,
   type SignedCheckpoint,
 } from "@cedulon/checkpoint";
-import { decisionRecordHash, signDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
+import { decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "../src/hash.ts";
 import { FileLedger } from "../src/ledger.ts";
 import { verifyLedger } from "../src/verify-ledger.ts";
-import { RECORD_SIGNER } from "./helpers.ts";
+import { RECORD_SIGNER, ROW_PLACED_BY_TEST, appendTestRecord } from "./helpers.ts";
 
 const golden = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "ledger-golden");
 
@@ -98,33 +98,25 @@ describe("verifyLedger inputs rows", () => {
 
   it("two records under one ref each need a row of their own", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-verify-inputs-ref-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const first = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [], n: 1 };
       const second = { ...first, n: 2 };
       for (const [i, inputs] of [first, second].entries()) {
-        appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: "shared", inputs })}\n`);
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.get",
-              requestHash: sha256Canonical({ name: "memory.get", n: i }),
-              policyHash: sha256Canonical({ policy: 1 }),
-              inputsHash: sha256Canonical(inputs),
-              decision: "deny",
-              reasonCode: "no-rule",
-              ref: "shared",
-              effectHash: null,
-              effectClass: "memory.get",
-              timestampMs: 10 + i,
-              nonce: `shared-${i}`,
-              prevRecordHash: prev,
-            },
-            RECORD_SIGNER.privateKeyPem,
-            RECORD_SIGNER.publicKeyPem,
-          ),
-        );
+        await appendTestRecord(ledger, {
+          decider: "verax-proxy",
+          subject: "memory.get",
+          requestHash: sha256Canonical({ name: "memory.get", n: i }),
+          policyHash: sha256Canonical({ policy: 1 }),
+          inputsHash: sha256Canonical(inputs),
+          decision: "deny",
+          reasonCode: "no-rule",
+          ref: "shared",
+          effectHash: null,
+          effectClass: "memory.get",
+          timestampMs: 10 + i,
+          nonce: `shared-${i}`,
+        }, inputs);
       }
       const both = await verifyLedger(dir);
       assert.equal(both.ok, true, JSON.stringify(both.problems));
@@ -146,32 +138,25 @@ ${rows[0]}
 
   it("one row cannot answer for two records that carry the same inputsHash", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-verify-inputs-same-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const inputs = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [] };
       appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: "same", inputs })}\n`);
       for (const i of [0, 1]) {
-        await ledger.appendDecisionChained((prev) =>
-          signDecisionRecord(
-            {
-              decider: "verax-proxy",
-              subject: "memory.get",
-              requestHash: sha256Canonical({ name: "memory.get", n: i }),
-              policyHash: sha256Canonical({ policy: 1 }),
-              inputsHash: sha256Canonical(inputs),
-              decision: "deny",
-              reasonCode: "no-rule",
-              ref: "same",
-              effectHash: null,
-              effectClass: "memory.get",
-              timestampMs: 10 + i,
-              nonce: `same-${i}`,
-              prevRecordHash: prev,
-            },
-            RECORD_SIGNER.privateKeyPem,
-            RECORD_SIGNER.publicKeyPem,
-          ),
-        );
+        await appendTestRecord(ledger, {
+          decider: "verax-proxy",
+          subject: "memory.get",
+          requestHash: sha256Canonical({ name: "memory.get", n: i }),
+          policyHash: sha256Canonical({ policy: 1 }),
+          inputsHash: sha256Canonical(inputs),
+          decision: "deny",
+          reasonCode: "no-rule",
+          ref: "same",
+          effectHash: null,
+          effectClass: "memory.get",
+          timestampMs: 10 + i,
+          nonce: `same-${i}`,
+        }, inputs, ROW_PLACED_BY_TEST);
       }
       const result = await verifyLedger(dir);
       assert.equal(result.ok, false);
@@ -231,32 +216,23 @@ ${rows[0]}
   });
 });
 
-/** A deny record at `ts` under ref `ref`, with its inputs row written first, as the body does. */
+/** A deny record at `ts` under ref `ref`. The seam writes its inputs row first, as the body's writers do. */
 async function appendDeny(dir: string, ledger: FileLedger, ref: string, ts: number): Promise<SignedDecisionRecord> {
   const inputs = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [], ref };
-  appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref, inputs })}
-`);
-  await ledger.appendDecisionChained((prev) =>
-    signDecisionRecord(
-      {
-        decider: "verax-proxy",
-        subject: "memory.get",
-        requestHash: sha256Canonical({ name: "memory.get", ref }),
-        policyHash: sha256Canonical({ policy: 1 }),
-        inputsHash: sha256Canonical(inputs),
-        decision: "deny",
-        reasonCode: "no-rule",
-        ref,
-        effectHash: null,
-        effectClass: "memory.get",
-        timestampMs: ts,
-        nonce: ref,
-        prevRecordHash: prev,
-      },
-      RECORD_SIGNER.privateKeyPem,
-      RECORD_SIGNER.publicKeyPem,
-    ),
-  );
+  await appendTestRecord(ledger, {
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: sha256Canonical({ name: "memory.get", ref }),
+    policyHash: sha256Canonical({ policy: 1 }),
+    inputsHash: sha256Canonical(inputs),
+    decision: "deny",
+    reasonCode: "no-rule",
+    ref,
+    effectHash: null,
+    effectClass: "memory.get",
+    timestampMs: ts,
+    nonce: ref,
+  }, inputs);
   return records(dir).at(-1)!;
 }
 
@@ -279,7 +255,7 @@ const ZERO = { allow: "0", deny: "0", defer: "0" };
 describe("verifyLedger checkpoint count and head", () => {
   async function withLedger(fn: (dir: string, ledger: FileLedger) => Promise<void>): Promise<void> {
     const dir = mkdtempSync(join(tmpdir(), "verax-verify-head-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       await fn(dir, ledger);
     } finally {
@@ -382,32 +358,24 @@ describe("verifyLedger checkpoint totals", () => {
 
   it("a record appended after the checkpoint with a time inside its window does not change what it counted", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-verify-totals-late-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const append = async (i: number) => {
       const inputs = { principal: { brain: "brain-1", scopes: ["verax:read"] }, inputs: [], n: i };
-      appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: `late-${i}`, inputs })}\n`);
-      await ledger.appendDecisionChained((prev) =>
-        signDecisionRecord(
-          {
-            decider: "verax-proxy",
-            subject: "memory.get",
-            requestHash: sha256Canonical({ name: "memory.get", n: i }),
-            policyHash: sha256Canonical({ policy: 1 }),
-            inputsHash: sha256Canonical(inputs),
-            decision: "deny",
-            reasonCode: "no-rule",
-            ref: `late-${i}`,
-            effectHash: null,
-            effectClass: "memory.get",
-            // Both calls took their time before either was written.
-            timestampMs: 10,
-            nonce: `late-${i}`,
-            prevRecordHash: prev,
-          },
-          RECORD_SIGNER.privateKeyPem,
-          RECORD_SIGNER.publicKeyPem,
-        ),
-      );
+      await appendTestRecord(ledger, {
+        decider: "verax-proxy",
+        subject: "memory.get",
+        requestHash: sha256Canonical({ name: "memory.get", n: i }),
+        policyHash: sha256Canonical({ policy: 1 }),
+        inputsHash: sha256Canonical(inputs),
+        decision: "deny",
+        reasonCode: "no-rule",
+        ref: `late-${i}`,
+        effectHash: null,
+        effectClass: "memory.get",
+        // Both calls took their time before either was written.
+        timestampMs: 10,
+        nonce: `late-${i}`,
+      }, inputs);
     };
     try {
       await append(0);

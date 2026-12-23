@@ -27,10 +27,9 @@ async function inner(call: ToolCall): Promise<ToolResult> {
 
 /** 3 allow, 2 deny, 1 throw. Fixed now and nonce sequences. */
 export async function runGoldenScenario(dir: string): Promise<FileLedger> {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(10, 10),

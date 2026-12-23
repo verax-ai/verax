@@ -17,10 +17,9 @@ const policy = loadPolicy(
 describe("B2 deny leaves no effect", () => {
   it("does not call inner, writes one deny record with a ref, verifies", async () => {
     let innerCalls = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

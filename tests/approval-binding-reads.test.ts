@@ -122,11 +122,10 @@ function countLedgerReads(): {
 describe("approval binding reads", { concurrency: 1 }, () => {
   it("one approvePending call reads decisions.jsonl and inputs.jsonl once each for the binding", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-bind-reads-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -146,7 +145,6 @@ describe("approval binding reads", { concurrency: 1 }, () => {
       try {
         const result = await approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => Date.now(),
           nonce: () => "allow-read",
           ref: "hold-read",
@@ -169,11 +167,10 @@ describe("approval binding reads", { concurrency: 1 }, () => {
 
   it("a repeated member name on a line that is not the approved ref still stops the approval", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-bind-repeat-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -194,7 +191,6 @@ describe("approval binding reads", { concurrency: 1 }, () => {
         () =>
           approvePending({
             ledger,
-            recordSigner: RECORD_SIGNER,
             now: () => Date.now(),
             nonce: () => "allow-repeat",
             ref: "hold-repeat",
@@ -213,11 +209,10 @@ describe("approval binding reads", { concurrency: 1 }, () => {
 
   it("a multibyte decision file ends the first binding batch at 256 KiB of UTF-8", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-bind-utf8-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

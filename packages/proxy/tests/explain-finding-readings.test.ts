@@ -243,13 +243,12 @@ function readJsonl<T>(path: string): T[] {
 }
 
 async function writeEx2Ledger(dir: string, fromMs = 0): Promise<void> {
-  const fl = new FileLedger(dir);
+  const fl = new FileLedger(dir, { recordSigner: KEY_R });
   try {
     const clock = [1000, 1000, 1010, 1100, 1100, 1110, 1200, 1200, 1210].map((ms) => fromMs + ms);
     const nonces = ["c1", "s1", "c2", "s2", "c3", "s3"];
     const proxy = createProxy({
       policy: POLICY,
-      recordSigner: KEY_R,
       effectSigner: KEY_X,
       ledger: fl,
       now: () => {

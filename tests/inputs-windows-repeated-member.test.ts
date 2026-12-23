@@ -208,26 +208,20 @@ function toolIsError(json: Record<string, unknown> | null): boolean {
   return result?.isError === true;
 }
 
-function record(i: number, prev: string | null): SignedDecisionRecord {
+function recordClaims(i: number) {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: sha256Canonical(sampleInputs(`r-${i}`)),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: `r-${i}`,
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs: BASE_MS + i * 1000,
-      nonce: `n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-    encoding: "cose",
-    coseHex: i.toString(16).padStart(128, "0"),
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: sha256Canonical(sampleInputs(`r-${i}`)),
+    decision: "allow" as const,
+    reasonCode: "allow",
+    ref: `r-${i}`,
+    effectClass: "memory.get",
+    effectHash: "11".repeat(32),
+    timestampMs: BASE_MS + i * 1000,
+    nonce: `n-${i}`,
   };
 }
 
@@ -305,11 +299,10 @@ function a998d3eEffectsWindow(dir: string, fromMs: number, toMs: number): Ledger
 
 async function holdPut(dir: string, ref: string): Promise<void> {
   const signers = loadOrCreateSigners(dir);
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -584,12 +577,18 @@ describe("the inputs log and the window readers at a repeated member name", { co
   it("clean files keep the a998d3e window answers; a repeated-member line is left out and counted apart", async () => {
     const n = 40;
     const dir = tempDir("window-shape");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const inputs = inputsLogFor(ledger);
     try {
       for (let i = 0; i < n; i += 1) {
-        await inputs.append(`r-${i}`, sampleInputs(`r-${i}`));
-        await ledger.appendDecisionChained((prev) => record(i, prev));
+        const inp = sampleInputs(`r-${i}`);
+        const profile = ledger.signingProfile();
+        const inputsHash = profile.digest(inp);
+        await ledger.appendDecisionChained(
+          profile,
+          { ref: `r-${i}`, inputs: inp, inputsHash, inputsLog: inputs },
+          () => recordClaims(i),
+        );
         await ledger.appendEffect(
           {
             ref: `r-${i}`,
@@ -658,11 +657,17 @@ describe("the inputs log and the window readers at a repeated member name", { co
     const seekDir = tempDir("seek");
     const tailDir = tempDir("tail");
     const build = async (dir: string): Promise<FileLedger> => {
-      const ledger = new FileLedger(dir);
+      const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       const inputs = inputsLogFor(ledger);
       for (let i = 0; i < n; i += 1) {
-        await inputs.append(`r-${i}`, sampleInputs(`r-${i}`));
-        await ledger.appendDecisionChained((prev) => record(i, prev));
+        const inp = sampleInputs(`r-${i}`);
+        const profile = ledger.signingProfile();
+        const inputsHash = profile.digest(inp);
+        await ledger.appendDecisionChained(
+          profile,
+          { ref: `r-${i}`, inputs: inp, inputsHash, inputsLog: inputs },
+          () => recordClaims(i),
+        );
         await ledger.appendEffect(
           {
             ref: `r-${i}`,
@@ -801,11 +806,10 @@ describe("the inputs log and the window readers at a repeated member name", { co
   it("an inputs read error in the approval queue poisons the command and the queue goes on", async () => {
     const dir = tempDir("queue");
     const policy = loadPolicy(JSON.stringify(APPROVE_POLICY));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

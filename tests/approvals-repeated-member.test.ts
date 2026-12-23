@@ -247,11 +247,10 @@ function doorCall(
 
 async function holdPut(dir: string, ref: string): Promise<void> {
   const signers = loadOrCreateSigners(dir);
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),
@@ -352,12 +351,11 @@ describe("the approvals log and the approval command queue stop on a repeated me
   it("a repeated-member command is poisoned with the name, never applied, and the next command is applied", async () => {
     const dir = tempDir("queue");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     try {
       const ids = ["hold-a", "hold-b", "allow-b", "get-1"];
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => Date.now(),

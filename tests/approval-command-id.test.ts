@@ -22,6 +22,7 @@ import {
   type ApprovalCommand,
 } from "../packages/proxy/src/approvals.ts";
 import { sha256Canonical } from "../packages/proxy/src/hash.ts";
+import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -29,6 +30,7 @@ import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const approvalsUrl = pathToFileURL(join(root, "packages/proxy/src/approvals.ts")).href;
+const inputsUrl = pathToFileURL(join(root, "packages/proxy/src/inputs.ts")).href;
 const ledgerUrl = pathToFileURL(join(root, "packages/proxy/src/ledger.ts")).href;
 const proxyUrl = pathToFileURL(join(root, "packages/proxy/src/proxy.ts")).href;
 const policyUrl = pathToFileURL(join(root, "packages/proxy/src/policy.ts")).href;
@@ -150,11 +152,10 @@ function captureStderr(): { text: () => string; restore: () => void } {
 }
 
 async function holdRef(dir: string, ref: string): Promise<void> {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => Date.now(),
@@ -169,11 +170,10 @@ async function holdRef(dir: string, ref: string): Promise<void> {
 
 async function drainQueuedLine(dir: string, line: string): Promise<void> {
   writeFileSync(join(dir, "approval-commands.jsonl"), `${line}\n`);
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => Date.now(),
@@ -187,7 +187,6 @@ async function drainQueuedLine(dir: string, line: string): Promise<void> {
         if (!defer) return { ok: false as const, reason: "unknown-ref" };
         return await approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => Date.now(),
           nonce: () => `n-${Math.random().toString(16).slice(2)}`,
           ref: queued.ref,
@@ -216,32 +215,30 @@ async function plantCommandRecord(
 ): Promise<void> {
   const inputs = {
     principal: { brain: "brain-1", scopes: ["verax:memory"] },
-    inputs: [] as unknown[],
+    inputs: [],
     approver: { id: "op", via: "cli" as const, resolves: row.resolves },
   };
-  appendFileSync(join(dir, "inputs.jsonl"), `${JSON.stringify({ ref: row.id, inputs })}\n`);
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
-    await ledger.appendDecisionChained((prev) =>
-      signDecisionRecord(
-        {
-          decider: "verax-operator",
-          subject: row.subject,
-          requestHash: row.requestHash,
-          policyHash: row.policyHash,
-          inputsHash: sha256Canonical(inputs),
-          decision: "allow",
-          reasonCode: "approved-by-operator",
-          ref: row.id,
-          effectHash: sha256Canonical({ tool: row.subject, arguments: {} }),
-          effectClass: row.subject,
-          timestampMs: Date.now(),
-          nonce: row.id,
-          prevRecordHash: prev,
-        },
-        RECORD_SIGNER.privateKeyPem,
-        RECORD_SIGNER.publicKeyPem,
-      ),
+    const profile = ledger.signingProfile();
+    const inputsHash = profile.digest(inputs);
+    await ledger.appendDecisionChained(
+      profile,
+      { ref: row.id, inputs, inputsHash },
+      () => ({
+        decider: "verax-operator",
+        subject: row.subject,
+        requestHash: row.requestHash,
+        policyHash: row.policyHash,
+        inputsHash,
+        decision: "allow",
+        reasonCode: "approved-by-operator",
+        ref: row.id,
+        effectHash: profile.digest({ tool: row.subject, arguments: {} }),
+        effectClass: row.subject,
+        timestampMs: Date.now(),
+        nonce: row.id,
+      }),
     );
   } finally {
     await ledger.close();
@@ -260,11 +257,10 @@ async function deferOf(dir: string, ref: string): Promise<{ subject: string; req
 }
 
 async function holdAndQueue(dir: string, ref: string, ttlMs = 86_400_000): Promise<void> {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify({ ...APPROVE_POLICY, approvalTtlMs: ttlMs })),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => Date.now(),
@@ -280,6 +276,7 @@ async function holdAndQueue(dir: string, ref: string, ttlMs = 86_400_000): Promi
 
 const CHILD_DRAIN = `
 const { FileLedger } = await import(${JSON.stringify(ledgerUrl)});
+const { inputsLogFor } = await import(${JSON.stringify(inputsUrl)});
 const { drainApprovalCommands, approvalsLogFor, approvePending } = await import(${JSON.stringify(approvalsUrl)});
 const { loadPolicy } = await import(${JSON.stringify(policyUrl)});
 const { createProxy } = await import(${JSON.stringify(proxyUrl)});
@@ -289,7 +286,7 @@ const crash = process.env.CRASH_AT;
 const refuse = process.env.MODEL_REFUSE === "1";
 const ttl = Number(process.env.TTL_MS ?? "86400000");
 const nowMs = Number(process.env.NOW_MS ?? String(Date.now()));
-const ledger = new FileLedger(dir);
+const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
 const proxy = createProxy({
   policy: loadPolicy(JSON.stringify({
     version: 1,
@@ -297,7 +294,6 @@ const proxy = createProxy({
     approvalTtlMs: ttl,
     rules: [{ id: "memory-put-approve", tool: "memory.put", requires: ["verax:memory"], mode: "approve", text: "Writes need operator approval." }],
   })),
-  recordSigner: RECORD_SIGNER,
   effectSigner: EFFECT_SIGNER,
   ledger,
   now: () => nowMs,
@@ -305,6 +301,15 @@ const proxy = createProxy({
   inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
   ...(refuse ? { modelIdentity: async () => ({ id: "m", digest: null, source: "declared", refusal: "model-pin-invalid:m" }) } : {}),
 });
+if (crash === "after-inputs") {
+  const log = inputsLogFor(ledger);
+  const origAppend = log.append.bind(log);
+  log.append = async (...args) => {
+    await origAppend(...args);
+    process.stdout.write("crash-after-inputs\\n");
+    process.exit(1);
+  };
+}
 if (crash === "before-decision" || crash === "after-decision") {
   const origExclusive = ledger.exclusive.bind(ledger);
   ledger.exclusive = async (fn) => origExclusive(async (writer) => {
@@ -314,11 +319,12 @@ if (crash === "before-decision" || crash === "after-decision") {
         process.stdout.write("crash-before-decision\\n");
         process.exit(1);
       }
-      await origAppend(...args);
+      const res = await origAppend(...args);
       if (crash === "after-decision") {
         process.stdout.write("crash-after-decision\\n");
         process.exit(1);
       }
+      return res;
     };
     return fn(writer);
   });
@@ -328,7 +334,6 @@ await drainApprovalCommands(dir, async (cmd) => {
   if (!defer) return;
   await approvePending({
     ledger,
-    recordSigner: RECORD_SIGNER,
     now: () => nowMs,
     nonce: () => "nonce-" + Math.random().toString(16).slice(2),
     ref: cmd.ref,
@@ -356,11 +361,10 @@ async function crashDrain(dir: string, crash: string, extra: Record<string, stri
 }
 
 async function finishDrain(dir: string, extra: { refuse?: boolean; nowMs?: number; ttlMs?: number } = {}): Promise<void> {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy(JSON.stringify({ ...APPROVE_POLICY, approvalTtlMs: extra.ttlMs ?? 86_400_000 })),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => extra.nowMs ?? Date.now(),
@@ -394,7 +398,6 @@ async function approvePendingSafe(
   const { approvePending } = await import("../packages/proxy/src/approvals.ts");
   await approvePending({
     ledger,
-    recordSigner: RECORD_SIGNER,
     now: () => extra.nowMs ?? Date.now(),
     nonce: () => `n-${Math.random().toString(16).slice(2)}`,
     ref: cmd.ref,
@@ -463,6 +466,27 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
     assert.equal(allows.length, 1);
   });
 
+  it("a crash between the inputs row and the decision lets the next drain write the decision once", async () => {
+    const dir = tempDir("inputs");
+    await holdAndQueue(dir, "hold-inputs");
+    const rows = () => readFileSync(join(dir, "inputs.jsonl"), "utf8").trim().split("\n").length;
+    const held = rows();
+    await crashDrain(dir, "after-inputs");
+    assert.equal(rows(), held + 1, "the inputs row of the allow is on disk");
+    assert.equal(decisionsOf(dir).filter((row) => row.decision === "allow").length, 0);
+    await finishDrain(dir);
+    const allows = decisionsOf(dir).filter((row) => row.reasonCode === "approved-by-operator");
+    assert.equal(allows.length, 1);
+    const ledger = new FileLedger(dir);
+    try {
+      const allow = (await ledger.decisions()).find((row) => row.claims.reasonCode === "approved-by-operator")!;
+      const row = await inputsLogFor(ledger).get(allow.claims.ref!);
+      assert.equal(sha256Canonical(row), allow.claims.inputsHash);
+    } finally {
+      await ledger.close();
+    }
+  });
+
   it("a crash after an allow and before the rest-write writes no second allow", async () => {
     const dir = tempDir("allow");
     await holdAndQueue(dir, "hold-allow");
@@ -493,11 +517,10 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
 
   it("two queued commands for the same request are each handled as their own command", async () => {
     const dir = tempDir("two-cmd");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -556,7 +579,7 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
   it("a failed rest-write after apply does not write a second record on the next drain", async () => {
     const dir = tempDir("rest-write");
     await holdAndQueue(dir, "hold-rest");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const orig = approvalFs.writeFileAtomic;
     approvalFs.writeFileAtomic = () => {
       throw new Error("rest-write");
@@ -564,7 +587,6 @@ describe("queued approval command ids", { concurrency: 1 }, () => {
     try {
       const proxy = createProxy({
         policy: loadPolicy(JSON.stringify(APPROVE_POLICY)),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),

@@ -20,7 +20,7 @@ const REF = "dup-ref";
  */
 async function ledgerThatRefusedADuplicate(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), "verax-dup-verify-"));
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     const proxy = createProxy({
       policy: loadPolicy({
@@ -28,7 +28,6 @@ async function ledgerThatRefusedADuplicate(): Promise<string> {
         default: "deny",
         rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -119,11 +118,10 @@ describe("verifyLedger — duplicate-effect", () => {
 describe("verifyLedger — effect hash binding", () => {
   it("rejects a correctly signed effect whose effectHash is not its decision's", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-hash-verify-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy({ version: 1, default: "deny", rules: [] }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),

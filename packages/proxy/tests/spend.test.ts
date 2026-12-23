@@ -103,10 +103,9 @@ describe("spend policy and authorize-once", () => {
       { args: { ...spendArgs, payee: "other" }, code: "spend-payee" },
     ];
     for (const c of cases) {
-      const ledger = new MemoryLedger();
+      const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
       const proxy = createProxy({
         policy: loadPolicy(SPEND_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -123,10 +122,9 @@ describe("spend policy and authorize-once", () => {
       assert.equal(rec.claims.reasonCode, c.code);
       assert.equal(typeof rec.coseHex, "string");
     }
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: loadPolicy(SPEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -138,12 +136,11 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("passing checks defer and pending counts toward the daily cap", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow(Date.UTC(2026, 8, 6, 12), 10);
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy(SPEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now,
@@ -167,7 +164,7 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("p: spend retry after a missing effect is spend-reauth-required and does not run inner", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     let inner = 0;
     const orig = ledger.appendEffect.bind(ledger);
@@ -181,7 +178,6 @@ describe("spend policy and authorize-once", () => {
     };
     const proxy = createProxy({
       policy: loadPolicy(SPEND_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now,
@@ -197,7 +193,6 @@ describe("spend policy and authorize-once", () => {
       () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now,
           nonce: queuedNonce(["a1"]),
           ref: "p1",
@@ -221,7 +216,7 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("q: memory.put still re-runs inner when the effect row is missing", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     let inner = 0;
     const orig = ledger.appendEffect.bind(ledger);
@@ -248,7 +243,6 @@ describe("spend policy and authorize-once", () => {
           },
         ],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now,
@@ -265,7 +259,6 @@ describe("spend policy and authorize-once", () => {
     await proxy.call(call, { brain: "brain-1", scopes: new Set(["verax:memory"]) });
     await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now,
       nonce: queuedNonce(["aq"]),
       ref: "q1",
@@ -284,12 +277,11 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("r: FileLedger approve writes a spend effect and retry replays", async () => {
-    for (const ledger of [new MemoryLedger(), new FileLedger(mkdtempSync(join(tmpdir(), "verax-spend-file-")))]) {
+    for (const ledger of [new MemoryLedger({ recordSigner: RECORD_SIGNER }), new FileLedger(mkdtempSync(join(tmpdir(), "verax-spend-file-")), { recordSigner: RECORD_SIGNER })]) {
       const now = tickingNow();
       let inner = 0;
       const proxy = createProxy({
         policy: loadPolicy(SPEND_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now,
@@ -303,7 +295,6 @@ describe("spend policy and authorize-once", () => {
         await proxy.call({ name: "spend", arguments: { ...spendArgs, _ref: "r1" } }, payer);
         const approved = await approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now,
           nonce: queuedNonce(["ra1"]),
           ref: "r1",
@@ -401,12 +392,11 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("an approved spend keeps its daily count after the ttl", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const proxy = createProxy({
       policy: capPolicy(),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -420,7 +410,6 @@ describe("spend policy and authorize-once", () => {
     assert.match(first.content[0]?.text ?? "", /deferred:approval-required:s1/);
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => t,
       nonce: queuedNonce(["allow-s1"]),
       ref: "s1",
@@ -445,7 +434,7 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("an approved spend with no effect stays in the budget after the ttl", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const orig = ledger.appendEffect.bind(ledger);
@@ -454,7 +443,6 @@ describe("spend policy and authorize-once", () => {
     };
     const proxy = createProxy({
       policy: capPolicy(),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,
@@ -470,7 +458,6 @@ describe("spend policy and authorize-once", () => {
       () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => t,
           nonce: queuedNonce(["allow-s1"]),
           ref: "s1",
@@ -496,12 +483,11 @@ describe("spend policy and authorize-once", () => {
   });
 
   it("a pending spend past the ttl expires and stops counting", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let t = 10_000;
     let ran = 0;
     const proxy = createProxy({
       policy: capPolicy(),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => t,

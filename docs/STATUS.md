@@ -2297,6 +2297,57 @@ refusal on class name alone, so a real tool named `duplicate-effect`
 can accumulate two rows for one allow. Guards: `explain-key-roles`,
 `explain-finding-readings`, `explain-audit-context`.
 
+## One signing seam for decision writers — unreleased
+
+Every decision writer — the proxy, operator approvals (allow, model
+refusal and expiry), halt/resume control sync, operator passkey removal
+sync, revocation sync and session taint clear — now signs decision
+records through one seam on the ledger (`signingProfile()` and
+`appendDecisionChained`), backed by `sealDecision`. The ledger holds
+the record key (`recordSigner`, or `loadRecordSigner` read only after
+the ledger lock is taken and the ledger is loaded), and no decision
+writer holds that key or calls `inputsLog.append` or
+`signDecisionRecord`. Inside the ledger's queue turn, the inputs row is
+written in the same turn as its decision record, after the profile,
+key, claims and inputs checks pass; an append one of those checks
+refuses writes nothing durable. A failure or a crash after the inputs
+row can leave a row no record names, which `verify` does not count as a
+fault. Inside one `exclusive` turn one append runs at a time: a second begun
+before the first has ended, or after the turn is over, is refused and
+writes nothing. A host that gives the proxy its own `inputsLog`
+answers for keeping the row: `verify` reports a record without one. The
+ledger stays classic (Ed25519 and SHA-256) and the files
+and line formats on disk do not change.
+
+A program that calls the package directly has to change. `createProxy`
+and `approvePending` no longer take `recordSigner`: the ledger takes it
+when it is constructed, and `FileLedger` takes `loadRecordSigner`
+instead (both together are refused). A ledger without a key opens and
+refuses to append a decision. `effectSigner` stays on `createProxy`.
+
+`appendDecision` is gone. `appendDecisionChained` takes the profile
+that `signingProfile()` answers, an entry (`ref`, `inputs`,
+`inputsHash` and optionally the `inputsLog` to write to) and a
+function that is given `prevRecordHash`, `profile` and `notBeforeMs`
+and returns unsigned claims. It answers the ref, the record hash and the
+profile. `inputsHash` is `profile.digest(inputs)`. The claims carry the
+entry's `ref` and `inputsHash`, a `requestHash` and a `policyHash` in
+the profile's form, and an `effectHash` in that form or null; anything
+else is refused. The ledger sets `prevRecordHash` itself.
+
+A program with its own `Ledger` has to add `signingProfile()` and this
+`appendDecisionChained`: refuse a profile that is no longer the
+ledger's, sign the record, write its inputs row and then the record. If
+it has `exclusive`, the writer it hands out needs both methods. A
+host's own `inputsLog.append` now runs inside the ledger's queue turn
+and is given the inputs hash as a third argument. Waiting there for
+another turn of the same ledger never ends, and an append through the
+writer of the current turn is refused. `verify` reads the inputs files
+in the ledger's directory, so a host's own log has to put the rows
+there. `FileLedger.noteInputs` takes the inputs hash as a third
+argument. Guard:
+`signing-seam`, `ledger-close`, `approve-cli`, `signing-coverage`.
+
 ## Memory commit and head hash schema — unreleased
 
 The memory store reader accepts `v: 2` commits and heads carrying `hashSchema`

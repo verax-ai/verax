@@ -259,7 +259,7 @@ describe("attack R14", () => {
   it("R14-3 an approved retry is checked against the inputs that were approved", async () => {
     const dir = ownerDir("verax-r14-3-");
     let nowMs = 1_000;
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy({
@@ -278,7 +278,6 @@ describe("attack R14", () => {
             },
           ],
         }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => nowMs,
@@ -305,7 +304,6 @@ describe("attack R14", () => {
       assert.ok(defer?.claims.ref);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => nowMs,
         nonce: () => "allow-1",
         ref: defer.claims.ref,
@@ -341,7 +339,7 @@ describe("attack R14", () => {
 
   it("R14-4 a call waiting in the admission queue is denied halted when the flag appears", async () => {
     const dir = ownerDir("verax-r14-4-");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let release = (): void => {};
     let started = false;
     try {
@@ -351,7 +349,6 @@ describe("attack R14", () => {
           default: "deny",
           rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
         }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -415,11 +412,10 @@ describe("attack R14", () => {
         },
       ],
     });
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let n = 0;
     const proxy = createProxy({
       policy: capped,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 1_000,
@@ -436,7 +432,6 @@ describe("attack R14", () => {
     assert.ok(defer?.claims.ref);
     const missing = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => 1_000,
       nonce: () => "allow-missing",
       ref: defer.claims.ref,
@@ -470,10 +465,9 @@ describe("attack R14", () => {
         },
       ],
     });
-    const ledger2 = new MemoryLedger();
+    const ledger2 = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy2 = createProxy({
       policy: openPolicy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger: ledger2,
       now: () => 1_000,
@@ -488,7 +482,6 @@ describe("attack R14", () => {
     assert.ok(defer2?.claims.ref);
     const opened = await approvePending({
       ledger: ledger2,
-      recordSigner: RECORD_SIGNER,
       now: () => 1_000,
       nonce: () => "allow-open",
       ref: defer2.claims.ref,
@@ -523,7 +516,7 @@ describe("attack R14", () => {
         },
       ],
     });
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     // "one" is asked for on day 0 and approved on day 1; "two" is asked for on day 1.
     // At the request, a pending row counts on the day it was created, so "two" defers.
     const DAY1 = 86_400_000 + 5_000;
@@ -531,7 +524,6 @@ describe("attack R14", () => {
     let n = 0;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => clock,
@@ -562,7 +554,6 @@ describe("attack R14", () => {
       () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => DAY1,
           nonce: () => "allow-one",
           ref: "one",
@@ -580,7 +571,6 @@ describe("attack R14", () => {
     approvals.updateStatus = real;
     const second = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => DAY1,
       nonce: () => "allow-two",
       ref: "two",
@@ -637,7 +627,7 @@ describe("attack R14", () => {
   it("R14-7 a repeated signed duplicate-effect row is counted once", async () => {
     const dir = ownerDir("verax-r14-7-");
     const ref = "dup-ref";
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy({
@@ -645,7 +635,6 @@ describe("attack R14", () => {
           default: "deny",
           rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
         }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 10,

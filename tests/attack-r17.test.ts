@@ -299,11 +299,10 @@ describe("attack R17", () => {
 
   it("R17-8 a pinned key that verified no row is source none", async () => {
     const dir = ownerDir("verax-r17-pin-");
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: loadPolicy(GET_POLICY),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_700_000_000_000,
@@ -331,10 +330,9 @@ describe("attack R17", () => {
   it("R17-9 a snapshot whose hash is not the file name is approve-policy-missing", async () => {
     const dir = ownerDir("verax-r17-policy-");
     const signers = loadOrCreateSigners(dir);
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
     const proxy = createProxy({
       policy: loadPolicy(spendDoc(false)),
-      recordSigner: signers.recordSigner,
       effectSigner: signers.effectSigner,
       ledger,
       now: () => Date.now(),

@@ -38,9 +38,8 @@ async function largeReportLedger(): Promise<string> {
   let n = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: signers.recordSigner,
     effectSigner: signers.effectSigner,
-    ledger: new FileLedger(dir),
+    ledger: new FileLedger(dir, { recordSigner: signers.recordSigner }),
     now: () => clock++,
     nonce: () => `n${n++}`,
     inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),

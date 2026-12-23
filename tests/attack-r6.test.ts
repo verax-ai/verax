@@ -139,10 +139,9 @@ describe("attack R6", () => {
       const ref = "spend-ref-2";
       // A held call: the gate lets these through, so a signed defer names them.
       const signers = loadOrCreateSigners(stateDir);
-      const ledger = new FileLedger(stateDir);
+      const ledger = new FileLedger(stateDir, { recordSigner: signers.recordSigner });
       const proxy = createProxy({
         policy: loadPolicy(SPEND_POLICY),
-        recordSigner: signers.recordSigner,
         effectSigner: signers.effectSigner,
         ledger,
         now: () => Date.now(),
@@ -173,13 +172,12 @@ describe("attack R6", () => {
   });
 
   it("R6-2 an approved retry does not run after the cited input has expired", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const versionHash = "ab".repeat(32);
     let nowMs = 1_000;
     let ran = 0;
     const proxy = createProxy({
       policy: loadPolicy(INPUT_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => nowMs,
@@ -208,7 +206,6 @@ describe("attack R6", () => {
     const defer = (await ledger.decisions())[0]!;
     const approved = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: () => nowMs,
       nonce: queuedNonce(["a1"]),
       ref: "r1",
@@ -248,11 +245,10 @@ describe("attack R6", () => {
       if (call.name === "memory.get" && !scopes.has("verax:read")) assert.notEqual(verdict.decision, "allow");
       if (verdict.decision !== "deny" || proxyDenies >= 12) continue;
       proxyDenies += 1;
-      const ledger = new MemoryLedger();
+      const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
       let ran = 0;
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => 1_000 + i,

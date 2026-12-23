@@ -25,10 +25,9 @@ function warningIds(result: Awaited<ReturnType<typeof explain>>): string[] {
 describe("explain guarantee and general warnings", () => {
   it("1: a solid deny with no pin is conditional and shows the issuer warning", async () => {
     delete process.env.VERAX_RECORD_PUBKEY_PIN;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -57,10 +56,9 @@ describe("explain guarantee and general warnings", () => {
 
   it("3: a foreign-key record against a pin is a finding", async () => {
     delete process.env.VERAX_RECORD_PUBKEY_PIN;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: EFFECT_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: EFFECT_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),

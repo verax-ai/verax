@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { canonical, signDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
+import { canonical, type SignedDecisionRecord } from "@cedulon/core";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 
@@ -22,6 +22,8 @@ import {
 import { haltBody, historyTail } from "../packages/body/src/halt.ts";
 import { removeCredential, saveCredential } from "../packages/body/src/operator-credentials.ts";
 import { EX_VERIFY_FAILED, runVerify } from "../packages/body/src/verify-cli.ts";
+import type { DecisionInputs } from "../packages/proxy/src/types.ts";
+import { appendTestRecord } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 import { assertWithSoftwarePasskey, mintSoftwarePasskey, type SoftwarePasskey } from "./software-passkey.ts";
 
@@ -341,19 +343,14 @@ describe("signed halt and resume over HTTP", () => {
         .find((rec) => rec.claims.ref === signedRow.ref);
       assert.ok(original);
       const { recordSigner } = loadOrCreateSigners(door.stateDir);
-      appendFileSync(
-        join(door.stateDir, "inputs.jsonl"),
-        `${JSON.stringify({ ref: "forged-copy", inputs: signedRow.inputs })}\n`,
-        "utf8",
-      );
-      const ledger = new FileLedger(door.stateDir);
+      // The seam writes the copied row under the new ref, then the record.
+      const ledger = new FileLedger(door.stateDir, { recordSigner });
       try {
-        await ledger.appendDecisionChained((prevRecordHash) =>
-          signDecisionRecord(
-            { ...original.claims, ref: "forged-copy", nonce: "forged-copy", prevRecordHash },
-            recordSigner.privateKeyPem,
-            recordSigner.publicKeyPem,
-          ),
+        const { prevRecordHash: _tail, ...claims } = original.claims;
+        await appendTestRecord(
+          ledger,
+          { ...claims, ref: "forged-copy", nonce: "forged-copy" },
+          signedRow.inputs as unknown as DecisionInputs,
         );
       } finally {
         ledger.close();

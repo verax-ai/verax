@@ -42,10 +42,9 @@ function policyV2(extra: Record<string, unknown> = {}, ruleExtra: Record<string,
 
 function harness(policy: ReturnType<typeof loadPolicy>, refs: string[]) {
   const received: ToolCall[] = [];
-  const ledger = new MemoryLedger();
+  const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(),
@@ -198,7 +197,6 @@ describe("data classes: the gate", () => {
     await proxy.call(call, P);
     await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: tickingNow(1_000),
       nonce: queuedNonce(["dc-allow"]),
       ref: "dc-approve",
@@ -278,7 +276,7 @@ describe("data classes: the gate", () => {
   it("a call approved before the policy masked a class is not forwarded raw after it does", async () => {
     // Security review of round 2: the retry after approval ran no gate, and a snapshot
     // without forwarded arguments dispatched the original ones.
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const received: ToolCall[] = [];
     const inner = async (call: ToolCall) => {
       received.push(structuredClone({ name: call.name, arguments: call.arguments }));
@@ -287,19 +285,19 @@ describe("data classes: the gate", () => {
     const rule = { id: "memory-put", tool: "memory.put", requires: ["verax:memory"], mode: "approve", text: "Writes need approval." };
     const before = createProxy({
       policy: loadPolicy(JSON.stringify({ version: 1, default: "deny", rules: [rule] })),
-      recordSigner: RECORD_SIGNER, effectSigner: EFFECT_SIGNER, ledger, now: tickingNow(), nonce: queuedNonce(["x"]), inner,
+      effectSigner: EFFECT_SIGNER, ledger, now: tickingNow(), nonce: queuedNonce(["x"]), inner,
     });
     const call = { name: "memory.put", arguments: { id: "n15", body: `mail ${EMAIL}`, _ref: "dc-policy-change" } };
     await before.call(call, P);
     await approvePending({
-      ledger, recordSigner: RECORD_SIGNER, now: tickingNow(1_000), nonce: queuedNonce(["dc-allow-2"]),
+      ledger, now: tickingNow(1_000), nonce: queuedNonce(["dc-allow-2"]),
       ref: "dc-policy-change", approverId: "op-1", via: "cli",
       policyHash: (await ledger.decisions())[0]!.claims.policyHash,
       approvals: before.approvals, inputsLog: before.inputsLog,
     });
     const after = createProxy({
       policy: loadPolicy(JSON.stringify({ version: 2, default: "deny", dataClasses: { email: "mask" }, rules: [rule] })),
-      recordSigner: RECORD_SIGNER, effectSigner: EFFECT_SIGNER, ledger, now: tickingNow(2_000), nonce: queuedNonce(["y", "z"]), inner,
+      effectSigner: EFFECT_SIGNER, ledger, now: tickingNow(2_000), nonce: queuedNonce(["y", "z"]), inner,
     });
     await after.call(call, P);
     const sent = JSON.stringify(received);
@@ -349,10 +347,10 @@ describe("data classes: the gate", () => {
 
   it("a class in _inputs never reaches the inputs log or the ledger", async () => {
     // A valid input reference, so the call reaches the record path instead of input-invalid.
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: policyV2(),
-      recordSigner: RECORD_SIGNER, effectSigner: EFFECT_SIGNER, ledger,
+      effectSigner: EFFECT_SIGNER, ledger,
       now: tickingNow(), nonce: queuedNonce(["r-meta-in1", "r-meta-in2"]),
       resolveInput: async () => ({ versionHash: "a".repeat(64), validFromMs: 0, validUntilMs: 9_999_999_999_999 }),
       inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
@@ -414,7 +412,7 @@ describe("data classes: the gate", () => {
   const fileProxy = (dir: string) =>
     createProxy({
       policy: policyV2(),
-      recordSigner: RECORD_SIGNER, effectSigner: EFFECT_SIGNER, ledger: new FileLedger(dir),
+      effectSigner: EFFECT_SIGNER, ledger: new FileLedger(dir, { recordSigner: RECORD_SIGNER }),
       now: tickingNow(), nonce: queuedNonce(["h1", "h2", "h3", "h4"]),
       resolveInput: async () => ({ versionHash: "a".repeat(64), validFromMs: 0, validUntilMs: 9_999_999_999_999 }),
       inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
@@ -490,7 +488,7 @@ describe("data classes: the gate", () => {
 
   it("a disk-low gate with a class in _inputs still throws LedgerDenyUnrecorded", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-dc-disk-order-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const orig = diskProbe.freeBytes;
     diskProbe.freeBytes = (probeDir) => (probeDir === dir ? 0 : orig(probeDir));
     const origAppend = ledger.appendDecisionChained.bind(ledger);
@@ -499,7 +497,6 @@ describe("data classes: the gate", () => {
     };
     const proxy = createProxy({
       policy: policyV2(),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -544,11 +541,10 @@ describe("data classes: the gate", () => {
 
   it("a deferred call stores the masked arguments, not the raw ones", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-dc-approve-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: policyV2({}, { mode: "approve" }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -569,12 +565,11 @@ describe("data classes: the gate", () => {
 
   it("editing forwardedArgs on a deferred call is hash-mismatch, not an allow of a different call", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-dc-bind-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const received: ToolCall[] = [];
     try {
       const proxy = createProxy({
         policy: policyV2({}, { mode: "approve" }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -606,7 +601,6 @@ describe("data classes: the gate", () => {
 
       const result = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(1_000),
         nonce: queuedNonce(["dc-bind-allow"]),
         ref: "dc-bind",
@@ -625,10 +619,9 @@ describe("data classes: the gate", () => {
   });
 
   it("an approval signs the class counts of the signed defer, not the approvals row's", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy: policyV2({}, { mode: "approve" }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -646,7 +639,6 @@ describe("data classes: the gate", () => {
     });
     const result = await approvePending({
       ledger,
-      recordSigner: RECORD_SIGNER,
       now: tickingNow(1_000),
       nonce: queuedNonce(["dc-counts-allow"]),
       ref: "dc-counts",
@@ -683,10 +675,9 @@ describe("data classes: the gate", () => {
         ],
       }),
     );
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => nowMs,
@@ -705,7 +696,6 @@ describe("data classes: the gate", () => {
     const approve = (ref: string) =>
       approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: () => nowMs,
         nonce: queuedNonce([`${ref}-allow`]),
         ref,
@@ -728,11 +718,10 @@ describe("data classes: the gate", () => {
 
   it("an inputs row appended after the defer does not unbind it: the raw row stays unbound", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-dc-loader-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: policyV2({}, { mode: "approve" }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -761,11 +750,10 @@ describe("data classes: the gate", () => {
   it("an approved call retried with no approvals row does not send the raw arguments", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-dc-norow-"));
     const raw = { id: "n-norow", body: `mail ${EMAIL}` };
-    let ledger = new FileLedger(dir);
+    let ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const first = createProxy({
         policy: policyV2({}, { mode: "approve" }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),
@@ -775,7 +763,6 @@ describe("data classes: the gate", () => {
       await first.call({ name: "memory.put", arguments: { ...raw, _ref: "dc-norow" } }, P);
       const approved = await approvePending({
         ledger,
-        recordSigner: RECORD_SIGNER,
         now: tickingNow(1_000),
         nonce: queuedNonce(["dc-norow-allow"]),
         ref: "dc-norow",
@@ -789,11 +776,10 @@ describe("data classes: the gate", () => {
       ledger.close();
       rmSync(join(dir, "approvals.jsonl"), { force: true });
 
-      ledger = new FileLedger(dir);
+      ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       const received: ToolCall[] = [];
       const relaxed = createProxy({
         policy: policyV2({ dataClasses: { email: "allow" } }, { mode: "approve" }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(2_000),
@@ -840,11 +826,10 @@ describe("data classes: the gate", () => {
 
   it("a deferred call takes amount, payee and currency from the forwarded arguments", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-dc-payee-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const proxy = createProxy({
         policy: policyV2({}, { mode: "approve" }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(),

@@ -46,11 +46,10 @@ function inputsFor(dir: string, ref: string): DecisionInputs {
   return found;
 }
 
-function open(dir: string, ledger = new FileLedger(dir)) {
+function open(dir: string, ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER })) {
   let n = 0;
   const proxy = createProxy({
     policy,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(1_700_000_000_000, 10),
@@ -62,7 +61,7 @@ function open(dir: string, ledger = new FileLedger(dir)) {
 
 /** A ledger that counts how often its decisions are read whole, and how often the control sync takes its lock. */
 function counted(dir: string): { ledger: FileLedger; reads: () => number; locks: () => number } {
-  const ledger = new FileLedger(dir);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   let reads = 0;
   let locks = 0;
   const counting = new Proxy(ledger, {

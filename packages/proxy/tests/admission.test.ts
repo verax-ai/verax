@@ -7,7 +7,15 @@ import { MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import { tenantKey } from "../src/tenant.ts";
-import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
+import {
+  EFFECT_SIGNER,
+  RECORD_SIGNER,
+  ROW_PLACED_BY_TEST,
+  TEST_RECORD_INPUTS,
+  appendTestRecord,
+  queuedNonce,
+  tickingNow,
+} from "./helpers.ts";
 
 const reader = { brain: "brain-1", scopes: new Set(["verax:read"]) };
 
@@ -35,11 +43,10 @@ const APPROVE_POLICY = {
 
 describe("admission lock", () => {
   it("a: eight parallel calls with ratePerMinute 1 write one allow", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let n = 0;
     const proxy = createProxy({
       policy: loadPolicy(READ_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(1_700_000_000_000, 10),
@@ -61,7 +68,7 @@ describe("admission lock", () => {
   });
 
   it("b: eight parallel calls with the same _ref run inner once and replay the rest", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy({
@@ -69,7 +76,6 @@ describe("admission lock", () => {
         default: "deny",
         rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -92,7 +98,7 @@ describe("admission lock", () => {
   });
 
   it("e: a retry after :threw is isError, does not start with allowed:, and does not run inner again", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     let inner = 0;
     const proxy = createProxy({
       policy: loadPolicy({
@@ -100,7 +106,6 @@ describe("admission lock", () => {
         default: "deny",
         rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
       }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -124,20 +129,22 @@ describe("admission lock", () => {
   });
 
   it("c: an allow with no effect and no in-flight row is outcome-unknown and does not run inner", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const policy = loadPolicy({
       version: 1,
       default: "deny",
       rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "read" }],
     });
     const requestHash = sha256Canonical({ name: "memory.get", arguments: { id: "a" } });
-    await ledger.appendDecision({
-      claims: {
+    // The allow names an inputs row that is not on the ledger, as before.
+    await appendTestRecord(
+      ledger,
+      {
         decider: "verax-proxy",
         subject: "memory.get",
         requestHash,
         policyHash: policy.hash,
-        inputsHash: "00".repeat(32),
+        inputsHash: null,
         decision: "allow",
         reasonCode: "allow",
         ref: "ghost-1",
@@ -145,17 +152,14 @@ describe("admission lock", () => {
         effectClass: "memory.get",
         timestampMs: 1,
         nonce: "ghost-1",
-        prevRecordHash: null,
       },
-      publicKeyPem: RECORD_SIGNER.publicKeyPem,
-      encoding: "cose",
-      coseHex: "aa".repeat(64),
-    });
+      TEST_RECORD_INPUTS,
+      ROW_PLACED_BY_TEST,
+    );
     ledger.noteTenantRef(tenantKey(reader), "ghost-1");
     let inner = 0;
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
@@ -176,7 +180,7 @@ describe("admission lock", () => {
   });
 
   it("d: four parallel approvePending calls resolve once", async () => {
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const writer = { brain: "brain-1", scopes: new Set(["verax:memory"]) };
     const put = {
       name: "memory.put",
@@ -184,7 +188,6 @@ describe("admission lock", () => {
     };
     const proxy = createProxy({
       policy: loadPolicy(APPROVE_POLICY),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(100, 10),
@@ -197,7 +200,6 @@ describe("admission lock", () => {
       Array.from({ length: 4 }, () =>
         approvePending({
           ledger,
-          recordSigner: RECORD_SIGNER,
           now: () => 200,
           nonce: () => `a-${crypto.randomUUID()}`,
           ref: "d1",

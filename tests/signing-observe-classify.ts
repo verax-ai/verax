@@ -327,7 +327,13 @@ function classifyDecisionClaims(claims: DecisionClaims): ClassifyResult {
     }
     if (
       claims.decision === "deny" &&
-      (claims.reasonCode.startsWith("model-weights-changed:") || claims.reasonCode.startsWith("model-pin-invalid:"))
+      (claims.reasonCode.startsWith("model-weights-changed:") ||
+        claims.reasonCode.startsWith("model-pin-invalid:") ||
+        (claims.reasonCode === "model-unknown" &&
+          claims.effectHash === null &&
+          claims.effectClass === claims.subject &&
+          nonceEqualsRef(claims) &&
+          claims.inputsHash !== null))
     ) {
       return { recordType: "approval-model-refusal", how: "bytes", reason: null };
     }

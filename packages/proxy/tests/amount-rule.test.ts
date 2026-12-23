@@ -104,9 +104,8 @@ describe("amount condition on an ordinary rule", () => {
     let ran = 0;
     const proxy = createProxy({
       policy: loadPolicy(refundPolicy(fixed)),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: () => 1_000,
       nonce: queuedNonce(["btc", "num"]),
       inner: async () => {
@@ -165,11 +164,10 @@ describe("amount condition on an ordinary rule", () => {
 
   it("runs the tool only on the within branch and records that branch", async () => {
     let ran = 0;
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const policy = loadPolicy(refundPolicy(cap));
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 1_000,
@@ -224,9 +222,8 @@ describe("amount condition on an ordinary rule", () => {
     let proxyRan = 0;
     const proxy = createProxy({
       policy: loadPolicy(refundPolicy(cap)),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: () => 1_000,
       nonce: queuedNonce(["proto"]),
       inner: async () => {
@@ -247,9 +244,8 @@ describe("amount condition on an ordinary rule", () => {
     let ran = 0;
     const proxy = createProxy({
       policy: loadPolicy(refundPolicy({ ...cap, above: "deny" })),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: () => 1_000,
       nonce: queuedNonce(["above-deny"]),
       inner: async () => {
@@ -284,10 +280,9 @@ describe("a policy with no amount condition", () => {
       policy.evaluate({ name: "memory.get", arguments: { id: "a" } }, { brain: "b", scopes: new Set(["verax:read"]) }),
       { decision: "allow", reasonCode: "allow", rule: "read" },
     );
-    const ledger = new MemoryLedger();
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const proxy = createProxy({
       policy,
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 10,

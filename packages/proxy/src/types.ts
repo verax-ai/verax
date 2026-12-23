@@ -1,5 +1,6 @@
 import type { DecisionKind, SignedDecisionRecord } from "@cedulon/core";
 import type { EffectRow, SignedEffectExtract } from "@cedulon/effect-extract";
+import type { AppendedDecision, DecisionBuild, DecisionEntry, SigningProfile } from "./signing-profile.ts";
 
 /** A tool label. `reads-untrusted` taints the session when the call returns. `egress` is held once it is tainted. */
 export type ToolLabelName = "reads-untrusted" | "egress";
@@ -97,6 +98,8 @@ export type MediaConfig = {
 
 export type Policy = {
   hash: string;
+  /** The parsed policy document's digest under `profile`. Absent on hand-built test policies. */
+  hashUnder?(profile: SigningProfile): string;
   approvalTtlMs: number;
   limits: PolicyLimits;
   /** Document-root posture. Absent keeps today's optional `_inputs`. */
@@ -183,11 +186,14 @@ export type ExtractWindow = {
  * Append is async on purpose: no synchronous-file assumption.
  */
 export type Ledger = {
-  appendDecision(signed: SignedDecisionRecord): Promise<void>;
-  appendDecisionChained(
-    build: (prevRecordHash: string | null) => SignedDecisionRecord,
-    inputs?: DecisionInputs | { ref: string; inputsHash: string },
-  ): Promise<void>;
+  /** The profile of the next record, as a snapshot. A writer takes it before its first signed digest. */
+  signingProfile(): SigningProfile;
+  /**
+   * The one signing seam. Refuses `profile-changed` when `profile` is not the
+   * ledger's, signs the claims `build` returns over the tail, writes the
+   * inputs row and then the record. There is no other way to append a decision.
+   */
+  appendDecisionChained(profile: SigningProfile, entry: DecisionEntry, build: DecisionBuild): Promise<AppendedDecision>;
   appendEffect(row: EffectRow, witnessClass?: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
   decisions(): Promise<SignedDecisionRecord[]>;
   effects(): Promise<LedgerEffect[]>;
@@ -374,7 +380,8 @@ export type DecisionInputs = {
 export type ApprovalChannel = "cli" | "cli-script" | "http";
 
 export type InputsLog = {
-  append(ref: string, inputs: DecisionInputs): Promise<void>;
+  /** Called by the ledger's seam only, with the hash the record signs. */
+  append(ref: string, inputs: DecisionInputs, inputsHash?: string): Promise<void>;
   get(ref: string): Promise<DecisionInputs | null>;
 };
 
@@ -386,7 +393,6 @@ export type ResolvedInput = {
 
 export type ProxyDeps = {
   policy: Policy;
-  recordSigner: RecordSigner;
   effectSigner: EffectSigner;
   ledger: Ledger;
   now: () => number;

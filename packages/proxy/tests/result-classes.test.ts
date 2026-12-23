@@ -89,11 +89,14 @@ function result(content: unknown[]): ToolResult {
   return { content, isError: false } as unknown as ToolResult;
 }
 
-function harness(pol: ReturnType<typeof loadPolicy>, returns: ToolResult, ledger: MemoryLedger | FileLedger = new MemoryLedger()) {
+function harness(
+  pol: ReturnType<typeof loadPolicy>,
+  returns: ToolResult,
+  ledger: MemoryLedger | FileLedger = new MemoryLedger({ recordSigner: RECORD_SIGNER }),
+) {
   let calls = 0;
   const proxy = createProxy({
     policy: pol,
-    recordSigner: RECORD_SIGNER,
     effectSigner: EFFECT_SIGNER,
     ledger,
     now: tickingNow(),
@@ -406,9 +409,8 @@ describe("result classes: text results", () => {
 
     const failing = createProxy({
       policy: policy({ resultClasses: ALL_MASK }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: tickingNow(),
       nonce: queuedNonce(["e-1", "e-2", "e-3"]),
       inner: async () => {
@@ -428,9 +430,8 @@ describe("result classes: text results", () => {
   it("a tool's error text is masked like a result before it leaves the gate", async () => {
     const failing = createProxy({
       policy: policy({ resultClasses: { tckn: "mask", email: "mask" } }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: tickingNow(),
       nonce: queuedNonce(["e-1", "e-2", "e-3"]),
       inner: async () => {
@@ -480,9 +481,8 @@ describe("result classes: text results", () => {
     it(`${label} leaves the gate masked`, async () => {
       const failing = createProxy({
         policy: policy({ resultClasses: { tckn: "mask" } }),
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
-        ledger: new MemoryLedger(),
+        ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
         now: tickingNow(),
         nonce: queuedNonce(["e-1", "e-2", "e-3"]),
         inner: async () => {
@@ -511,9 +511,8 @@ describe("result classes: text results", () => {
     });
     const failing = createProxy({
       policy: policy({ dataClasses: { email: "mask" } }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: tickingNow(),
       nonce: queuedNonce(["e-1", "e-2", "e-3"]),
       inner: async () => {
@@ -541,9 +540,8 @@ describe("result classes: text results", () => {
   it("a block class in a tool's error text withholds the text", async () => {
     const failing = createProxy({
       policy: policy({ resultClasses: { tckn: "block" } }),
-      recordSigner: RECORD_SIGNER,
       effectSigner: EFFECT_SIGNER,
-      ledger: new MemoryLedger(),
+      ledger: new MemoryLedger({ recordSigner: RECORD_SIGNER }),
       now: tickingNow(),
       nonce: queuedNonce(["e-1", "e-2", "e-3"]),
       inner: async () => {
@@ -786,14 +784,13 @@ describe("result classes: audio", () => {
 describe("result classes: the ledger", () => {
   it("a ledger with masked and transcribed results verifies, and holds no value, transcript or audio", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rc-"));
-    const ledger = new FileLedger(dir);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     try {
       const pol = policy({ resultClasses: ALL_MASK, media: { audio: "transcribe", transcriber: transcriber("ok") } });
       const text = harness(pol, result([{ type: "text", text: `TC ${TCKN}` }]), ledger);
       await text.proxy.call(CALL, P);
       const audio = createProxy({
         policy: pol,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: tickingNow(1_000),
@@ -820,18 +817,17 @@ describe("result classes: the ledger", () => {
     class SecondRecordFails extends MemoryLedger {
       private n = 0;
       override async appendDecisionChained(
-        build: (prev: string | null) => SignedDecisionRecord,
-        inputs?: Parameters<MemoryLedger["appendDecisionChained"]>[1],
-      ): Promise<void> {
+        ...args: Parameters<MemoryLedger["appendDecisionChained"]>
+      ): ReturnType<MemoryLedger["appendDecisionChained"]> {
         this.n += 1;
         if (this.n === 2) throw new Error("disk-full");
-        return super.appendDecisionChained(build, inputs);
+        return super.appendDecisionChained(...args);
       }
     }
     const { proxy } = harness(
       policy({ resultClasses: { tckn: "mask" } }),
       result([{ type: "text", text: `TC ${TCKN}` }]),
-      new SecondRecordFails(),
+      new SecondRecordFails({ recordSigner: RECORD_SIGNER }),
     );
     const res = await proxy.call(CALL, P);
     assert.equal(res.isError, true);

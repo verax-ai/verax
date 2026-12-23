@@ -191,7 +191,8 @@ export function createBodyServices(opts: {
   // and a start the policy stops must not leave that lock for the next one.
   const { policyDocument, policy } = opts.policySnapshot ?? loadBodyPolicy(opts.policyFile);
   const publicKeyPem = assertRecordKeyTrust(opts);
-  const ledger = new FileLedger(opts.stateDir);
+  // The signing seam holds the record key; the proxy and the sync writers do not.
+  const ledger = new FileLedger(opts.stateDir, { recordSigner: opts.recordSigner });
   ledger.remoteWitness = (row, resultHash) => requestWitnessSign(opts.stateDir, row, resultHash);
   ledger.onPieceClose = async (window) => {
     await requestWitnessCheckpoint(opts.stateDir, {
@@ -308,7 +309,6 @@ export function createBodyServices(opts: {
   try {
     const proxy = createProxy({
       policy,
-      recordSigner: opts.recordSigner,
       effectSigner: opts.effectSigner,
       ledger,
       now,

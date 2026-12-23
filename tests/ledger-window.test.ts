@@ -18,14 +18,14 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { listen } from "../packages/body/src/server.ts";
 import { ledgerFs as builtLedgerFs } from "../packages/proxy/dist/ledger.js";
 import { sha256Canonical } from "../packages/proxy/src/hash.ts";
-import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { FileLedger, ledgerFs } from "../packages/proxy/src/ledger.ts";
+import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import type { DecisionInputs } from "../packages/proxy/src/types.ts";
+import { RECORD_SIGNER, appendTestRecord } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,26 +42,20 @@ function inputsOf(i: number): DecisionInputs {
   };
 }
 
-function record(i: number, prev: string | null): SignedDecisionRecord {
+function record(i: number): DecisionClaims {
   return {
-    claims: {
-      decider: "verax-proxy",
-      subject: "memory.get",
-      requestHash: "00".repeat(32),
-      policyHash: "00".repeat(32),
-      inputsHash: sha256Canonical(inputsOf(i)),
-      decision: "allow",
-      reasonCode: "allow",
-      ref: refOf(i),
-      effectClass: "memory.get",
-      effectHash: "11".repeat(32),
-      timestampMs: tsOf(i),
-      nonce: `n-${i}`,
-      prevRecordHash: prev,
-    },
-    publicKeyPem: "-----BEGIN PUBLIC KEY-----\nM\n-----END PUBLIC KEY-----\n",
-    encoding: "cose",
-    coseHex: i.toString(16).padStart(128, "0"),
+    decider: "verax-proxy",
+    subject: "memory.get",
+    requestHash: "00".repeat(32),
+    policyHash: "00".repeat(32),
+    inputsHash: sha256Canonical(inputsOf(i)),
+    decision: "allow",
+    reasonCode: "allow",
+    ref: refOf(i),
+    effectClass: "memory.get",
+    effectHash: "11".repeat(32),
+    timestampMs: tsOf(i),
+    nonce: `n-${i}`,
   };
 }
 
@@ -72,12 +66,10 @@ async function buildLedger(dir: string): Promise<void> {
     const fh = await open(path, flags);
     return { write: (data: string) => fh.write(data), sync: async () => undefined, close: () => fh.close() };
   }) as unknown as typeof open;
-  const ledger = new FileLedger(dir);
-  const inputs = inputsLogFor(ledger);
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
   try {
     for (let i = 0; i < N; i += 1) {
-      await inputs.append(refOf(i), inputsOf(i));
-      await ledger.appendDecisionChained((prev) => record(i, prev));
+      await appendTestRecord(ledger, record(i), inputsOf(i));
       if (i % 2 === 0) {
         await ledger.appendEffect({ ref: refOf(i), effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: tsOf(i) + 5 });
       }
@@ -197,12 +189,10 @@ describe("api/ledger window", () => {
       const fh = await open(path, flags);
       return { write: (data: string) => fh.write(data), sync: async () => undefined, close: () => fh.close() };
     }) as unknown as typeof open;
-    const writer = new FileLedger(stateDir, { pieceMaxRows: 30 });
-    const inputs = inputsLogFor(writer);
+    const writer = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 30 });
     try {
       for (let i = 0; i < 60; i += 1) {
-        await inputs.append(refOf(i), inputsOf(i));
-        await writer.appendDecisionChained((prev) => record(i, prev));
+        await appendTestRecord(writer, record(i), inputsOf(i));
       }
     } finally {
       writer.close();

@@ -64,12 +64,11 @@ describe("black box P1-l: :halted is one contract", { concurrency: 1 }, () => {
   it("S2: verifyLedger and explain give the same verdict on a :halted ledger", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-bbp1l-halted-"));
     const armed = { on: false };
-    const ledger = haltOnAllow(new FileLedger(dir), dir, armed);
+    const ledger = haltOnAllow(new FileLedger(dir, { recordSigner: RECORD_SIGNER }), dir, armed);
     try {
       let n = 0;
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
@@ -129,12 +128,11 @@ describe("black box P1-l: :halted is one contract", { concurrency: 1 }, () => {
     const state = mkdtempSync(join(tmpdir(), "verax-bbp1l-nit-"));
     try {
       const armed = { on: false };
-      const ledger = haltOnAllow(new FileLedger(state), state, armed);
+      const ledger = haltOnAllow(new FileLedger(state, { recordSigner: RECORD_SIGNER }), state, armed);
       let innerCalls = 0;
       let n = 0;
       const proxy = createProxy({
         policy,
-        recordSigner: RECORD_SIGNER,
         effectSigner: EFFECT_SIGNER,
         ledger,
         now: () => Date.now(),
