@@ -421,6 +421,10 @@ export type ExplainFinding = {
   detail: string | null;
   summary: string;
   notApplicable?: string[];
+  auditContext?: {
+    findings: Array<{ code: string; id: string }>;
+    warnings: Array<{ code: string; id: string }>;
+  };
 };
 
 export type ExplainChain = {
@@ -437,6 +441,11 @@ export type ExplainWarning = {
 export type ExplainOpts = {
   thirdPartyTrust?: { publicKeyPem: string; party: string; independent: boolean };
   issuerTrust?: { publicKeyPem: string | readonly string[]; source?: "env" | "own-key" };
+  /**
+   * Checkpoint signer key pinned by the caller (trimmed; empty is absent).
+   * Used only when a usable record key set and at least one checkpoint are present.
+   */
+  checkpointPublicKeyPem?: string;
   extract?: import("@cedulon/effect-extract").SignedEffectExtract | import("@cedulon/x402-adapter").SignedRailExtract;
   inputsLog?: InputsLog;
   /**
@@ -449,8 +458,10 @@ export type ExplainOpts = {
 
 export type ExplainTrustRoot = {
   pinned: boolean;
+  /** `null` when no issuer is pinned, or when the audit could not read its input and checked no signature. */
   issuerMatches: boolean | null;
   source: "env" | "own-key" | null;
+  checkpointSource: "pinned" | "in-ledger" | "none";
 };
 
 export type ExplainPair = {
