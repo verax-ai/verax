@@ -133,7 +133,7 @@ function writeCustomLedger(
   rows: readonly EffectRow[],
   opts?: CustomLedgerOpts,
 ): { decisions: SignedDecisionRecord[]; effects: LedgerEffect[]; checkpoint: SignedCheckpoint | null } {
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const decisions: SignedDecisionRecord[] = [];
   for (let i = 0; i < specs.length; i += 1) {
     const s = specs[i]!;
@@ -595,6 +595,7 @@ describe("EX2: result-of-call exemption in explain", () => {
         ["no ref", (d: string) => addRecordWithoutRef(d, "deny", "same")],
       ] as const) {
         const d = join(work, name);
+        mkdirSync(d, { recursive: true, mode: 0o700 });
         cpSync(clean, d, { recursive: true });
         change(d);
         const fl = new FileLedger(d);
@@ -768,6 +769,7 @@ describe("EX2: result-of-call exemption in explain", () => {
 
       for (const fault of faults) {
         const d = join(work, fault.name);
+        mkdirSync(d, { recursive: true, mode: 0o700 });
         cpSync(cleanDir, d, { recursive: true });
         fault.mutate(d);
         const fl = new FileLedger(d);
@@ -786,6 +788,7 @@ describe("EX2: result-of-call exemption in explain", () => {
 
       // Also verify an allow sharing the result record's nonce blocks exemption.
       const allowDupDir = join(work, "shared-nonce-allow");
+      mkdirSync(allowDupDir, { recursive: true, mode: 0o700 });
       cpSync(cleanDir, allowDupDir, { recursive: true });
       {
         const decs = readJsonl<SignedDecisionRecord>(join(allowDupDir, "decisions.jsonl"));

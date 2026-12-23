@@ -183,7 +183,7 @@ function writeCustomLedger(
   rows: readonly EffectRow[],
   opts?: CustomLedgerOpts,
 ): { decisions: SignedDecisionRecord[]; effects: LedgerEffect[]; checkpoints: SignedCheckpoint[] } {
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const decisions: SignedDecisionRecord[] = [];
   for (let i = 0; i < specs.length; i += 1) {
     const s = specs[i]!;
@@ -2783,6 +2783,7 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       }
 
       const wholeDir = join(work, "whole");
+      mkdirSync(wholeDir, { recursive: true, mode: 0o700 });
       cpSync(seedDir, wholeDir, { recursive: true });
       const servicesWhole = createBodyServices({
         stateDir: wholeDir,
@@ -2808,6 +2809,7 @@ describe("P0c: explain auditContext and per-effect extract check", () => {
       }
 
       const removedDir = join(work, "removed");
+      mkdirSync(removedDir, { recursive: true, mode: 0o700 });
       cpSync(seedDir, removedDir, { recursive: true });
       const decsRemoved = readJsonl<SignedDecisionRecord>(join(removedDir, "decisions.jsonl"));
       writeJsonl(join(removedDir, "decisions.jsonl"), decsRemoved.slice(0, -1));
