@@ -28,7 +28,10 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function countingFetch(latest = "0.14.0"): { fetch: UpdateFetch; calls: () => number } {
+/** Newer than any version this tree can carry, so a release does not change the answer. */
+const NEWER = "999.0.0";
+
+function countingFetch(latest = NEWER): { fetch: UpdateFetch; calls: () => number } {
   let calls = 0;
   return {
     fetch: async () => {
@@ -328,7 +331,7 @@ describe("GET /api/update on the main listener", () => {
       assert.equal(body.installed, bodyVersion());
       assert.equal(body.result, "ok");
       assert.equal(typeof body.checkedAt, "string");
-      assert.equal(body.latest, "0.14.0");
+      assert.equal(body.latest, NEWER);
       assert.equal(body.updateAvailable, true);
       assert.equal("url" in body, false);
     });
@@ -377,7 +380,7 @@ describe("GET /api/update on the operator door", () => {
       assert.equal(res.status, 200);
       assert.equal(res.body.enabled, true);
       assert.equal(res.body.result, "ok");
-      assert.equal(res.body.latest, "0.14.0");
+      assert.equal(res.body.latest, NEWER);
     });
   });
 });

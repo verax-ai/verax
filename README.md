@@ -25,7 +25,7 @@ verax doctor
 
 **Break it, and we pay.** USD 100 for each valid report of a way for the agent's account to get a refused call allowed, run a call with no decision record, or change the service's code, keys or ledger (USD 500 in total). Terms: [SECURITY.md](SECURITY.md#break-it-and-we-pay).
 
-> On 0.13.0 or earlier, upgrade to 0.13.1. What changes: [from 0.12.0](docs/STATUS.md#upgrading-from-0120) · [from 0.13.0](docs/STATUS.md#upgrading-from-0130).
+> On 0.13.1 or earlier, read this before you upgrade to 0.14.0: [from 0.13.1](docs/STATUS.md#upgrading-from-0131) · [from 0.13.0](docs/STATUS.md#upgrading-from-0130) · [from 0.12.0](docs/STATUS.md#upgrading-from-0120).
 
 Listed on: [npm](https://www.npmjs.com/package/@verax-ai/body) · [Glama](https://glama.ai/mcp/servers/verax-ai/verax) · [MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.verax-ai/verax) · [MCP Market](https://mcpmarket.com/server/verax) · [mcp.so](https://mcp.so/servers/verax) · [Docker Hub](https://hub.docker.com/r/veraxai/verax) · [AWS Marketplace](https://aws.amazon.com/marketplace/pp/prodview-metwydss4u5im) · [Zenodo](https://doi.org/10.5281/zenodo.22811593)
 

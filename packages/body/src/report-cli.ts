@@ -10,6 +10,10 @@
  * Counts come only from the records and checkpoints `verifyLedger` attested,
  * and only when the ledger verifies. A ledger that does not verify yields
  * `null` for every count: unverified material is never counted.
+ *
+ * Since 0.14.0 the reader may state `--legacy-epochs-until`, `--key`,
+ * `--effect-key`, `--witness-key` and `--checkpoint-key`, the same names
+ * `verax verify` uses. A run without them is byte for byte the earlier report.
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -36,6 +40,13 @@ import {
 import { readLines, type ApprovalSignatureReport } from "./approval-signature.ts";
 import { type ControlSignatureReport } from "./control-signature.ts";
 import { directoryAccess, EX_ELEVATION } from "./install.ts";
+import {
+  parseLegacyEpochsUntilMs,
+  parseReaderPublicKeyPem,
+  publicKeySha256,
+  readKeyFile,
+  uniqueSortedSha256,
+} from "./reader-options.ts";
 import { completeVerify, EX_VERIFY_FAILED, verdictLine } from "./verify-cli.ts";
 
 export const EX_USAGE = 64;
@@ -50,8 +61,24 @@ const COUNTS_UNAVAILABLE_REASON =
 const UNSIGNED_APPROVALS_NOTE =
   "approvals.jsonl could not be parsed cleanly. It is an unsigned candidate file: it is not a source of any count and it does not change the verdict.";
 
+const WHAT_NOT_SHOWN_HEAD =
+  "It counts what is in the ledger. A call that never passed through the gate is not in it. A count is not a judgement that a decision was right. Counts are taken only from records and checkpoints that verification attested, and only when the ledger verifies; when it does not, every count is null. A held call is a signed defer counted by the time it was held. It is approved when the first signed allow or deny that follows it in chain order, names it, and agrees on request hash and tool, is an allow; it is closed without an allow when that first answer is a deny (expired or otherwise); it is still held when no signed bound answer exists and no later unbound record could have answered it; when a held defer could have been answered by an unbound record anywhere after it in chain order, stillHeld is not established and the report says how many held records an unbound inputs row could have answered; it is unmatched when the defer has no usable reference, shares its reference with another defer, or its only bound answers disagree on request hash or tool. A signature field present on an approving record is not a verified operator signature in this report; signature verification is part of the verdict. approvals.jsonl is not the source of a count. A checkpoint is counted when its coverage overlaps the window under the same [startMs, endMs) rule the ledger uses and its start is before its end. ";
+
+const WHAT_NOT_SHOWN_TAIL =
+  " The report does not name the ledger directory. Verification problems are named by class only; run verax verify on the machine for the detail. A ledger that cannot be read still yields a report that says it does not verify.";
+
 const WHAT_NOT_SHOWN =
-  "It counts what is in the ledger. A call that never passed through the gate is not in it. A count is not a judgement that a decision was right. Counts are taken only from records and checkpoints that verification attested, and only when the ledger verifies; when it does not, every count is null. A held call is a signed defer counted by the time it was held. It is approved when the first signed allow or deny that follows it in chain order, names it, and agrees on request hash and tool, is an allow; it is closed without an allow when that first answer is a deny (expired or otherwise); it is still held when no signed bound answer exists and no later unbound record could have answered it; when a held defer could have been answered by an unbound record anywhere after it in chain order, stillHeld is not established and the report says how many held records an unbound inputs row could have answered; it is unmatched when the defer has no usable reference, shares its reference with another defer, or its only bound answers disagree on request hash or tool. A signature field present on an approving record is not a verified operator signature in this report; signature verification is part of the verdict. approvals.jsonl is not the source of a count. A checkpoint is counted when its coverage overlaps the window under the same [startMs, endMs) rule the ledger uses and its start is before its end. The report verifies with default options only (no key pins, operator credentials, anchor requirements or signed-start requirement), so anchor rows are only counted as present and not checked. The report does not name the ledger directory. Verification problems are named by class only; run verax verify on the machine for the detail. A ledger that cannot be read still yields a report that says it does not verify.";
+  WHAT_NOT_SHOWN_HEAD +
+  "The report verifies with default options only (no key pins, operator credentials, anchor requirements or signed-start requirement), so anchor rows are only counted as present and not checked." +
+  WHAT_NOT_SHOWN_TAIL;
+
+const WHAT_NOT_SHOWN_WITH_OPTIONS =
+  WHAT_NOT_SHOWN_HEAD +
+  "Apart from the options named under verification, the report verifies with default options only. Operator credentials are read from the state directory when it holds them; none from elsewhere, no anchor requirement and no signed-start requirement are given, so anchor rows are only counted as present and not checked. A stated option is the reader's own statement, not something the ledger proves." +
+  WHAT_NOT_SHOWN_TAIL;
+
+const OPTIONS_SENTENCE =
+  "The verdict rests on these options, which the reader stated. A digest names a key; it is not the key. Verifying again needs the same key files.";
 
 type DecisionCounts = { allow: number; deny: number; defer: number };
 
@@ -78,6 +105,23 @@ export type ApprovalCounts = {
   heldPossiblyAnsweredByUnbound: number;
 };
 
+export type ReportVerificationOptions = {
+  legacyEpochsUntilMs?: number;
+  legacyEpochsApplied?: boolean;
+  recordKeySha256?: string;
+  effectKeySha256?: string;
+  witnessKeySha256?: string[];
+  checkpointKeySha256?: string;
+};
+
+export type ReportVerifyPins = {
+  publicKeyPem?: string;
+  effectPublicKeyPem?: string;
+  witnessPublicKeyPems?: string[];
+  checkpointPublicKeyPem?: string;
+  legacyEpochsUntilMs?: number;
+};
+
 export type PeriodReport = {
   from: string;
   to: string;
@@ -91,6 +135,7 @@ export type PeriodReport = {
     ok: boolean;
     verdict: string;
     problems: string[];
+    options?: ReportVerificationOptions;
   };
   /** Why every count is null, or null when counts are available. */
   countsUnavailableReason: string | null;
@@ -137,20 +182,30 @@ export type PeriodReport = {
 
 function usage(): string {
   return [
-    "usage: verax report <stateDir> --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--out <file.html>] [--json]",
+    "usage: verax report <stateDir> --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--legacy-epochs-until <endMs>] [--key <file>] [--effect-key <file>] [--witness-key <file>]... [--checkpoint-key <file>] [--out <file.html>] [--json]",
     "",
     "  <stateDir>     the directory holding decisions.jsonl and related ledger files",
     "  --from <date>  inclusive start of the window, UTC midnight (YYYY-MM-DD)",
     "  --to <date>    the last day, included in full; the window is [from, to + 1 day) UTC",
+    "  --legacy-epochs-until <endMs>",
+    "                 your statement that leading epoch-0 checkpoints up to that bound",
+    "                 were written before the witness counted epochs.",
+    "  --key <file>   verify decision records against a public key you hold.",
+    "  --effect-key <file>",
+    "                 verify self effect rows against a public key you hold.",
+    "  --witness-key <file>",
+    "                 verify same-org effect rows against a public key you hold (repeatable).",
+    "  --checkpoint-key <file>",
+    "                 verify checkpoint rows against a public key you hold.",
     "  --out <file>   write one self-contained HTML file (refuses to overwrite, and",
     "                 refuses a path inside <stateDir>)",
     "  --json         one JSON object on stdout; no generation timestamp",
     "",
     "Counts come only from ledger records that verified. When the ledger does not",
     "verify, every count is null and the report says NOT VERIFIED.",
-    "The report verifies with default options only: it does not accept key pins,",
-    "--operator-credentials, --require-anchored, --anchor-key, or",
-    "--require-signed-starts. Run verax verify with those flags when you need them.",
+    "Without those five options the report verifies with default options only. It",
+    "never accepts --operator-credentials, --require-anchored, --anchor-key, or",
+    "--require-signed-starts: run verax verify with those flags when you need them.",
     "Exit code is 0 when the ledger verifies and the same non-zero code",
     "`verax verify` uses when it does not (an unreadable directory included).",
     "Usage errors exit 64.",
@@ -475,22 +530,44 @@ function failedVerifyShell(dir: string, problem: string): {
   };
 }
 
-async function verifyLikeVerifyCli(dir: string): Promise<{
+function ledgerOptsFromPins(pins: ReportVerifyPins) {
+  const witness = pins.witnessPublicKeyPems ?? [];
+  return {
+    ...(pins.publicKeyPem ? { publicKeyPem: pins.publicKeyPem } : {}),
+    ...(pins.effectPublicKeyPem ? { effectPublicKeyPem: pins.effectPublicKeyPem } : {}),
+    ...(witness.length === 1
+      ? { witnessPublicKeyPem: witness[0] }
+      : witness.length > 1
+        ? { witnessPublicKeyPem: witness }
+        : {}),
+    ...(pins.checkpointPublicKeyPem ? { checkpointPublicKeyPem: pins.checkpointPublicKeyPem } : {}),
+    ...(pins.legacyEpochsUntilMs !== undefined ? { legacyEpochsUntilMs: pins.legacyEpochsUntilMs } : {}),
+  };
+}
+
+/** Same verification path `buildPeriodReport` uses, including start-key pinning. */
+export async function verifyLedgerForReport(
+  dir: string,
+  pins: ReportVerifyPins = {},
+): Promise<{
   result: VerifyResult;
   approval: ApprovalSignatureReport;
   control: ControlSignatureReport;
+  starts: { startKey: "pinned" | "in-ledger" | "none" };
   verdict: string;
 }> {
   let result: VerifyResult;
   try {
-    result = await verifyLedger(dir);
+    result = await verifyLedger(dir, ledgerOptsFromPins(pins));
   } catch (err) {
-    return failedVerifyShell(dir, classOfThrown(err, "ledger-unreadable"));
+    const shell = failedVerifyShell(dir, classOfThrown(err, "ledger-unreadable"));
+    return { ...shell, starts: { startKey: pins.publicKeyPem ? "pinned" : "none" } };
   }
 
   const completed = await completeVerify(dir, result, {
     requireSignedStarts: false,
     catchStartErrors: true,
+    ...(pins.publicKeyPem ? { pinnedPublicKeyPem: pins.publicKeyPem } : {}),
     problemFromThrown: (err, fallback) => {
       const reportFallback =
         fallback === "approval signatures could not be read"
@@ -505,7 +582,38 @@ async function verifyLikeVerifyCli(dir: string): Promise<{
     result: completed.result,
     approval: completed.approval,
     control: completed.control,
+    starts: completed.starts,
     verdict: completed.verdict,
+  };
+}
+
+/** What the reader stated, taken from the pins the verifier gets, so the two cannot differ. */
+function recordedOptions(pins: ReportVerifyPins, result: VerifyResult | null): ReportVerificationOptions | undefined {
+  const options: ReportVerificationOptions = {};
+  if (pins.legacyEpochsUntilMs !== undefined) {
+    options.legacyEpochsUntilMs = pins.legacyEpochsUntilMs;
+    options.legacyEpochsApplied =
+      result !== null && (result.conditions ?? []).some((condition) => condition.code === "legacy-checkpoint-epochs");
+  }
+  if (pins.publicKeyPem) options.recordKeySha256 = publicKeySha256(pins.publicKeyPem);
+  if (pins.effectPublicKeyPem) options.effectKeySha256 = publicKeySha256(pins.effectPublicKeyPem);
+  const witness = pins.witnessPublicKeyPems ?? [];
+  if (witness.length > 0) options.witnessKeySha256 = uniqueSortedSha256(witness.map(publicKeySha256));
+  if (pins.checkpointPublicKeyPem) options.checkpointKeySha256 = publicKeySha256(pins.checkpointPublicKeyPem);
+  return Object.keys(options).length > 0 ? options : undefined;
+}
+
+function withRecordedOptions(
+  report: PeriodReport,
+  pins: ReportVerifyPins,
+  result: VerifyResult | null,
+): PeriodReport {
+  const options = recordedOptions(pins, result);
+  if (!options) return report;
+  return {
+    ...report,
+    verification: { ...report.verification, options },
+    whatThisReportDoesNotShow: WHAT_NOT_SHOWN_WITH_OPTIONS,
   };
 }
 
@@ -781,16 +889,17 @@ export async function buildPeriodReport(
   to: string,
   fromMs: number,
   toExclusive: number,
+  pins: ReportVerifyPins = {},
 ): Promise<PeriodReport> {
   if (directoryAccess(dir) === "unreadable") {
-    return unverifiedReport(from, to, "state-unreadable");
+    return withRecordedOptions(unverifiedReport(from, to, "state-unreadable"), pins, null);
   }
 
-  let verified: Awaited<ReturnType<typeof verifyLikeVerifyCli>>;
+  let verified: Awaited<ReturnType<typeof verifyLedgerForReport>>;
   try {
-    verified = await verifyLikeVerifyCli(dir);
+    verified = await verifyLedgerForReport(dir, pins);
   } catch (err) {
-    return unverifiedReport(from, to, classOfThrown(err, "ledger-unreadable"));
+    return withRecordedOptions(unverifiedReport(from, to, classOfThrown(err, "ledger-unreadable")), pins, null);
   }
   const result = verified.result;
   const problemClasses = [...new Set(result.problems.map(problemClass))];
@@ -812,11 +921,15 @@ export async function buildPeriodReport(
 
   if (!result.ok) {
     const report = unverifiedReport(from, to, "unused");
-    return {
-      ...report,
-      verification,
-      unsignedApprovalsNote,
-    };
+    return withRecordedOptions(
+      {
+        ...report,
+        verification,
+        unsignedApprovalsNote,
+      },
+      pins,
+      result,
+    );
   }
 
   const attested = result.attestedDecisions;
@@ -925,25 +1038,59 @@ export async function buildPeriodReport(
     checkpoints.anchorUnavailableReason = classOfThrown(err, "anchors-unreadable");
   }
 
-  return {
-    from,
-    to,
-    headHash,
-    recordCount: inWindow.length,
-    firstRecordMs,
-    lastRecordMs,
-    verification,
-    countsUnavailableReason: null,
-    unsignedApprovalsNote,
-    decisions: { total, byTool, withoutSubject },
-    approvals,
-    checkpoints,
-    whatThisReportDoesNotShow: WHAT_NOT_SHOWN,
-  };
+  return withRecordedOptions(
+    {
+      from,
+      to,
+      headHash,
+      recordCount: inWindow.length,
+      firstRecordMs,
+      lastRecordMs,
+      verification,
+      countsUnavailableReason: null,
+      unsignedApprovalsNote,
+      decisions: { total, byTool, withoutSubject },
+      approvals,
+      checkpoints,
+      whatThisReportDoesNotShow: WHAT_NOT_SHOWN,
+    },
+    pins,
+    result,
+  );
 }
 
 function jsonNum(n: number | null): string {
   return n === null ? "null" : String(n);
+}
+
+function jsonOptions(options: ReportVerificationOptions): string {
+  const parts: string[] = [];
+  if (options.legacyEpochsUntilMs !== undefined) {
+    parts.push(`"legacyEpochsUntilMs":${options.legacyEpochsUntilMs}`);
+    parts.push(`"legacyEpochsApplied":${options.legacyEpochsApplied === true}`);
+  }
+  if (options.recordKeySha256 !== undefined) parts.push(`"recordKeySha256":${JSON.stringify(options.recordKeySha256)}`);
+  if (options.effectKeySha256 !== undefined) parts.push(`"effectKeySha256":${JSON.stringify(options.effectKeySha256)}`);
+  if (options.witnessKeySha256 !== undefined) {
+    parts.push(`"witnessKeySha256":[${options.witnessKeySha256.map((hash) => JSON.stringify(hash)).join(",")}]`);
+  }
+  if (options.checkpointKeySha256 !== undefined) {
+    parts.push(`"checkpointKeySha256":${JSON.stringify(options.checkpointKeySha256)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+function optionLines(options: ReportVerificationOptions): string[] {
+  const lines: string[] = [];
+  if (options.legacyEpochsUntilMs !== undefined) {
+    lines.push(`legacyEpochsUntilMs  ${options.legacyEpochsUntilMs}`);
+    lines.push(`legacyEpochsApplied  ${options.legacyEpochsApplied === true}`);
+  }
+  if (options.recordKeySha256 !== undefined) lines.push(`recordKeySha256  ${options.recordKeySha256}`);
+  if (options.effectKeySha256 !== undefined) lines.push(`effectKeySha256  ${options.effectKeySha256}`);
+  if (options.witnessKeySha256 !== undefined) lines.push(`witnessKeySha256  ${options.witnessKeySha256.join(",")}`);
+  if (options.checkpointKeySha256 !== undefined) lines.push(`checkpointKeySha256  ${options.checkpointKeySha256}`);
+  return lines;
 }
 
 function jsonCounts(c: DecisionCounts | null): string {
@@ -966,6 +1113,7 @@ export function serializePeriodReport(report: PeriodReport): string {
           .join(",")}}`;
   const withoutSubjectJson = jsonCounts(report.decisions.withoutSubject);
   const problemsJson = `[${report.verification.problems.map((p) => JSON.stringify(p)).join(",")}]`;
+  const optionsJson = report.verification.options === undefined ? "" : `,"options":${jsonOptions(report.verification.options)}`;
   const a = report.approvals;
   const c = report.checkpoints;
   const json =
@@ -977,7 +1125,7 @@ export function serializePeriodReport(report: PeriodReport): string {
       `"recordCount":${jsonNum(report.recordCount)}`,
       `"firstRecordMs":${jsonNum(report.firstRecordMs)}`,
       `"lastRecordMs":${jsonNum(report.lastRecordMs)}`,
-      `"verification":{"ok":${report.verification.ok},"verdict":${JSON.stringify(report.verification.verdict)},"problems":${problemsJson}}`,
+      `"verification":{"ok":${report.verification.ok},"verdict":${JSON.stringify(report.verification.verdict)},"problems":${problemsJson}${optionsJson}}`,
       `"countsUnavailableReason":${JSON.stringify(report.countsUnavailableReason)}`,
       `"unsignedApprovalsNote":${JSON.stringify(report.unsignedApprovalsNote)}`,
       `"decisions":{"total":${jsonCounts(report.decisions.total)},"byTool":${byToolJson},"withoutSubject":${withoutSubjectJson}}`,
@@ -1082,6 +1230,11 @@ export function renderReportHtml(report: PeriodReport, digest: string): string {
     `<p>Checkpoints in the window: ${shown(c.count)}. Anchor receipts verified: ${shown(c.withAnchorVerified)}. Anchor rows present, not checked (no anchor key): ${shown(c.anchorRowsPresentNotChecked)}.${anchorReason}</p>`,
     "<h2>Verification</h2>",
     problemsBlock,
+    ...(report.verification.options === undefined
+      ? []
+      : [
+          `<p>${[OPTIONS_SENTENCE, ...optionLines(report.verification.options)].map((line) => esc(line)).join("<br>")}</p>`,
+        ]),
     "<h2>What this report does not show</h2>",
     `<p>${esc(report.whatThisReportDoesNotShow)}</p>`,
     `<p class="digest">Report digest (SHA-256 of the JSON form, the same bytes as --json): <code>${htmlEscape(digest)}</code></p>`,
@@ -1133,6 +1286,10 @@ export function renderReportText(report: PeriodReport, digest: string): string {
       lines.push(`  ... and ${report.verification.problems.length - 50} more`);
     }
   }
+  if (report.verification.options !== undefined) {
+    lines.push(OPTIONS_SENTENCE);
+    for (const line of optionLines(report.verification.options)) lines.push(line);
+  }
   lines.push("");
   lines.push(`What this report does not show: ${report.whatThisReportDoesNotShow}`);
   lines.push(`digest        ${digest}`);
@@ -1149,8 +1306,19 @@ type ParsedArgs =
       toExclusive: number;
       json: boolean;
       outPath: string | null;
+      pins: ReportVerifyPins;
     }
   | { ok: false; message: string };
+
+const KEY_FLAGS = ["--key", "--effect-key", "--witness-key", "--checkpoint-key"] as const;
+
+function pemRefusal(flag: string, reason: "unreadable" | "empty" | "private-key" | "not-one-public-key" | "not-ed25519"): string {
+  if (reason === "unreadable") return `report: ${flag} file is unreadable`;
+  if (reason === "empty") return `report: ${flag} file is empty`;
+  if (reason === "private-key") return `report: ${flag} file holds a private key`;
+  if (reason === "not-ed25519") return `report: ${flag} public key is not Ed25519`;
+  return `report: ${flag} file does not hold exactly one PUBLIC KEY block`;
+}
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const args = [...argv];
@@ -1163,6 +1331,15 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   let outPath: string | null = null;
   let json = false;
   const positionals: string[] = [];
+  const seenOnce = new Set<string>();
+  const pins: ReportVerifyPins = {};
+  const witnessPems: string[] = [];
+
+  const takeValue = (flag: string, i: number): { ok: true; value: string } | { ok: false; message: string } => {
+    const v = args[i + 1];
+    if (!v || v.startsWith("-")) return { ok: false, message: `report: ${flag} needs a value` };
+    return { ok: true, value: v };
+  };
 
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i]!;
@@ -1191,11 +1368,56 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       i += 1;
       continue;
     }
+    if (a === "--legacy-epochs-until" || a.startsWith("--legacy-epochs-until=")) {
+      if (a.startsWith("--legacy-epochs-until=")) {
+        return { ok: false, message: "report: --legacy-epochs-until does not take =value" };
+      }
+      if (seenOnce.has(a)) return { ok: false, message: "report: --legacy-epochs-until given twice" };
+      seenOnce.add(a);
+      const taken = takeValue(a, i);
+      if (!taken.ok) return { ok: false, message: "report: --legacy-epochs-until needs a whole number of milliseconds" };
+      const parsedBound = parseLegacyEpochsUntilMs(taken.value);
+      if (!parsedBound.ok) {
+        return { ok: false, message: "report: --legacy-epochs-until needs a whole number of milliseconds" };
+      }
+      pins.legacyEpochsUntilMs = parsedBound.value;
+      i += 1;
+      continue;
+    }
+    const keyFlag = KEY_FLAGS.find((flag) => a === flag || a.startsWith(`${flag}=`));
+    if (keyFlag) {
+      if (a.startsWith(`${keyFlag}=`)) {
+        return { ok: false, message: `report: ${keyFlag} does not take =value` };
+      }
+      if (keyFlag !== "--witness-key") {
+        if (seenOnce.has(keyFlag)) return { ok: false, message: `report: ${keyFlag} given twice` };
+        seenOnce.add(keyFlag);
+      }
+      const path = args[i + 1];
+      if (!path || path.startsWith("-")) return { ok: false, message: `report: ${keyFlag} needs a file path` };
+      const read = readKeyFile(path);
+      if (!read.ok) return { ok: false, message: pemRefusal(keyFlag, read.reason) };
+      const parsed = parseReaderPublicKeyPem(read.text);
+      if (!parsed.ok) return { ok: false, message: pemRefusal(keyFlag, parsed.reason) };
+      if (keyFlag === "--key") {
+        pins.publicKeyPem = parsed.pem;
+      } else if (keyFlag === "--effect-key") {
+        pins.effectPublicKeyPem = parsed.pem;
+      } else if (keyFlag === "--checkpoint-key") {
+        pins.checkpointPublicKeyPem = parsed.pem;
+      } else {
+        witnessPems.push(parsed.pem);
+      }
+      i += 1;
+      continue;
+    }
     if (a.startsWith("-")) {
       return { ok: false, message: `report: unknown option ${a}` };
     }
     positionals.push(a);
   }
+
+  if (witnessPems.length > 0) pins.witnessPublicKeyPems = witnessPems;
 
   if (positionals.length !== 1) {
     return { ok: false, message: "report: one ledger directory is required" };
@@ -1220,14 +1442,15 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     toExclusive: toStart + DAY_MS,
     json,
     outPath,
+    pins,
   };
 }
 
 export async function runReport(
   argv: readonly string[],
   out: (s: string) => void = (s) => process.stdout.write(`${s}\n`),
-  /** Test-only: force the exclusive-create temp path. Not a CLI flag. */
-  opts?: { writeTempPath?: string },
+  /** Test-only: force the exclusive-create temp path, or make the build throw. Not a CLI flag. */
+  opts?: { writeTempPath?: string; throwDuringBuild?: boolean },
 ): Promise<number> {
   const parsed = parseArgs(argv);
   if (!parsed.ok) {
@@ -1243,9 +1466,21 @@ export async function runReport(
 
   let report: PeriodReport;
   try {
-    report = await buildPeriodReport(parsed.dir, parsed.from, parsed.to, parsed.fromMs, parsed.toExclusive);
+    if (opts?.throwDuringBuild) throw new Error("ledger-unreadable");
+    report = await buildPeriodReport(
+      parsed.dir,
+      parsed.from,
+      parsed.to,
+      parsed.fromMs,
+      parsed.toExclusive,
+      parsed.pins,
+    );
   } catch (err) {
-    report = unverifiedReport(parsed.from, parsed.to, classOfThrown(err, "ledger-unreadable"));
+    report = withRecordedOptions(
+      unverifiedReport(parsed.from, parsed.to, classOfThrown(err, "ledger-unreadable")),
+      parsed.pins,
+      null,
+    );
   }
 
   const json = serializePeriodReport(report);

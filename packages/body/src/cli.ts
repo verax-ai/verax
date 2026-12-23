@@ -78,7 +78,7 @@ Usage: verax <command> [options]
   reconcile <args>     compare the ledger against a statement
   verify <stateDir>    read a ledger back without a body: signatures, chain,
                        effect binding, which key answered, and approval signatures
-  report <stateDir> --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--out <file.html>] [--json]
+  report <stateDir> --from <YYYY-MM-DD> --to <YYYY-MM-DD> [--legacy-epochs-until <endMs>] [--key <file>] [--effect-key <file>] [--witness-key <file>]... [--checkpoint-key <file>] [--out <file.html>] [--json]
                        period counts from the ledger offline: decisions, approvals,
                        checkpoints, and the same verification verdict as verify
   policy rehearse --policy <file> [--since <duration>] [--brain <id>] [--json] <stateDir>
