@@ -38,6 +38,23 @@ export const MEMORY_COMMITS_FILE = "memory-commits.jsonl";
 export const MEMORY_PURPOSE = "verax.memory.v2";
 export const MEMORY_HASH_SCHEMA = 2;
 
+/**
+ * Hash schema a memory commit or head signs: 2 is SHA-256, 3 is SHA-512. A `v: 1` payload has no
+ * member and means 2. The reader takes it from each signed payload, never from MEMORY_HASH_SCHEMA,
+ * which only names the schema this writer uses.
+ */
+export type MemoryHashSchema = 2 | 3;
+
+const SCHEMA_DIGEST: Readonly<Record<MemoryHashSchema, "sha256" | "sha512">> = { 2: "sha256", 3: "sha512" };
+const HEX_64 = /^[0-9a-f]{64}$/;
+const SCHEMA_HEX: Readonly<Record<MemoryHashSchema, RegExp>> = { 2: HEX_64, 3: /^[0-9a-f]{128}$/ };
+/**
+ * A v2 commit may carry a version hash of either width. One that disagrees with the commit's signed
+ * schema is refused when its object is read (memory-integrity-mismatch); the rest of the history
+ * stays readable.
+ */
+const V2_VERSION_HASH = /^(?:[0-9a-f]{64}|[0-9a-f]{128})$/;
+
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const OBJECT_KEYS = new Set([
   "id",
@@ -61,8 +78,10 @@ const COMMIT_PAYLOAD_KEYS = new Set([
   "prevCommitHash",
   "ts",
 ]);
+const COMMIT_PAYLOAD_V2_KEYS = new Set([...COMMIT_PAYLOAD_KEYS, "hashSchema"]);
 const LINE_KEYS = new Set(["payload", "sig"]);
 const HEAD_PAYLOAD_KEYS = new Set(["v", "stateDirHash", "seq", "lastHash", "ts"]);
+const HEAD_PAYLOAD_V2_KEYS = new Set([...HEAD_PAYLOAD_KEYS, "hashSchema"]);
 
 export type MemoryObject = {
   id: string;
@@ -79,6 +98,8 @@ export type MemoryIndexEntry = {
   revision: number;
   versionHash: string;
   objectPath: string;
+  /** The schema the commit signs; the read recomputes the version hash under it. */
+  hashSchema: MemoryHashSchema;
 };
 
 export type IntegrityReason =
@@ -92,8 +113,7 @@ export type VerifiedMemory =
   | { kind: "not-found" }
   | { kind: "integrity"; reason: IntegrityReason };
 
-export type MemoryCommitPayload = {
-  v: 1;
+type MemoryCommitFields = {
   seq: number;
   tenantKey: string;
   id: string;
@@ -101,17 +121,26 @@ export type MemoryCommitPayload = {
   versionHash: string;
   objectPath: string;
   putRef: string;
+  /** Hash of the previous payload under this commit's schema, whichever schema that payload had. */
   prevCommitHash: string | null;
   ts: number;
 };
 
-export type MemoryHeadPayload = {
-  v: 1;
+export type MemoryCommitPayload =
+  | ({ v: 1 } & MemoryCommitFields)
+  | ({ v: 2; hashSchema: MemoryHashSchema } & MemoryCommitFields);
+
+type MemoryHeadFields = {
   stateDirHash: string;
   seq: number;
+  /** Hash of the commit at `seq` under this head's schema. */
   lastHash: string | null;
   ts: number;
 };
+
+export type MemoryHeadPayload =
+  | ({ v: 1 } & MemoryHeadFields)
+  | ({ v: 2; hashSchema: MemoryHashSchema } & MemoryHeadFields);
 
 const stores = new Map<string, MemoryStore>();
 const openStores = new Map<string, Set<MemoryStore>>();
@@ -214,22 +243,34 @@ function sha256Canonical(value: unknown): string {
   return createHash("sha256").update(canonical(value), "utf8").digest("hex");
 }
 
+function canonicalDigest(value: unknown, hashSchema: MemoryHashSchema): string {
+  return createHash(SCHEMA_DIGEST[hashSchema]).update(canonical(value), "utf8").digest("hex");
+}
+
+/** The schema a commit or head payload signs. */
+function payloadHashSchema(payload: MemoryCommitPayload | MemoryHeadPayload): MemoryHashSchema {
+  return payload.v === 1 ? 2 : payload.hashSchema;
+}
+
 function storeKey(stateDir: string): string {
   return resolve(stateDir);
 }
 
-export function memoryVersionHash(fields: {
-  tenantKey: string;
-  id: string;
-  revision: number;
-  body: unknown;
-  source: unknown;
-  validFromMs: number;
-  validUntilMs: number;
-}): string {
-  return sha256Canonical({
+export function memoryVersionHash(
+  fields: {
+    tenantKey: string;
+    id: string;
+    revision: number;
+    body: unknown;
+    source: unknown;
+    validFromMs: number;
+    validUntilMs: number;
+  },
+  hashSchema: MemoryHashSchema = MEMORY_HASH_SCHEMA,
+): string {
+  const preimage = {
     purpose: MEMORY_PURPOSE,
-    hashSchema: MEMORY_HASH_SCHEMA,
+    hashSchema,
     tenantKey: fields.tenantKey,
     id: fields.id,
     revision: fields.revision,
@@ -237,7 +278,8 @@ export function memoryVersionHash(fields: {
     source: fields.source,
     validFromMs: fields.validFromMs,
     validUntilMs: fields.validUntilMs,
-  });
+  };
+  return canonicalDigest(preimage, hashSchema);
 }
 
 export function memoryStateDirHash(stateDir: string): string {
@@ -287,12 +329,24 @@ function closedKeys(value: object, allowed: Set<string>): boolean {
   return Object.keys(value).every((key) => allowed.has(key));
 }
 
+/** The schema a payload signs, or null when its version and members do not agree. */
+function signedHashSchema(
+  row: Record<string, unknown>,
+  v1Keys: Set<string>,
+  v2Keys: Set<string>,
+): MemoryHashSchema | null {
+  if (row.v === 1) return closedKeys(row, v1Keys) ? 2 : null;
+  if (row.v !== 2 || !closedKeys(row, v2Keys)) return null;
+  return row.hashSchema === 2 || row.hashSchema === 3 ? row.hashSchema : null;
+}
+
 function isCommitPayload(value: unknown): value is MemoryCommitPayload {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  if (!closedKeys(value, COMMIT_PAYLOAD_KEYS)) return false;
   const row = value as Record<string, unknown>;
+  const hashSchema = signedHashSchema(row, COMMIT_PAYLOAD_KEYS, COMMIT_PAYLOAD_V2_KEYS);
+  if (hashSchema === null) return false;
+  const versionHashRe = row.v === 1 ? HEX_64 : V2_VERSION_HASH;
   return (
-    row.v === 1 &&
     typeof row.seq === "number" &&
     Number.isInteger(row.seq) &&
     row.seq >= 1 &&
@@ -303,24 +357,25 @@ function isCommitPayload(value: unknown): value is MemoryCommitPayload {
     Number.isInteger(row.revision) &&
     row.revision >= 1 &&
     typeof row.versionHash === "string" &&
-    /^[0-9a-f]{64}$/.test(row.versionHash) &&
+    versionHashRe.test(row.versionHash) &&
     typeof row.objectPath === "string" &&
     typeof row.putRef === "string" &&
-    (row.prevCommitHash === null || (typeof row.prevCommitHash === "string" && /^[0-9a-f]{64}$/.test(row.prevCommitHash))) &&
+    (row.prevCommitHash === null ||
+      (typeof row.prevCommitHash === "string" && SCHEMA_HEX[hashSchema].test(row.prevCommitHash))) &&
     typeof row.ts === "number"
   );
 }
 
 function isHeadPayload(value: unknown): value is MemoryHeadPayload {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
-  if (!closedKeys(value, HEAD_PAYLOAD_KEYS)) return false;
   const row = value as Record<string, unknown>;
+  const hashSchema = signedHashSchema(row, HEAD_PAYLOAD_KEYS, HEAD_PAYLOAD_V2_KEYS);
+  if (hashSchema === null) return false;
   const lastHashOk =
-    row.lastHash === null || (typeof row.lastHash === "string" && /^[0-9a-f]{64}$/.test(row.lastHash));
+    row.lastHash === null || (typeof row.lastHash === "string" && SCHEMA_HEX[hashSchema].test(row.lastHash));
   if (
-    row.v !== 1 ||
     typeof row.stateDirHash !== "string" ||
-    !/^[0-9a-f]{64}$/.test(row.stateDirHash) ||
+    !HEX_64.test(row.stateDirHash) ||
     typeof row.seq !== "number" ||
     !Number.isInteger(row.seq) ||
     row.seq < 0 ||
@@ -512,7 +567,11 @@ function readVerifiedHead(
   if (!existsSync(path)) return { kind: "missing" };
   try {
     if (!statSync(path).isFile()) return { kind: "invalid" };
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const text = readFileSync(path, "utf8");
+    if (repeatedMemberDocument(text)) {
+      throw new MemoryRepeatedMemberError(`memory-file-repeated-member:head:${basename(path)}`);
+    }
+    const parsed = JSON.parse(text) as unknown;
     if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || !closedKeys(parsed, LINE_KEYS)) {
       return { kind: "invalid" };
     }
@@ -521,7 +580,8 @@ function readVerifiedHead(
     if (!verifyPayload(row.payload, row.sig, publicKeyPem)) return { kind: "invalid" };
     if (row.payload.stateDirHash !== expectedStateDirHash) return { kind: "invalid" };
     return { kind: "ok", payload: row.payload };
-  } catch {
+  } catch (err) {
+    if (err instanceof MemoryRepeatedMemberError) throw err;
     return { kind: "invalid" };
   }
 }
@@ -611,7 +671,10 @@ export class MemoryStore {
   historyUnavailable: boolean;
   private readonly index = new Map<string, MemoryIndexEntry>();
   private lastSeq = 0;
-  private lastHash: string | null = null;
+  /** SHA-256 of the tip payload: the `prevCommitHash` of the next `v: 1` commit this writer signs. */
+  private chainLink: string | null = null;
+  /** `lastHash` of the signed head at `lastSeq`, under the schema that head was signed with. */
+  private headHash: string | null = null;
   private writesClosed = false;
 
   constructor(opts: {
@@ -622,7 +685,8 @@ export class MemoryStore {
     historyUnavailable: boolean;
     index: Map<string, MemoryIndexEntry>;
     lastSeq: number;
-    lastHash: string | null;
+    chainLink: string | null;
+    headHash: string | null;
   }) {
     this.stateDir = opts.stateDir;
     this.headDir = opts.headDir;
@@ -631,7 +695,8 @@ export class MemoryStore {
     this.historyUnavailable = opts.historyUnavailable;
     this.index = opts.index;
     this.lastSeq = opts.lastSeq;
-    this.lastHash = opts.lastHash;
+    this.chainLink = opts.chainLink;
+    this.headHash = opts.headHash;
     rememberStore(this);
   }
 
@@ -661,10 +726,13 @@ export class MemoryStore {
     return withLock(tenantMemoryLockKey(this.stateDir, tenantKey), this.stateDir, fn);
   }
 
-  /** The signed commit tip, when the store has one. Omitted from an alarm when absent. */
+  /**
+   * The signed commit tip, when the store has one, with `lastHash` as the verified head signs it
+   * (128 hex under a schema-3 head). Omitted from an alarm when absent.
+   */
   memoryHead(): { seq: number; lastHash: string } | undefined {
-    if (this.lastSeq < 1 || this.lastHash === null) return undefined;
-    return { seq: this.lastSeq, lastHash: this.lastHash };
+    if (this.lastSeq < 1 || this.headHash === null) return undefined;
+    return { seq: this.lastSeq, lastHash: this.headHash };
   }
 
   lookup(tenantKey: string, id: string): MemoryIndexEntry | undefined {
@@ -729,7 +797,7 @@ export class MemoryStore {
       if (object === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
       let versionHash: string;
       try {
-        versionHash = memoryVersionHash(object);
+        versionHash = memoryVersionHash(object, committed.hashSchema);
       } catch {
         return { kind: "integrity", reason: "memory-integrity-mismatch" };
       }
@@ -810,7 +878,7 @@ export class MemoryStore {
           versionHash,
           objectPath,
           putRef: opts.putRef,
-          prevCommitHash: this.lastHash,
+          prevCommitHash: this.chainLink,
           ts: Date.now(),
         };
         const line = `${JSON.stringify({ payload: commit, sig: recordSigner.sign(commit, this.privateKeyPem) })}\n`;
@@ -827,8 +895,14 @@ export class MemoryStore {
         try {
           await this.persistHead(commit.seq, nextHash);
           this.lastSeq = commit.seq;
-          this.lastHash = nextHash;
-          this.index.set(indexKey(opts.tenantKey, opts.id), { revision, versionHash, objectPath });
+          this.chainLink = nextHash;
+          this.headHash = nextHash;
+          this.index.set(indexKey(opts.tenantKey, opts.id), {
+            revision,
+            versionHash,
+            objectPath,
+            hashSchema: payloadHashSchema(commit),
+          });
         } catch {
           this.historyUnavailable = true;
         }
@@ -912,8 +986,9 @@ function openLoadedStore(
     historyUnavailable: boolean;
     index: Map<string, MemoryIndexEntry>;
     lastSeq: number;
-    lastHash: string | null;
+    chainLink: string | null;
   },
+  headHash: string | null,
 ): MemoryStore {
   const store = new MemoryStore({
     stateDir: resolve(opts.stateDir),
@@ -923,7 +998,8 @@ function openLoadedStore(
     historyUnavailable: loaded.historyUnavailable,
     index: loaded.index,
     lastSeq: loaded.lastSeq,
-    lastHash: loaded.lastHash,
+    chainLink: loaded.chainLink,
+    headHash,
   });
   return store;
 }
@@ -934,7 +1010,7 @@ function unavailableStore(opts: {
   publicKeyPem: string;
   privateKeyPem: string;
 }): MemoryStore {
-  return openLoadedStore(opts, { historyUnavailable: true, index: new Map(), lastSeq: 0, lastHash: null });
+  return openLoadedStore(opts, { historyUnavailable: true, index: new Map(), lastSeq: 0, chainLink: null }, null);
 }
 
 function bindHead(
@@ -948,16 +1024,13 @@ function bindHead(
     historyUnavailable: boolean;
     index: Map<string, MemoryIndexEntry>;
     lastSeq: number;
-    lastHash: string | null;
-    hashBySeq: Map<number, string>;
+    chainLink: string | null;
+    headCommit: MemoryCommitPayload | null;
   },
+  head: ReturnType<typeof readVerifiedHead>,
 ): MemoryStore {
   if (loaded.historyUnavailable) return unavailableStore(opts);
   const stateDir = resolve(opts.stateDir);
-  const headPath = memoryHeadPath(stateDir, opts.headDir);
-  assertMemoryNamedDocument(`head:${basename(headPath)}`, headPath);
-  const expectedHash = memoryStateDirHash(stateDir);
-  const head = readVerifiedHead(headPath, opts.publicKeyPem, expectedHash);
   if (head.kind === "invalid") return unavailableStore(opts);
   if (head.kind === "missing") {
     if (loaded.lastSeq > 0) {
@@ -971,13 +1044,15 @@ function bindHead(
       headDir: opts.headDir,
       privateKeyPem: opts.privateKeyPem,
       seq: loaded.lastSeq,
-      lastHash: loaded.lastHash,
+      lastHash: loaded.chainLink,
     });
-    return openLoadedStore(opts, loaded);
+    return openLoadedStore(opts, loaded, loaded.chainLink);
   }
   if (loaded.lastSeq < head.payload.seq) return unavailableStore(opts);
   if (head.payload.seq > 0) {
-    const atHead = loaded.hashBySeq.get(head.payload.seq);
+    // The head names the commit at its seq by the hash of the head's own signed schema.
+    const atHead =
+      loaded.headCommit === null ? null : canonicalDigest(loaded.headCommit, payloadHashSchema(head.payload));
     if (atHead !== head.payload.lastHash) return unavailableStore(opts);
   }
   if (loaded.lastSeq > head.payload.seq) {
@@ -986,10 +1061,13 @@ function bindHead(
       headDir: opts.headDir,
       privateKeyPem: opts.privateKeyPem,
       seq: loaded.lastSeq,
-      lastHash: loaded.lastHash,
+      lastHash: loaded.chainLink,
     });
+    // The head it wrote is `v: 1`, so it names the tip by the chain link.
+    return openLoadedStore(opts, loaded, loaded.chainLink);
   }
-  return openLoadedStore(opts, loaded);
+  // The head is at the tip and verified above: keep its hash as it was signed.
+  return openLoadedStore(opts, loaded, head.payload.lastHash);
 }
 
 export function publishMemoryStore(store: MemoryStore): MemoryStore {
@@ -1007,27 +1085,33 @@ function emptyChain(): {
   historyUnavailable: false;
   index: Map<string, MemoryIndexEntry>;
   lastSeq: number;
-  lastHash: string | null;
-  hashBySeq: Map<number, string>;
+  chainLink: string | null;
+  headCommit: MemoryCommitPayload | null;
 } {
   return {
     historyUnavailable: false,
     index: new Map(),
     lastSeq: 0,
-    lastHash: null,
-    hashBySeq: new Map(),
+    chainLink: null,
+    headCommit: null,
   };
 }
 
+/**
+ * Reads and checks the signed commit chain. `chainLink` is the SHA-256 of the tip payload, the link
+ * a schema-2 commit of this writer and its `v: 1` head use, whatever schema the tip was signed with. `headCommit` is the payload at
+ * `headSeq`, when the chain reaches it, so the head can be checked under its own schema.
+ */
 function loadCommitChain(
   stateDir: string,
   publicKeyPem: string,
+  headSeq = 0,
 ): {
   historyUnavailable: boolean;
   index: Map<string, MemoryIndexEntry>;
   lastSeq: number;
-  lastHash: string | null;
-  hashBySeq: Map<number, string>;
+  chainLink: string | null;
+  headCommit: MemoryCommitPayload | null;
 } {
   const path = join(stateDir, MEMORY_COMMITS_FILE);
   assertMemoryJsonl(stateDir, path);
@@ -1035,16 +1119,16 @@ function loadCommitChain(
     historyUnavailable: true,
     index: new Map<string, MemoryIndexEntry>(),
     lastSeq: 0,
-    lastHash: null as string | null,
-    hashBySeq: new Map<number, string>(),
+    chainLink: null as string | null,
+    headCommit: null,
   };
   if (!existsSync(path)) return emptyChain();
   try {
     if (!statSync(path).isFile()) return unavailable;
     const index = new Map<string, MemoryIndexEntry>();
-    const hashBySeq = new Map<number, string>();
     let lastSeq = 0;
-    let lastHash: string | null = null;
+    let previous: MemoryCommitPayload | null = null;
+    let headCommit: MemoryCommitPayload | null = null;
     for (const line of readCommitLines(path)) {
       if (line.trim() === "") continue;
       let parsed: unknown;
@@ -1063,22 +1147,26 @@ function loadCommitChain(
       if (!verifyPayload(row.payload, row.sig, publicKeyPem)) {
         return unavailable;
       }
-      if (row.payload.seq !== lastSeq + 1 || row.payload.prevCommitHash !== lastHash) {
+      const hashSchema = payloadHashSchema(row.payload);
+      const link = previous === null ? null : canonicalDigest(previous, hashSchema);
+      if (row.payload.seq !== lastSeq + 1 || row.payload.prevCommitHash !== link) {
         return unavailable;
       }
       if (resolveObjectPath(stateDir, row.payload.objectPath) === null) {
         return unavailable;
       }
+      previous = row.payload;
       lastSeq = row.payload.seq;
-      lastHash = sha256Canonical(row.payload);
-      hashBySeq.set(lastSeq, lastHash);
+      if (lastSeq === headSeq) headCommit = row.payload;
       index.set(indexKey(row.payload.tenantKey, row.payload.id), {
         revision: row.payload.revision,
         versionHash: row.payload.versionHash,
         objectPath: row.payload.objectPath,
+        hashSchema,
       });
     }
-    return { historyUnavailable: false, index, lastSeq, lastHash, hashBySeq };
+    const chainLink = previous === null ? null : sha256Canonical(previous);
+    return { historyUnavailable: false, index, lastSeq, chainLink, headCommit };
   } catch (err) {
     if (err instanceof MemoryRepeatedMemberError) throw err;
     return unavailable;
@@ -1101,9 +1189,9 @@ export function reheadMemoryFromChain(opts: {
     headDir,
     privateKeyPem: opts.privateKeyPem,
     seq: loaded.lastSeq,
-    lastHash: loaded.lastHash,
+    lastHash: loaded.chainLink,
   });
-  return { ok: true, seq: loaded.lastSeq, lastHash: loaded.lastHash };
+  return { ok: true, seq: loaded.lastSeq, lastHash: loaded.chainLink };
 }
 
 function memoryDisplay(stateDir: string, path: string): string {
@@ -1159,6 +1247,7 @@ export function openMemoryStoreSync(opts: {
   privateKeyPem: string;
   headDir?: string;
 }): MemoryStore {
+  const stateDir = resolve(opts.stateDir);
   const headDir = resolveHeadDir(opts.stateDir, undefined, opts.headDir);
   assertMemoryStoreOpen(opts.stateDir, headDir);
   const bound = {
@@ -1167,9 +1256,23 @@ export function openMemoryStoreSync(opts: {
     publicKeyPem: opts.publicKeyPem,
     privateKeyPem: opts.privateKeyPem,
   };
-  const loaded = loadCommitChain(opts.stateDir, opts.publicKeyPem);
+  let head: ReturnType<typeof readVerifiedHead>;
+  try {
+    head = readVerifiedHead(
+      memoryHeadPath(stateDir, bound.headDir),
+      opts.publicKeyPem,
+      memoryStateDirHash(stateDir),
+    );
+  } catch (err) {
+    // A repeated name on a chain line is named before one in the head, also when the check above could not read either file.
+    if (err instanceof MemoryRepeatedMemberError) {
+      assertMemoryJsonl(opts.stateDir, join(opts.stateDir, MEMORY_COMMITS_FILE));
+    }
+    throw err;
+  }
+  const loaded = loadCommitChain(opts.stateDir, opts.publicKeyPem, head.kind === "ok" ? head.payload.seq : 0);
   if (loaded.historyUnavailable) return unavailableStore(bound);
-  return bindHead(bound, loaded);
+  return bindHead(bound, loaded, head);
 }
 
 export function memoryStoreFor(stateDir: string, keys?: { publicKeyPem: string; privateKeyPem: string }): MemoryStore {
