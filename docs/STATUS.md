@@ -2063,6 +2063,21 @@ installs started with `--operator-door`) and on the panel status tab
 the main listener). An install with neither sees no notice. Nothing is
 installed.
 
+## Memory commit and head hash schema — unreleased
+
+The memory store reader accepts `v: 2` commits and heads carrying `hashSchema`
+`2` (SHA-256) or `3` (SHA-512), alongside `v: 1` payloads (which mean schema
+`2`). Each commit links to the previous payload under its own signed schema.
+When an indexed object is read, its version hash is verified under the schema
+of its commit. A verified head names its commit under the head's own schema,
+and `memoryHead()` returns that signed `lastHash`. `v: 2` commit lines and
+heads with a repeated member name are refused by the same open-time check as
+`v: 1` files.
+
+No released writer produces `v: 2` commits or heads: `memory.put`, catch-up
+heads, and `verax memory rehead` continue to write `v: 1` payloads using
+SHA-256. Guard: `memory-hash-schema`.
+
 ## Historical record
 
 The entries below are dated and kept as written. "this commit" in a

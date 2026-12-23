@@ -297,7 +297,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/memory-store.ts",
-        "line": 256,
+        "line": 298,
         "column": 10,
         "function": "rawSign"
       }
@@ -319,7 +319,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/memory-store.ts",
-        "line": 256,
+        "line": 298,
         "column": 10,
         "function": "rawSign"
       }
