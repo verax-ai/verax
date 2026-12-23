@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 
 import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
 import { listPieceFiles, operatorRemovalMark, readLedgerLines, readLines, unreadLinesSegment } from "@verax-ai/proxy";
-import type { ApprovalSignature } from "@verax-ai/proxy";
+import type { ApprovalSignature, LedgerMoment } from "@verax-ai/proxy";
 
 import {
   credentialsPath,
@@ -286,10 +286,11 @@ export function signedAfterRemovalSegment(count: number): string {
  */
 export async function verifyApprovalSignatures(
   stateDir: string,
-  opts: { credentialsFile?: string } = {},
+  opts: { credentialsFile?: string; cut?: LedgerMoment } = {},
 ): Promise<ApprovalSignatureReport> {
   const pinned = typeof opts.credentialsFile === "string";
-  const credentials = readCredentialsAt(pinned ? opts.credentialsFile! : credentialsPath(stateDir));
+  const { cut } = opts;
+  const credentials = readCredentialsAt(pinned ? opts.credentialsFile! : credentialsPath(stateDir), cut);
   const trust = trustOf(pinned, credentials);
   const decisions: SignedDecisionRecord[] = [];
   // Every inputs row under a ref, by the hash of its inputs document. A ref can
@@ -298,9 +299,9 @@ export async function verifyApprovalSignatures(
   const inputsByRef = new Map<string, Map<string, ApproverOnDisk | null>>();
   const removalByRef = new Map<string, Map<string, string>>();
   let unreadLines = 0;
-  for (const piece of listPieceFiles(stateDir)) {
-    const decisionLines = readLedgerLines(piece.decisions);
-    const inputLines = readLedgerLines(piece.inputs);
+  for (const piece of cut ? cut.listed.pieces() : listPieceFiles(stateDir)) {
+    const decisionLines = readLedgerLines(piece.decisions, { cut });
+    const inputLines = readLedgerLines(piece.inputs, { cut });
     unreadLines += decisionLines.unread + inputLines.unread;
     for (const line of decisionLines.lines) {
       try {

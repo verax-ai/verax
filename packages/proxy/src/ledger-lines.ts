@@ -12,6 +12,7 @@
 import { readFileSync } from "node:fs";
 
 import { jsonDuplicateMemberName } from "@cedulon/core";
+import type { LedgerCut } from "./ledger-cut.ts";
 
 /** What a reader does with one ledger line. */
 export type LedgerLineVerdict = "use" | "leave-out";
@@ -65,11 +66,16 @@ export function splitLedgerLines(text: string): LedgerLines {
   return { lines, unread: unreadAt.length, unreadAt };
 }
 
-/** The ledger file at `path`, split as `splitLedgerLines` does. A missing file has no lines. */
-export function readLedgerLines(path: string): LedgerLines {
+/**
+ * The ledger file at `path`, split as `splitLedgerLines` does. A missing file
+ * has no lines. With `cut` the file is read as it stood when the cut was taken.
+ */
+export function readLedgerLines(path: string, opts: { cut?: LedgerCut<unknown> }): LedgerLines;
+export function readLedgerLines(path: string): LedgerLines;
+export function readLedgerLines(path: string, { cut }: { cut?: LedgerCut<unknown> } = {}): LedgerLines {
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    text = cut ? cut.text(path) : readFileSync(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { lines: [], unread: 0, unreadAt: [] };
     throw err;
@@ -77,8 +83,10 @@ export function readLedgerLines(path: string): LedgerLines {
   return splitLedgerLines(text);
 }
 
-export function readLines(path: string): string[] {
-  return readLedgerLines(path).lines;
+export function readLines(path: string, opts: { cut?: LedgerCut<unknown> }): string[];
+export function readLines(path: string): string[];
+export function readLines(path: string, opts: { cut?: LedgerCut<unknown> } = {}): string[] {
+  return readLedgerLines(path, opts).lines;
 }
 
 /** The text a report line ends with when it left lines out; empty when it left none. */

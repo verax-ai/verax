@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { ledgerLineVerdict, type FileLedger, type RecordSigner } from "@verax-ai/proxy";
+import { ledgerLineVerdict, type FileLedger, type LedgerMoment, type RecordSigner } from "@verax-ai/proxy";
 import { canonical } from "@cedulon/core";
 import { readHeartbeat } from "./health-extras.ts";
 
@@ -265,7 +265,7 @@ export function readStartSummary(
   stateDir: string,
   publicKeyPem: string | null = null,
   keySource: "pinned" | "in-ledger" | "none" = publicKeyPem ? "in-ledger" : "none",
-  opts: { requireSigned?: boolean } = {},
+  opts: { requireSigned?: boolean; cut?: LedgerMoment } = {},
 ): StartSummary {
   const result: StartSummary = {
     count: 0,
@@ -281,7 +281,8 @@ export function readStartSummary(
   };
   let raw: string;
   try {
-    raw = readFileSync(join(stateDir, "starts.jsonl"), "utf8");
+    const path = join(stateDir, "starts.jsonl");
+    raw = opts.cut ? opts.cut.text(path) : readFileSync(path, "utf8");
   } catch (err) {
     // A file that is there and cannot be read has not been checked: that is a
     // problem, not a warning. Only a file that is not there is nothing.

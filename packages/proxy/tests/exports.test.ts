@@ -167,6 +167,12 @@ const ALLOWED = new Set([
   "CLASSIC_PROFILE",
   "fitsProfile",
   "policyHashUnder",
+  // verify and report read the ledger of a running body: both hold one cut of
+  // its files, take their numbers inside it, and read the approval rows from
+  // the same text the verifier read.
+  "withLedgerCut",
+  "readLedgerAtOneMoment",
+  "approvalRowsOf",
 ]);
 
 describe("B1 exports map", () => {

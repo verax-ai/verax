@@ -24,14 +24,24 @@
  * written before the witness counted epochs.
  */
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { modelIncidentLine, modelIncidentRecord, readModelIncidents } from "./model-incident.ts";
 
-import { terminalLines, terminalText, verifyLedger, type VerifyOptions, type VerifyResult } from "@verax-ai/proxy";
+import {
+  readLedgerAtOneMoment,
+  terminalLines,
+  terminalText,
+  verifyLedger,
+  type LedgerMoment,
+  type VerifyOptions,
+  type VerifyResult,
+} from "@verax-ai/proxy";
 import { verifyApprovalSignatures, type ApprovalSignatureReport } from "./approval-signature.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { verifyControlSignatures, type ControlSignatureReport } from "./control-signature.ts";
 import { directoryAccess, unreadableSentence } from "./install.ts";
 import { readStartSummary, startLines, type StartSummary } from "./heartbeat.ts";
+import { credentialsPath } from "./operator-credentials.ts";
 import { parseLegacyEpochsUntilMs, readKeyFile } from "./reader-options.ts";
 
 export const EX_VERIFY_FAILED = 1;
@@ -266,7 +276,18 @@ export type CompleteVerifyOptions = {
    * instead of escaping. The report uses this; verify lets it throw.
    */
   catchStartErrors?: boolean;
+  /** The moment `result` is about. Without it the files are read as they are by now. */
+  cut?: LedgerMoment;
 };
+
+/**
+ * The ledger as it was at one moment, with the files next to it that `verax
+ * verify` and `verax report` read. Passkeys the reader states stand in for
+ * those of the directory, which are then not looked at.
+ */
+export function readStateAtOneMoment<R>(dir: string, read: (cut: LedgerMoment) => Promise<R>, credentialsFile?: string): Promise<R> {
+  return readLedgerAtOneMoment(dir, read, [credentialsFile ?? credentialsPath(dir), join(dir, "starts.jsonl")]);
+}
 
 function defaultProblemFromThrown(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
@@ -284,11 +305,14 @@ export async function completeVerify(
   opts: CompleteVerifyOptions = {},
 ): Promise<CompletedVerify> {
   const problemFromThrown = opts.problemFromThrown ?? defaultProblemFromThrown;
+  const { cut } = opts;
+  const signatureOpts = { ...(opts.credentialsFile ? { credentialsFile: opts.credentialsFile } : {}), ...(cut ? { cut } : {}) };
+  const startOpts = { requireSigned: opts.requireSignedStarts === true, ...(cut ? { cut } : {}) };
   let next = result;
 
   let approval: ApprovalSignatureReport;
   try {
-    approval = await verifyApprovalSignatures(dir, opts.credentialsFile ? { credentialsFile: opts.credentialsFile } : {});
+    approval = await verifyApprovalSignatures(dir, signatureOpts);
   } catch (err) {
     const problem = problemFromThrown(err, "approval signatures could not be read");
     approval = { ...APPROVAL_NOT_CHECKED, ok: false, trustNote: problem };
@@ -311,7 +335,7 @@ export async function completeVerify(
 
   let control: ControlSignatureReport;
   try {
-    control = await verifyControlSignatures(dir, opts.credentialsFile ? { credentialsFile: opts.credentialsFile } : {});
+    control = await verifyControlSignatures(dir, signatureOpts);
   } catch (err) {
     const problem = problemFromThrown(err, "control signatures could not be read");
     control = { ...CONTROL_NOT_CHECKED, ok: false, trustNote: problem };
@@ -337,9 +361,7 @@ export async function completeVerify(
   let starts: StartSummary;
   if (opts.catchStartErrors) {
     try {
-      starts = readStartSummary(dir, startKeyPem, startTrust, {
-        requireSigned: opts.requireSignedStarts === true,
-      });
+      starts = readStartSummary(dir, startKeyPem, startTrust, startOpts);
       if (starts.problems.length > 0) {
         next = { ...next, ok: false, problems: [...next.problems, ...starts.problems] };
       }
@@ -360,9 +382,7 @@ export async function completeVerify(
       };
     }
   } else {
-    starts = readStartSummary(dir, startKeyPem, startTrust, {
-      requireSigned: opts.requireSignedStarts === true,
-    });
+    starts = readStartSummary(dir, startKeyPem, startTrust, startOpts);
     if (starts.problems.length > 0) {
       next = { ...next, ok: false, problems: [...next.problems, ...starts.problems] };
     }
@@ -722,112 +742,119 @@ export async function runVerify(
     ...(legacyEpochsUntilMs !== undefined ? { legacyEpochsUntilMs } : {}),
   };
 
-  let result: VerifyResult;
-  try {
-    result = await verifyLedger(dir, ledgerOpts);
-  } catch (err) {
-    const problem = err instanceof Error ? err.message : "ledger could not be read";
-    const failed: VerifyResult = {
-      ok: false,
-      directory: dir,
-      decisions: 0,
-      effects: 0,
-      signaturesValid: 0,
-      signaturesInvalid: 0,
-      chainBreakAt: null,
-      effectsBound: 0,
-      effectsOrphaned: 0,
-      effectsDeferred: [],
-      trust: { source: "none", publicKeyPem: null, note: problem },
-      effectTrust: { source: "none", publicKeyPem: null, note: problem },
-      witnessTrust: { source: "none", publicKeyPem: null, note: problem },
-      checkpointTrust: { source: "none", publicKeyPem: null, note: problem },
-      index: { present: false, missing: 0, line: "index: none (cannot check for removed records)" },
-      effectCompleteness: "effect completeness was not checked",
-      tail: {
-        line: "tail: no checkpoint; removing the newest records with their effects is not detectable from these files",
-        checkpoint: null,
-      },
-      control: { line: "control: not checked", windows: 0, warnings: [] },
-      inputs: { line: "inputs: not checked", matched: 0, missing: 0, mismatched: 0 },
-      anchors: { line: "anchors: not checked", receipts: 0, verified: 0, checked: false },
-      problems: [problem],
-      attestedDecisions: [],
-      attestedCheckpoints: [],
-      guarantee: "unconditional",
-      conditions: [],
-      extractRoots: [],
-      completeness: { source: "no-allows", windows: 0, coveredStartMs: null, coveredEndMs: null, rules: [] },
-    };
-    const starts = readStartSummary(dir, publicKeyPem ?? null, publicKeyPem ? "pinned" : "none", {
-      requireSigned: requireSignedStarts,
+  // Printed after the run that read one moment: a run on files that changed under it is dropped.
+  let said = "";
+  const code = await readStateAtOneMoment(dir, async (cut) => {
+    let result: VerifyResult;
+    try {
+      result = await verifyLedger(dir, { ...ledgerOpts, cut });
+    } catch (err) {
+      const problem = err instanceof Error ? err.message : "ledger could not be read";
+      const failed: VerifyResult = {
+        ok: false,
+        directory: dir,
+        decisions: 0,
+        effects: 0,
+        signaturesValid: 0,
+        signaturesInvalid: 0,
+        chainBreakAt: null,
+        effectsBound: 0,
+        effectsOrphaned: 0,
+        effectsDeferred: [],
+        trust: { source: "none", publicKeyPem: null, note: problem },
+        effectTrust: { source: "none", publicKeyPem: null, note: problem },
+        witnessTrust: { source: "none", publicKeyPem: null, note: problem },
+        checkpointTrust: { source: "none", publicKeyPem: null, note: problem },
+        index: { present: false, missing: 0, line: "index: none (cannot check for removed records)" },
+        effectCompleteness: "effect completeness was not checked",
+        tail: {
+          line: "tail: no checkpoint; removing the newest records with their effects is not detectable from these files",
+          checkpoint: null,
+        },
+        control: { line: "control: not checked", windows: 0, warnings: [] },
+        inputs: { line: "inputs: not checked", matched: 0, missing: 0, mismatched: 0 },
+        anchors: { line: "anchors: not checked", receipts: 0, verified: 0, checked: false },
+        problems: [problem],
+        attestedDecisions: [],
+        attestedCheckpoints: [],
+        guarantee: "unconditional",
+        conditions: [],
+        extractRoots: [],
+        completeness: { source: "no-allows", windows: 0, coveredStartMs: null, coveredEndMs: null, rules: [] },
+      };
+      const starts = readStartSummary(dir, publicKeyPem ?? null, publicKeyPem ? "pinned" : "none", {
+        requireSigned: requireSignedStarts,
+        cut,
+      });
+      // attested* stay on the in-process result for report; --json matches main.
+      const { attestedDecisions: _ad, attestedCheckpoints: _ac, ...failedPublic } = failed;
+      const failedReport = {
+        ...failedPublic,
+        approvalSignatures: APPROVAL_NOT_CHECKED,
+        controlSignatures: CONTROL_NOT_CHECKED,
+        starts,
+        ...(modelIncidentJson.length > 0 ? { modelIncidents: modelIncidentJson } : {}),
+      };
+      // Human lines are escaped in renderVerify. JSON keeps the breaks it wrote.
+      said =
+        json
+          ? terminalLines(JSON.stringify(failedReport, null, 2))
+          : renderVerify(failed, APPROVAL_NOT_CHECKED, CONTROL_NOT_CHECKED, starts, modelIncidentLines);
+      return EX_VERIFY_FAILED;
+    }
+    const completed = await completeVerify(dir, result, {
+      ...(credentialsFile ? { credentialsFile } : {}),
+      requireSignedStarts,
+      cut,
+      ...(publicKeyPem ? { pinnedPublicKeyPem: publicKeyPem } : {}),
     });
-    // attested* stay on the in-process result for report; --json matches main.
-    const { attestedDecisions: _ad, attestedCheckpoints: _ac, ...failedPublic } = failed;
-    const failedReport = {
-      ...failedPublic,
-      approvalSignatures: APPROVAL_NOT_CHECKED,
-      controlSignatures: CONTROL_NOT_CHECKED,
-      starts,
+    let legacyEpochNote: string | undefined;
+    if (!json && legacyEpochsUntilMs === undefined && !completed.result.ok) {
+      const problems = completed.result.problems;
+      const onlyLegacyEpochProblems =
+        problems.length > 0 &&
+        problems.every(
+          (problem) =>
+            problem.startsWith("checkpoint-epoch-gap: ") || problem === "checkpoint-epoch-equivocation: epoch 0",
+        );
+      if (onlyLegacyEpochProblems) {
+        try {
+          const again = await verifyLedger(dir, {
+            ...ledgerOpts,
+            cut,
+            legacyEpochsUntilMs: Number.MAX_SAFE_INTEGER,
+          });
+          if (again.ok && (again.conditions ?? []).some((condition) => condition.code === "legacy-checkpoint-epochs")) {
+            legacyEpochNote = LEGACY_EPOCH_NOTE;
+          }
+        } catch {
+          // The note is optional: a failed second run leaves the output unchanged.
+        }
+      }
+    }
+    // attested* stay on completed.result for report; --json matches main.
+    const { attestedDecisions: _ad, attestedCheckpoints: _ac, ...publicResult } = completed.result;
+    const reported = {
+      ...publicResult,
+      approvalSignatures: completed.approval,
+      controlSignatures: completed.control,
+      starts: completed.starts,
       ...(modelIncidentJson.length > 0 ? { modelIncidents: modelIncidentJson } : {}),
     };
     // Human lines are escaped in renderVerify. JSON keeps the breaks it wrote.
-    out(
+    said =
       json
-        ? terminalLines(JSON.stringify(failedReport, null, 2))
-        : renderVerify(failed, APPROVAL_NOT_CHECKED, CONTROL_NOT_CHECKED, starts, modelIncidentLines),
-    );
-    return EX_VERIFY_FAILED;
-  }
-  const completed = await completeVerify(dir, result, {
-    ...(credentialsFile ? { credentialsFile } : {}),
-    requireSignedStarts,
-    ...(publicKeyPem ? { pinnedPublicKeyPem: publicKeyPem } : {}),
-  });
-  let legacyEpochNote: string | undefined;
-  if (!json && legacyEpochsUntilMs === undefined && !completed.result.ok) {
-    const problems = completed.result.problems;
-    const onlyLegacyEpochProblems =
-      problems.length > 0 &&
-      problems.every(
-        (problem) =>
-          problem.startsWith("checkpoint-epoch-gap: ") || problem === "checkpoint-epoch-equivocation: epoch 0",
-      );
-    if (onlyLegacyEpochProblems) {
-      try {
-        const again = await verifyLedger(dir, {
-          ...ledgerOpts,
-          legacyEpochsUntilMs: Number.MAX_SAFE_INTEGER,
-        });
-        if (again.ok && (again.conditions ?? []).some((condition) => condition.code === "legacy-checkpoint-epochs")) {
-          legacyEpochNote = LEGACY_EPOCH_NOTE;
-        }
-      } catch {
-        // The note is optional: a failed second run leaves the output unchanged.
-      }
-    }
-  }
-  // attested* stay on completed.result for report; --json matches main.
-  const { attestedDecisions: _ad, attestedCheckpoints: _ac, ...publicResult } = completed.result;
-  const reported = {
-    ...publicResult,
-    approvalSignatures: completed.approval,
-    controlSignatures: completed.control,
-    starts: completed.starts,
-    ...(modelIncidentJson.length > 0 ? { modelIncidents: modelIncidentJson } : {}),
-  };
-  // Human lines are escaped in renderVerify. JSON keeps the breaks it wrote.
-  out(
-    json
-      ? terminalLines(JSON.stringify(reported, null, 2))
-      : renderVerify(
-          completed.result,
-          completed.approval,
-          completed.control,
-          completed.starts,
-          modelIncidentLines,
-          legacyEpochNote,
-        ),
-  );
-  return completed.result.ok ? 0 : EX_VERIFY_FAILED;
+        ? terminalLines(JSON.stringify(reported, null, 2))
+        : renderVerify(
+            completed.result,
+            completed.approval,
+            completed.control,
+            completed.starts,
+            modelIncidentLines,
+            legacyEpochNote,
+          );
+    return completed.result.ok ? 0 : EX_VERIFY_FAILED;
+  }, credentialsFile);
+  out(said);
+  return code;
 }

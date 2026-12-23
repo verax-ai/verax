@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { OPERATOR_REMOVED_DIR, operatorRemovalMark } from "@verax-ai/proxy";
+import { OPERATOR_REMOVED_DIR, operatorRemovalMark, type LedgerMoment } from "@verax-ai/proxy";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 
@@ -23,10 +23,10 @@ export function credentialsPath(stateDir: string): string {
   return join(stateDir, CREDENTIALS_FILE);
 }
 
-export function readCredentialsAt(path: string): StoredCredential[] {
-  if (!existsSync(path)) return [];
+export function readCredentialsAt(path: string, cut?: LedgerMoment): StoredCredential[] {
+  if (!(cut ? cut.exists(path) : existsSync(path))) return [];
   try {
-    const row = JSON.parse(readFileSync(path, "utf8")) as Partial<CredentialStore>;
+    const row = JSON.parse(cut ? cut.text(path) : readFileSync(path, "utf8")) as Partial<CredentialStore>;
     if (!Array.isArray(row.credentials)) return [];
     return row.credentials.filter(
       (c): c is StoredCredential =>
