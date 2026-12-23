@@ -458,6 +458,10 @@ describe("verax report reader options", () => {
     const notPem = pemFile("this is not a pem\n");
     const damaged = pemFile("-----BEGIN PUBLIC KEY-----\n@@@@\n-----END PUBLIC KEY-----\n");
     const two = pemFile(`${denyKeyPem}${denyKeyPem}`);
+    const der = (pem: string) => createPublicKey(pem).export({ type: "spki", format: "der" });
+    const twoInOne = pemFile(
+      `-----BEGIN PUBLIC KEY-----\n${Buffer.concat([der(denyKeyPem), der(ed25519().publicKeyPem)]).toString("base64")}\n-----END PUBLIC KEY-----\n`,
+    );
     const priv = pemFile(ed25519().privateKeyPem);
     const p256 = pemFile(generateKeyPairSync("ec", { namedCurve: "P-256" }).publicKey.export({ type: "spki", format: "pem" }).toString());
 
@@ -467,6 +471,7 @@ describe("verax report reader options", () => {
       await refuse([denyLedger, "--from", "2026-10-02", "--to", "2026-10-02", flag, notPem], ["this is not a pem"]);
       await refuse([denyLedger, "--from", "2026-10-02", "--to", "2026-10-02", flag, damaged], ["@@@@"]);
       await refuse([denyLedger, "--from", "2026-10-02", "--to", "2026-10-02", flag, two], [denyKeyPem.trim()]);
+      await refuse([denyLedger, "--from", "2026-10-02", "--to", "2026-10-02", flag, twoInOne], [readFileSync(twoInOne, "utf8").trim()]);
       await refuse([denyLedger, "--from", "2026-10-02", "--to", "2026-10-02", flag, priv], ["PRIVATE KEY"]);
       const privRun = await reportRaw([denyLedger, "--from", "2026-10-02", "--to", "2026-10-02", flag, priv]);
       assert.equal(privRun.code, EX_USAGE, privRun.text);
@@ -510,7 +515,9 @@ describe("verax report reader options", () => {
     const bom = pemFile(`\uFEFF${denyKeyPem}`);
     const crlf = pemFile(denyKeyPem.replaceAll("\n", "\r\n"));
     const comment = pemFile(`# reader comment\n${denyKeyPem}`);
-    for (const file of [bom, crlf, comment]) {
+    const spaces = pemFile(`  ${denyKeyPem.trimEnd()}\t `);
+    const commentThenSpaces = pemFile(`# reader comment\n\n \t${denyKeyPem} \n\t\n`);
+    for (const file of [bom, crlf, comment, spaces, commentThenSpaces]) {
       const run = await reportJson(denyLedger, "2026-10-02", "2026-10-02", ["--key", file]);
       assert.equal(run.code, 0, run.text);
       assert.equal(run.report.verification.options?.recordKeySha256, digest);
@@ -605,7 +612,7 @@ describe("verax report reader options", () => {
 });
 
 describe("verax verify legacy epoch note", () => {
-  it("10. the note is shown only for the narrow text case; JSON bytes stay as at the base", async () => {
+  it("10. the note is shown only for the narrow text case; the fixture's JSON bytes stay as at the base", async () => {
     const plain = await verifyRaw([fixture]);
     assert.equal(plain.code, 1, plain.text);
     assert.ok(plain.text.includes(NOTE), plain.text);
@@ -619,6 +626,12 @@ describe("verax verify legacy epoch note", () => {
     const boundText = await verifyRaw([fixture, "--legacy-epochs-until", "1700000060001"]);
     assert.equal(boundText.code, 0, boundText.text);
     assert.equal(boundText.text.includes(NOTE), false);
+    for (const more of [["--legacy-epochs-until", "1700000060000"], ["--require-unconditional"]]) {
+      const without = await verifyRaw([fixture, ...more]);
+      assert.equal(without.code, 1, without.text);
+      assert.match(without.text, /checkpoint-epoch-equivocation: epoch 0/);
+      assert.equal(without.text.includes(NOTE), false, `${more.join(" ")}: ${without.text}`);
+    }
     const boundJson = await verifyRaw([fixture, "--legacy-epochs-until", "1700000060001", "--json"]);
     assert.equal(boundJson.code, 0, boundJson.text);
     assert.equal(

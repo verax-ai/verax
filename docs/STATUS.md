@@ -1467,12 +1467,13 @@ order, with two checks that both always run:
   bound, was written before the witness counted epochs; the run is then the
   condition `legacy-checkpoint-epochs`, both checks start at its last zero,
   and a later 0 is still caught. Since 0.14.0 `verax report` takes the same
-  option. When `verax verify` is run without the bound, the result does not
-  verify, and the problems after approval, control and start checks are only
-  `checkpoint-epoch-gap` and `checkpoint-epoch-equivocation: epoch 0`, the
-  text output adds a note before the verdict: the same problems can also
-  mean that checkpoints were replaced or removed, and the bound is the
-  reader's statement, not proof. `--json`, the problem list, the verdict
+  option. When `verax verify` is run without the bound, the problems after
+  approval, control and start checks are only `checkpoint-epoch-gap` and
+  `checkpoint-epoch-equivocation: epoch 0`, and a second run with the other
+  options unchanged verifies under the largest possible bound, the text
+  output adds a note before the verdict: the same problems can also mean
+  that checkpoints were replaced or removed, and the bound is the reader's
+  statement, not proof. `--json`, the problem list, the verdict
   line and the exit code stay as they were.
 - `legacy-checkpoint-epochs` gives how many checkpoints carry the repeated 0
   and the stated bound, and like every condition it enters `problems` only

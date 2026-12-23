@@ -43,6 +43,7 @@ import { directoryAccess, EX_ELEVATION } from "./install.ts";
 import {
   parseLegacyEpochsUntilMs,
   parseReaderPublicKeyPem,
+  publicKeySha256,
   readKeyFile,
   uniqueSortedSha256,
 } from "./reader-options.ts";
@@ -586,41 +587,28 @@ export async function verifyLedgerForReport(
   };
 }
 
-function statedOptionsPresent(stated: ReportVerificationOptions | undefined): boolean {
-  if (!stated) return false;
-  return (
-    stated.legacyEpochsUntilMs !== undefined ||
-    stated.recordKeySha256 !== undefined ||
-    stated.effectKeySha256 !== undefined ||
-    (stated.witnessKeySha256 !== undefined && stated.witnessKeySha256.length > 0) ||
-    stated.checkpointKeySha256 !== undefined
-  );
-}
-
-function recordedOptions(
-  stated: ReportVerificationOptions | undefined,
-  result: VerifyResult | null,
-): ReportVerificationOptions | undefined {
-  if (!statedOptionsPresent(stated) || !stated) return undefined;
+/** What the reader stated, taken from the pins the verifier gets, so the two cannot differ. */
+function recordedOptions(pins: ReportVerifyPins, result: VerifyResult | null): ReportVerificationOptions | undefined {
   const options: ReportVerificationOptions = {};
-  if (stated.legacyEpochsUntilMs !== undefined) {
-    options.legacyEpochsUntilMs = stated.legacyEpochsUntilMs;
+  if (pins.legacyEpochsUntilMs !== undefined) {
+    options.legacyEpochsUntilMs = pins.legacyEpochsUntilMs;
     options.legacyEpochsApplied =
       result !== null && (result.conditions ?? []).some((condition) => condition.code === "legacy-checkpoint-epochs");
   }
-  if (stated.recordKeySha256 !== undefined) options.recordKeySha256 = stated.recordKeySha256;
-  if (stated.effectKeySha256 !== undefined) options.effectKeySha256 = stated.effectKeySha256;
-  if (stated.witnessKeySha256 !== undefined) options.witnessKeySha256 = uniqueSortedSha256(stated.witnessKeySha256);
-  if (stated.checkpointKeySha256 !== undefined) options.checkpointKeySha256 = stated.checkpointKeySha256;
-  return options;
+  if (pins.publicKeyPem) options.recordKeySha256 = publicKeySha256(pins.publicKeyPem);
+  if (pins.effectPublicKeyPem) options.effectKeySha256 = publicKeySha256(pins.effectPublicKeyPem);
+  const witness = pins.witnessPublicKeyPems ?? [];
+  if (witness.length > 0) options.witnessKeySha256 = uniqueSortedSha256(witness.map(publicKeySha256));
+  if (pins.checkpointPublicKeyPem) options.checkpointKeySha256 = publicKeySha256(pins.checkpointPublicKeyPem);
+  return Object.keys(options).length > 0 ? options : undefined;
 }
 
 function withRecordedOptions(
   report: PeriodReport,
-  stated: ReportVerificationOptions | undefined,
+  pins: ReportVerifyPins,
   result: VerifyResult | null,
 ): PeriodReport {
-  const options = recordedOptions(stated, result);
+  const options = recordedOptions(pins, result);
   if (!options) return report;
   return {
     ...report,
@@ -902,17 +890,16 @@ export async function buildPeriodReport(
   fromMs: number,
   toExclusive: number,
   pins: ReportVerifyPins = {},
-  stated?: ReportVerificationOptions,
 ): Promise<PeriodReport> {
   if (directoryAccess(dir) === "unreadable") {
-    return withRecordedOptions(unverifiedReport(from, to, "state-unreadable"), stated, null);
+    return withRecordedOptions(unverifiedReport(from, to, "state-unreadable"), pins, null);
   }
 
   let verified: Awaited<ReturnType<typeof verifyLedgerForReport>>;
   try {
     verified = await verifyLedgerForReport(dir, pins);
   } catch (err) {
-    return withRecordedOptions(unverifiedReport(from, to, classOfThrown(err, "ledger-unreadable")), stated, null);
+    return withRecordedOptions(unverifiedReport(from, to, classOfThrown(err, "ledger-unreadable")), pins, null);
   }
   const result = verified.result;
   const problemClasses = [...new Set(result.problems.map(problemClass))];
@@ -940,7 +927,7 @@ export async function buildPeriodReport(
         verification,
         unsignedApprovalsNote,
       },
-      stated,
+      pins,
       result,
     );
   }
@@ -1067,7 +1054,7 @@ export async function buildPeriodReport(
       checkpoints,
       whatThisReportDoesNotShow: WHAT_NOT_SHOWN,
     },
-    stated,
+    pins,
     result,
   );
 }
@@ -1320,7 +1307,6 @@ type ParsedArgs =
       json: boolean;
       outPath: string | null;
       pins: ReportVerifyPins;
-      stated: ReportVerificationOptions;
     }
   | { ok: false; message: string };
 
@@ -1347,9 +1333,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const seenOnce = new Set<string>();
   const pins: ReportVerifyPins = {};
-  const stated: ReportVerificationOptions = {};
   const witnessPems: string[] = [];
-  const witnessHashes: string[] = [];
 
   const takeValue = (flag: string, i: number): { ok: true; value: string } | { ok: false; message: string } => {
     const v = args[i + 1];
@@ -1397,7 +1381,6 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
         return { ok: false, message: "report: --legacy-epochs-until needs a whole number of milliseconds" };
       }
       pins.legacyEpochsUntilMs = parsedBound.value;
-      stated.legacyEpochsUntilMs = parsedBound.value;
       i += 1;
       continue;
     }
@@ -1418,16 +1401,12 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       if (!parsed.ok) return { ok: false, message: pemRefusal(keyFlag, parsed.reason) };
       if (keyFlag === "--key") {
         pins.publicKeyPem = parsed.pem;
-        stated.recordKeySha256 = parsed.sha256;
       } else if (keyFlag === "--effect-key") {
         pins.effectPublicKeyPem = parsed.pem;
-        stated.effectKeySha256 = parsed.sha256;
       } else if (keyFlag === "--checkpoint-key") {
         pins.checkpointPublicKeyPem = parsed.pem;
-        stated.checkpointKeySha256 = parsed.sha256;
       } else {
         witnessPems.push(parsed.pem);
-        witnessHashes.push(parsed.sha256);
       }
       i += 1;
       continue;
@@ -1438,10 +1417,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     positionals.push(a);
   }
 
-  if (witnessPems.length > 0) {
-    pins.witnessPublicKeyPems = witnessPems;
-    stated.witnessKeySha256 = uniqueSortedSha256(witnessHashes);
-  }
+  if (witnessPems.length > 0) pins.witnessPublicKeyPems = witnessPems;
 
   if (positionals.length !== 1) {
     return { ok: false, message: "report: one ledger directory is required" };
@@ -1467,7 +1443,6 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     json,
     outPath,
     pins,
-    stated,
   };
 }
 
@@ -1499,12 +1474,11 @@ export async function runReport(
       parsed.fromMs,
       parsed.toExclusive,
       parsed.pins,
-      parsed.stated,
     );
   } catch (err) {
     report = withRecordedOptions(
       unverifiedReport(parsed.from, parsed.to, classOfThrown(err, "ledger-unreadable")),
-      parsed.stated,
+      parsed.pins,
       null,
     );
   }

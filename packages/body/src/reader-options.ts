@@ -32,11 +32,21 @@ export function readKeyFile(path: string): KeyFileRead {
 }
 
 export type PublicKeyPemParse =
-  | { ok: true; pem: string; sha256: string }
+  | { ok: true; pem: string }
   | { ok: false; reason: "private-key" | "not-one-public-key" | "not-ed25519" };
 
+function spkiDer(pem: string): Buffer {
+  return createPublicKey(pem).export({ type: "spki", format: "der" });
+}
+
+/** Lowercase hexadecimal SHA-256 of the key's SPKI DER. */
+export function publicKeySha256(pem: string): string {
+  return createHash("sha256").update(spkiDer(pem)).digest("hex");
+}
+
 /**
- * Exactly one PEM block of type PUBLIC KEY that parses as Ed25519.
+ * Exactly one PEM block of type PUBLIC KEY that parses as Ed25519 and holds
+ * nothing after that key.
  * Allowed around the block: a leading UTF-8 BOM, LF or CRLF, surrounding
  * white space, and leading comment lines that begin with `#`.
  */
@@ -57,15 +67,14 @@ export function parseReaderPublicKeyPem(raw: string): PublicKeyPemParse {
   }
   let end = lines.length;
   while (end > start && lines[end - 1]!.trim() === "") end -= 1;
-  const body = lines.slice(start, end).join("\n");
+  const body = lines.slice(start, end).join("\n").trim();
   const match = /^-----BEGIN PUBLIC KEY-----\n([A-Za-z0-9+/=\n]+)\n-----END PUBLIC KEY-----$/.exec(body);
   if (!match) return { ok: false, reason: "not-one-public-key" };
   const pem = `-----BEGIN PUBLIC KEY-----\n${match[1]}\n-----END PUBLIC KEY-----\n`;
   try {
-    const key = createPublicKey(pem);
-    if (key.asymmetricKeyType !== "ed25519") return { ok: false, reason: "not-ed25519" };
-    const der = key.export({ type: "spki", format: "der" }) as Buffer;
-    return { ok: true, pem, sha256: createHash("sha256").update(der).digest("hex") };
+    if (createPublicKey(pem).asymmetricKeyType !== "ed25519") return { ok: false, reason: "not-ed25519" };
+    if (!Buffer.from(match[1]!, "base64").equals(spkiDer(pem))) return { ok: false, reason: "not-one-public-key" };
+    return { ok: true, pem };
   } catch {
     return { ok: false, reason: "not-one-public-key" };
   }
