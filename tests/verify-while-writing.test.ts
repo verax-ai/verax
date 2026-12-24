@@ -180,7 +180,8 @@ function halfWritten(state: State, rel: string): State {
 }
 
 describe("a ledger that grows while it is read", () => {
-  const home = fs.mkdtempSync(join(tmpdir(), "verax-verify-live-"));
+  // The real name: on macOS the temporary directory is reached through a link, and a path read from there has the other one.
+  const home = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "verax-verify-live-")));
   const dir = join(home, "read");
   const states: State[] = [];
   const [record, effect, witness, service] = [pem(), pem(), pem(), pem()];
