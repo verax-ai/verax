@@ -48,6 +48,14 @@ function ok(argv: string[]): string {
   return done.text;
 }
 
+/** Windows PowerShell finds its own modules only without the module path of the PowerShell 7 this job is typed in. */
+function windowsPowerShell(command: string): string {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== "psmodulepath"));
+  const done = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", command], env);
+  assert.equal(done.status, 0, `${command}\n${done.text}`);
+  return done.text;
+}
+
 const verax = (...args: string[]) => run(elevated([process.execPath, cli, ...args]));
 function veraxOk(...args: string[]): string {
   const done = verax(...args);
@@ -150,16 +158,16 @@ if (!win) {
   panelUnderTerminal();
 } else {
   const sid = invokingSid();
-  const svc = /S-1-[0-9-]+/.exec(ok(["powershell", "-NoProfile", "-Command", "(Get-LocalUser -Name 'verax-svc').SID.Value"]))![0];
-  const sddl = ok(["powershell", "-NoProfile", "-Command", `(Get-Acl -LiteralPath '${recordPath().replace(/'/g, "''")}').Sddl`]).trim();
-  console.log(sddl);
-  assert.ok(sddl.includes(sid), sddl);
-  assert.equal(sddl.includes(svc), false, sddl);
-  const ace = [...sddl.matchAll(/\((A|D);[^;]*;([^;]*);[^;]*;[^;]*;([^)]+)\)/g)].find((row) => row[3] === sid);
-  assert.ok(ace, sddl);
-  assert.equal(ace[1], "A");
-  assert.match(ace[2]!, /^(R|FR|GR|0x120089|0x1200a9)$/i);
-  assert.equal(/FA|FW|GA|WD|SD|0x1301bf/i.test(ace[2]!), false, ace[2]);
+  const svc = /S-1-[0-9-]+/.exec(windowsPowerShell("(Get-LocalUser -Name 'verax-svc').SID.Value"))![0];
+  // By SID and number: the text form writes the built-in administrator, who this job runs as, as LA.
+  const rules = windowsPowerShell(
+    `(Get-Acl -LiteralPath '${recordPath().replace(/'/g, "''")}').GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | ForEach-Object { "$($_.IdentityReference.Value) $($_.AccessControlType) $([int]$_.FileSystemRights)" }`,
+  ).trim().split(/\r?\n/);
+  console.log(rules.join("\n"));
+  assert.equal(rules.some((rule) => rule.startsWith(`${svc} `)), false, "the service account may read where its panel is recorded");
+  const mine = rules.filter((rule) => rule.startsWith(`${sid} `));
+  // Read, or read and execute, with synchronize: nothing that writes, deletes or changes who may.
+  assert.ok(mine.length === 1 && /^\S+ Allow (1179785|1179817)$/.test(mine[0]!), rules.join("\n"));
   ok([process.execPath, "--experimental-strip-types", join(here, "panel-window.ts")]);
 }
 
