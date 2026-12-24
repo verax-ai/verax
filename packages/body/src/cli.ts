@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path, { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -15,6 +15,8 @@ import { runModelPin } from "./model-pin.ts";
 import { clearVeraxEnv, envFileJwksMissing, loadEnvFile, runInitLocal } from "./init-local.ts";
 import { clearCliCodeCheckPassed, defaultElevated, defaultExec, directoryAccess, doctorStateTarget, elevatedCommandCodeRefusal, installedServiceModuleRefusal, linuxNodeLabelCheck, linuxSelinuxCheck, liveInstalledChecks, markCliCodeCheckPassed, readWindowsMachineRoots, runInstall, runUninstall, SystemToolError, unreadableSentence, type ToolExec, type WindowsMachineRoots } from "./install.ts";
 import { runHalt, runResume } from "./halt.ts";
+import { atTerminal, parseLocalFlags, runLocal } from "./local-run.ts";
+import { localDir } from "./local-state.ts";
 import { runTaint } from "./taint-cli.ts";
 import { main } from "./main.ts";
 import { runOperator } from "./operator-cli.ts";
@@ -40,14 +42,27 @@ Usage: verax <command> [options]
                        same as serving, after loading KEY=VALUE lines from that file.
                        --clear-stale-lock does what verax unlock --force does first, for a service manager's start.
                        --log-file appends this process's stdout and stderr
-  init --local <stateDir> [--force] [--days N] [--port N] [--operator-door <origin>]
+  init --local <stateDir> [--force] [--days N] [--port N] [--panel-port N] [--operator-door <origin>]
                        write a loopback key, one agent token, and verax.env
-  install [--port N] [--days N] [--force] [--operator-door <origin>]
-                       copy this body to an administrator-owned directory and run it
-                       as another account. Needs an elevated shell, and this program
+  install [--port N] [--panel-port N] [--days N]
+                       in a terminal that is not elevated: set Verax up in your own
+                       account, under ~/.verax/local, run it in that terminal and open
+                       the operator panel in the browser. Typed again, it starts the
+                       same setup. An agent in your account can reach its records.
+                       Beside an administrator's install, print that panel's address
+                       and open it when this account's record matches.
+  install [--port N] [--panel-port N] [--days N] [--force] [--operator-door <origin>] [--no-panel]
+                       in an elevated shell: copy this body to an administrator-owned
+                       directory and run it as another account. This program
                        must live in a directory only an administrator can change.
                        On Windows the agent token is under %ProgramData%\\Verax\\agent-token\\<SID>\\.
                        On Linux and macOS a process running as the invoking user writes ~/.verax/agent.token.
+                       A new install opens the panel unless --no-panel is given, or
+                       unless --operator-door names localhost.
+  panel                in a window that is not elevated: open the panel. Beside an
+                       administrator's install, print its address and open it when
+                       this account's record matches. Otherwise start the setup in
+                       your own account. Sets nothing up.
   uninstall [--keep-state]
                        stop that body and remove its code. Needs an elevated shell
                        and the same administrator-owned copy.
@@ -180,6 +195,7 @@ const ANSWERED_BY_HELP = new Set([
   "memory",
   "model",
   "operator",
+  "panel",
   "reconcile",
   "resume",
   "serve",
@@ -246,6 +262,7 @@ export async function runCli(argv: string[], hooks: CliHooks = {}): Promise<numb
     });
     if (refusal) {
       stderr.write(`${terminalLines(refusal.replace(/\n+$/, ""))}\n`);
+      if (argv[0] === "install") stderr.write("To set Verax up in your own account instead, type verax install in a window that is not elevated.\n");
       return 78;
     }
     markCliCodeCheckPassed();
@@ -257,7 +274,16 @@ export async function runCli(argv: string[], hooks: CliHooks = {}): Promise<numb
       );
       return 78;
     }
-    return await dispatchCli(argv, stdout, stderr, env, hooks.serviceParentModules, hooks.exec);
+    if (!isElevated && argv[0] === "install") {
+      const local = await runLocalInstall(argv.slice(1), stderr);
+      if (local !== null) return local;
+    }
+    if (argv[0] === "panel") return await runPanel(argv.slice(1), isElevated, stderr);
+    const code = await dispatchCli(argv, stdout, stderr, env, hooks.serviceParentModules, hooks.exec);
+    if (!isElevated && argv[0] === "uninstall" && atTerminal() && existsSync(localDir())) {
+      stderr.write(`${terminalText(`The setup in your own account is in ${localDir()}. To remove it and its records, close its window and delete that directory.`)}\n`);
+    }
+    return code;
   } finally {
     clearCliCodeCheckPassed();
   }
@@ -269,6 +295,32 @@ function option(argv: readonly string[], name: string): string | null {
   const value = argv[i + 1];
   if (value === undefined || value.startsWith("-")) return null;
   return value;
+}
+
+/** The setup in a person's own account. Null when it is not what was asked for: the protected install answers then. */
+async function runLocalInstall(argv: string[], stderr: { write(s: string): unknown }): Promise<number | null> {
+  if (!atTerminal()) return null;
+  const flags = parseLocalFlags(argv);
+  if (flags === null) return null;
+  if ("error" in flags) {
+    stderr.write(`${terminalText(flags.error)}\n`);
+    return 78;
+  }
+  return runLocal("install", flags);
+}
+
+async function runPanel(argv: string[], isElevated: boolean, stderr: { write(s: string): unknown }): Promise<number> {
+  const refusal =
+    argv.length > 0
+      ? `flag-unknown:${argv[0]}`
+      : isElevated
+        ? "verax panel runs in your own account: type it in a window that is not elevated"
+        : atTerminal()
+          ? null
+          : "verax panel needs a terminal: it shows a one-time code there";
+  if (refusal === null) return runLocal("panel", {});
+  stderr.write(`${terminalText(refusal)}\n`);
+  return 78;
 }
 
 function readTerminalLine(): Promise<string> {

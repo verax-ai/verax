@@ -2,6 +2,7 @@ import { createHash, randomInt } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { isFor, type Audience } from "./operator-audience.ts";
 
 export const PAIRING_TTL_MS = 5 * 60_000;
 export const PAIRING_MAX_ATTEMPTS = 5;
@@ -11,6 +12,8 @@ export type PairingRecord = {
   hash: string;
   expiresAtMs: number;
   attempts: number;
+  /** Set on a code asked for with `--panel`. See `operator-audience.ts`. */
+  for?: unknown;
 };
 
 export type PairingCheck =
@@ -41,7 +44,12 @@ export function readPairing(stateDir: string): PairingRecord | null {
     if (typeof row.hash !== "string" || typeof row.expiresAtMs !== "number" || typeof row.attempts !== "number") {
       return null;
     }
-    return { hash: row.hash, expiresAtMs: row.expiresAtMs, attempts: row.attempts };
+    return {
+      hash: row.hash,
+      expiresAtMs: row.expiresAtMs,
+      attempts: row.attempts,
+      ...(Object.hasOwn(row, "for") ? { for: row.for } : {}),
+    };
   } catch {
     return null;
   }
@@ -56,22 +64,24 @@ export function livePairing(stateDir: string, nowMs = Date.now()): boolean {
   return true;
 }
 
-export function beginPairing(stateDir: string, nowMs = Date.now()): { code: string } {
+export function beginPairing(stateDir: string, nowMs = Date.now(), audience?: Audience): { code: string } {
   const code = mintPairingCode();
   writePairing(stateDir, {
     hash: hashPairingCode(code),
     expiresAtMs: nowMs + PAIRING_TTL_MS,
     attempts: 0,
+    ...(audience ? { for: audience } : {}),
   });
   return { code };
 }
 
-export function checkPairing(stateDir: string, code: string, nowMs = Date.now()): PairingCheck {
+/** A code typed at the listener it is not for is a wrong code, and counts as one. */
+export function checkPairing(stateDir: string, code: string, nowMs = Date.now(), audience?: Audience): PairingCheck {
   const row = readPairing(stateDir);
   if (!row) return { ok: false, reason: "missing" };
   if (row.attempts >= PAIRING_MAX_ATTEMPTS) return { ok: false, reason: "burned" };
   if (nowMs > row.expiresAtMs) return { ok: false, reason: "expired" };
-  if (hashPairingCode(code) !== row.hash) {
+  if (hashPairingCode(code) !== row.hash || !isFor(row, audience)) {
     writePairing(stateDir, { ...row, attempts: row.attempts + 1 });
     const again = readPairing(stateDir);
     if (again && again.attempts >= PAIRING_MAX_ATTEMPTS) return { ok: false, reason: "burned" };

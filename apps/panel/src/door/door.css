@@ -1,0 +1,100 @@
+.door {
+  box-sizing: border-box;
+  max-width: 34rem;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 2rem 1.25rem;
+  line-height: 1.5;
+}
+.door-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12vh;
+  font-size: var(--type-title);
+}
+.door h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.75rem;
+  font-weight: 600;
+  outline: none;
+}
+.door button,
+.door a,
+.session-bar button {
+  font: inherit;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  padding: 0.35rem 0.7rem;
+  cursor: pointer;
+}
+.door button[aria-pressed="true"] {
+  border-color: var(--allow);
+}
+.door button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.door .door-go {
+  display: block;
+  margin: 1.25rem 0;
+  padding: 0.75rem 1.25rem;
+  color: #03101f;
+  background: var(--allow);
+  border-color: var(--allow);
+  font-weight: 600;
+}
+.door > a {
+  display: inline-block;
+  margin-top: 2.5rem;
+  color: var(--muted);
+  text-decoration: none;
+}
+.door ol {
+  padding-left: 1.25rem;
+}
+.door li {
+  margin-bottom: 1.25rem;
+}
+.door code {
+  display: block;
+  margin-top: 0.4rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  overflow-wrap: anywhere;
+}
+.door input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 0.4rem;
+  padding: 0.6rem 0.75rem;
+  font: inherit;
+  font-size: 1.35rem;
+  letter-spacing: 0.2em;
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--muted);
+  border-radius: var(--round-s);
+}
+.door-refused {
+  color: var(--deny);
+}
+.session-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+@media (max-width: 800px) {
+  .session-bar button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+.session-bar p {
+  margin: 0;
+  color: var(--defer);
+}

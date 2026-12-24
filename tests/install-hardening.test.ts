@@ -21,7 +21,6 @@ import {
   parentModuleAclRefusal,
   planInstall,
   powerShellScript,
-  runInstall,
   runUninstall,
   systemToolEnv,
   systemToolName,
@@ -30,6 +29,7 @@ import {
   type PlanOp,
   type ToolExec,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const adminSddl = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
 const plantedSddl = "O:S-1-5-21-9G:S-1-5-21-9D:AI(A;OICIID;0x1301bf;;;S-1-5-21-9)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)";
@@ -1049,7 +1049,7 @@ describe("install hardening c3", () => {
       health.listen(port, "127.0.0.1");
     };
     try {
-      const code = await runInstall(["install", "--port", String(port)], {
+      const code = await runInstall(["install", "--port", String(port), "--no-panel"], {
         platform: "win32",
         env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
         windowsMachineRoots: { programData, programFiles },
@@ -1266,7 +1266,7 @@ describe("install hardening c4", () => {
     };
     const io = { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } };
     try {
-      const first = await runInstall(["install", "--port", String(port)], {
+      const first = await runInstall(["install", "--port", String(port), "--no-panel"], {
         platform: "win32",
         env,
         windowsMachineRoots,
@@ -1296,7 +1296,7 @@ describe("install hardening c4", () => {
       scripts.length = 0;
       err.length = 0;
       await new Promise<void>((resolve) => health.close(() => resolve()));
-      const second = await runInstall(keepState ? ["install", "--port", String(port), "--force"] : ["install", "--port", String(port)], {
+      const second = await runInstall(keepState ? ["install", "--port", String(port), "--force", "--no-panel"] : ["install", "--port", String(port), "--no-panel"], {
         platform: "win32",
         env,
         windowsMachineRoots,

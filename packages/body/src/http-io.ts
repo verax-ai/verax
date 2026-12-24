@@ -78,12 +78,12 @@ export function operatorDoorHandlersSettled(server: Server): Promise<void> {
 }
 
 export function send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void {
-  const text = typeof body === "string" ? body : JSON.stringify(body);
+  const bytes = typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json",
-    "content-length": Buffer.byteLength(text),
+    "content-length": Buffer.byteLength(bytes),
     "x-content-type-options": "nosniff",
     ...headers,
   });
-  res.end(text);
+  res.end(bytes);
 }

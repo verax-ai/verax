@@ -17,7 +17,7 @@ import { App } from "../src/App.tsx";
 import { rememberToken } from "../src/session.ts";
 import { parseLedger } from "../src/rail/parse.ts";
 import type { PolicyBundle } from "../src/rail/types.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 import { panelCopy } from "../src/copy.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -69,6 +69,7 @@ const histDecision = {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
 });
 
 describe("historical policy sentence", () => {
@@ -139,7 +140,7 @@ describe("panel ledger fetch states", () => {
   });
 
   it("shows empty when the ledger has no decisions or effects", async () => {
-    stubLedgerFetch(() => new Response(JSON.stringify({ decisions: [], effects: [] }), { status: 200 }));
+    stubLedgerFetch(() => new Response(JSON.stringify({ decisions: [], effects: [], readAtMs: Date.now(), approvals: [] }), { status: 200 }));
     render(<App />);
     await waitFor(() => {
       expect(screen.getByText("defter boş")).toBeTruthy();
@@ -151,6 +152,7 @@ describe("panel ledger fetch states", () => {
     const ledgerBody = {
       decisions: [histDecision],
       effects: [],
+      readAtMs: Date.now(), approvals: [],
       policies: { aaa: { rules: [{ id: "memory-put", tool: "memory.put", text: "Sentence A" }] } },
     };
     const ledgerFetch = vi
@@ -178,7 +180,7 @@ describe("panel ledger fetch states", () => {
     // five seconds, so one screen could print an old total beside a fresh
     // split. A refresh has to move both.
     let healthReads = 0;
-    const ledgerBody = { decisions: [histDecision], effects: [], policies: {} };
+    const ledgerBody = { decisions: [histDecision], effects: [], readAtMs: Date.now(), approvals: [], policies: {} };
     stubLedgerFetch((url) => {
       if (url.includes("/healthz")) {
         healthReads += 1;
@@ -211,6 +213,9 @@ describe("panel ledger fetch states", () => {
       amount: 1000,
       currency: "TRY",
       payee: "example-payee",
+      bound: true,
+      principalBound: true,
+      args: { amountMinor: 1000, currency: "TRY", payee: "example-payee" },
       expiresAtMs: 9_999_999_999_999,
       status: "pending",
       brain: "sample-brain",
@@ -228,7 +233,7 @@ describe("panel ledger fetch states", () => {
       if (url.includes("/healthz")) return new Response(JSON.stringify({}), { status: 200 });
       ledgerReads += 1;
       return new Response(
-        JSON.stringify({ decisions: [histDecision], effects: [], policies: {}, approvals: [pending] }),
+        JSON.stringify({ decisions: [histDecision], effects: [], policies: {}, readAtMs: Date.now(), approvals: [pending], principalChecked: true }),
         { status: 200 },
       );
     });
@@ -236,7 +241,7 @@ describe("panel ledger fetch states", () => {
     await waitFor(() => {
       expect(document.querySelectorAll(".record-row").length).toBeGreaterThan(0);
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     fireEvent.click(screen.getByRole("button", { name: panelCopy()["approve.button"] }));
     const before = ledgerReads;
     fireEvent.click(screen.getByRole("button", { name: panelCopy()["approve.yes"] }));
@@ -269,6 +274,9 @@ describe("panel ledger fetch states", () => {
       amount: 1000,
       currency: "TRY",
       payee: "example-payee",
+      bound: true,
+      principalBound: true,
+      args: { amountMinor: 1000, currency: "TRY", payee: "example-payee" },
       expiresAtMs: 9_999_999_999_999,
       status: "pending",
       brain: "sample-brain",
@@ -312,7 +320,8 @@ describe("panel ledger fetch states", () => {
             decisions: [deferDecision],
             effects: [],
             policies: { aaa: { rules: [{ id: "spend", tool: "spend", text: "Sample spend needs operator approval." }] } },
-            approvals: [pending],
+            readAtMs: Date.now(), approvals: [pending],
+            principalChecked: true,
           }),
           { status: 200 },
         );
@@ -322,7 +331,8 @@ describe("panel ledger fetch states", () => {
           decisions: [allowDecision, deferDecision],
           effects: [],
           policies: { aaa: { rules: [{ id: "spend", tool: "spend", text: "Sample spend needs operator approval." }] } },
-          approvals: [{ ...pending, status: "approved", allowRef: "a-9" }],
+          readAtMs: Date.now(), approvals: [{ ...pending, status: "approved", allowRef: "a-9" }],
+          principalChecked: true,
         }),
         { status: 200 },
       );
@@ -359,6 +369,9 @@ describe("panel ledger fetch states", () => {
       amount: 1000,
       currency: "TRY",
       payee: "example-payee",
+      bound: true,
+      principalBound: true,
+      args: { amountMinor: 1000, currency: "TRY", payee: "example-payee" },
       expiresAtMs: 9_999_999_999_999,
       status: "pending",
       brain: "sample-brain",
@@ -366,7 +379,7 @@ describe("panel ledger fetch states", () => {
     stubLedgerFetch((url) => {
       if (url.includes("/healthz")) return new Response(JSON.stringify({}), { status: 200 });
       return new Response(
-        JSON.stringify({ decisions: [histDecision], effects: [], policies: {}, approvals: [pending] }),
+        JSON.stringify({ decisions: [histDecision], effects: [], policies: {}, readAtMs: Date.now(), approvals: [pending], principalChecked: true }),
         { status: 200 },
       );
     });
@@ -374,7 +387,7 @@ describe("panel ledger fetch states", () => {
     await waitFor(() => {
       expect(document.querySelectorAll(".record-row").length).toBeGreaterThan(0);
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.getByTestId("pending-approvals").textContent).toContain("d-open");
     expect(screen.queryByRole("button", { name: panelCopy()["approve.button"] })).toBeNull();
   });
@@ -386,7 +399,13 @@ describe("panel ledger fetch states", () => {
       expect(document.querySelector("[data-status]")?.getAttribute("data-status")).toBe("error");
     });
     expect(document.querySelectorAll(".row").length).toBe(0);
-    expect(screen.getByRole("button", { name: "Örnek senaryoyu göster" })).toBeTruthy();
+    // The sample has a page of its own. It never takes the place of a body's records.
+    expect(screen.queryByText("Örnek senaryoyu göster")).toBeNull();
+    fireEvent.click(document.getElementById("tab-records")!);
+    expect(screen.getByTestId("records-empty").textContent).toContain(panelCopy()["rec.unread"]);
+    expect(document.body.textContent).not.toContain(panelCopy()["records.empty"]);
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
+    expect(screen.getByTestId("pending-approvals").textContent).toBe(panelCopy()["pending.title"] + panelCopy()["rec.unread"]);
   });
 
   it("shows error when the ledger body is not JSON", async () => {

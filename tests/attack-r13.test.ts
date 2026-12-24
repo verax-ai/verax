@@ -26,11 +26,11 @@ import {
   codeDirFor,
   healthzProvesService,
   planInstall,
-  runInstall,
   serviceHealthIsNonce,
   stateDirFor,
   windowsSystemRoot,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const repo = join(root, "..");
@@ -377,7 +377,7 @@ describe("attack R13", () => {
         platform: "win32",
         env: {
           ProgramData: "C:\\ProgramData",
-          ProgramFiles: "C:\\Program Files",
+          ProgramFiles: join(tmpdir(), "no-verax-here"),
           USERPROFILE: "C:\\Users\\operator",
         },
         elevated: () => true,

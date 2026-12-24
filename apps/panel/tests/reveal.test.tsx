@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App.tsx";
 import type { RailDecision, RailInputs } from "../src/rail/types.ts";
 import { rememberToken } from "../src/session.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 const T = 1_700_000_000_000;
 const N = 250;
@@ -49,7 +49,7 @@ function stubFetch(): void {
       if (url.includes("/api/agents")) {
         return new Response(JSON.stringify({ fromMs: 0, toMs: 0, agents: [], unattributed: 0 }), { status: 200 });
       }
-      return new Response(JSON.stringify({ decisions, effects: [], inputs, more: false }), { status: 200 });
+      return new Response(JSON.stringify({ decisions, effects: [], readAtMs: Date.now(), approvals: [], inputs, more: false }), { status: 200 });
     }),
   );
 }
@@ -62,6 +62,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
   rememberToken("test-session");
 });
 

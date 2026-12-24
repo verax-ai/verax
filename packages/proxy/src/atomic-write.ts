@@ -39,10 +39,11 @@ export function writeFileAtomic(path: string, text: string): void {
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
   try {
+    chmodSync(tmp, 0o600);
+    // Nothing comes after the rename: a caller that is told of a fault has the old file.
     for (let attempt = 0; ; attempt += 1) {
       try {
         renameSync(tmp, path);
-        chmodSync(path, 0o600);
         return;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
@@ -58,7 +59,7 @@ export function writeFileAtomic(path: string, text: string): void {
     try {
       unlinkSync(tmp);
     } catch {
-      // rename may already have moved it
+      // the fault that is thrown says more
     }
     throw err;
   }

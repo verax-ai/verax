@@ -35,7 +35,7 @@ import { effectDescriptor } from "./hash.ts";
 import { terminalText } from "./policy.ts";
 import { isProxyHalted } from "./process-halt.ts";
 import { inputsLogFor, inputsMatchingHash } from "./inputs.ts";
-import { ledgerLineVerdict, readLedgerLines, repeatedMemberLine } from "./ledger-lines.ts";
+import { finishedLines, ledgerLineVerdict, readFileIfThere, repeatedMemberLine, splitLedgerLines } from "./ledger-lines.ts";
 import { modelForDecision } from "./model-record.ts";
 import { SerialQueue } from "./serial-queue.ts";
 import { CLASSIC_PROFILE, type SigningProfile } from "./signing-profile.ts";
@@ -252,7 +252,7 @@ export class FileApprovalsLog implements ApprovalsLog {
     // changed hands must not leave a row in this file.
     this.guardOwned?.();
     const line = `${JSON.stringify(row)}\n`;
-    await appendDurable(this.path, line, () => this.byRef.set(row.ref, row));
+    await appendDurable(this.path, line, { owned: this.guardOwned, onDurable: () => this.byRef.set(row.ref, row) });
   }
 
   async get(ref: string): Promise<ApprovalRow | null> {
@@ -308,14 +308,14 @@ export function loadApprovalsFromDir(dir: string): ApprovalRow[] {
 }
 
 /**
- * `loadApprovalsFromDir` for a report: a line with a repeated member name is
- * left out and counted, so it can only take an approval away, never add one.
- * The approval write path keeps `loadApprovalsFromDir` and `FileApprovalsLog`.
+ * `loadApprovalsFromDir` for a report or a screen: a line with a repeated member name is left out and
+ * counted, so it can only take an approval away, never add one. The approval write path keeps
+ * `loadApprovalsFromDir` and `FileApprovalsLog`. With the running `ledger`, each row is `asAnswered`.
  */
-export function loadApprovalLinesFromDir(dir: string): { rows: ApprovalRow[]; unread: number } {
-  const read = readLedgerLines(join(dir, "approvals.jsonl"));
+export function loadApprovalLinesFromDir(dir: string, ledger?: Ledger): { rows: ApprovalRow[]; unread: number } {
+  const read = splitLedgerLines(finishedLines(readFileIfThere(join(dir, "approvals.jsonl"))));
   const rows = read.lines.map((line) => JSON.parse(line) as ApprovalRow);
-  return { rows: [...lastByRef(rows).values()], unread: read.unread };
+  return { rows: [...lastByRef(rows).values()].map((row) => (ledger ? asAnswered(row, ledger) : row)), unread: read.unread };
 }
 
 export type ApproveResult = { ok: true; allowRef: string } | { ok: false; reason: string; allowRef?: string };
@@ -1358,4 +1358,50 @@ export async function drainApprovalCommands(
 /** The rows of an approvals file already read, as `loadApprovalsFromDir` gives them. */
 export function approvalRowsOf(text: string): ApprovalRow[] {
   return [...lastByRef(parseLines(text)).values()];
+}
+
+/**
+ * A pending row whose call the ledger has already answered, as the signed
+ * answer has it. The answer is signed first and the row follows, so a disk
+ * that refuses the row leaves it behind until the call is made again.
+ */
+function asAnswered(row: ApprovalRow, ledger: Ledger): ApprovalRow {
+  const hit = row.status === "pending" ? lookupResolvedBy(ledger, row.ref) : null;
+  if (hit === null) return row;
+  return hit.kind === "allow" ? withStatus(row, "approved", { allowRef: hit.ref }) : withStatus(row, "expired");
+}
+
+/** The approvals row of a held call: what an approval will send, by which rule it is held, and until when. */
+export function heldRow(held: {
+  ref: string;
+  requestHash: string;
+  sent: { name: string; arguments: Record<string, unknown> };
+  /** Set when a data class rule looked at the arguments: what it left of them. */
+  gated: { arguments: Record<string, unknown>; dataClasses: NonNullable<ApprovalRow["dataClasses"]> } | undefined;
+  ruleId: string | null;
+  ruleText: string | null;
+  inputIds: string[];
+  atMs: number;
+  ttlMs: number;
+  brain: string;
+}): ApprovalRow {
+  const args = held.sent.arguments;
+  const amount = held.sent.name === "spend" ? args.amountMinor : args.amount;
+  return {
+    ref: held.ref,
+    requestHash: held.requestHash,
+    subject: held.sent.name,
+    args,
+    ...(held.gated ? { forwardedArgs: held.gated.arguments, dataClasses: held.gated.dataClasses } : {}),
+    ruleId: held.ruleId,
+    ruleText: held.ruleText,
+    inputsSummary: { count: held.inputIds.length, ids: held.inputIds },
+    ...(amount !== undefined ? { amount } : {}),
+    ...(args.payee !== undefined ? { payee: args.payee } : {}),
+    ...(args.currency !== undefined ? { currency: args.currency } : {}),
+    createdAtMs: held.atMs,
+    expiresAtMs: held.atMs + held.ttlMs,
+    status: "pending",
+    brain: held.brain,
+  };
 }

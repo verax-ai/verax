@@ -41,6 +41,7 @@ import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import type { Ledger, Principal } from "../packages/proxy/src/types.ts";
 import { FileLedger as DistFileLedger } from "@verax-ai/proxy";
+import { ledgerFs as distLedgerFs } from "../packages/proxy/dist/ledger.js";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
@@ -951,6 +952,39 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
       } finally {
         proto.counts = orig;
       }
+    });
+  });
+
+  it("/healthz is 503 once a line that did not reach the disk could not be taken out again", async () => {
+    const dir = tempDir("health-unsettled");
+    await withBody(dir, policyFile, async (port, issuer) => {
+      const brain = await issuer.sign({ scope: "verax:read verax:memory verax:audit" });
+      const call = (id: number) =>
+        postJson(port, "/mcp", brain, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "memory.get", arguments: { id: "none" } } });
+      const health = async () => {
+        const res = await fetch(`http://127.0.0.1:${port}/healthz`, { headers: { authorization: `Bearer ${brain}` } });
+        const { ok, decisions, ledgerUnsettled, ledgerUnreadable } = (await res.json()) as Record<string, unknown>;
+        return [res.status, ok, decisions, ledgerUnsettled, ledgerUnreadable];
+      };
+      assert.equal((await call(1)).status, 200);
+      const [, , decisions] = await health();
+      assert.deepEqual(await health(), [200, true, decisions, undefined, undefined]);
+
+      const real = distLedgerFs.open;
+      distLedgerFs.open = (async (path: string, flags: string) => {
+        if (!String(path).endsWith("decisions.jsonl")) return real(path, flags);
+        if (flags === "r+") throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        const fh = await real(path, flags);
+        if (flags === "a") fh.sync = () => Promise.reject(new Error("input/output error"));
+        return fh;
+      }) as typeof real;
+      const failed = await call(2);
+      distLedgerFs.open = real;
+      assert.ok(failed.status !== 200 || failed.json?.error !== undefined || toolIsError(failed.json), failed.text);
+      assert.deepEqual(await health(), [503, false, decisions, true, undefined]);
+      const refused = await call(3);
+      assert.ok(refused.status !== 200 || refused.json?.error !== undefined || toolIsError(refused.json), refused.text);
+      assert.deepEqual(await health(), [503, false, decisions, true, undefined]);
     });
   });
 

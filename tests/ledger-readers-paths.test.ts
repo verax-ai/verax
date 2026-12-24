@@ -385,7 +385,8 @@ describe("ledger readers: signed paths, views, large files", () => {
       return true;
     }) as typeof process.stderr.write;
     try {
-      writeFileSync(join(stateDir, "revoked-jti.jsonl"), '{"jti":"kept","jti":"gone"}\n');
+      const list = join(stateDir, "revoked-jti.jsonl");
+      writeFileSync(list, '{"jti":"kept","jti":"gone"}\n');
       const token = await issuer.sign({ jti: "kept", scope: "verax:read" });
       const other = await issuer.sign({ jti: "other", scope: "verax:read" });
       const call = async (bearer: string) => {
@@ -408,6 +409,14 @@ describe("ledger readers: signed paths, views, large files", () => {
       assert.equal(second.status, 401);
       assert.equal(second.body.error, "revocation-unreadable");
       assert.ok(lines.some((line) => line.includes("verax: revocation-unreadable")));
+      // Cut off in the middle, as a power loss leaves it, or not a row at all.
+      for (const text of ['{"jti":"gone","atMs":1}\n{"jti":"ke', "null\n", "\0\0\0\0"]) {
+        writeFileSync(list, text);
+        for (const bearer of [token, other]) {
+          const cut = await call(bearer);
+          assert.deepEqual([cut.status, cut.body.error], [401, "revocation-unreadable"], JSON.stringify(text));
+        }
+      }
     } finally {
       process.stderr.write = write;
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -105,7 +105,11 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
         detail: "non-loopback bind without VERAX_TLS_TERMINATED=1",
       });
     }
-  } else if (loaded.reason.includes("non-loopback") || loaded.reason.includes("loopback bind")) {
+  } else if (
+    loaded.reason.includes("non-loopback") ||
+    loaded.reason.includes("loopback bind") ||
+    loaded.reason.startsWith("VERAX_OPERATOR_")
+  ) {
     checks.push({ id: "bind", level: "fail", detail: loaded.reason });
   } else {
     checks.push({ id: "bind", level: "warn", detail: "bind not judged; issuer triple incomplete" });

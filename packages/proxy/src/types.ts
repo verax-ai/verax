@@ -195,6 +195,8 @@ export type Ledger = {
    */
   appendDecisionChained(profile: SigningProfile, entry: DecisionEntry, build: DecisionBuild): Promise<AppendedDecision>;
   appendEffect(row: EffectRow, witnessClass?: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
+  /** Throws when no more rows can be written. A ledger that cannot come to that state leaves it out. */
+  assertWritable?(): void;
   decisions(): Promise<SignedDecisionRecord[]>;
   effects(): Promise<LedgerEffect[]>;
   lastDecisionHash(): Promise<string | null>;

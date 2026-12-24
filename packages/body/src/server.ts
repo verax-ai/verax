@@ -21,24 +21,26 @@ import {
 } from "./http-io.ts";
 import { openOperatorDoor } from "./operator-door.ts";
 import { handleApprove, handleApproveChallenge, handleControl, type OperatorRequest } from "./operator-handlers.ts";
-import { boundOnDisk } from "./approval-bound.ts";
+import { readPanelFiles } from "./panel-files.ts";
+import { createReportRunner, type ReportRunner } from "./report-runner.ts";
 import {
-  approvalDispatchArgs,
-  explain,
-  LedgerDenyUnrecorded,
-  loadApprovalLinesFromDir,
-  terminalText,
-  type ApprovalRow,
-  type LedgerCounts,
-} from "@verax-ai/proxy";
+  auditFault,
+  CONTEST_PATH,
+  handleAgents,
+  handleContest,
+  handleInventory,
+  handleLedger,
+  ledgerCounts,
+  localMcpUrl,
+  repeatedLedgerLine,
+  type AuditRequest,
+} from "./audit-handlers.ts";
+import { LedgerDenyUnrecorded, terminalText } from "@verax-ai/proxy";
 import { createVerifier, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
 import { bumpMetric, bumpUnauthenticated } from "./metrics.ts";
 import { isRevokedJti, revocationRefusal } from "./revoke.ts";
 import { canonicalizeDirPath, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
-import { matchingInputs } from "./inputs-read.ts";
-import { readPolicySnapshots } from "./policy-store.ts";
 import { readHeartbeat, readInstallHealthNonce, readWitnessPulse } from "./health-extras.ts";
-import { agentsWindow } from "./agents.ts";
 import { copyDefinition } from "./definitions.ts";
 import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
@@ -238,46 +240,6 @@ export const TOOL_META = [
 // authorised until that default. Headers are bounded tighter than the body.
 const REQUEST_TIMEOUT_MS = 30_000;
 const HEADERS_TIMEOUT_MS = 20_000;
-/**
- * Amount, currency and payee on a ledger approval are the arguments only when
- * those arguments still hash to the signed request on the defer. Otherwise
- * the copies are left off and the row is marked unbound.
- */
-async function approvalsForLedger(stateDir: string): Promise<{
-  rows: Array<Omit<ApprovalRow, "amount" | "currency" | "payee"> & {
-    bound: boolean;
-    amount?: unknown;
-    currency?: unknown;
-    payee?: unknown;
-  }>;
-  unreadLines: number;
-}> {
-  const isBound = await boundOnDisk(stateDir);
-  const read = loadApprovalLinesFromDir(stateDir);
-  return {
-    unreadLines: read.unread,
-    rows: read.rows.map((row) => {
-      const bound = isBound(row);
-      const shown = approvalDispatchArgs(row);
-      if (!bound) {
-        const { amount: _amount, currency: _currency, payee: _payee, ...rest } = row;
-        return { ...rest, bound: false, args: shown };
-      }
-      return {
-        ...row,
-        bound: true,
-        args: shown,
-        amount: shown.amountMinor,
-        currency: shown.currency,
-        payee: shown.payee,
-      };
-    }),
-  };
-}
-
-// Unbounded GET /api/ledger stringified ~690 MB at 200k rows and threw Invalid string length (HTTP 500).
-const DEFAULT_LEDGER_LIMIT = 1000;
-const MAX_LEDGER_LIMIT = 5000;
 const responseSlot = new AsyncLocalStorage<ServerResponse>();
 
 /** `malformed` falls through so `Host: [` stays the existing bad-request. */
@@ -599,6 +561,10 @@ function jsonFromBytes(buf: Buffer | undefined): JsonBody {
 export type ListenHooks = {
   /** Test hook. One instance is shared by the main listener and the door. */
   updateCheck?: UpdateCheck;
+  /** Test hook. Where the panel's page is read from, in place of the install. */
+  panelDist?: string;
+  /** Test hook. Makes the panel's reports in place of `report-job`. */
+  reports?: ReportRunner;
 };
 
 export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<Server> {
@@ -713,15 +679,6 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
   }
   const toolMeta = [...TOOL_META, ...extraTools.map(downstreamMeta)];
   const verify = createVerifier(config.jwksUrl, config.issuer, config.audience, config.jwksFile, config.jwksPin);
-  const repeatedLedgerLine = (err: unknown): string | null => {
-    const message = err instanceof Error ? err.message : "";
-    return message.startsWith("ledger-line-repeated-member:") ||
-      message.startsWith("approvals-line-repeated-member:") ||
-      message.startsWith("inputs-line-repeated-member:")
-      ? message
-      : null;
-  };
-
   const attachHandlers = (mcp: McpServer) => {
     mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolMeta }));
     mcp.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
@@ -838,46 +795,29 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
         send(res, 200, { ok: true, ...nonceField });
         return;
       }
-      // The ledger counts its own lines as it writes them; asking it is free.
-      // Reading both files back to count them was one second per call on a
-      // 100k-decision ledger, five times a minute for as long as a panel was open.
-      // When the active piece cannot be read back, the fallback below counts
-      // the merged files; it cannot tell which rows sit in the active piece,
-      // so the piece fields stay out of that degraded answer.
-      let counted: LedgerCounts | Omit<LedgerCounts, "activeDecisions" | "pieces"> | null =
-        services.ledger.counts();
-      if (!counted) {
-        try {
-          const decisions = await services.ledger.decisions();
-          const effects = await services.ledger.effects();
-          const last = decisions[decisions.length - 1];
-          counted = {
-            decisions: decisions.length,
-            effects: effects.length,
-            lastDecisionMs: last ? last.claims.timestampMs : null,
-          };
-        } catch (err) {
-          const repeated = repeatedLedgerLine(err);
-          if (!repeated) throw err;
-          // /healthz has no other unhealthy status. A repeated member is not a
-          // generic fault, so this answer is 503 and names the line.
-          send(res, 503, {
-            ok: false,
-            ...nonceField,
-            ledgerUnreadable: repeated,
-            lock: services.ledger.lockStatus(),
-            heartbeat: readHeartbeat(config.stateDir),
-            witness: readWitnessPulse(config.stateDir),
-            inventory: inventoryHealth(readInventoryFile(config.inventoryFile)),
-            downstream: downstreamPublic(sessions, downstreamSpecs),
-          });
-          return;
-        }
+      const read = await ledgerCounts(services.ledger);
+      if ("unreadable" in read) {
+        // /healthz has no other unhealthy status. A repeated member is not a
+        // generic fault, so this answer is 503 and names the line.
+        send(res, 503, {
+          ok: false,
+          ...nonceField,
+          ledgerUnreadable: read.unreadable,
+          lock: services.ledger.lockStatus(),
+          heartbeat: readHeartbeat(config.stateDir),
+          witness: readWitnessPulse(config.stateDir),
+          inventory: inventoryHealth(readInventoryFile(config.inventoryFile)),
+          downstream: downstreamPublic(sessions, downstreamSpecs),
+        });
+        return;
       }
-      send(res, 200, {
-        ok: true,
+      const { unsettled } = services.ledger;
+      send(res, unsettled ? 503 : 200, {
+        ok: !unsettled,
         ...nonceField,
-        ...counted,
+        ...read.counted,
+        // Every call is refused until the body starts again.
+        ...(unsettled ? { ledgerUnsettled: true } : {}),
         lock: services.ledger.lockStatus(),
         heartbeat: readHeartbeat(config.stateDir),
         witness: readWitnessPulse(config.stateDir),
@@ -906,7 +846,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
     }
     const apiLedger = req.method === "GET" && url.pathname === "/api/ledger";
     const apiInventory = url.pathname === "/api/inventory";
-    const contest = req.method === "POST" && url.pathname.startsWith("/api/contest/");
+    const contest = req.method === "POST" && url.pathname.startsWith(CONTEST_PATH);
     const apiApprove = req.method === "POST" && url.pathname === "/api/approve";
     const apiApproveChallenge = req.method === "GET" && url.pathname === "/api/approve/challenge";
     const apiAgents = req.method === "GET" && url.pathname === "/api/agents";
@@ -1048,12 +988,19 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
           send(res, 403, { error: "scope-missing" });
           return;
         }
+        const auditRequest: AuditRequest = {
+          res,
+          url,
+          stateDir: config.stateDir,
+          inventoryFile: config.inventoryFile,
+          services,
+        };
         if (apiInventory) {
           if (req.method !== "GET") {
             send(res, 405, { error: "method-not-allowed" });
             return;
           }
-          send(res, 200, readInventoryFile(config.inventoryFile));
+          handleInventory(auditRequest);
           return;
         }
         if (apiUpdate) {
@@ -1064,75 +1011,9 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
           send(res, 200, await updateCheck.ask());
           return;
         }
-        if (apiAgents) {
-          // The last day unless the caller names a window; the roster's
-          // agents are on the list whether or not they acted in it.
-          const now = Date.now();
-          const fromRaw = url.searchParams.get("from");
-          const toRaw = url.searchParams.get("to");
-          const from = fromRaw === null ? now - 86_400_000 : Number(fromRaw);
-          const to = toRaw === null ? now : Number(toRaw);
-          if (!Number.isFinite(from) || !Number.isFinite(to)) {
-            send(res, 400, { error: "bad-window" });
-            return;
-          }
-          send(
-            res,
-            200,
-            await agentsWindow({
-              ledger: services.ledger,
-              stateDir: config.stateDir,
-              inventoryFile: config.inventoryFile,
-              fromMs: from,
-              toMs: to,
-            }),
-          );
-          return;
-        }
-        if (apiLedger) {
-          const from = Number(url.searchParams.get("from") ?? "0");
-          const to = Number(url.searchParams.get("to") ?? String(Number.MAX_SAFE_INTEGER));
-          const limitRaw = url.searchParams.get("limit");
-          const parsedLimit = limitRaw === null ? undefined : Number(limitRaw);
-          if (
-            !Number.isFinite(from) ||
-            !Number.isFinite(to) ||
-            (parsedLimit !== undefined && (!Number.isFinite(parsedLimit) || parsedLimit < 0))
-          ) {
-            send(res, 400, { error: "bad-window" });
-            return;
-          }
-          const limit =
-            parsedLimit === undefined ? DEFAULT_LEDGER_LIMIT : Math.min(MAX_LEDGER_LIMIT, Math.floor(parsedLimit));
-          // The window is read from the end of the files, so a day costs a
-          // day whatever the ledger's age. With a limit, the newest rows of
-          // the window come back and `more` says the rest is there to ask for.
-          const { rows: decisions, more, piecesTouched, unread: decisionsUnread } = await services.ledger.decisionsWindowUnread(from, to, limit);
-          // Effects belong to the decisions returned. When the limit cut the
-          // window, the oldest decision returned is where their window starts.
-          const effectsFrom = more && decisions.length > 0 ? decisions[0]!.claims.timestampMs : from;
-          const { rows: effects, unread: effectsUnread } = await services.ledger.effectsWindowUnread(effectsFrom, to);
-          const hashes = [...new Set(decisions.map((d) => d.claims.policyHash))];
-          const approvals = await approvalsForLedger(config.stateDir);
-          const ledgerUnreadLines = decisionsUnread + effectsUnread;
-          send(res, 200, {
-            decisions,
-            effects,
-            policy: { hash: services.policyHash, document: services.policyDocument },
-            policies: readPolicySnapshots(config.stateDir, hashes),
-            inputs: await matchingInputs(config.stateDir, decisions),
-            approvals: approvals.rows,
-            ...(approvals.unreadLines > 0 ? { unreadLines: approvals.unreadLines } : {}),
-            ...(ledgerUnreadLines > 0 ? { ledgerUnreadLines } : {}),
-            more,
-            piecesTouched,
-            limit,
-          });
-          return;
-        }
-        const ref = decodeURIComponent(url.pathname.slice("/api/contest/".length));
-        const result = await explain(services.ledger, ref, await services.explainOpts());
-        send(res, 200, { ...result, reAuditedAt: Date.now() });
+        if (apiAgents) await handleAgents(auditRequest);
+        else if (apiLedger) await handleLedger(auditRequest);
+        else await handleContest(auditRequest);
         return;
       }
       if (req.method === "GET") {
@@ -1230,25 +1111,12 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
       }
     } catch (err) {
       if (res.headersSent) return;
-      const msg = err instanceof Error ? err.message : "";
-      if (msg.startsWith("explain-unknown-ref:")) {
-        send(res, 404, { error: "unknown-ref" });
+      const named = auditFault(err);
+      if (named) {
+        send(res, named.status, { error: named.error });
         return;
       }
-      if (
-        msg.startsWith("checkpoint-line-repeated-member:") ||
-        msg.startsWith("ledger-line-repeated-member:") ||
-        msg.startsWith("approvals-line-repeated-member:") ||
-        msg.startsWith("inputs-line-repeated-member:")
-      ) {
-        send(res, 409, { error: msg });
-        return;
-      }
-      if (err instanceof URIError) {
-        send(res, 400, { error: "bad-request" });
-        return;
-      }
-      process.stderr.write(`verax-handler: ${terminalText(msg || "fault")}\n`);
+      process.stderr.write(`verax-handler: ${terminalText((err instanceof Error ? err.message : "") || "fault")}\n`);
       send(res, 500, { error: "fault" });
     }
     } catch (err) {
@@ -1286,11 +1154,11 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
       process.stderr.write(`verax: ledger close: ${terminalText(err instanceof Error ? err.message : "fault")}\n`);
     }
   };
-  // The door is opened below. Close reads it when shutdown runs, which is
-  // after that assignment. A connection still on the door holds the ledger
-  // lock: the callback is not called until the door, the alarms, and the
-  // accepted ledger writes have finished.
-  let door: Server | null = null;
+  // The operator's listeners, the door and the panel's, are opened below.
+  // Close reads this when shutdown runs, which is after that. A connection
+  // still on one of them holds the ledger lock: the callback is not called
+  // until they, the alarms, and the accepted ledger writes have finished.
+  const operatorListeners: Server[] = [];
   const closeListener = (http: Server): Promise<void> =>
     new Promise((resolve) => {
       try {
@@ -1301,24 +1169,33 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
     });
   // The handler wait used to start here, beside the socket close. A keep-alive
   // connection can deliver a request after that wait has seen an empty set and
-  // before the socket is gone. The ledger stays open until both listeners'
+  // before the socket is gone. The ledger stays open until every listener's
   // sockets have closed and the handlers those sockets started have finished.
-  let doorSockets: Promise<void> | undefined;
+  let operatorSockets: Promise<unknown> | undefined;
+  // The panel's reports. A close ends the one being made first of all: its
+  // answer is a socket the close would wait for.
+  const reports = hooks?.reports ?? createReportRunner();
   const rawClose = server.close.bind(server);
   server.close = ((callback?: (err?: Error) => void) => {
-    if (!doorSockets) {
-      doorSockets = door ? closeListener(door) : Promise.resolve();
+    if (server.listening) {
+      try {
+        services.ledger.forgetListenPort();
+      } catch {
+        // The lock is someone else's by now, or the disk takes no writes. The close goes on.
+      }
     }
+    reports.stop();
+    operatorSockets ??= Promise.all(operatorListeners.map(closeListener));
     const grace = setTimeout(() => {
       server.closeAllConnections();
-      door?.closeAllConnections();
+      for (const listener of operatorListeners) listener.closeAllConnections();
     }, CLOSE_GRACE_MS);
     grace.unref();
     return rawClose((err?: Error) => {
-      void doorSockets!.then(async () => {
+      void operatorSockets!.then(async () => {
         clearTimeout(grace);
         await requestsSettled(inflight);
-        if (door) await operatorDoorHandlersSettled(door);
+        for (const listener of operatorListeners) await operatorDoorHandlersSettled(listener);
         // Downstream sessions close after the handlers that use them, not on
         // the server close event: the grace above can end the connections while
         // a handler still waits on a downstream call.
@@ -1331,13 +1208,14 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
     });
   }) as Server["close"];
   const stopStart = async (): Promise<void> => {
-    if (door) {
-      const doorGrace = setTimeout(() => door?.closeAllConnections(), CLOSE_GRACE_MS);
-      doorGrace.unref();
-      await closeListener(door);
-      clearTimeout(doorGrace);
-      await operatorDoorHandlersSettled(door);
-    }
+    reports.stop();
+    const grace = setTimeout(() => {
+      for (const listener of operatorListeners) listener.closeAllConnections();
+    }, CLOSE_GRACE_MS);
+    grace.unref();
+    await Promise.all(operatorListeners.map(closeListener));
+    clearTimeout(grace);
+    for (const listener of operatorListeners) await operatorDoorHandlersSettled(listener);
     await stopAlarms();
     await closeLedger();
     await closeAll(sessions);
@@ -1346,13 +1224,35 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
   // who expects to approve from away must not find that out with a call held.
   // It opens before the main listener answers anything, so a body whose
   // /healthz answers has its door, and the port is not someone else's.
-  if (config.operatorDoor) {
-    try {
-      door = await openOperatorDoor({ door: config.operatorDoor, stateDir: config.stateDir, services, updateCheck });
-    } catch (err) {
-      await stopStart();
-      throw err;
+  // The panel's listener follows the same rule.
+  let door: Server | null = null;
+  let panel: Server | null = null;
+  try {
+    const shared = { stateDir: config.stateDir, services, updateCheck, uncountable: new Set<string>() };
+    if (config.operatorDoor) {
+      door = await openOperatorDoor({ ...shared, door: config.operatorDoor });
+      operatorListeners.push(door);
     }
+    if (config.operatorPanel) {
+      panel = await openOperatorDoor({
+        ...shared,
+        door: config.operatorPanel,
+        panel: {
+          inventoryFile: config.inventoryFile,
+          files: readPanelFiles(hooks?.panelDist),
+          downstream: downstreamPublic(sessions, downstreamSpecs),
+          setup: () => ({
+            mode: config.installed ? "installed" : config.local ? "local" : null,
+            connect: { mcpUrl: localMcpUrl(server.address(), config.audience), tokenFile: config.agentTokenFile ?? null },
+          }),
+          reports,
+        },
+      });
+      operatorListeners.push(panel);
+    }
+  } catch (err) {
+    await stopStart();
+    throw err;
   }
   try {
     await new Promise<void>((resolve, reject) => {
@@ -1370,7 +1270,8 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
   }
   boundPort = bound.port;
   try {
-    services.ledger.recordListenPort(bound.port);
+    const panelAt = panel?.address();
+    services.ledger.recordListenPort(bound.port, panelAt && typeof panelAt === "object" ? panelAt.port : undefined);
     const stopHeartbeat = startHeartbeat(services.ledger);
     server.once("close", stopHeartbeat);
   } catch (err) {
@@ -1378,10 +1279,17 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
     throw err;
   }
   if (door) doors.set(server, door);
+  if (panel) panels.set(server, panel);
   return server;
 }
 
 const doors = new WeakMap<Server, Server>();
+const panels = new WeakMap<Server, Server>();
+
+/** The panel's listener opened with this body, or null when there is none. */
+export function operatorPanelOf(server: Server): Server | null {
+  return panels.get(server) ?? null;
+}
 
 /** The operator door opened with this body, or null when it is shut. */
 export function operatorDoorOf(server: Server): Server | null {

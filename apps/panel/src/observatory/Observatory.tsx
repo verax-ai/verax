@@ -18,17 +18,24 @@ import type {
 import { RecordList } from "../records/RecordList.tsx";
 import { exhibitAction, exhibitRef } from "../records/exhibit.ts";
 import { approvalForRef } from "../records/approval-state.ts";
-import { approveFailureText, approveOutcomeText } from "../records/approve-outcome.ts";
-import { usePinnedApproval } from "../records/approve-pin.ts";
+import { endOf } from "../records/approve-outcome.ts";
+import { ApproveControl, pendingMoney } from "../records/ApproveControl.tsx";
+import { ApproveResult, type EndedCall } from "../records/ApproveResult.tsx";
+import { shownText } from "../records/shown-text.ts";
+import { kindOf } from "../records/line.ts";
 import { pairFromLedger } from "../records/pair.ts";
+import { formatAge } from "../rail/coverage.ts";
 import { LocalTime } from "../records/LocalTime.tsx";
 import { OutcomeCode, OutcomeLabel } from "../records/OutcomeLabel.tsx";
 import { rowsFromActions } from "../audit-pack.ts";
 import { LANGS, readLang, writeLang, type Lang } from "../lang.ts";
-import { formatMinor } from "../records/money.ts";
 import { evidenceScope, guaranteeLabel, pinLabel, warningCodes } from "../records/scope.ts";
 import { spendFields } from "../records/spend.ts";
 import { Timeline } from "../records/Timeline.tsx";
+import type { Connect } from "../overview/ConnectAgent.tsx";
+import { Overview } from "../overview/Overview.tsx";
+import { NO_READINGS, type Readings } from "../overview/readings.ts";
+import type { Reports } from "../overview/report.ts";
 
 export type Healthz = {
   ok?: boolean;
@@ -45,12 +52,18 @@ export type Healthz = {
    * when the body is older than this field.
    */
   downstream?: { prefix: string; transport: "stdio" | "http"; tools: string[] }[];
+  /** The ledger line the body cannot read. It has no counts to give while there is one. */
+  ledgerUnreadable?: string;
+  ledgerUnsettled?: boolean;
+  /** Which command set the body up, as /api/health says it. Null for one that no command did. */
+  mode?: "installed" | "local" | null;
+  connect?: Connect;
 } | null;
 
 export type ObservatoryStatus = "loading" | "ok" | "error" | "empty";
 
 /** What the body answered. `error` is its own word, repeated, not guessed. */
-export type ApproveOutcome = { ok: true; allowRef: string } | { ok: false; error: string };
+export type ApproveOutcome = { ok: true; allowRef: string } | { ok: false; error: string; allowRef?: string };
 
 /**
  * Why the ledger could not be read, as a reason the copy table can speak.
@@ -73,32 +86,33 @@ function errorReason(copy: ReturnType<typeof panelCopy>, error: LedgerError): st
   return copy["error.session"];
 }
 
-const TAB_IDS = ["records", "box", "status"] as const;
+const TAB_IDS = ["overview", "records", "box", "status"] as const;
 type TabId = (typeof TAB_IDS)[number];
-const TAB_COPY: Record<TabId, "tab.records" | "tab.box" | "tab.status"> = {
+const TAB_COPY: Record<TabId, `tab.${TabId}`> = {
+  overview: "tab.overview",
   records: "tab.records",
   box: "tab.box",
   status: "tab.status",
 };
 
 /**
- * Tabs that draw their own way into a record and need the whole width. The
- * black box is a full-width scene; its console opens the record it shows.
+ * Tabs that need the whole width: the four questions of the overview, and the
+ * black box, whose console opens the record it shows.
  */
-const WIDE_TABS: readonly TabId[] = ["box"];
+const WIDE_TABS: readonly TabId[] = ["overview", "box"];
 
 /**
  * Which tab an address opens on. An explicit ?tab= wins; a name the panel no
- * longer has - history, and the galaxy that was removed - opens the records.
+ * longer has - history, and the galaxy that was removed - opens the overview.
  */
 export function openingTab(search: string): TabId {
   const tab = new URLSearchParams(search).get("tab");
   if (TAB_IDS.includes(tab as TabId)) return tab as TabId;
-  return "records";
+  return "overview";
 }
 
 function readTab(): TabId {
-  if (typeof window === "undefined") return "records";
+  if (typeof window === "undefined") return "overview";
   return openingTab(window.location.search);
 }
 
@@ -107,9 +121,9 @@ function shortHash(h: string | null | undefined): string {
   return h.length > 12 ? `${h.slice(0, 8)}…` : h;
 }
 
-function statusLabel(copy: ReturnType<typeof panelCopy>, status: ObservatoryStatus): string {
+function statusLabel(copy: ReturnType<typeof panelCopy>, status: ObservatoryStatus, unread: number): string {
   if (status === "ok") return copy["status.ok"];
-  if (status === "empty") return copy["status.empty"];
+  if (status === "empty") return unread > 0 ? fillCopy(copy["records.unread"], { n: unread }) : copy["status.empty"];
   if (status === "error") return copy["status.error"];
   return copy["status.loading"];
 }
@@ -118,7 +132,7 @@ function lockLabel(copy: ReturnType<typeof panelCopy>, health: Healthz): string 
   if (!health || health.lock == null) return copy.disconnected;
   if (typeof health.lock === "string") {
     if (health.lock === "held") return copy["lock.held"];
-    if (health.lock === "open") return copy["lock.open"];
+    if (health.lock === "free") return copy["lock.open"];
     return health.lock;
   }
   return health.lock.held ? copy["lock.held"] : copy["lock.open"];
@@ -134,7 +148,9 @@ export function Observatory({
   stale = false,
   ageMs = null,
   onRefresh,
-  onShowDemo,
+  sampleHref = null,
+  unread = 0,
+  waitingUnread = 0,
   onSignIn,
   stopSwitch,
   onContest,
@@ -151,6 +167,9 @@ export function Observatory({
   ledgerDecisions = null,
   ledgerEffects = null,
   onLanguage,
+  readings = NO_READINGS,
+  reports = null,
+  ownListener = false,
 }: {
   actions: RailAction[];
   status: ObservatoryStatus;
@@ -172,6 +191,10 @@ export function Observatory({
   ledgerDecisions?: readonly unknown[] | null;
   ledgerEffects?: readonly unknown[] | null;
   onLanguage?: (lang: Lang) => void;
+  /** The overview's four questions, each with its last good answer. */
+  readings?: Readings;
+  reports?: Reports | null;
+  ownListener?: boolean;
   health?: Healthz;
   reconcile?: ReconcileCardReport | null;
   error?: LedgerError | null;
@@ -180,7 +203,12 @@ export function Observatory({
   inventory?: Inventory | null;
   nowMs?: number;
   onRefresh?: () => void;
-  onShowDemo?: () => void;
+  /** Where the sample opens, on a page of its own. */
+  sampleHref?: string | null;
+  /** Ledger lines the body met and could not read. */
+  unread?: number;
+  /** The same of the approvals. */
+  waitingUnread?: number;
   /** Starts the code flow again, so a passkey session can replace this one. */
   onSignIn?: () => void;
   /** The stop switch, drawn at the end of the top bar so it takes no row of its own. */
@@ -212,7 +240,6 @@ export function Observatory({
         trustRoot?: { pinned: boolean; issuerMatches: boolean | null; source: "env" | "own-key" | null };
         finding?: RailFinding;
         summary?: string;
-        pair?: { defer: { decision: string; reasonCode: string } | null; resolution: { decision: string; reasonCode: string } | null };
       }
     >
   >({});
@@ -279,17 +306,33 @@ export function Observatory({
           trustRoot: out.trustRoot,
           finding: out.finding,
           summary: out.finding?.summary,
-          pair: out.pair,
         },
       }));
     }
     return out;
   };
 
+  const [approved, setApproved] = useState<EndedCall | null>(null);
+  // The row leaves the list as soon as the body has said how it ended, and its control with it. Every tab presses through here,
+  // so what is said is about the last press, wherever that was.
+  const approve =
+    onApprove &&
+    (async (ref: string, requestHash: string): Promise<ApproveOutcome> => {
+      setApproved(null);
+      const out = await onApprove(ref, requestHash);
+      if (endOf(out) !== null) {
+        const row = pending.find((p) => p.ref === ref && p.requestHash === requestHash) ?? null;
+        setApproved({ ref, row, atMs: Date.now(), out });
+      }
+      return out;
+    });
   const copy = panelCopy();
+  // Said on every tab whose rows are not what the body said last.
+  const read = demo || status === "ok" || status === "empty";
+  const behind = read ? null : ageMs === null ? copy["rec.unread"] : fillCopy(copy["over.behind"], { ago: formatAge(ageMs, copy) });
   const pin = pinLabel(copy, audit?.trustRoot?.source ?? action?.trustRoot?.source ?? null);
   const cover = coverageLine(inventory, brains, nowMs, copy, demo);
-  const lastMs = health?.lastDecisionMs ?? actions[0]?.record.claims.timestampMs ?? null;
+  const lastMs = (demo ? readings.health?.value : health)?.lastDecisionMs ?? null;
   const witnessCounts = actions.reduce<Record<string, number>>((acc, a) => {
     const w = a.witnessClass ?? a.effect?.witnessClass ?? "none";
     acc[w] = (acc[w] ?? 0) + 1;
@@ -349,7 +392,7 @@ export function Observatory({
               {error?.detail ? <span className="muted"> · {error.detail}</span> : null}
             </>
           ) : (
-            statusLabel(copy, status)
+            statusLabel(copy, status, unread)
           )}
         </p>
         {ageMs !== null ? (
@@ -362,12 +405,17 @@ export function Observatory({
             {copy.refresh}
           </button>
         ) : null}
-        {status === "error" && onShowDemo ? (
-          <button type="button" className="refresh focusable" onClick={onShowDemo}>
-            {copy.showDemo}
-          </button>
-        ) : null}
         {stopSwitch}
+        {!demo && tab !== "overview" && readings.health?.failed === "silent" ? (
+          <p className="strip bad" role="alert" data-testid="strip-silent">
+            {copy["over.silent"]} {copy[readings.health.value?.mode === "local" ? "over.silent.how.local" : "over.silent.how"]}
+          </p>
+        ) : null}
+        {readings.health?.value?.mode === "local" ? (
+          <p className="strip" data-testid="strip-local">
+            {copy["over.local"]}
+          </p>
+        ) : null}
       </div>
       {error?.code === "passkey" && !demo ? (
         <section className="passkey-needed" data-testid="passkey-required">
@@ -424,6 +472,25 @@ export function Observatory({
       </aside>
       )}
       <section className="obs-main" id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
+        {tab === "overview" ? (
+          <Overview
+            copy={copy}
+            readings={readings}
+            reports={reports}
+            ownListener={ownListener}
+            demo={demo}
+            nowMs={nowMs}
+            pending={pending}
+            canApprove={canApprove}
+            approved={approved}
+            onApprove={approve}
+            onAllWaiting={() => setTab("status")}
+            decided={actions.length > 0}
+            agentCalled={actions.some((row) => !row.record.claims.subject.startsWith("verax."))}
+            ledgerDecisions={packDecisions}
+            ledgerEffects={packEffects}
+          />
+        ) : null}
         {tab === "records" && !(error?.code === "passkey" && !demo && actions.length === 0) ? (
           <RecordList
             actions={actions}
@@ -435,18 +502,23 @@ export function Observatory({
             onSelect={(ref) => setSelected(ref)}
             more={more}
             onOlder={onOlder}
+            unread={unread}
+            sampleHref={sampleHref}
           />
         ) : null}
         {tab === "status" ? (
           <StatusView
+            approved={approved}
             actions={actions}
             health={health}
             lastMs={lastMs}
             witnessCounts={witnessCounts}
             reconcile={reconcile}
             pending={pending}
+            waitingUnread={waitingUnread}
+            behind={behind}
             canApprove={canApprove}
-            onApprove={onApprove}
+            onApprove={approve}
             agents={agents}
             agentsFailed={agentsFailed}
             updateNotice={updateNotice}
@@ -458,11 +530,14 @@ export function Observatory({
             actions={actions}
             pending={pending}
             decisions={health?.decisions}
+            behind={behind}
+            unread={unread}
+            waitingUnread={waitingUnread}
+            approved={approved}
             demo={demo}
-            ledgerDecisions={packDecisions}
-            ledgerEffects={packEffects}
+            files={{ reports, ownListener, demo, nowMs, ledgerDecisions: packDecisions, ledgerEffects: packEffects }}
             canApprove={canApprove}
-            onApprove={onApprove}
+            onApprove={approve}
             onRefresh={onRefresh}
             onOpenRecord={(ref) => {
               setSelected(ref);
@@ -475,10 +550,13 @@ export function Observatory({
       <aside className="obs-detail" aria-label={copy["aria.detail"]}>
         <DetailPane
           action={action}
+          unread={unread}
+          behind={behind}
           actions={actions}
           pending={pending}
+          approved={approved !== null && approved.ref === action?.record.claims.ref ? approved : null}
           canApprove={canApprove}
-          onApprove={onApprove}
+          onApprove={approve}
           reconcile={reconcile}
           guarantee={guarantee}
           pin={pin}
@@ -486,7 +564,6 @@ export function Observatory({
           identityMissing={identityMissing}
           warnings={audit?.warnings ?? action?.warnings ?? []}
           witness={audit?.witnessClass ?? action?.witnessClass ?? action?.effect?.witnessClass ?? null}
-          pair={audit?.pair}
           inspected={Boolean(action?.record.claims.ref && audits[action.record.claims.ref])}
           inspectFailed={action?.record.claims.ref ? inspectFailed[action.record.claims.ref] ?? null : null}
           issuerMatches={audit?.trustRoot?.issuerMatches ?? action?.trustRoot?.issuerMatches ?? null}
@@ -495,84 +572,9 @@ export function Observatory({
         />
       </aside>
       )}
-      <Timeline
-        actions={actions}
-        selected={action?.record.claims.ref ?? selected}
-        onSelect={(ref) => {
-          setSelected(ref);
-          setTab("records");
-        }}
-      />
-    </div>
-  );
-}
-
-/**
- * Money leaving, and it cannot be taken back. So: the tap asks first and
- * repeats what is about to be approved in the operator's own language; the
- * request the screen was showing goes along with the answer, so the body can
- * refuse if the screen has gone stale; and nothing here says "approved" that
- * the body did not say first - a refusal is repeated with its own reason.
- */
-function ApproveControl({
-  copy,
-  row,
-  onApprove,
-}: {
-  copy: ReturnType<typeof panelCopy>;
-  row: PendingApproval;
-  onApprove: (ref: string, requestHash: string) => Promise<ApproveOutcome>;
-}) {
-  const pin = usePinnedApproval(row);
-
-  if (pin.said !== null) {
-    return (
-      <p data-testid="approve-outcome" className="approve-outcome">
-        {pin.said}
-      </p>
-    );
-  }
-  if (!pin.asking) {
-    return (
-      <button type="button" className="approve focusable" onClick={() => pin.ask()}>
-        {copy["approve.button"]}
-      </button>
-    );
-  }
-  const money = formatMinor(row.amount, row.currency, readLang());
-  return (
-    <div data-testid="approve-confirm" className="approve-confirm">
-      <p>{copy["approve.title"]}</p>
-      <p>
-        {row.subject}
-        {money !== null ? ` · ${money}` : ""}
-        {row.payee === undefined ? "" : ` → ${String(row.payee)}`}
-      </p>
-      <p className="muted">{row.ruleText ?? copy["line.rule.none"]}</p>
-      <button
-        type="button"
-        className="approve focusable"
-        disabled={pin.sending}
-        onClick={() => {
-          const started = pin.beginSend();
-          if (!started) return;
-          void onApprove(started.row.ref, started.row.requestHash).then(
-            (out) => {
-              if (!pin.acceptResult(started.epoch)) return;
-              pin.setSaid(approveOutcomeText(copy, out));
-            },
-            (err: unknown) => {
-              if (!pin.acceptResult(started.epoch)) return;
-              pin.setSaid(approveFailureText(copy, err));
-            },
-          );
-        }}
-      >
-        {pin.sending ? copy["approve.sending"] : copy["approve.yes"]}
-      </button>
-      <button type="button" className="focusable" onClick={() => pin.dismiss()}>
-        {copy["approve.no"]}
-      </button>
+      {tab === "records" ? (
+        <Timeline actions={actions} selected={action?.record.claims.ref ?? selected} onSelect={(ref) => setSelected(ref)} />
+      ) : null}
     </div>
   );
 }
@@ -743,12 +745,15 @@ function UpdateNotice({
 }
 
 function StatusView({
+  approved,
   actions,
   health,
   lastMs,
   witnessCounts,
   reconcile,
   pending,
+  waitingUnread,
+  behind,
   canApprove,
   onApprove,
   agents = null,
@@ -756,6 +761,8 @@ function StatusView({
   updateNotice = null,
   demo = false,
 }: {
+  /** What came of the last press that ended a call, once its row has left the list. */
+  approved: EndedCall | null;
   actions: RailAction[];
   health: Healthz;
   lastMs: number | null;
@@ -764,6 +771,8 @@ function StatusView({
   onApprove?: (ref: string, requestHash: string) => Promise<ApproveOutcome>;
   reconcile: ReconcileCardReport | null;
   pending: PendingApproval[];
+  waitingUnread: number;
+  behind: string | null;
   agents?: AgentsAnswer | null;
   agentsFailed?: boolean;
   updateNotice?: UpdateNoticeAnswer | null;
@@ -786,6 +795,12 @@ function StatusView({
   return (
     <div className="status-view" data-testid="status-view">
       {!demo && updateNotice ? <UpdateNotice copy={copy} notice={updateNotice} /> : null}
+      {typeof health?.ledgerUnreadable === "string" ? (
+        <HealthLine testId="health-unreadable" tone="attention" note={copy["status.note.unreadable"]}>
+          {fillCopy(copy["status.unreadable"], { line: health.ledgerUnreadable })}
+        </HealthLine>
+      ) : (
+      <>
       <HealthLine
         testId="health-decisions"
         tone={decisionsKnown ? "ok" : "unknown"}
@@ -800,6 +815,8 @@ function StatusView({
       >
         {fillCopy(copy["status.effects"], { n: health?.effects ?? effects })}
       </HealthLine>
+      </>
+      )}
       <HealthLine
         testId="health-last"
         tone={lastMs !== null ? "ok" : "unknown"}
@@ -807,6 +824,8 @@ function StatusView({
       >
         <WhenLine template={copy["status.lastDecision"]} ms={lastMs} fallback={copy.disconnected} />
       </HealthLine>
+      <details className="more" data-testid="status-details">
+      <summary className="focusable">{copy["over.details"]}</summary>
       <HealthLine testId="health-lock" tone={lockTone} note={copy[lockNoteKey(copy, health, lock)]}>
         {fillCopy(copy["status.lock"], { state: lock })}
       </HealthLine>
@@ -818,18 +837,31 @@ function StatusView({
           source: pinSource ?? copy["status.pinSource.unaudited"],
         })}
       </HealthLine>
-      <AgentsTable copy={copy} agents={agents} failed={agentsFailed} demo={demo} />
+      </details>
+      <AgentsTable
+        copy={copy}
+        agents={agents}
+        waits={behind !== null || waitingUnread > 0 ? null : (brain) => open.filter((p) => p.brain === brain).length}
+        held={open.length > 0}
+        failed={agentsFailed}
+        demo={demo}
+      />
       <DownstreamList copy={copy} children={health?.downstream} />
       <section data-testid="pending-approvals" className="pending-approvals">
         <h3>{copy["pending.title"]}</h3>
-        {open.length === 0 ? <p className="muted">{copy["pending.empty"]}</p> : (
+        {approved !== null && !open.some((p) => p.ref === approved.ref) ? (
+          <ApproveResult copy={copy} ended={approved} className="approve-outcome" />
+        ) : null}
+        {waitingUnread > 0 ? <p className="rule-missing">{fillCopy(copy["over.waiting.unread"], { n: waitingUnread })}</p> : null}
+        {behind !== null ? <p className="rule-missing">{behind}</p> : null}
+        {open.length === 0 ? (waitingUnread > 0 || behind !== null ? null : <p className="muted">{copy["pending.empty"]}</p>) : (
           <ul>
             {open.map((p) => (
               <li key={`${p.ref}:${p.requestHash}`}>
-                {p.ref} · {p.subject} · {p.ruleText ?? ""} · {p.brain}
+                {p.ref} · {shownText(p.subject)} · {p.ruleText ?? copy["line.rule.missing"]} · {shownText(p.brain)}
                 {pendingMoney(copy, p)}
                 {canApprove && onApprove ? (
-                  <ApproveControl key={`${p.ref}:${p.requestHash}`} copy={copy} row={p} onApprove={onApprove} />
+                  <ApproveControl key={`${p.ref}:${p.requestHash}`} copy={copy} row={p} behind={behind !== null} onApprove={onApprove} />
                 ) : null}
               </li>
             ))}
@@ -857,11 +889,20 @@ function BreakableStamp({ ms }: { ms: number }) {
 function AgentsTable({
   copy,
   agents,
+  waits,
+  held,
   failed,
   demo = false,
 }: {
   copy: ReturnType<typeof panelCopy>;
   agents: AgentsAnswer | null;
+  /**
+   * How many calls of an agent wait, by the rows every tab draws; null where those are not all there, or are of an earlier
+   * reading. The answer's own count is of another moment, and of calls that ran out too.
+   */
+  waits: ((brain: string) => number) | null;
+  /** A call is on the page that some agent made. */
+  held: boolean;
   failed: boolean;
   demo?: boolean;
 }) {
@@ -875,14 +916,16 @@ function AgentsTable({
       </section>
     );
   }
-  if (!agents) return null;
+  // Nobody on the list beside a call that waits: the list is of an earlier moment, or of a shorter time.
+  if (!agents || (held && agents.agents.length === 0)) return null;
   const hours = Math.max(1, Math.round((agents.toMs - agents.fromMs) / 3_600_000));
   const stateWord = (row: AgentRow): string => {
     if (!row.roster) return copy["agents.state.offRoster"];
     const key = `agents.state.${row.roster.state}` as keyof typeof copy;
     return copy[key] ?? row.roster.state;
   };
-  const groups = groupAgents(agents.agents, copy);
+  // Those that wait first; the rest stay as the body ordered them.
+  const groups = groupAgents(waits === null ? agents.agents : [...agents.agents].sort((a, b) => waits(b.brain) - waits(a.brain)), copy);
   return (
     <section className="agents" data-testid="agents">
       <h3>
@@ -933,20 +976,20 @@ function AgentsTable({
                       {fillCopy(copy["agents.group.line"], {
                         group: group.label,
                         n: String(group.rows.length),
-                        pending: String(group.rows.reduce((sum, row) => sum + row.pending, 0)),
+                        pending: waits === null ? "—" : String(group.rows.reduce((sum, row) => sum + waits(row.brain), 0)),
                       })}
                     </button>
                   </td>
                 </tr>
                 {open
                   ? group.rows.map((row) => (
-                      <tr key={row.brain} className={row.pending > 0 ? "agent-row has-pending" : "agent-row"}>
+                      <tr key={row.brain} className={waits !== null && waits(row.brain) > 0 ? "agent-row has-pending" : "agent-row"}>
                         <td>{row.roster?.label ?? row.brain}</td>
                         <td>{row.roster?.group ?? ""}</td>
                         <td>{stateWord(row)}</td>
                         <td>{row.decisions}</td>
                         <td>{row.denied}</td>
-                        <td>{row.pending}</td>
+                        <td>{waits === null ? "—" : waits(row.brain)}</td>
                         <td className="agents-last">{row.lastMs === null ? copy.unmeasured : <BreakableStamp ms={row.lastMs} />}</td>
                       </tr>
                     ))
@@ -973,7 +1016,7 @@ function groupAgents(
 ): { key: string; label: string; rows: AgentRow[] }[] {
   const out = new Map<string, { key: string; label: string; rows: AgentRow[] }>();
   for (const row of rows) {
-    const key = row.roster === null ? " off" : row.roster.group === null ? " none" : `g:${row.roster.group}`;
+    const key = row.roster === null ? "\u0000off" : row.roster.group === null ? "\u0000none" : `g:${row.roster.group}`;
     const label =
       row.roster === null
         ? copy["agents.state.offRoster"]
@@ -988,25 +1031,6 @@ function groupAgents(
     group.rows.push(row);
   }
   return [...out.values()];
-}
-
-/**
- * The ledger holds money in minor units. The record screen was taught to read
- * them in 3fafdcb; this list kept printing the stored number beside the
- * currency, which states a sum a hundred times too large, and its test froze
- * that. An amount that cannot be read is left out rather than shown raw.
- */
-function pendingMoney(copy: ReturnType<typeof panelCopy>, row: PendingApproval): string {
-  const payee = row.payee === undefined ? null : String(row.payee);
-  const money = formatMinor(row.amount, row.currency, readLang());
-  if (row.subject === "spend" && payee !== null) {
-    return money !== null ? ` · ${money} → ${payee}` : ` · ${copy["spend.amount.unmeasured"]} → ${payee}`;
-  }
-  const parts: string[] = [];
-  if (payee !== null) parts.push(payee);
-  if (money !== null) parts.push(money);
-  else if (row.amount !== undefined) parts.push(copy["spend.amount.unmeasured"]);
-  return parts.length === 0 ? "" : ` · ${parts.join(" · ")}`;
 }
 
 function ChainSentence({
@@ -1045,8 +1069,11 @@ function waitingApproval(
 
 function DetailPane({
   action,
+  unread,
+  behind,
   actions,
   pending,
+  approved,
   canApprove,
   onApprove,
   reconcile,
@@ -1057,15 +1084,19 @@ function DetailPane({
   warnings,
   witness,
   onInspect,
-  pair,
   inspected,
   inspectFailed,
   issuerMatches,
   pinSource,
 }: {
   action: RailAction | null;
+  unread: number;
+  /** The rows are what the body said last, and not what is there before it is asked. */
+  behind: string | null;
   actions: RailAction[];
   pending: PendingApproval[];
+  /** What came of approving this record here. */
+  approved: EndedCall | null;
   canApprove?: boolean;
   onApprove?: (ref: string, requestHash: string) => Promise<ApproveOutcome>;
   reconcile: ReconcileCardReport | null;
@@ -1076,7 +1107,6 @@ function DetailPane({
   warnings: RailWarning[];
   witness: string | null;
   onInspect?: () => void;
-  pair?: { defer: { decision: string; reasonCode: string } | null; resolution: { decision: string; reasonCode: string } | null };
   inspected: boolean;
   inspectFailed: string | null;
   issuerMatches: boolean | null;
@@ -1114,7 +1144,7 @@ function DetailPane({
     <div className="detail-pane">
       <h2>{copy["detail.title"]}</h2>
       {!action ? (
-        <p className="muted">{copy["records.empty"]}</p>
+        <p className="muted">{unread > 0 ? copy["records.unread.how"] : (behind ?? copy["records.empty"])}</p>
       ) : (
         <>
           {/* The pane answers the five questions the product is built on, in
@@ -1127,7 +1157,7 @@ function DetailPane({
           </p>
           {spend ? (
             <section className="spend-fields" data-testid="spend-fields">
-              <p>{spend.amount}</p>
+              <p>{spend.money}</p>
               <p>{spend.payee}</p>
               <p>{spend.approver}</p>
               <p>{spend.statement}</p>
@@ -1136,30 +1166,29 @@ function DetailPane({
           <p data-testid="detail-result">
             <OutcomeLabel copy={copy} action={action} pending={pending} />
           </p>
+          {behind !== null && kindOf(action, pending) === "defer" ? <p className="muted">{behind}</p> : null}
           {canApprove && onApprove && waiting ? (
             <div ref={approveRef} data-testid="record-approve">
-              <ApproveControl key={`${waiting.ref}:${waiting.requestHash}`} copy={copy} row={waiting} onApprove={onApprove} />
+              <ApproveControl key={`${waiting.ref}:${waiting.requestHash}`} copy={copy} row={waiting} behind={behind !== null} onApprove={onApprove} />
             </div>
+          ) : approved !== null ? (
+            <ApproveResult copy={copy} ended={approved} className="approve-outcome" />
           ) : null}
           {ledgerPair.defer && ledgerPair.resolution ? (
             <div data-testid="explain-pair" className="decision-chain">
               <ChainSentence copy={copy} k="chain.defer" action={ledgerPair.defer} />
               <ChainSentence copy={copy} k="chain.resolve" action={ledgerPair.resolution} />
             </div>
-          ) : pair?.defer && pair.resolution ? (
-            <p data-testid="explain-pair">
-              <OutcomeCode copy={copy} decision={pair.defer.decision} reasonCode={pair.defer.reasonCode} />
-              {" → "}
-              <OutcomeCode copy={copy} decision={pair.resolution.decision} reasonCode={pair.resolution.reasonCode} />
-            </p>
           ) : null}
           <h3>{copy["question.counterpart"]}</h3>
           <p>
             {action.effect
               ? `${action.effect.row.effectClass} ${action.effect.receipt ? copy["receipt.yes"] : copy["receipt.no"]} · ${action.effect.attestation ? copy["attestation.yes"] : copy["attestation.no"]}`
-              : copy["effect.none"]}{" "}
-            · {fillCopy(copy["witness.label"], { who: witness ?? copy.disconnected })}
+              : copy["effect.none"]}
           </p>
+          <details className="more">
+          <summary className="focusable">{copy["over.details"]}</summary>
+          <p>{fillCopy(copy["witness.label"], { who: witness ?? copy.disconnected })}</p>
           <ul data-testid="evidence-scope" className="evidence-scope">
             <li data-testid="scope-signature">{scope.signature}</li>
             <li data-testid="scope-witness">{scope.witness}</li>
@@ -1170,6 +1199,7 @@ function DetailPane({
               {summary && !/^balanced$/i.test(summary.trim()) ? ` ${summary}` : ""}
             </li>
           </ul>
+          </details>
           <h3>{copy["question.current"]}</h3>
           {identityMissing ? (
             <p className="rule-missing" data-testid="detail-identity">

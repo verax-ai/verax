@@ -11,6 +11,7 @@ import {
   approvalsLogFor,
   createApprovalBudgetGuard,
   drainApprovalCommands,
+  heldRow,
   lookupHoldResolution,
   signedApprovalDispatch,
   spentTodayMinorOf,
@@ -54,8 +55,7 @@ import {
 import { spokenReason } from "./spoken-reason.ts";
 import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
-import type { DecisionInputRow, DecisionInputs, Ledger, ModelIdentity, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
-import { isTextContent } from "./types.ts";
+import { isTextContent, type DecisionInputRow, type DecisionInputs, type Ledger, type ModelIdentity, type Principal, type ProxyDeps, type ToolCall, type ToolResult } from "./types.ts";
 
 type SessionMark = { session: string; jti: string; readsUntrusted: true };
 
@@ -738,6 +738,8 @@ export function createProxy(deps: ProxyDeps) {
     taintMark: SessionMark | null,
     requireMark = false,
   ): AdmissionPlan | null {
+    // An approved call writes no new decision, so nothing else would stop it here.
+    deps.ledger.assertWritable?.();
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts). An approval release does not
@@ -1181,7 +1183,7 @@ export function createProxy(deps: ProxyDeps) {
               return { kind: "done", result: denied("ref-reuse", ref) };
             }
             if (existing.decision === "defer") {
-              const snap = await approvals.get(heldRef);
+              let snap = await approvals.get(heldRef);
               const boundHit = lookupResolvedBy(deps.ledger, heldRef);
               // The snapshot is the deadline fixed when the hold was written.
               // The signed defer does not carry a TTL. With the snapshot gone,
@@ -1196,6 +1198,14 @@ export function createProxy(deps: ProxyDeps) {
               const recordedAllow = Boolean(
                 allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator",
               );
+              if (snap?.status === "pending" && allow && recordedAllow && !approvalHasAllow(snap)) {
+                // The allow is signed and its row did not follow: the disk
+                // refused it, or the process stopped before it. Below, a
+                // pending row is a call nobody approved. When the row cannot
+                // be written now either, nothing is signed and the call fails.
+                await approvals.updateStatus(heldRef, "approved", { allowRef: allow.ref, approvedAtMs: allow.timestampMs });
+                snap = await approvals.get(heldRef);
+              }
               const rowApproved = snap?.status === "approved" || approvalHasAllow(snap);
               // Before the deadline, an approval or an allow still follows the
               // release rules, and a signed expired already bound to a hold
@@ -1600,6 +1610,38 @@ export function createProxy(deps: ProxyDeps) {
                 }
                 return started;
               }
+              if (!snap && !boundHit) {
+                // The hold is signed and its row is not there: the disk
+                // refused it, or the process stopped before it. Without a row
+                // no operator can approve the call, so the call that asks
+                // again writes it, with the deadline the hold was given. What
+                // is not in the signed inputs is not made up here.
+                const signed =
+                  typeof existing.inputsHash === "string"
+                    ? await inputsMatchingHash(inputsLog, heldRef, existing.inputsHash)
+                    : null;
+                const gate = gateDataClasses(dispatched, deps.policy.dataClasses);
+                if (signed && gate.action !== "deny") {
+                  // Under another policy the hold ran out above. This one has
+                  // one rule for the tool at most: the one that held the call.
+                  const { rule: ruleId } = deps.policy.evaluate(dispatched, principal);
+                  const gated = gate.action === "forward" ? gate : undefined;
+                  await approvals.append(
+                    heldRow({
+                      ref: heldRef,
+                      requestHash,
+                      sent: gated ? { name: dispatched.name, arguments: gated.arguments } : dispatched,
+                      gated,
+                      ruleId,
+                      ruleText: deps.policy.rule(ruleId)?.text ?? null,
+                      inputIds: signed.inputs.map((input) => input.id),
+                      atMs: existing.timestampMs,
+                      ttlMs: deps.policy.approvalTtlMs,
+                      brain: signed.principal.brain,
+                    }),
+                  );
+                }
+              }
               return { kind: "done", result: deferred(given) };
             }
             if (existing.decision === "deny") {
@@ -1678,8 +1720,7 @@ export function createProxy(deps: ProxyDeps) {
         }
         let forwarded = dispatched;
         let recordInputs = resolved.inputs;
-        let snapshotForwarded: Record<string, unknown> | undefined;
-        let snapshotDataClasses: DecisionInputs["dataClasses"] | undefined;
+        let heldGate: Parameters<typeof heldRow>[0]["gated"];
         if (decision === "allow" || decision === "defer") {
           const classGated = gateDataClasses(dispatched, deps.policy.dataClasses);
           if (classGated.action === "deny") {
@@ -1688,10 +1729,7 @@ export function createProxy(deps: ProxyDeps) {
           } else if (classGated.action === "forward") {
             forwarded = { name: dispatched.name, arguments: classGated.arguments };
             recordInputs = { ...resolved.inputs, dataClasses: classGated.dataClasses };
-            if (decision === "defer") {
-              snapshotForwarded = classGated.arguments;
-              snapshotDataClasses = classGated.dataClasses;
-            }
+            if (decision === "defer") heldGate = classGated;
           }
         }
         // Bind the final gate result to both the signed row and dispatch.
@@ -1791,31 +1829,20 @@ export function createProxy(deps: ProxyDeps) {
         // found by the tenant lookup above; the alias is this row, not another caller's.
         noteTenantRef(deps.ledger, tenantKey(principal), ref);
         if (decision === "defer") {
-          const rule = deps.policy.rule(verdict.rule);
-          const amount = forwarded.name === "spend" ? forwarded.arguments.amountMinor : forwarded.arguments.amount;
-          const payee = forwarded.arguments.payee;
-          const currency = forwarded.arguments.currency;
-          await approvals.append({
-            ref,
-            requestHash,
-            subject: dispatched.name,
-            args: forwarded.arguments,
-            ...(snapshotForwarded !== undefined ? { forwardedArgs: snapshotForwarded } : {}),
-            ...(snapshotDataClasses !== undefined ? { dataClasses: snapshotDataClasses } : {}),
-            ruleId: verdict.rule,
-            ruleText: rule?.text ?? null,
-            inputsSummary: {
-              count: resolved.inputs.inputs.length,
-              ids: resolved.inputs.inputs.map((i) => i.id),
-            },
-            ...(amount !== undefined ? { amount } : {}),
-            ...(payee !== undefined ? { payee } : {}),
-            ...(currency !== undefined ? { currency } : {}),
-            createdAtMs: timestampMs,
-            expiresAtMs: timestampMs + deps.policy.approvalTtlMs,
-            status: "pending",
-            brain: principal.brain,
-          });
+          await approvals.append(
+            heldRow({
+              ref,
+              requestHash,
+              sent: forwarded,
+              gated: heldGate,
+              ruleId: verdict.rule,
+              ruleText: deps.policy.rule(verdict.rule)?.text ?? null,
+              inputIds: resolved.inputs.inputs.map((input) => input.id),
+              atMs: timestampMs,
+              ttlMs: deps.policy.approvalTtlMs,
+              brain: principal.brain,
+            }),
+          );
           return { kind: "done", result: deferred(shown) };
         }
         if (!allow) {

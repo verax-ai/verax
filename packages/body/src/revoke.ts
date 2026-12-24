@@ -5,22 +5,26 @@ import { ledgerLineVerdict } from "@verax-ai/proxy";
 
 /**
  * `revoked`: this jti is on a line that was read.
- * `revocation-unreadable`: a line was left out, so every token is refused.
+ * `revocation-unreadable`: the list, or a line of it, cannot be read, so every token is refused.
  * The body names that second case `revocation-unreadable` where it reports
- * a refused bearer. A left-out line never lets a token through.
+ * a refused bearer. A line that is not read never lets a token through.
  */
 export type RevocationRefusal = "revoked" | "revocation-unreadable";
 
 export function revocationRefusal(stateDir: string, jti: string): RevocationRefusal | null {
   const path = join(stateDir, "revoked-jti.jsonl");
   if (!existsSync(path)) return null;
-  const text = readFileSync(path, "utf8");
   let revoked = false;
-  for (const line of text.split("\n")) {
-    if (line === "") continue;
-    if (ledgerLineVerdict(line) === "leave-out") return "revocation-unreadable";
-    const row = JSON.parse(line) as { jti?: unknown };
-    if (row.jti === jti) revoked = true;
+  try {
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      if (line === "") continue;
+      if (ledgerLineVerdict(line) === "leave-out") return "revocation-unreadable";
+      const row = JSON.parse(line) as { jti?: unknown };
+      if (row.jti === jti) revoked = true;
+    }
+  } catch {
+    // A line cut off by a power loss is one of these.
+    return "revocation-unreadable";
   }
   return revoked ? "revoked" : null;
 }

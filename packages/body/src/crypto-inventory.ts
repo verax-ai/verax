@@ -723,6 +723,19 @@ function codeRows(): CryptoInventoryRow[] {
     raw("start-row-sig", "start-row", START_ROW_SIGN_ALG, true),
     issuer("init-local-issuer", "init-local", INIT_LOCAL_JOSE_ALG),
     issuer("demo-issuer", "demo", DEMO_JOSE_ALG),
+    profileRow({
+      id: "panel-identity-sig",
+      component: "panel-identity",
+      role: "identity",
+      operation: "sign",
+      algorithm: "Ed25519",
+      class: classForAlgorithm("Ed25519"),
+      status: "supported",
+      source: "code-constant",
+      scope: "code-profile",
+      recognized: true,
+      unrecognized: "sign-profile-unrecognized",
+    }),
   ];
 }
 

@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import {
   elevatedPreloadRefusal,
   moduleSearchDirs,
-  runInstall,
   veraxCodeDirectories,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 

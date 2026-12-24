@@ -137,9 +137,11 @@ reach the registry. \`npm audit signatures\` needs the registry
 (https://docs.npmjs.com/cli/v11/commands/npm-audit). Run that on the
 connected machine that built this bundle, then move the bundle.
 
-This is \`npm install\` of the three packages. It is not \`verax install\`,
-which still talks to the registry and writes an administrator-owned
-service.
+This is \`npm install\` of the three packages. It is not an elevated
+\`verax install\`, which still talks to the registry and writes an
+administrator-owned service. In a terminal that is not elevated,
+\`verax install\` sets Verax up in your own account from the package that is
+already here and asks no registry.
 
 The CycloneDX file under \`sbom/\` was produced from the same temporary
 install that filled \`npm-cache\`, by running \`npm sbom --sbom-format
@@ -158,8 +160,9 @@ export function buildOfflineBundle(repo: string, dest?: string): string {
 
   for (const { workspace } of WORKSPACES) {
     // --pack-destination and --workspace: docs.npmjs.com/cli/v11/commands/npm-pack
+    // prepack builds the package and its page. A machine that ignores scripts would pack what an earlier build left.
     const packed = runNpm(
-      ["pack", "--workspace", workspace, "--pack-destination", join(bundle, "packages"), "--loglevel", "silent"],
+      ["pack", "--workspace", workspace, "--pack-destination", join(bundle, "packages"), "--ignore-scripts=false", "--loglevel", "silent"],
       repo,
     );
     if (packed.status !== 0) {

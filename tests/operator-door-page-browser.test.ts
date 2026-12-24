@@ -247,6 +247,33 @@ describe("operator door page", () => {
         await at(page, "waiting-row").first().waitFor({ state: "detached", timeout: 20_000 });
         assert.equal(await at(page, "waiting-empty").isVisible(), true);
 
+        // The door signs the answer and fails after that. The page says so, and its list is the door's own again.
+        await holdSpend(body, { amountMinor: 900, currency: "USD", payee: "sample-merchant", reference: "inv-8" });
+        await at(page, "refresh").click();
+        await at(page, "waiting-row").first().waitFor({ state: "visible", timeout: 20_000 });
+        await page.route("**/api/approve", async (route) => {
+          assert.equal((await route.fetch()).status(), 200);
+          await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "fault" }) });
+        });
+        await payment.locator('[data-test="approve"]').click();
+        await payment.locator('[data-test="approve-confirm"]').click();
+        await told(page, "error", "fault");
+        assert.equal(await at(page, "waiting-row").count(), 0);
+        await page.unroute("**/api/approve");
+        // The same with a stop: it stands, and the page shows it.
+        await page.route("**/api/halt", async (route) => {
+          if (route.request().method() !== "POST") return route.continue();
+          assert.equal((await route.fetch()).status(), 200);
+          await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "halt-failed" }) });
+        });
+        await at(page, "halt").click();
+        await told(page, "error", "halt-failed");
+        await page.unroute("**/api/halt");
+        assert.equal(await at(page, "halt-state").getAttribute("data-halted"), "true");
+        assert.equal(await at(page, "resume").isVisible(), true);
+        await at(page, "resume").click();
+        await told(page, "ok", "resumed");
+
         // The door keeps a few sessions. A second device that signs in often enough puts this one out,
         // and the page finds out on its next call and goes back to asking for the passkey.
         const post = async (path: string, sent?: unknown): Promise<Record<string, unknown>> => {
@@ -299,16 +326,16 @@ describe("operator door page", () => {
         assert.deepEqual([...askedOf], [origin]);
         assert.deepEqual(faults, []);
 
-        // No body is running when the files are read back: two approvals, one stop and one resume,
+        // No body is running when the files are read back: three approvals, two stops and two resumes,
         // each carrying a passkey signature made in this browser for that one thing.
         await shut();
         const approvals = await verifyApprovalSignatures(body.stateDir);
-        assert.equal(approvals.signedVerified, 2, approvals.line);
+        assert.equal(approvals.signedVerified, 3, approvals.line);
         assert.equal(approvals.signedFailed, 0);
         assert.equal(approvals.unsignedHttp, 0);
         assert.ok(approvals.line.includes(`origin ${origin}`), approvals.line);
         const controls = await verifyControlSignatures(body.stateDir);
-        assert.equal(controls.signedVerified, 2, controls.line);
+        assert.equal(controls.signedVerified, 4, controls.line);
         assert.equal(controls.signedFailed, 0);
         assert.equal(controls.unsignedHttp, 0);
       } finally {

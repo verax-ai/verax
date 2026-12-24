@@ -14,7 +14,7 @@ import { formatMinor } from "../src/records/money.ts";
 import { localStamp, utcStamp } from "../src/records/time.ts";
 import { Timeline } from "../src/records/Timeline.tsx";
 import type { PendingApproval, RailAction } from "../src/rail/types.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 const STAMP_MS = Date.UTC(2026, 8, 7, 16, 53, 21);
 
@@ -27,6 +27,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("en");
+  openAt("records");
 });
 
 function action(partial: {
@@ -387,7 +388,7 @@ describe("Turkish sample", () => {
   });
 
   it("shows the Turkish sample from ?demo=1&lang=tr and never calls the network", async () => {
-    window.history.replaceState({}, "", "/?demo=1&lang=tr");
+    window.history.replaceState({}, "", "/?demo=1&lang=tr&tab=records");
     const fetchMock = vi.fn(async () => {
       throw new Error("the sample asked the network");
     });

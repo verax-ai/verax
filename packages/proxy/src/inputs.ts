@@ -83,10 +83,13 @@ export class FileInputsLog implements InputsLog {
       throw new Error("ledger-closed");
     }
     this.guardOwned?.();
-    const run = appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`, () => {
+    const run = appendDurable(this.paths().active, `${JSON.stringify({ ref, inputs })}\n`, {
+      owned: this.guardOwned,
       // Handed to the ledger in memory under the hash the decision that follows
       // signs. A row written with no hash is not noted.
-      if (inputsHash !== undefined) this.note?.(ref, inputs, inputsHash);
+      onDurable: () => {
+        if (inputsHash !== undefined) this.note?.(ref, inputs, inputsHash);
+      },
     });
     this.inflight.add(run);
     try {

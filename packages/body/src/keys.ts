@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { EX_CONFIG } from "./config.ts";
 
@@ -47,6 +47,62 @@ function writePemAtomic(path: string, pem: string): void {
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, pem, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, path);
+}
+
+/** False when the file is there already. Of two processes that make it at once, one is told true. */
+function writePemFirst(path: string, pem: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, "wx", 0o600);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  }
+  try {
+    writeFileSync(fd, pem, { encoding: "utf8" });
+  } finally {
+    closeSync(fd);
+  }
+  return true;
+}
+
+/** How long a start waits for the keys another start is writing. It writes four small files. */
+const KEYS_WAIT_MS = 3_000;
+
+/** What a body writes only after it has its keys. */
+const SIGNED = ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces"];
+
+function readsAsPrivateKey(path: string): boolean {
+  try {
+    return createPrivateKey(readFileSync(path, "utf8")).asymmetricKeyType === RECORD_KEY_TYPE;
+  } catch {
+    return false;
+  }
+}
+
+const publicOf = (path: string): string =>
+  createPublicKey(readFileSync(path, "utf8")).export({ type: "spki", format: "pem" }).toString();
+
+/**
+ * A first start that was ended while it wrote its keys leaves the first one, two or three of the four.
+ * Nothing was signed with them while the directory holds no ledger, so the set is finished: a key that
+ * is there stays, a public key is read from its private one. Any other partial set is a loss that a
+ * person has to see, and stays refused.
+ */
+function finishFirstKeys(stateDir: string, [recPriv, recPub, effPriv, effPub]: readonly [string, string, string, string]): void {
+  if (SIGNED.some((name) => existsSync(join(stateDir, name)))) return;
+  const there = [recPriv, recPub, effPriv, effPub].map((path) => existsSync(path));
+  if (!there[0] || there.some((is, at) => is && !there[at === 0 ? 0 : at - 1])) return;
+  if (!readsAsPrivateKey(recPriv)) {
+    // The first file is made and then filled. One that was never filled is no key.
+    if (there[1] || statSync(recPriv).size > 0) return;
+    unlinkSync(recPriv);
+    writePemFirst(recPriv, pair().privateKeyPem);
+  }
+  if (!there[1]) writePemAtomic(recPub, publicOf(recPriv));
+  if (!there[2]) writePemFirst(effPriv, pair().privateKeyPem);
+  if (!readsAsPrivateKey(effPriv)) return;
+  writePemAtomic(effPub, publicOf(effPriv));
 }
 
 /** Keys live here. Default is `<stateDir>/keys`; `listen` / `createBodyServices` may pass `keysDir`. */
@@ -110,31 +166,40 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
   const effPriv = join(dir, "effect.private.pem");
   const effPub = join(dir, "effect.public.pem");
   const paths = [recPriv, recPub, effPriv, effPub];
-  const present = paths.filter((p) => existsSync(p)).length;
-  if (present !== 0 && present !== 4) {
-    throw new KeysPartialError();
-  }
-  const loaded =
-    present === 0
+  const present = () => paths.filter((p) => existsSync(p)).length;
+  // The keys are made before the ledger is locked, so two bodies can be here at once. One of them
+  // makes the first file, and the keys are that one's: the other waits for the rest of them.
+  const made =
+    present() === 0
       ? (() => {
           const record = pair();
           const effect = pair();
-          writePemAtomic(recPriv, record.privateKeyPem);
+          if (!writePemFirst(recPriv, record.privateKeyPem)) return null;
           writePemAtomic(recPub, record.publicKeyPem);
           writePemAtomic(effPriv, effect.privateKeyPem);
           writePemAtomic(effPub, effect.publicKeyPem);
           return { recordSigner: record, effectSigner: effect };
         })()
-      : {
-          recordSigner: {
-            privateKeyPem: readFileSync(recPriv, "utf8"),
-            publicKeyPem: readFileSync(recPub, "utf8"),
-          },
-          effectSigner: {
-            privateKeyPem: readFileSync(effPriv, "utf8"),
-            publicKeyPem: readFileSync(effPub, "utf8"),
-          },
-        };
+      : null;
+  const until = performance.now() + KEYS_WAIT_MS;
+  while (made === null && present() !== 4) {
+    if (performance.now() >= until) {
+      if (resolve(dir) === resolve(stateDir, "keys")) finishFirstKeys(stateDir, [recPriv, recPub, effPriv, effPub]);
+      if (present() !== 4) throw new KeysPartialError();
+      break;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  const loaded = made ?? {
+    recordSigner: {
+      privateKeyPem: readFileSync(recPriv, "utf8"),
+      publicKeyPem: readFileSync(recPub, "utf8"),
+    },
+    effectSigner: {
+      privateKeyPem: readFileSync(effPriv, "utf8"),
+      publicKeyPem: readFileSync(effPub, "utf8"),
+    },
+  };
   assertEd25519PublicKey(loaded.recordSigner.publicKeyPem, "record");
   assertEd25519PublicKey(loaded.effectSigner.publicKeyPem, "effect");
   return loaded;

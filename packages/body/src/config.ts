@@ -25,6 +25,10 @@ export type BodyConfig = {
    * check only warns.
    */
   installed?: boolean;
+  /** `verax init --local` writes `VERAX_LOCAL=1`: the body runs in the account of whoever set it up. Only shown. */
+  local?: boolean;
+  /** Where the agent's user finds the agent's token, as the setup command named it. Only shown; the body does not open it. */
+  agentTokenFile?: string | null;
   /**
    * JWKS captured once at desktop start. Verification uses this set and does
    * not refetch `jwksUrl`. Null when the body should use the remote set.
@@ -54,6 +58,8 @@ export type BodyConfig = {
   messageQuotaBytes?: number;
   /** The operator door, a second listener. Null leaves it shut. */
   operatorDoor?: OperatorDoorConfig | null;
+  /** The panel's own listener, always at `http://localhost`. */
+  operatorPanel?: OperatorDoorConfig | null;
   /**
    * Directory holding record/effect signer PEMs. Default is `<stateDir>/keys`.
    * `VERAX_KEYS_DIR` sets this when the keys must sit outside the state directory.
@@ -83,6 +89,8 @@ export type OperatorDoorConfig = {
   rpID: string;
   bindHost: string;
   bindPort: number;
+  /** The door is reached as `http://localhost`: it holds `[::1]` on the same port as well. */
+  bothLoopbacks?: true;
 };
 
 /** Per-tenant `memory.put` cap. The HTTP body cap does not reset this total. */
@@ -196,19 +204,57 @@ function jwksFileParses(path: string): boolean {
 }
 
 const DEFAULT_DOOR_BIND = "127.0.0.1:8788";
+const DOOR_BIND_NOT_LOOPBACK = "VERAX_OPERATOR_BIND needs a loopback address";
+const MIN_DOOR_PORT = 1024;
+const MAX_DOOR_PORT = 65535;
+
+/**
+ * `http://localhost:<port>` is the address a browser on this machine opens,
+ * with nothing in front of the door, so the door listens on that port. A
+ * `VERAX_OPERATOR_BIND` that says another one is refused: the page would be
+ * where nobody is sent.
+ */
+function readLocalhostDoor(
+  origin: string,
+  portText: string,
+  bindRaw: string,
+): { ok: true; value: OperatorDoorConfig } | { ok: false; reason: string } {
+  const port = Number(portText);
+  if (!Number.isInteger(port) || String(port) !== portText || port < MIN_DOOR_PORT || port > MAX_DOOR_PORT) {
+    return {
+      ok: false,
+      reason: "VERAX_OPERATOR_DOOR on http://localhost needs a port from 1024 to 65535, such as http://localhost:8788",
+    };
+  }
+  if (bindRaw !== "") {
+    const bound = /^(.+):([0-9]+)$/.exec(bindRaw);
+    if (bound && !isLoopbackHost(bound[1]!)) return { ok: false, reason: DOOR_BIND_NOT_LOOPBACK };
+    if (!bound || Number(bound[2]) !== port) {
+      return {
+        ok: false,
+        reason: `VERAX_OPERATOR_BIND does not name port ${port}, where ${origin} is opened; remove it, or write 127.0.0.1:${port}`,
+      };
+    }
+  }
+  return { ok: true, value: { origin, rpID: "localhost", bindHost: "127.0.0.1", bindPort: port, bothLoopbacks: true } };
+}
 
 /**
  * `VERAX_OPERATOR_DOOR` names the origin an operator reaches the door at. It
  * is HTTPS, or `http://localhost` for a trial on the machine itself, and it
  * is a name: WebAuthn does not take an IP address as a relying party. The
  * door itself listens on loopback (`VERAX_OPERATOR_BIND`); what stands in
- * front of it with a certificate is the operator's.
+ * front of it with a certificate is the operator's. On `http://localhost`
+ * nothing stands in front, and the door listens on the origin's own port.
  */
 export function readOperatorDoor(
   env: NodeJS.ProcessEnv,
 ): { ok: true; value: OperatorDoorConfig | null } | { ok: false; reason: string } {
   const raw = env.VERAX_OPERATOR_DOOR?.trim() ?? "";
   if (raw === "") return { ok: true, value: null };
+  const bindRaw = env.VERAX_OPERATOR_BIND?.trim() ?? "";
+  const local = /^http:\/\/localhost(?::([^/?#@]*))?$/.exec(raw);
+  if (local) return readLocalhostDoor(raw, local[1] ?? "", bindRaw);
   let url: URL;
   try {
     url = new URL(raw);
@@ -222,18 +268,51 @@ export function readOperatorDoor(
   if (/^[0-9.]+$/.test(host) || host.startsWith("[")) {
     return { ok: false, reason: "VERAX_OPERATOR_DOOR needs a name, not an IP address" };
   }
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && host === "localhost")) {
+  if (url.protocol !== "https:") {
     return { ok: false, reason: "VERAX_OPERATOR_DOOR needs https" };
   }
-  const bindRaw = env.VERAX_OPERATOR_BIND?.trim() ?? "";
   const bind = parseBind(bindRaw === "" ? DEFAULT_DOOR_BIND : bindRaw);
   if (!isLoopbackHost(bind.host)) {
-    return { ok: false, reason: "VERAX_OPERATOR_BIND needs a loopback address" };
+    return { ok: false, reason: DOOR_BIND_NOT_LOOPBACK };
   }
   return { ok: true, value: { origin: url.origin, rpID: host, bindHost: bind.host, bindPort: bind.port } };
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
+/**
+ * `VERAX_OPERATOR_PANEL_PORT` opens the panel's listener, at
+ * `http://localhost:<port>` and nowhere else. The door cannot be at
+ * `localhost` beside it, on any port or scheme: a passkey answers to the name
+ * alone, and the browser would offer one listener's passkeys to the other.
+ */
+export function readOperatorPanel(
+  env: NodeJS.ProcessEnv,
+  taken: { mainPort: number; door: OperatorDoorConfig | null },
+): { ok: true; value: OperatorDoorConfig | null } | { ok: false; reason: string } {
+  const raw = env.VERAX_OPERATOR_PANEL_PORT?.trim() ?? "";
+  if (raw === "") return { ok: true, value: null };
+  const panel = readLocalhostDoor(`http://localhost:${raw}`, raw, "");
+  if (!panel.ok) {
+    return { ok: false, reason: "VERAX_OPERATOR_PANEL_PORT needs a port from 1024 to 65535, such as 8790" };
+  }
+  const port = panel.value.bindPort;
+  if (port === taken.mainPort) {
+    return { ok: false, reason: `VERAX_OPERATOR_PANEL_PORT is ${port}, which VERAX_BIND has taken; give the panel a port of its own` };
+  }
+  if (taken.door?.rpID === "localhost") {
+    return {
+      ok: false,
+      reason:
+        "VERAX_OPERATOR_PANEL_PORT puts the panel at localhost, so VERAX_OPERATOR_DOOR needs another name: the https origin another device opens; for this machine alone, remove it",
+    };
+  }
+  if (port === taken.door?.bindPort) {
+    return { ok: false, reason: `VERAX_OPERATOR_PANEL_PORT is ${port}, where the operator door listens; give the panel a port of its own` };
+  }
+  return panel;
+}
+
+/** `jwksMadeLater`: the install writes the key set after this check, so only whether it is there is not asked. */
+export function loadConfig(env: NodeJS.ProcessEnv, opts: { jwksMadeLater?: boolean } = {}): ConfigResult {
   const issuer = env.VERAX_ISSUER?.trim() ?? "";
   const jwksUrl = env.VERAX_JWKS_URL?.trim() ?? "";
   const jwksFile = env.VERAX_JWKS_FILE?.trim() ?? "";
@@ -276,7 +355,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
       reason: "non-loopback bind without VERAX_TLS_TERMINATED=1",
     };
   }
-  if (jwksFile !== "" && !jwksFileParses(jwksFile)) {
+  if (jwksFile !== "" && !opts.jwksMadeLater && !jwksFileParses(jwksFile)) {
     return {
       ok: false,
       code: EX_CONFIG,
@@ -299,6 +378,10 @@ export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
   if (!door.ok) {
     return { ok: false, code: EX_CONFIG, reason: door.reason };
   }
+  const panel = readOperatorPanel(env, { mainPort: bind.port, door: door.value });
+  if (!panel.ok) {
+    return { ok: false, code: EX_CONFIG, reason: panel.reason };
+  }
   const inventoryRaw = env.VERAX_INVENTORY_FILE?.trim() ?? "";
   const downstreamRaw = env.VERAX_DOWNSTREAM?.trim() ?? "";
   const keysDirRaw = env.VERAX_KEYS_DIR?.trim() ?? "";
@@ -315,6 +398,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
       jwksUrl,
       jwksFile: jwksFile === "" ? null : jwksFile,
       installed: env.VERAX_INSTALLED?.trim() === "1",
+      local: env.VERAX_LOCAL?.trim() === "1",
+      agentTokenFile: env.VERAX_AGENT_TOKEN_FILE?.trim() || null,
       jwksPin,
       audience,
       stateDir,
@@ -335,6 +420,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ConfigResult {
       memoryQuotaBytes: memoryQuotaBytes(env),
       messageQuotaBytes: messageQuotaBytes(env),
       operatorDoor: door.value,
+      operatorPanel: panel.value,
     },
   };
 }

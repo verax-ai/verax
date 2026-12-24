@@ -1,0 +1,142 @@
+/* What is drawn on the page and inside the black box's shadow tree alike.
+   Both read this one file; the colours, faces and corners come from :root. */
+.primary {
+  padding: 9px 16px;
+  border: 1px solid var(--allow);
+  border-radius: var(--round-s);
+  background: var(--allow);
+  color: #03101f;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.primary:hover {
+  background: #6fa2ff;
+}
+.primary:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+/* What the machine calls things, one press away from what it means. */
+.more summary {
+  width: fit-content;
+  padding: 0.35rem 0;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.more ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1.1rem;
+}
+.more li,
+.more p {
+  margin: 0.25rem 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* What the agent asks for: one character after another, left to right, whatever
+   script it is in, so that nothing in it can move what stands beside it. */
+.held-request pre {
+  margin: 0.3rem 0 0.8rem;
+  padding: 0.6rem 0.8rem;
+  max-height: 14rem;
+  overflow: auto;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  font: 12px/1.5 var(--code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  direction: ltr;
+  unicode-bidi: bidi-override;
+}
+
+/* The two files somebody else can be given, side by side, so that neither is
+   taken for the other. */
+.files {
+  padding: 20px 22px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round);
+}
+.files h2 {
+  margin: 0 0 14px;
+  font: 700 15px/1.4 var(--display);
+}
+.files h3 {
+  margin: 0 0 4px;
+  font: 700 13px/1.4 var(--display);
+}
+.files p {
+  margin: 0 0 12px;
+  max-width: 60ch;
+}
+.files .muted {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.files-two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 28px;
+}
+.files-ask,
+.files-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+.files-run {
+  align-items: center;
+}
+.files label {
+  display: grid;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.files input {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  background: transparent;
+  color: var(--ink);
+  color-scheme: dark;
+  font: inherit;
+  font-size: 14px;
+}
+.files button:not(.primary),
+.files-run button {
+  padding: 8px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+@media (max-width: 800px) {
+  .files {
+    padding: 16px;
+  }
+  .files-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .files button,
+  .files-run button,
+  .files input,
+  .primary,
+  .more summary {
+    box-sizing: border-box;
+    min-height: 44px;
+  }
+  .more summary {
+    padding: 0.75rem 0;
+  }
+}

@@ -6,7 +6,7 @@
 // the end of the ledger like /api/ledger, so the answer costs the window.
 
 import { strict as assert } from "node:assert";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import type { DecisionKind } from "@cedulon/core";
 
+import { agentsWindow } from "../packages/body/src/agents.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { approvalsLogFor } from "../packages/proxy/src/approvals.ts";
 import { sha256Canonical } from "../packages/proxy/src/hash.ts";
@@ -57,7 +58,7 @@ function record(i: number, brain: string, decision: DecisionKind, timestampMs: n
 type Fixture = { brain: string; decision: DecisionKind; atMs: number }[];
 
 /** The ledger, its inputs and one pending approval, written without fsync. */
-async function buildLedger(dir: string, rows: Fixture, pendingFor: { brain: string; ref: string }): Promise<void> {
+async function buildLedger(dir: string, rows: Fixture, pendingFor: { brain: string; ref: string; endsAtMs?: number }): Promise<void> {
   const realOpen = ledgerFs.open;
   ledgerFs.open = (async (path: string, flags: string) => {
     const fh = await open(path, flags);
@@ -78,7 +79,7 @@ async function buildLedger(dir: string, rows: Fixture, pendingFor: { brain: stri
       ruleId: "spend",
       ruleText: "A payment is held for an operator.",
       inputsSummary: { count: 0, ids: [] },
-      expiresAtMs: Date.now() + DAY,
+      expiresAtMs: pendingFor.endsAtMs ?? Date.now() + DAY,
       status: "pending",
       brain: pendingFor.brain,
     });
@@ -98,9 +99,33 @@ type AgentRow = {
   lastMs: number | null;
   roster: { state: string; label: string; group: string | null } | null;
 };
-type AgentsAnswer = { fromMs: number; toMs: number; agents: AgentRow[]; unattributed: number };
+type AgentsAnswer = {
+  fromMs: number;
+  toMs: number;
+  agents: AgentRow[];
+  totals: { allowed: number; denied: number; deferred: number };
+  unattributed: number;
+};
 
 describe("api/agents", () => {
+  it("counts as waiting only a call an operator can still answer", async () => {
+    const now = Date.now();
+    const waits = async (endsAtMs: number) => {
+      const stateDir = mkdtempSync(join(tmpdir(), "verax-agents-"));
+      await buildLedger(stateDir, [{ brain: "agent-a", decision: "defer", atMs: now - HOUR }], { brain: "agent-a", ref: "r-0", endsAtMs });
+      const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER });
+      try {
+        const said = await agentsWindow({ ledger: ledger as never, stateDir, inventoryFile: null, fromMs: now - DAY, toMs: now });
+        return said.agents.map((row) => [row.brain, row.deferred, row.pending]);
+      } finally {
+        ledger.close();
+      }
+    };
+    assert.deepEqual(await waits(now + HOUR), [["agent-a", 1, 1]]);
+    // Nobody answered, and the agent has not asked again: the row still says pending.
+    assert.deepEqual(await waits(now - 1), [["agent-a", 1, 0]]);
+  });
+
   it("answers one row per agent for the last day, roster included, pending first", async () => {
     const now = Date.now();
     const stateDir = mkdtempSync(join(tmpdir(), "verax-agents-"));
@@ -159,6 +184,7 @@ describe("api/agents", () => {
       assert.equal(answer.toMs - answer.fromMs, DAY);
       assert.ok(answer.toMs >= now && answer.toMs <= Date.now());
       assert.equal(answer.unattributed, 0);
+      assert.deepEqual(answer.totals, { allowed: 4, denied: 1, deferred: 1 });
       assert.deepEqual(
         answer.agents.map((a) => a.brain),
         ["agent-a", "agent-b", "agent-c"],
@@ -205,6 +231,15 @@ describe("api/agents", () => {
       assert.equal(wide.status, 200);
       const wideAnswer = (await wide.json()) as AgentsAnswer;
       assert.equal(wideAnswer.agents.find((x) => x.brain === "agent-b")?.decisions, 3);
+
+      // A decision whose agent cannot be told is on nobody's row and in the totals all the same.
+      const inputs = join(stateDir, "inputs.jsonl");
+      const lines = readFileSync(inputs, "utf8").split("\n");
+      writeFileSync(inputs, lines.filter((line) => !line.includes("agent-b")).join("\n"));
+      const partly = await fetch(`${base}/api/agents`, { headers: { authorization: `Bearer ${audit}` } });
+      const partlyAnswer = (await partly.json()) as AgentsAnswer;
+      assert.equal(partlyAnswer.agents.find((x) => x.brain === "agent-b"), undefined);
+      assert.deepEqual([partlyAnswer.unattributed, partlyAnswer.totals], [2, answer.totals]);
 
       const bad = await fetch(`${base}/api/agents?from=abc`, { headers: { authorization: `Bearer ${audit}` } });
       assert.equal(bad.status, 400);

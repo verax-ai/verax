@@ -37,9 +37,12 @@ export type Tape = {
   lastMs: number | null;
 };
 
-export function brainOf(action: RailAction): string {
+export const brainOf = (action: RailAction): string => agentOf(action) ?? "?";
+
+/** Null when the record does not say who asked. */
+export function agentOf(action: RailAction): string | null {
   const brain = action.inputs?.principal.brain;
-  return typeof brain === "string" && brain !== "" ? brain : "?";
+  return typeof brain === "string" && brain !== "" ? brain : null;
 }
 
 /**
@@ -131,7 +134,9 @@ const short = (hash: string | null | undefined) => (typeof hash === "string" && 
 /**
  * The chain of one decision, from the request to the receipt. A link the
  * ledger does not hold is drawn as missing and says which; a refusal stops the
- * chain at the decision, because the tool never ran.
+ * chain at the decision, because the tool never ran. One refusal is another
+ * matter: it answers a call that was let through before and has no end on
+ * record. Whether an operator let it through is what that call's own row says.
  */
 export function chainFor(
   action: RailAction,
@@ -151,6 +156,7 @@ export function chainFor(
   links.push({ id: "decision", state: decisionState, say: `decision.${c.decision}`, detail: `${c.reasonCode} / ${c.decider}`, code: null });
 
   const approver = action.inputs?.approver;
+  const noEnd = c.decision === "deny" && c.reasonCode === "outcome-unknown";
   if (c.decision === "defer") {
     const row = approvalForRef(pending, c.ref);
     const answer = row?.allowRef ? actions.find((a) => a.record.claims.ref === row.allowRef) : undefined;
@@ -159,14 +165,25 @@ export function chainFor(
       links.push({ id: "approval", state: "done", say: "approval.done", detail: by ? who(by) : null, code: row.allowRef ?? null });
     } else if (row?.status === "expired") {
       links.push({ id: "approval", state: "stopped", say: "approval.expired", detail: null, code: null });
+    } else if (row?.status === "closed") {
+      links.push({ id: "approval", state: "missing", say: "approval.closed", detail: null, code: null });
     } else {
       links.push({ id: "approval", state: "waiting", say: "approval.waiting", detail: null, code: null });
     }
-  } else if (approver) {
+  } else if (approver && c.decision === "allow") {
     links.push({ id: "approval", state: "done", say: "approval.done", detail: who(approver), code: approver.resolves ?? null });
+  } else if (approver && noEnd) {
+    const first = actions.find((a) => a.record.claims.ref !== null && a.record.claims.ref === approver.resolves);
+    if (first?.record.claims.decision === "defer") links.push({ id: "approval", state: "done", say: "approval.done", detail: null, code: approver.resolves ?? null });
+  } else if (approver) {
+    // A refusal that answers a held call names what closed it in the same place. Nobody approved.
+    const say = c.reasonCode === "expired" ? "approval.expired" : "approval.refused";
+    links.push({ id: "approval", state: "stopped", say, detail: null, code: approver.resolves ?? null });
   }
 
-  if (c.decision === "deny") {
+  if (noEnd) {
+    links.push({ id: "effect", state: "missing", say: "effect.unknown", detail: null, code: null });
+  } else if (c.decision === "deny") {
     links.push({ id: "effect", state: "stopped", say: "effect.refused", detail: null, code: null });
   } else if (c.decision === "defer") {
     links.push({ id: "effect", state: "waiting", say: "effect.held", detail: null, code: null });
@@ -193,7 +210,10 @@ function who(approver: { id: string; via?: string }): string {
 }
 
 export type RecordHealth = {
-  decisions: number;
+  /** What the body counts in its ledger. Null when it has not said. */
+  decisions: number | null;
+  /** The rows on this page, which everything below is counted from. */
+  rows: number;
   agents: number;
   denied: number;
   waiting: number;
@@ -222,7 +242,8 @@ export function recordHealth(
   const latest = new Map<string, PendingApproval>();
   for (const row of pending) latest.set(row.ref, row);
   return {
-    decisions: decisions ?? actions.length,
+    decisions: decisions ?? null,
+    rows: actions.length,
     agents: new Set(actions.map(brainOf)).size,
     denied: actions.filter((a) => a.record.claims.decision === "deny").length,
     waiting: [...latest.values()].filter((r) => r.status === "pending").length,

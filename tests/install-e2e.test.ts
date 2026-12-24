@@ -19,7 +19,7 @@ describe("install-e2e workflow", () => {
     assert.equal(/linux-x64/.test(workflow), false, "Linux Node must follow the runner architecture");
     assert.match(workflow, /pull_request/);
     assert.match(workflow, /workflow_dispatch/);
-    assert.match(workflow, /timeout-minutes:\s*15/);
+    assert.match(workflow, /timeout-minutes:\s*30/);
     assert.match(workflow, /npm ci/);
     assert.match(workflow, /npm run build:dist/);
     // Elevated install runs from an administrator/root-owned copy of the CLI (R14-9), not the checkout.
@@ -131,6 +131,52 @@ describe("install-e2e workflow", () => {
       assert.match(chunk, /AMRunningMode/);
       assert.match(chunk, /EnableControlledFolderAccess/);
     }
+  });
+
+  it("upgrades a service on each platform, from this pull request and from a release", () => {
+    const at = ["\n  windows:\n", "\n  linux:\n", "\n  macos:\n"].map((job) => workflow.indexOf(job));
+    for (const [i, start] of at.entries()) {
+      const job = workflow.slice(start, at[i + 1]);
+      const step = job.slice(job.indexOf("- name: upgrade over a kept state"), job.indexOf("      - name: uninstall\n        if: always()"));
+      assert.match(step, /tests\/e2e\/service-upgrade\.ts \S+VERAX_TARBALLS/);
+      assert.match(step, /\bpr\b/);
+      assert.match(step, /\b0\.13\.1\b/);
+    }
+  });
+
+  it("adds a panel install, identity, upgrade flags, and the normal-window measurement on each platform", () => {
+    const at = ["\n  windows:\n", "\n  linux:\n", "\n  macos:\n"].map((job) => workflow.indexOf(job));
+    for (const [i, start] of at.entries()) {
+      const job = workflow.slice(start, at[i + 1] ?? workflow.length);
+      const upgrade = job.indexOf("- name: upgrade over a kept state");
+      const panel = job.indexOf("tests/e2e/service-panel.ts");
+      assert.ok(upgrade > 0 && panel > upgrade, "the panel step must follow the upgrade step");
+      assert.match(job, /service-panel\.ts/);
+    }
+    const windows = workflow.slice(workflow.indexOf("\n  windows:\n"), workflow.indexOf("\n  linux:\n"));
+    assert.match(windows, /the normal window is the function with an opener and a terminal given to it/);
+    const linux = workflow.slice(workflow.indexOf("\n  linux:\n"), workflow.indexOf("\n  macos:\n"));
+    const macos = workflow.slice(workflow.indexOf("\n  macos:\n"));
+    assert.match(linux, /verax panel under a virtual terminal/);
+    assert.match(macos, /verax panel under a virtual terminal/);
+    const script = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "e2e", "service-panel.ts"), "utf8");
+    assert.match(script, /askPanelIdentity/);
+    assert.match(script, /--panel-port/);
+    assert.match(script, /--no-panel/);
+    assert.match(script, /SSH_CONNECTION/);
+    assert.match(script, /script -qec "\$0 panel" \/dev\/null/);
+    assert.match(script, /script -q \/dev\/null "\$0" panel/);
+    assert.match(script, /"operator", "enroll", "--panel"/);
+    assert.match(script, /panel-window\.ts/);
+    // A shut panel is a port that is silent, not only two files that are gone, and the last removal has it open.
+    assert.match(script, /function silent[^]+?"127\.0\.0\.1", "::1"/);
+    assert.match(script, /ECONNREFUSED/);
+    assert.match(script, /"--panel-port", String\(MOVED\)\);\nawait identityHolds\(MOVED\);\n[^]{0,80}\nveraxOk\("uninstall"\);\nawait panelShut\(\);/);
+    assert.match(script, /run\(\["sh", "-c", line\]\)/);
+    const window = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "e2e", "panel-window.ts"), "utf8");
+    assert.match(window, /runLocal\("panel"/);
+    assert.match(window, /open: async/);
+    assert.match(window, /not the full command/);
   });
 
   it("linux installs again after uninstall and checks healthz", () => {

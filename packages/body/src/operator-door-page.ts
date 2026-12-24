@@ -520,12 +520,28 @@ const SCRIPT: string = String.raw`(function () {
     return item;
   }
 
+  /** The rows on the page, by all the door said of each. */
+  var drawn = new Map();
+
+  /** The list as the door gives it. A row it gives unchanged is left alone, with the question that is open on it. */
   function drawWaiting(rows) {
     var list = at("waiting-list");
-    while (list.firstChild) list.removeChild(list.firstChild);
+    var before = drawn;
+    drawn = new Map();
     for (var i = 0; i < rows.length; i += 1) {
-      if (rows[i] && typeof rows[i] === "object") list.appendChild(drawRow(rows[i]));
+      if (!rows[i] || typeof rows[i] !== "object") continue;
+      var said = JSON.stringify(rows[i]);
+      drawn.set(said, before.get(said) || drawRow(rows[i]));
+      before.delete(said);
     }
+    before.forEach(function (item) {
+      list.removeChild(item);
+    });
+    var place = 0;
+    drawn.forEach(function (item) {
+      if (list.children[place] !== item) list.insertBefore(item, list.children[place] || null);
+      place += 1;
+    });
     at("waiting-count").textContent = String(list.children.length);
     at("waiting-empty").hidden = list.children.length !== 0;
   }
@@ -824,7 +840,8 @@ const SCRIPT: string = String.raw`(function () {
             operatorKnown = false;
             at("goto-signin").hidden = true;
             show("enroll");
-          } else if (token !== null && (refusal.code === "stale" || refusal.code === "unknown-ref")) {
+          } else if (token !== null) {
+            // What was refused may still have been done, here or on another device: the door says how things stand.
             after = load().catch(function (again) {
               if (again instanceof Refusal && again.code === "session-ended") {
                 endSession();

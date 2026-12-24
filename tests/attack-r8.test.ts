@@ -293,6 +293,7 @@ describe("attack R8", () => {
           if (tool === "schtasks") return { status: 1, stdout: "", stderr: "" };
           if (tool === "net" && argv.includes("/delete")) return { status: 0, stdout: "", stderr: "" };
           if (tool === "net") return { status: 0, stdout: "verax-svc\n", stderr: "" };
+          if (argv.join("\n").includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
           if (tool === "powershell") return { status: 0, stdout: "S-1-5-21-9\n", stderr: "" };
           return { status: 1, stdout: "", stderr: "" };
         },

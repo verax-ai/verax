@@ -8,7 +8,7 @@ import { App } from "../src/App.tsx";
 import { localStamp } from "../src/records/time.ts";
 import type { RailDecision } from "../src/rail/types.ts";
 import { rememberToken } from "../src/session.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 const T = 1_700_000_000_000;
 
@@ -24,6 +24,9 @@ const oneDecision: RailDecision = {
     effectHash: null,
   },
 } as RailDecision;
+
+/** One call of agent-a waits. The table counts these rows, as every tab does. */
+const waits = { ref: "d-9", requestHash: "a".repeat(64), subject: "memory.put", brain: "agent-a", status: "pending", bound: true, inputsSummary: { count: 0, ids: [] }, expiresAtMs: Date.now() + 3_600_000 };
 
 const agentsAnswer = {
   fromMs: T - 86_400_000,
@@ -47,7 +50,7 @@ function stubFetch(agents: () => Response): string[] {
       if (url.includes("/api/inventory")) return new Response(JSON.stringify({ inventory: null }), { status: 200 });
       if (url.includes("/healthz")) return new Response(JSON.stringify({ ok: true, decisions: 7, effects: 0 }), { status: 200 });
       if (url.includes("/api/agents")) return agents();
-      return new Response(JSON.stringify({ decisions: [oneDecision], effects: [], more: false }), { status: 200 });
+      return new Response(JSON.stringify({ decisions: [oneDecision], effects: [], readAtMs: Date.now(), approvals: [waits], more: false }), { status: 200 });
     }),
   );
   return urls;
@@ -61,6 +64,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
   rememberToken("test-session");
 });
 
@@ -71,7 +75,7 @@ describe("status tab agents", () => {
     await waitFor(() => {
       expect(document.querySelectorAll(".record-row").length).toBe(1);
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const table = await screen.findByTestId("agents-table");
     expect(urls.some((u) => u.includes("/api/agents"))).toBe(true);
     const rows = [...table.querySelectorAll<HTMLElement>("tr.agent-row")];
@@ -96,7 +100,7 @@ describe("status tab agents", () => {
     await waitFor(() => {
       expect(document.querySelectorAll(".record-row").length).toBe(1);
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const table = await screen.findByTestId("agents-table");
     const headers = [...table.querySelectorAll<HTMLElement>("tr.agents-group button")].map((b) => b.textContent?.trim());
     expect(headers).toEqual(["This PC · 1 ajan · 1 bekleyen", "listede yok · 1 ajan · 0 bekleyen", "grupsuz · 1 ajan · 0 bekleyen"]);
@@ -115,7 +119,7 @@ describe("status tab agents", () => {
     await waitFor(() => {
       expect(document.querySelectorAll(".record-row").length).toBe(1);
     });
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     await waitFor(() => {
       expect(screen.getByText("ajan listesi okunamadı")).toBeTruthy();
     });

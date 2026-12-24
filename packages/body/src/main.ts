@@ -1,11 +1,14 @@
+import type { Server } from "node:http";
 import { type AddressInfo } from "node:net";
 import { setTimeout } from "node:timers";
 import { terminalText } from "@verax-ai/proxy";
 import { JwksFileError } from "./auth.ts";
-import { EX_CONFIG, POLICY_FILE_ERROR_PREFIX, loadConfig, overlayInventoryArg } from "./config.ts";
+import { EX_CONFIG, POLICY_FILE_ERROR_PREFIX, loadConfig, overlayInventoryArg, type BodyConfig } from "./config.ts";
 import { watchDesktopParent } from "./desktop-parent.ts";
 import { KeyAlgorithmError, KeysPartialError } from "./keys.ts";
-import { listen, operatorDoorOf } from "./server.ts";
+import { PanelFilesError } from "./panel-files.ts";
+import { PanelIdentityError } from "./panel-identity.ts";
+import { listen, operatorDoorOf, operatorPanelOf } from "./server.ts";
 
 // exitCode alone leaves a listening server up (for example `verax witness`).
 // On Windows, process.exit while a handle is still closing crashes in libuv;
@@ -18,6 +21,39 @@ export function endProcess(code: number): void {
   setTimeout(() => process.exit(code), 3000).unref();
 }
 
+export type BodyStart =
+  | { ok: true; server: Server; config: BodyConfig }
+  /** `drain`: something may still be closing, so the process is let run out before it is ended. */
+  | { ok: false; code: number; reason: string; drain: boolean };
+
+/**
+ * Starts a body and says how that went. It neither prints nor ends the
+ * process, so a command with something of its own to put away can call it.
+ * What no start is known to fail with is thrown.
+ */
+export async function startBody(env: NodeJS.ProcessEnv, argv: readonly string[]): Promise<BodyStart> {
+  const refused = (code: number, reason: string, drain = false): BodyStart => ({ ok: false, code, reason, drain });
+  const overlaid = overlayInventoryArg(env, argv);
+  // ProcessEnv's index makes `error` look optional. The overlay's own
+  // failure is always a string; the same sentence is the stand-in.
+  if ("error" in overlaid) return refused(EX_CONFIG, overlaid.error ?? "missing --inventory path");
+  const loaded = loadConfig(overlaid);
+  if (!loaded.ok) return refused(loaded.code, loaded.reason);
+  try {
+    return { ok: true, server: await listen(loaded.value), config: loaded.value };
+  } catch (err) {
+    if (err instanceof KeysPartialError || err instanceof KeyAlgorithmError || err instanceof JwksFileError) {
+      return refused(err.code, err.message);
+    }
+    const known =
+      err instanceof PanelFilesError ||
+      err instanceof PanelIdentityError ||
+      (err instanceof Error && ["downstream-", "model-", POLICY_FILE_ERROR_PREFIX].some((start) => err.message.startsWith(start)));
+    if (known) return refused(EX_CONFIG, (err as Error).message, true);
+    throw err;
+  }
+}
+
 export async function main(
   env: NodeJS.ProcessEnv = process.env,
   argv: readonly string[] = process.argv,
@@ -28,61 +64,35 @@ export async function main(
   // the process on it. The line is lost; the body is not stopped by that.
   process.stderr.on("error", () => {});
   watchDesktopParent({ env });
-  const overlaid = overlayInventoryArg(env, argv);
-  if ("error" in overlaid) {
-    // ProcessEnv's index makes `error` look optional. The overlay's own
-    // failure is always a string; the same sentence is the stand-in.
-    const reason = overlaid.error ?? "missing --inventory path";
-    process.stderr.write(`${terminalText(reason)}\n`);
-    process.exit(EX_CONFIG);
+  const started = await startBody(env, argv);
+  if (!started.ok) {
+    process.stderr.write(`${terminalText(started.reason)}\n`);
+    if (!started.drain) process.exit(started.code);
+    endProcess(started.code);
+    return;
   }
-  const loaded = loadConfig(overlaid);
-  if (!loaded.ok) {
-    process.stderr.write(`${terminalText(loaded.reason)}\n`);
-    process.exit(loaded.code);
+  const { server, config } = started;
+  const addr = server.address();
+  if (addr && typeof addr === "object") {
+    process.stderr.write(`listening ${(addr as AddressInfo).address}:${(addr as AddressInfo).port}\n`);
   }
-  try {
-    const server = await listen(loaded.value);
-    const addr = server.address();
-    if (addr && typeof addr === "object") {
-      process.stderr.write(`listening ${(addr as AddressInfo).address}:${(addr as AddressInfo).port}\n`);
-    }
-    const doorAddr = operatorDoorOf(server)?.address();
-    if (doorAddr && typeof doorAddr === "object" && loaded.value.operatorDoor) {
-      process.stderr.write(
-        `operator door ${doorAddr.address}:${doorAddr.port} for ${loaded.value.operatorDoor.origin}\n`,
-      );
-    }
-    const shutdown = () => {
-      server.close(() => process.exit(0));
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  } catch (err) {
-    if (err instanceof KeysPartialError) {
-      process.stderr.write("keys-partial\n");
-      process.exit(err.code);
-    }
-    if (err instanceof KeyAlgorithmError) {
-      process.stderr.write(`${terminalText(err.message)}\n`);
-      process.exit(err.code);
-    }
-    if (err instanceof JwksFileError) {
-      process.stderr.write(`${terminalText(err.message)}\n`);
-      process.exit(err.code);
-    }
-    if (err instanceof Error && (err.message.startsWith("downstream-") || err.message.startsWith("model-"))) {
-      process.stderr.write(`${terminalText(err.message)}\n`);
-      endProcess(EX_CONFIG);
-      return;
-    }
-    if (err instanceof Error && err.message.startsWith(POLICY_FILE_ERROR_PREFIX)) {
-      process.stderr.write(`${terminalText(err.message)}\n`);
-      endProcess(EX_CONFIG);
-      return;
-    }
-    throw err;
+  const doorAddr = operatorDoorOf(server)?.address();
+  if (doorAddr && typeof doorAddr === "object" && config.operatorDoor) {
+    process.stderr.write(
+      `operator door ${doorAddr.address}:${doorAddr.port} for ${config.operatorDoor.origin}\n`,
+    );
   }
+  const panelAddr = operatorPanelOf(server)?.address();
+  if (panelAddr && typeof panelAddr === "object" && config.operatorPanel) {
+    process.stderr.write(
+      `operator panel ${panelAddr.address}:${panelAddr.port} for ${config.operatorPanel.origin}\n`,
+    );
+  }
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
 const invoked = process.argv[1] && process.argv[1].replace(/\\/g, "/").endsWith("/main.ts");

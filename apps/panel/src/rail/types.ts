@@ -70,6 +70,7 @@ export type PendingApproval = {
   ref: string;
   requestHash: string;
   subject: string;
+  /** A rule holds every held call. Null is a rule that could not be read, not a call without one. */
   ruleText: string | null;
   inputsSummary: { count: number; ids: string[] };
   amount?: unknown;
@@ -77,9 +78,12 @@ export type PendingApproval = {
   currency?: unknown;
   /** Set by the ledger API after it checks the row against the signed request. */
   bound?: boolean;
+  /** Set when that check covered the agent's name. Read it through `heldRowsOf`: only the answer around the row says whose word it is. */
+  principalBound?: boolean;
   args?: Record<string, unknown>;
   expiresAtMs: number;
-  status: "pending" | "approved" | "expired";
+  /** `closed` is this page's word and never the ledger's: it no longer waits, and how it ended has not been read yet. */
+  status: "pending" | "approved" | "expired" | "closed";
   brain: string;
   allowRef?: string;
 };
@@ -114,6 +118,9 @@ export type AgentsAnswer = {
   toMs: number;
   agents: AgentRow[];
   unattributed: number;
+  /** Every decision of the window, those of no known agent too. Absent from a body before 0.14.0. */
+  totals?: { allowed: number; denied: number; deferred: number };
+  ledgerUnreadLines?: number;
 };
 
 /** What a re-audit hands back to the screen that asked for one. */

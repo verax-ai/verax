@@ -49,13 +49,14 @@ import {
   readKeyFile,
   uniqueSortedSha256,
 } from "./reader-options.ts";
+import { parseReportDate, reportWindow } from "./report-window.ts";
 import { completeVerify, EX_VERIFY_FAILED, readStateAtOneMoment, verdictLine } from "./verify-cli.ts";
+
+export { parseReportDate };
 
 export const EX_USAGE = 64;
 /** Same code `verax verify` uses for an unreadable state directory. */
 export const EX_STATE_UNREADABLE = EX_ELEVATION;
-
-const DAY_MS = 86_400_000;
 
 const COUNTS_UNAVAILABLE_REASON =
   "the ledger did not verify; nothing is counted from unverified records (see the verification problem classes)";
@@ -212,20 +213,6 @@ function usage(): string {
     "`verax verify` uses when it does not (an unreadable directory included).",
     "Usage errors exit 64.",
   ].join("\n");
-}
-
-/** UTC midnight for a calendar date, or null when the string is not YYYY-MM-DD. */
-export function parseReportDate(raw: string): number | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
-  if (!m) return null;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const ms = Date.UTC(year, month - 1, day);
-  const d = new Date(ms);
-  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
-  return ms;
 }
 
 function emptyCounts(): DecisionCounts {
@@ -1449,25 +1436,44 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   if (from === undefined || to === undefined) {
     return { ok: false, message: "report: --from and --to are required (YYYY-MM-DD)" };
   }
-  const fromMs = parseReportDate(from);
-  const toStart = parseReportDate(to);
-  if (fromMs === null || toStart === null) {
-    return { ok: false, message: "report: --from and --to must be YYYY-MM-DD calendar dates" };
-  }
-  if (fromMs > toStart) {
-    return { ok: false, message: "report: --from must not be after --to" };
+  const window = reportWindow(from, to);
+  if (!window.ok) {
+    return {
+      ok: false,
+      message:
+        window.reason === "reversed"
+          ? "report: --from must not be after --to"
+          : "report: --from and --to must be YYYY-MM-DD calendar dates",
+    };
   }
   return {
     ok: true,
     dir: positionals[0]!,
     from,
     to,
-    fromMs,
-    toExclusive: toStart + DAY_MS,
+    fromMs: window.fromMs,
+    toExclusive: window.toExclusive,
     json,
     outPath,
     pins,
   };
+}
+
+/** The report of a window. One that a fault stopped is a report too: it says so, and counts nothing. */
+export async function makeReport(
+  asked: { dir: string; from: string; to: string; fromMs: number; toExclusive: number; pins: ReportVerifyPins },
+  opts?: { throwDuringBuild?: boolean },
+): Promise<PeriodReport> {
+  try {
+    if (opts?.throwDuringBuild) throw new Error("ledger-unreadable");
+    return await buildPeriodReport(asked.dir, asked.from, asked.to, asked.fromMs, asked.toExclusive, asked.pins);
+  } catch (err) {
+    return withRecordedOptions(
+      unverifiedReport(asked.from, asked.to, classOfThrown(err, "ledger-unreadable")),
+      asked.pins,
+      null,
+    );
+  }
 }
 
 export async function runReport(
@@ -1488,25 +1494,7 @@ export async function runReport(
     return EX_USAGE;
   }
 
-  let report: PeriodReport;
-  try {
-    if (opts?.throwDuringBuild) throw new Error("ledger-unreadable");
-    report = await buildPeriodReport(
-      parsed.dir,
-      parsed.from,
-      parsed.to,
-      parsed.fromMs,
-      parsed.toExclusive,
-      parsed.pins,
-    );
-  } catch (err) {
-    report = withRecordedOptions(
-      unverifiedReport(parsed.from, parsed.to, classOfThrown(err, "ledger-unreadable")),
-      parsed.pins,
-      null,
-    );
-  }
-
+  const report = await makeReport(parsed, opts);
   const json = serializePeriodReport(report);
   const digest = reportDigest(json);
 

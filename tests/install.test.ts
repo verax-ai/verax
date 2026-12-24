@@ -29,7 +29,6 @@ import {
   registryLockProblems,
   resolveTrustPath,
   restrictToOwnerWin32,
-  runInstall,
   runUninstall,
   hashFileWithRetry,
   stageTarballCopies,
@@ -46,6 +45,7 @@ import {
   type ExecResult,
   type UserTokenSpawn,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 import { runInitLocal } from "../packages/body/src/init-local.ts";
 import { psModuleImportLine } from "../packages/body/src/ps-module-imports.ts";
 
@@ -1324,7 +1324,7 @@ describe("verax install plan", () => {
       health.listen(port, "127.0.0.1");
     };
     try {
-      const code = await runInstall(["install", "--port", String(port)], {
+      const code = await runInstall(["install", "--port", String(port), "--no-panel"], {
         platform,
         env,
         windowsMachineRoots: platform === "win32" ? machineOf(env) : undefined,
@@ -2975,7 +2975,7 @@ describe("verax uninstall", () => {
       windowsMachineRoots: { programData: join(root, "data"), programFiles: join(root, "files") },
       elevated: () => true,
         codeProbe: () => false,
-      exec: () => ({ status: 1, stdout: "", stderr: "" }),
+      exec: (argv) => ({ status: 1, stdout: "", stderr: systemToolName(argv[0] ?? "") === "schtasks" ? "ERROR: The system cannot find the file specified.\n" : "" }),
       io: ioOf(out, err),
     });
     assert.equal(code, 0);
@@ -3040,7 +3040,8 @@ describe("verax uninstall", () => {
         codeProbe: () => false,
         exec: (argv) => {
           const tool = systemToolName(argv[0] ?? "");
-          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "" };
+          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "HATA: Sistem belirtilen dosyayı bulamıyor.\n" };
+          if (argv.join(" ").includes("Schedule.Service")) return { status: 0, stdout: "missing", stderr: "" };
           if (tool === "net") return { status: 2, stdout: "", stderr: "Kullanıcı adı bulunamadı.\n\nNET HELPMSG 2221 yazarak daha fazla yardım alabilirsiniz.\n" };
           if (tool === "powershell") return { status: 0, stdout: "", stderr: "" };
           return { status: 1, stdout: "", stderr: "" };
@@ -3070,7 +3071,7 @@ describe("verax uninstall", () => {
         codeProbe: () => false,
         exec: (argv) => {
           const tool = systemToolName(argv[0] ?? "");
-          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "" };
+          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "ERROR: The system cannot find the file specified.\n" };
           if (tool === "net" && argv.includes("/delete")) {
             deleted = true;
             return { status: 0, stdout: "", stderr: "" };
@@ -3422,7 +3423,7 @@ describe("verax uninstall", () => {
       assert.ok(userAt >= 0 && groupAt > userAt, withGroup.err);
       assert.equal(withGroup.seen[groupAt]![0], systemToolPath("groupdel", "linux"));
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

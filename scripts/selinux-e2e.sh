@@ -50,7 +50,7 @@ git log --oneline -1
 npm ci --silent >/dev/null 2>&1 && npm run build:dist >/dev/null 2>&1 || { echo "FAIL build"; exit 4; }
 dir="$work/verax-tarballs"
 mkdir -p "$dir"
-for p in inventory proxy body; do npm pack -w "@verax-ai/$p" --pack-destination "$dir" >/dev/null; done
+for p in inventory proxy body; do npm pack -w "@verax-ai/$p" --pack-destination "$dir" >/dev/null && test -s "$dir/verax-ai-$p-$(node -p "require('./packages/$p/package.json').version").tgz" || { echo "FAIL pack $p"; exit 4; }; done
 sudo chown -R root:root "$dir"; sudo chmod -R a-w,u+rX "$dir"
 export VERAX_TARBALLS="$dir"
 NODE_REAL="$(readlink -f "$VERAX_NODE")"

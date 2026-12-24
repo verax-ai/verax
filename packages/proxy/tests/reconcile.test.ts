@@ -89,6 +89,20 @@ describe("reconcile channel export against the ledger", () => {
     assert.ok(loose.matched.some((m) => m.effect.ref === "n6"));
   });
 
+  it("a statement with no rows is for the window that was named", () => {
+    const at = (ref: string, timestampMs: number, effectClass: string) =>
+      ({ row: { ref, timestampMs, effectClass, effectHash: "11".repeat(32) }, witnessClass: "self" }) as LedgerEffect;
+    const day = 86_400_000;
+    const ledger = [at("s-1", day, "spend"), at("m-1", day, "message.send"), at("s-9", 9 * day, "spend"), at("m-9", 9 * day, "message.send")];
+    const named = reconcile([], ledger, { window: { startMs: 9 * day, endMs: 10 * day } });
+    assert.deepEqual([named.authorizedUnpaid.map((row) => row.ref), named.unsent.map((row) => row.ref)], [["s-9"], ["m-9"]]);
+    assert.deepEqual(named.scope, { channel: "", windowStartMs: 9 * day, windowEndMs: 10 * day, rowCount: 0 });
+    // Nothing says what time it is for: all of it.
+    const any = reconcile([], ledger);
+    assert.deepEqual([any.authorizedUnpaid.length, any.unsent.length], [2, 2]);
+    assert.deepEqual(any.scope, { channel: "", windowStartMs: 0, windowEndMs: 0, rowCount: 0 });
+  });
+
   it("an explicit window puts rows outside it in outOfScope", () => {
     const channel = parseChannelJsonl(readFileSync(sentPath, "utf8"));
     const report = reconcileDecided(channel, loadEffects(), { window: { startMs: 20, endMs: 60 } });
