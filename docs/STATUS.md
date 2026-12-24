@@ -3,20 +3,24 @@
 This file states what the tree carries and what stays unproven. A
 paragraph here is not a release.
 
-The capability matrix below names a released version; unreleased additions
-are stated separately before the historical record. Everything under
+The capability matrix below describes the version in this tree, which may
+be ahead of the release on npm; additions after that version are stated
+separately before the historical record. Everything under
 [Historical record](#historical-record) is dated: an entry describes the
 commit that added it, not the tree today, and an early phase says things
 that later phases replaced. Read the matrix first.
 
 ## Capability matrix — 0.14.0
 
-Released on npm as `@verax-ai/body`, `@verax-ai/proxy` and
-`@verax-ai/inventory` 0.14.0, and in the MCP registry as
-`io.github.verax-ai/verax`. `Since` is the earliest published version
-whose tree already carried that row's guard, read off the `v0.1.1` tag
-and the `0.1.0` release commit, so a customer can tell a capability that
-has shipped for three versions from one that landed in this one. `Guard`
+This matrix describes `@verax-ai/body`, `@verax-ai/proxy` and
+`@verax-ai/inventory` 0.14.0. It is merged before the packages are
+published: until `npm view @verax-ai/body version` answers 0.14.0, the
+released version is the one it names, and its matrix is at that version's
+tag. The body is also listed in the MCP registry as
+`io.github.verax-ai/verax`. `Since` is the earliest version whose tree
+already carried that row's guard, this one included, so a customer can
+tell a capability that has shipped for three versions from one that
+landed in this one. `Guard`
 names the test that fails when the row stops being true; the row states
 what that test covers, not a wider claim.
 

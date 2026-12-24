@@ -44,6 +44,11 @@ Report privately, with steps that reproduce on a clean machine. The first
 valid report of an issue is the one that counts. Payment is arranged with
 you once the issue is confirmed.
 
+We authorise good-faith testing of Verax on a machine of your own, with
+your own accounts and data, within the scope and conditions of this
+section. This does not cover our website, our mail, any other hosted
+service, or anybody else's system.
+
 ### Thanks
 
 No valid report yet.
