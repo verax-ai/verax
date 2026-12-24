@@ -971,10 +971,19 @@ for (const platform of ["linux", "darwin"] as const) {
         }
         // A list that is cut short would call the install's own files the administrator's.
         assert.ok(kills.some(({ step }) => /^renameSync .*\/MANIFEST\.sha256$/.test(step)));
+        let told = 0;
         for (const { step, back } of kills) {
           back();
+          // What a person types first. The code left there is still the user's, as npm leaves it while it writes.
+          if (existsSync(`${on.code}/node_modules`)) {
+            const asked = await on.run("install");
+            assert.equal(asked.code, 78, step);
+            assert.match(asked.err, /uninstall --keep-state\r?\n.*install --force/, step);
+            told += 1;
+          }
           await again(`killed before ${step}`);
         }
+        assert.ok(told > 0, "no kill left code behind");
         for (const [i, { step }] of kills.entries()) {
           kept();
           let n = 0;

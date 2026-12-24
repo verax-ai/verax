@@ -12,7 +12,7 @@ import { appendFileSync, constants, copyFileSync, cpSync, existsSync, mkdirSync,
 import { get, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -149,10 +149,17 @@ describe("the panel's report, the process", () => {
 
   it("R2 reads a relative state directory where the body does, not where its own files are", async () => {
     const dir = vector("valid-full");
-    const from = relative(process.cwd(), dir);
-    assert.notEqual(from, dir);
-    const made = text(await createReportRunner().run({ stateDir: from, ...WINDOW, format: "json" }, never));
-    assert.equal(made, (await atTheTerminal(dir, scratch)).json);
+    const back = process.cwd();
+    // From beside it: there is no relative path from one Windows drive to another.
+    process.chdir(scratch);
+    try {
+      const from = relative(process.cwd(), dir);
+      assert.equal(isAbsolute(from), false, from);
+      const made = text(await createReportRunner().run({ stateDir: from, ...WINDOW, format: "json" }, never));
+      assert.equal(made, (await atTheTerminal(dir, scratch)).json);
+    } finally {
+      process.chdir(back);
+    }
   });
 
   it("R3 changes no file, opens none to write, and does not open a key, a token or a setting", async () => {
