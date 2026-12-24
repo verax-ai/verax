@@ -844,6 +844,15 @@ async function machine(platform: "linux" | "darwin", node: string, panel = false
   };
 }
 
+/** What a person types first after a kill. The code left there is still the user's, as npm leaves it while it writes. */
+async function namesTheTwo(on: Awaited<ReturnType<typeof installed>>, step: string): Promise<boolean> {
+  if (!existsSync(`${on.code}/node_modules`)) return false;
+  const asked = await on.run("install");
+  assert.equal(asked.code, 78, step);
+  assert.match(asked.err, /uninstall --keep-state\r?\n.*install --force/, step);
+  return true;
+}
+
 const AUDIENCE = "https://verax.example";
 const LINES = `VERAX_ALARM_RETRY_MS=1500\nVERAX_AUDIENCE=${AUDIENCE}\n`;
 const STAYS = ["policy.json", "decisions.jsonl", "effects.jsonl", "inputs.jsonl", "keys/record.private.pem", "operator-credentials.json"];
@@ -974,13 +983,7 @@ for (const platform of ["linux", "darwin"] as const) {
         let told = 0;
         for (const { step, back } of kills) {
           back();
-          // What a person types first. The code left there is still the user's, as npm leaves it while it writes.
-          if (existsSync(`${on.code}/node_modules`)) {
-            const asked = await on.run("install");
-            assert.equal(asked.code, 78, step);
-            assert.match(asked.err, /uninstall --keep-state\r?\n.*install --force/, step);
-            told += 1;
-          }
+          if (await namesTheTwo(on, step)) told += 1;
           await again(`killed before ${step}`);
         }
         assert.ok(told > 0, "no kill left code behind");
@@ -1022,10 +1025,13 @@ for (const platform of ["linux", "darwin"] as const) {
           assert.equal(kills.some(({ step }) => step.includes(part)), part !== "useradd", part);
         }
         assert.ok(kills.some(({ step }) => /^renameSync .*\/MANIFEST\.sha256$/.test(step)));
+        let told = 0;
         for (const { step, back } of kills) {
           back();
+          if (await namesTheTwo(on, step)) told += 1;
           await again(`killed before ${step}`);
         }
+        assert.ok(told > 0, "no kill left code behind");
         for (const [i, { step }] of kills.entries()) {
           kept();
           let n = 0;

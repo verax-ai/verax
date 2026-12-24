@@ -35,7 +35,7 @@ function freePort(): Promise<number> {
   });
 }
 
-async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string) => string }) {
+async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string) => string; layout?: typeof winLayout }) {
   const asked: string[] = [];
   const err: string[] = [];
   const code = await runInstall(["install", "--port", String(await freePort())], {
@@ -49,7 +49,7 @@ async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string)
     windowsMachineRoots: { programData: "C:\\ProgramData", programFiles: "C:\\Program Files" },
     elevated: () => true,
     codeProbe: () => false,
-    layout: winLayout,
+    layout: opts.layout ?? winLayout,
     moduleDirExists: (dir) => opts.moduleDirs.some((d) => d.toLowerCase() === dir.toLowerCase()),
     exec: (_argv, stdin) => {
       if (stdin && stdin.startsWith("[")) {
@@ -125,6 +125,8 @@ describe("module search directories are trust-checked", () => {
     const planted = await installWith({
       moduleDirs: [own, above],
       sddlFor: (file) => (file.toLowerCase() === above.toLowerCase() ? plantedSddl : adminSddl),
+      // Node and npm on another drive: this directory is above the code directory only.
+      layout: { ...winLayout, execPath: "D:\\nodejs\\node.exe", npmCli: "D:\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" },
     });
     assert.notEqual(planted.code, 0, planted.err);
     assert.ok(planted.err.includes(`Module directory ${above} can be changed`), planted.err);
