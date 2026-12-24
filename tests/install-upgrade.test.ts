@@ -753,8 +753,7 @@ async function machine(platform: "linux" | "darwin", node: string, panel = false
     layout: { execPath: node, bodyVersion: "0.14.0", npmCli: node },
     posixRoot,
     ancestorStat: rootOwnedAncestor,
-    // The installed tree is root's on a real machine, and of whoever runs the tests here. What is judged is what lies outside it.
-    moduleDirExists: (dir: string) => !dir.startsWith(`${live}/`) && existsSync(dir),
+    moduleDirExists: existsSync,
     // Only root can take a directory. The order is checked here, the step itself in install-e2e.
     takeState: (step: Extract<PlanOp, { op: "take-state" }>) => {
       const stopped = before(`take ${step.path}`);

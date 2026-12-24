@@ -111,6 +111,25 @@ describe("module search directories are trust-checked", () => {
     assert.doesNotMatch(planted.err, /install Node for all users/);
   });
 
+  it("does not judge what a stopped install left in its own code directory, and still judges the one above it", async () => {
+    const own = "C:\\Program Files\\Verax\\node_modules";
+    const above = "C:\\Program Files\\node_modules";
+    // ProgramData is made untrusted so the install stops at the trust check either way.
+    const left = await installWith({
+      moduleDirs: [own],
+      sddlFor: (file) => ([own.toLowerCase(), "c:\\programdata"].includes(file.toLowerCase()) ? plantedSddl : adminSddl),
+    });
+    assert.notEqual(left.code, 0, left.err);
+    assert.equal(left.asked.includes(own.toLowerCase()), false, left.asked.join("\n"));
+    assert.doesNotMatch(left.err, /node_modules/);
+    const planted = await installWith({
+      moduleDirs: [own, above],
+      sddlFor: (file) => (file.toLowerCase() === above.toLowerCase() ? plantedSddl : adminSddl),
+    });
+    assert.notEqual(planted.code, 0, planted.err);
+    assert.ok(planted.err.includes(`Module directory ${above} can be changed`), planted.err);
+  });
+
   it("does not ask about a node_modules that is not on disk", async () => {
     // ProgramData is made untrusted so the install stops at the trust check either way.
     const absent = await installWith({

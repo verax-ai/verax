@@ -7388,12 +7388,13 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     // npm (run by this install) and the installed body resolve bare specifiers
     // through every ancestor's node_modules. Each one on disk is judged as an object.
     const moduleExists = hooks.moduleDirExists ?? existsSync;
-    const starts = [
-      (trustPlat === "win32" ? path.win32 : path.posix).dirname(layout.npmCli),
-      codeDirFor(trustPlat, plannedEnv, posixRoot, adopted),
+    // What a stopped install left in the code directory is not: while that directory is there, the answer below is to take it away.
+    const dirs = [
+      ...moduleSearchDirs((trustPlat === "win32" ? path.win32 : path.posix).dirname(layout.npmCli), trustPlat, moduleExists),
+      ...parentModuleDirsOutside(codeDirFor(trustPlat, plannedEnv, posixRoot, adopted), trustPlat, moduleExists),
     ];
     const seen = new Set<string>();
-    for (const dir of starts.flatMap((start) => moduleSearchDirs(start, trustPlat, moduleExists))) {
+    for (const dir of dirs) {
       const key = trustPlat === "win32" ? dir.toLowerCase() : dir;
       if (seen.has(key)) continue;
       seen.add(key);

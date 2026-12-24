@@ -78,10 +78,13 @@ function agentToken(): string {
   return ok([process.execPath, "-e", "process.stdout.write(require('fs').readFileSync(process.argv[1], 'utf8').trim())", file]);
 }
 
+/** Every question on a connection of its own: one that stood idle while a command ran here can be closed at the other end. */
+const fresh = { connection: "close" };
+
 async function call(name: string, args: Record<string, unknown>, token = agentToken()): Promise<{ status: number; text: string }> {
   const answer = await fetch(`http://127.0.0.1:${PORT}/mcp`, {
     method: "POST",
-    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    headers: { ...fresh, authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
   });
   return { status: answer.status, text: await answer.text() };
@@ -106,8 +109,8 @@ async function has(id: string): Promise<void> {
 }
 
 async function answers(): Promise<void> {
-  assert.equal((await fetch(`http://127.0.0.1:${PORT}/healthz`)).status, 200);
-  assert.equal((await fetch(`${DOOR}/`)).status, 200, "the operator door");
+  assert.equal((await fetch(`http://127.0.0.1:${PORT}/healthz`, { headers: fresh })).status, 200);
+  assert.equal((await fetch(`${DOOR}/`, { headers: fresh })).status, 200, "the operator door");
 }
 
 process.on("exit", (code) => {
