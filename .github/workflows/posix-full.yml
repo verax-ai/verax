@@ -27,18 +27,15 @@ jobs:
         # A pull request runs the macOS leg but can merge without it, because a hosted
         # macOS runner can take hours to appear. release.yml requires it on main.
         os: [ubuntu-latest, macos-latest]
-    # Same hang-to-red reason as windows-full. Green posix-full runs on
-    # 8 Sep 2026 finished in 1m26s–2m36s (1m44s on e9173e7). The npm test
-    # step has its own bound (8 minutes; 12 on macOS, see below), so a hung
-    # test still turns red. The job bound covers a slow browser install too: on
-    # 22 Oct 2026 the playwright install took 7m13s on one ubuntu runner
-    # (22s–41s on green runs) and the job was cancelled before npm test
-    # finished. Do not skip tests or set continue-on-error.
-    # On macOS that step passed in 5m54s–7m53s in nine runs from 20 Dec
-    # 2026 and timed out at 8 minutes, twice, with the update notice
-    # tests, so the macOS step gets 12 minutes; the ubuntu step keeps 8.
-    # The job bound stays 20 minutes for both.
-    timeout-minutes: 20
+    # Same hang-to-red reason as windows-full: a hung test turns red at the
+    # bound of the npm test step, 14 minutes and 18 on macOS. That step took
+    # 5 to 7 minutes on ubuntu in December 2026 and 7 to 9 on macOS; with the
+    # tests of a ledger that grows while it is read and of the operator panel
+    # it takes about 8 on ubuntu. The job bound covers a slow browser install
+    # too: on 22 Oct 2026 the playwright install took 7m13s on one ubuntu
+    # runner (22s-41s on green runs). Do not skip tests or set
+    # continue-on-error.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -58,7 +55,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
         timeout-minutes: 10
       - run: npm test
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 12 || 8 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 18 || 14 }}
       # What the suite proves about the repository, this proves about the
       # tarballs: a clean install elsewhere, and the installed bin answering.
       - run: npm run pack:smoke
@@ -69,7 +66,7 @@ jobs:
   # tests that need ML-DSA to fail rather than skip when it is missing.
   suite-node24:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -93,4 +90,4 @@ jobs:
       - run: npx playwright install --with-deps chromium
         timeout-minutes: 10
       - run: npm test
-        timeout-minutes: 8
+        timeout-minutes: 14
