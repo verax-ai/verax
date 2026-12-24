@@ -157,8 +157,15 @@ function runFile(
       last = Date.now();
       process.stderr.write(chunk);
     });
-    child.on("error", () => finish(1));
-    child.on("exit", (code) => finish(code === 0 ? 0 : 1));
+    child.on("error", (err) => {
+      console.error(`run-unit-tests: ${file} did not start: ${err.message}`);
+      finish(1);
+    });
+    child.on("exit", (code, signal) => {
+      // A process can go down after its last test has passed. Nothing else in the output says which one it was.
+      if (code !== 0) console.error(`run-unit-tests: ${file} ended with ${signal ?? `code ${code}`}`);
+      finish(code === 0 ? 0 : 1);
+    });
   });
 }
 

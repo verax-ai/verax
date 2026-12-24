@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -250,6 +250,12 @@ function stageRegistryInstall(argv: readonly string[], version: string): void {
     }),
   );
 }
+
+/**
+ * The tests here run real PowerShell in this thread, some for minutes on a hosted runner. A result is written only
+ * when the event loop turns, and scripts/run-unit-tests.ts takes six minutes without a word for a hang.
+ */
+afterEach(() => new Promise((resolve) => setTimeout(resolve, 5)));
 
 describe("verax install plan", () => {
   it("1 state ACL grants only verax-svc, Administrators, and SYSTEM, or verax mode 0700", () => {
