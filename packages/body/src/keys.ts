@@ -115,7 +115,7 @@ function giveName(from: string, path: string): boolean {
 const KEYS_WAIT_MS = 3_000;
 
 /** What a body writes only after it has its keys. */
-const SIGNED = ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces"];
+const SIGNED = ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces", "memory-commits.jsonl", "model-incidents"];
 
 const signedBefore = (stateDir: string): boolean => SIGNED.some((name) => existsSync(join(stateDir, name)));
 

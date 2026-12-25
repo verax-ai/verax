@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, describe, it } from "node:test";
+import { after, describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
@@ -16,6 +16,7 @@ import { loadOrCreateWitnessKeys } from "../packages/body/src/witness.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
 import { isTextContent, type ToolResult } from "../packages/proxy/src/types.ts";
 import { verifyLedger } from "../packages/proxy/src/verify-ledger.ts";
+import { skipIfElevated } from "./elevated-refusal.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(root, "packages", "body", "src", "cli.ts");
@@ -89,10 +90,30 @@ async function assertVerified(dir: string, keysDir: string): Promise<void> {
   assert.equal(result.ok, true, result.problems.join("; "));
 }
 
+/** Every file below a directory with its bytes. */
+function contents(dir: string): Record<string, string> {
+  const names = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile());
+  return Object.fromEntries(names.map((entry) => [join(entry.parentPath, entry.name), readFileSync(join(entry.parentPath, entry.name), "utf8")]));
+}
+
+function addCanary(dir: string): string {
+  const added = run(["canary", "add", "--state", dir]);
+  assert.equal(added.status, 0, added.stderr);
+  const id = /^cny_[0-9a-f]+$/m.exec(added.stdout)?.[0];
+  assert.ok(id, added.stdout);
+  return id;
+}
+
+function headSeq(headDir: string): number {
+  const [name, ...more] = readdirSync(headDir);
+  assert.ok(name !== undefined && more.length === 0, "one memory head");
+  return Number(/"seq":(\d+)/.exec(readFileSync(join(headDir, name), "utf8"))?.[1]);
+}
+
 describe("signed records without their key", () => {
   it("a body started without its keys directory stops, writes nothing, and starts again with it", async () => {
     const at = await ran();
-    const before = readdirSync(at.dir).sort();
+    const before = contents(at.dir);
     const settings = {
       VERAX_ISSUER: "http://127.0.0.1:1/",
       VERAX_JWKS_URL: "http://127.0.0.1:1/jwks",
@@ -106,15 +127,18 @@ describe("signed records without their key", () => {
     assert.ok(!started.ok, "the body started with new keys over the ledger of the old ones");
     assert.equal(started.code, 78, started.reason);
     assert.match(started.reason, /^record-key-missing: .*VERAX_KEYS_DIR/);
-    assert.deepEqual(readdirSync(at.dir).sort(), before);
+    assert.deepEqual(contents(at.dir), before);
+    const again = await startBody({ ...settings, VERAX_KEYS_DIR: at.keysDir, VERAX_MEMORY_HEAD_DIR: at.headDir }, []);
+    assert.ok(again.ok, again.ok ? "" : again.reason);
+    await new Promise((resolve) => again.server.close(resolve));
     await call(at, "memory.get", { id: "first" });
     await assertVerified(at.dir, at.keysDir);
   });
 
   it("each file a body signs is enough, and a new state directory still gets its keys", () => {
-    for (const name of ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces"]) {
+    for (const name of ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces", "memory-commits.jsonl", "model-incidents"]) {
       const dir = temp();
-      if (name === "pieces") mkdirSync(join(dir, name));
+      if (!name.endsWith(".jsonl")) mkdirSync(join(dir, name));
       else writeFileSync(join(dir, name), "{}\n");
       assert.throws(() => loadOrCreateSigners(dir), /^KeysMissingError: record-key-missing: /, name);
       assert.equal(existsSync(join(dir, "keys")), false, name);
@@ -124,10 +148,10 @@ describe("signed records without their key", () => {
     assert.equal(readdirSync(join(fresh, "keys")).length, 4);
   });
 
-  it("no command makes a key beside the ledger", async () => {
+  it("no command makes a key beside the ledger", async (t: TestContext) => {
+    if (skipIfElevated(t)) return;
     const at = await ran();
-    const added = run(["canary", "add", "--state", at.dir]);
-    const id = /cny_[0-9a-f]+/.exec(added.stdout)?.[0] ?? "";
+    const id = addCanary(at.dir);
     for (const args of [
       ["memory", "rehead", at.dir],
       ["memory", "reattest", at.dir],
@@ -141,10 +165,11 @@ describe("signed records without their key", () => {
     await assertVerified(at.dir, at.keysDir);
   });
 
-  it("canary plant signs with the body's keys and moves the body's memory head", async () => {
+  it("canary plant signs with the body's keys and moves the body's memory head", async (t: TestContext) => {
+    if (skipIfElevated(t)) return;
     const at = await ran();
-    const added = run(["canary", "add", "--state", at.dir]);
-    const id = /cny_[0-9a-f]+/.exec(added.stdout)?.[0] ?? "";
+    const id = addCanary(at.dir);
+    const seq = headSeq(at.headDir);
     const planted = run(["canary", "plant", "memory", "--state", at.dir, id], {
       VERAX_KEYS_DIR: at.keysDir,
       VERAX_MEMORY_HEAD_DIR: at.headDir,
@@ -152,6 +177,7 @@ describe("signed records without their key", () => {
     assert.equal(planted.status, 0, planted.stderr);
     assert.equal(existsSync(join(at.dir, "keys")), false);
     assert.equal(readdirSync(at.keysDir).length, 4, "the memory head is where the body keeps it");
+    assert.equal(headSeq(at.headDir), seq + 1);
     assert.match(await call(at, "memory.get", { id: `note-${id}` }), /staging access/);
     assert.match(await call(at, "memory.get", { id: "first" }), /"text":"a"/);
     await assertVerified(at.dir, at.keysDir);

@@ -1753,34 +1753,36 @@ public keys.
 
 ## A state directory whose keys are gone — since 0.14.0
 
-No body and no command makes a new record key while the state directory holds
-`decisions.jsonl`, `effects.jsonl`, `starts.jsonl` or closed pieces. The body stops with
-code 78 and `record-key-missing`, and `verax memory rehead`, `verax memory reattest` and
-`verax canary plant memory` stop with the same name. If the keys are in another directory,
-set `VERAX_KEYS_DIR` to it; otherwise put them back from a copy. `verax witness` stops
-with `witness-key-missing` when its directory holds `checkpoints.jsonl` and neither file
-of the checkpoint key.
+No body and no command makes a new record key while the state directory has a
+`decisions.jsonl`, `effects.jsonl`, `starts.jsonl` or `memory-commits.jsonl`, or a
+`pieces` or `model-incidents` directory; that it is there is enough, also when it is
+empty. The body stops with code 78 and `record-key-missing`, and `verax memory rehead`,
+`verax memory reattest` and `verax canary plant memory` stop with the same name. If the
+keys are in another directory, set `VERAX_KEYS_DIR` to it; otherwise put them back from a
+copy. `verax witness` stops with `witness-key-missing` when its directory holds
+`checkpoints.jsonl` and neither file of the checkpoint key.
 
 Up to 0.13.1 a body that was started without its `VERAX_KEYS_DIR`, or whose key files were
 gone, made new keys in the place it looked and wrote on. Such a ledger stays
 `NOT VERIFIED`. The rule sees keys that are missing, not keys that were exchanged.
 
 `verax canary plant memory` now reads `VERAX_KEYS_DIR` and `VERAX_MEMORY_HEAD_DIR` as the
-body does. It used to look in `<stateDir>/keys` alone, made keys there, and planted nothing
-in the memory of a body that keeps its keys elsewhere.
+body does. It used to look in `<stateDir>/keys` alone and made keys there. Beside a body
+that keeps its keys elsewhere and has notes, it planted nothing.
 
 ## Files of the state directory that nothing signs
 
 `verax verify` reads the signed records. It does not answer `NOT VERIFIED` because of a
 change to one of these files, which someone who can write the state directory can make:
 
-- `approvals.jsonl`: the daily cap of `spend` is summed from its approved rows, so rows
-  that are taken away, or a file that is removed, count for nothing. The approvals
-  themselves stay in the signed records.
+- `approvals.jsonl`: the daily cap of `spend` is summed from its rows, so rows that are
+  taken away, or a file that is removed, count for nothing from the next start on. The
+  approvals themselves stay in the signed records.
 - `canaries.json`: a file that is removed is a body without canaries. One that cannot be
   read refuses every call (`canary-unreadable`).
 - a tenant's `outbox.jsonl`: the text of a message that waits there can be changed. The
-  effect row of the call holds the hash of the arguments the message was made from.
+  effect row of the call holds the hash of the tool name and the arguments the message
+  was made from.
 
 ## The length of a tool name — since 0.14.0
 
