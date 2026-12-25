@@ -64,7 +64,11 @@ export async function main(
   // the process on it. The line is lost; the body is not stopped by that.
   process.stderr.on("error", () => {});
   watchDesktopParent({ env });
-  const started = await startBody(env, argv);
+  const started = await startBody(env, argv).catch((err: NodeJS.ErrnoException & { address?: string; port?: number }): BodyStart => {
+    // Code 1, as for any other failure that can pass: a service manager starts the body again.
+    if (err?.code !== "EADDRINUSE") throw err;
+    return { ok: false, code: 1, reason: `${err.address}:${err.port} is in use by another program (EADDRINUSE)`, drain: true };
+  });
   if (!started.ok) {
     process.stderr.write(`${terminalText(started.reason)}\n`);
     if (!started.drain) process.exit(started.code);

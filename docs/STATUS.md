@@ -1579,6 +1579,13 @@ nothing about a branch shown to another reader. A piece that closed while the
 witness was down has no checkpoint, and that window is not named on its own:
 the tail is still computed from the newest checkpoint.
 
+## A body whose port is taken — since 0.15.0
+
+A body that finds its port taken says so in one line and ends with code 1, so
+that a service manager starts it again. Up to 0.14.0 it ended with a stack
+trace and the same code. When a part of `verax desktop` stops, its last lines,
+eight at most, stand under `desktop-child-exited`, without any token.
+
 ## Ledger lines with a repeated member name — since 0.14.0
 
 `verax verify` refuses a JSON line that repeats a member name, as
