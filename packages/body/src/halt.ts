@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import { canonical } from "@cedulon/core";
@@ -124,8 +124,10 @@ function isSwitchPathBlocked(stateDir: string): boolean {
 
 function appendHistory(stateDir: string, event: HaltEvent): void {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const fd = openSync(join(stateDir, HISTORY), "a", 0o600);
+  // Neither a link nor a second name of another file: root writes here too where it may not change its account.
+  const fd = openSync(join(stateDir, HISTORY), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
+    if (process.platform !== "win32" && fstatSync(fd).nlink !== 1) throw new Error(`${HISTORY} has a second name`);
     writeSync(fd, `${JSON.stringify(event)}\n`, null, "utf8");
     fsyncSync(fd);
   } finally {
@@ -210,7 +212,7 @@ export function haltBody(
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const hadSwitch = isHaltSwitchFile(stateDir);
     if (!hadSwitch) {
-      writeFileSync(join(stateDir, SWITCH), "", { encoding: "utf8", mode: 0o600 });
+      writeFileSync(join(stateDir, SWITCH), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
     }
     // The file is the single source of truth once it exists. History is a
     // separate write: an older flag-only halt must not survive a later

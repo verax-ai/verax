@@ -1776,12 +1776,13 @@ that keeps its keys elsewhere and has notes, it planted nothing.
 `memory reattest`, and the halt that `verax watch` makes, write as the account that owns
 the state directory. Root becomes that account before the command writes, and the record
 still names the account that typed it. `verax operator` already did. Root stays root in a
-directory of its own, and where `starts.jsonl` or `decisions.jsonl` is root's: that body
-runs as root, as in a container with a directory of the host. Where root may not change
+directory of its own, and in one that holds a ledger and nothing but files of root's: that
+body runs as root, as in a container with a directory of the host. Where root may not change
 its account, `halt` and `watch` write as root and say so, and the other commands stop. On
-Windows the file `verax canary add` writes gets the accounts of the state directory when
-that has an access list of its own with no group of every user in it, as an installed one
-has; in any other directory it is still the owner's alone.
+Windows the file `verax canary add` writes in the state directory of an installed service
+keeps the access of the service's account; in any other directory it is for you,
+Administrators and SYSTEM alone, and a body that runs as another account refuses every
+call until you give it access.
 
 Up to 0.13.1 these files were root's and the service could not read them. After
 `sudo verax canary add` or `memory rehead` it refused every call; after `taint clear`,

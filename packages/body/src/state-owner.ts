@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -72,21 +72,25 @@ const NO_GROUP = 65534;
  * name would take root's write somewhere else. So root becomes the owner of the directory first,
  * and stays it until the process ends. The reason it could not, or null.
  *
- * Root stays root when the directory is root's, and when the ledger in it is: that body runs as
- * root in a directory of another account, as in a container with a directory of the host. Where
- * there is no directory the command says so itself.
+ * Root stays root when the directory is root's, and when it holds a ledger and everything in it is
+ * root's: that body runs as root in a directory of another account, as in a container with a
+ * directory of the host. One file of root's is not enough, because the owner of a directory can
+ * rename what is in it. Where there is no directory the command says so itself.
  */
 export function actAsOwner(stateDir: string, sys: AccountSys = realAccountSys): string | null {
   if (sys.platform === "win32" || sys.getuid?.() !== 0) return null;
   let dir: string;
+  let names: string[];
   try {
     dir = realpathSync(stateDir);
+    names = readdirSync(dir);
   } catch {
     return null;
   }
   const seen = sys.look(dir);
   if (!seen?.isDirectory || seen.uid === 0) return null;
-  if (["starts.jsonl", "decisions.jsonl"].some((name) => sys.look(join(dir, name))?.uid === 0)) return null;
+  const ledger = names.includes("starts.jsonl") || names.includes("decisions.jsonl");
+  if (ledger && names.every((name) => sys.look(join(dir, name))?.uid === 0)) return null;
   invokedBy();
   return becomeOwner(sys, seen.uid, seen.gid === 0 ? NO_GROUP : seen.gid);
 }

@@ -15,7 +15,7 @@ import {
   type Principal,
 } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "./config.ts";
-import { namesItsAccountsWin32, restrictToOwnerWin32 } from "./install.ts";
+import { isServiceStateWin32, restrictToOwnerWin32 } from "./install.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
 import { memoryStoreFor, type MemoryStore } from "./memory-store.ts";
 import { actAsOwner } from "./state-owner.ts";
@@ -66,14 +66,14 @@ function resolveState(flags: Flags, env: NodeJS.ProcessEnv): string | { error: s
 }
 
 /**
- * POSIX mode 0600. Windows: a state directory with a list of its own gives the file what it gives
- * the ledger, so the body can read it when it runs as another account. In any other directory the
- * file is for the current user, Administrators and SYSTEM, as init --local does.
+ * POSIX mode 0600. Windows: in the state directory of an installed service the file keeps what the
+ * directory gives the ledger, so the service can read it. In any other directory it is for the
+ * current user, Administrators and SYSTEM, as init --local does.
  */
 function ownerOnly(stateDir: string): void {
   const path = join(stateDir, CANARY_FILE);
   if (process.platform === "win32") {
-    if (!namesItsAccountsWin32(stateDir)) restrictToOwnerWin32(path);
+    if (!isServiceStateWin32(stateDir)) restrictToOwnerWin32(path);
     return;
   }
   chmodSync(path, 0o600);

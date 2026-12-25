@@ -6602,20 +6602,28 @@ export function restrictToOwnerWin32(target: string, spawn: ToolSpawn = defaultT
   }
 }
 
-/** Everyone, Authenticated Users, Users and Interactive. */
-const EVERY_USER_SIDS = new Set(["S-1-1-0", "S-1-5-11", "S-1-5-32-545", "S-1-5-4"]);
+/** True for an access list that is not the parent's and allows these accounts only, each in a plain entry. */
+export function allowsOnlyWin32(sddl: string, allowed: ReadonlySet<string>): boolean {
+  const dacl = daclBody(sddl);
+  const flags = dacl === null ? null : /^[A-Z]*/i.exec(dacl)![0];
+  if (dacl === null || !/P/i.test(flags!)) return false;
+  const entries = aceInners(dacl.slice(flags!.length));
+  if (entries === null || entries.length === 0) return false;
+  return entries.every((entry) => {
+    const fields = entry.split(";");
+    const sid = canonicalSid(fields[5] ?? "");
+    return fields.length === 6 && fields[0]!.toUpperCase() === "A" && sid !== null && allowed.has(sid);
+  });
+}
 
-/**
- * True when the directory has an access list of its own, not its parent's, and no group of every
- * user is in it: the accounts it names were chosen for it, the service's among them. False when
- * the list cannot be read.
- */
-export function namesItsAccountsWin32(dir: string, exec: ToolExec = defaultExec): boolean {
+/** The state directory of an installed service allows its account, Administrators, SYSTEM and the person at the keyboard. */
+export function isServiceStateWin32(dir: string, exec: ToolExec = defaultExec): boolean {
   const read = sddlOrMiss(readSddlBatch(exec, [dir]), dir);
-  const dacl = read.status === 0 ? daclBody(read.text) : null;
-  if (dacl === null || !/^[A-Z]*P[A-Z]*\(/i.test(dacl)) return false;
-  const accounts = [...dacl.matchAll(/;([^;()]+)\)/g)].map((ace) => canonicalSid(ace[1]!));
-  return accounts.length > 0 && accounts.every((sid) => sid !== null && !EVERY_USER_SIDS.has(sid));
+  if (read.status !== 0) return false;
+  const service = windowsServiceSid(exec);
+  const mine = windowsInvokingSid(exec);
+  if (service === null || !mine) return false;
+  return allowsOnlyWin32(read.text, new Set(["S-1-5-18", "S-1-5-32-544", service, mine.toUpperCase()]));
 }
 
 function tarballTrustMessage(target: string): string {

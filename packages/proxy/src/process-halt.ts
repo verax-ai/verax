@@ -61,7 +61,7 @@ export function persistHaltedSwitch(stateDir: string): boolean {
   try {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     if (existsSync(path)) return false;
-    writeFileSync(path, "", { encoding: "utf8", mode: 0o600 });
+    writeFileSync(path, "", { encoding: "utf8", mode: 0o600, flag: "wx" });
     clearProcessHalted(stateDir);
     return true;
   } catch {

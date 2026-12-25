@@ -7,6 +7,7 @@ import { after, describe, it, type TestContext } from "node:test";
 
 import { runCanary } from "../packages/body/src/canary-cli.ts";
 import { runHalt } from "../packages/body/src/halt.ts";
+import { allowsOnlyWin32 } from "../packages/body/src/install.ts";
 import { actAsOwner, invokedBy, type AccountSys } from "../packages/body/src/state-owner.ts";
 import { runWatch } from "../packages/body/src/watch.ts";
 
@@ -74,13 +75,22 @@ describe("a command in a state directory of another account", () => {
     assert.equal(as.calls.at(-1), "setuid 998");
   });
 
-  it("changes nothing where root's files are the body's own, for anyone else, on Windows and where nothing is", () => {
+  it("one file of root's does not keep root: the owner of the directory can rename it", () => {
     const dir = temp();
+    for (const name of ["decisions.jsonl", "starts.jsonl", "halted"]) writeFileSync(join(dir, name), "");
+    const roots = { uid: 0, gid: 0 };
+    const as = root({ [basename(dir)]: service, "decisions.jsonl": roots, "starts.jsonl": roots, halted: { uid: 998, gid: 997 } });
+    assert.equal(actAsOwner(dir, as.sys), null);
+    assert.equal(as.calls.at(-1), "setuid 998");
+  });
+
+  it("changes nothing where every file is root's, for anyone else, on Windows and where nothing is", () => {
+    const dir = temp();
+    writeFileSync(join(dir, "decisions.jsonl"), "");
     const name = basename(dir);
     for (const owners of [
       { [name]: { ...service, uid: 0 } },
       { [name]: service, "decisions.jsonl": { uid: 0, gid: 0 } },
-      { [name]: service, "starts.jsonl": { uid: 0, gid: 0 } },
       { [name]: { ...service, isDirectory: false } },
     ]) {
       const as = root(owners);
@@ -155,19 +165,25 @@ describe("the canary file on Windows", () => {
     return readFileSync(saved, "utf16le");
   }
 
-  it("stays readable for the accounts of a directory that names its own", async (t: TestContext) => {
+  it("is the owner's alone in every directory but an installed service's", async (t: TestContext) => {
     if (process.platform !== "win32") return t.skip("Windows access lists");
-    const list = await listAfterAdd(["/inheritance:r", "/grant:r", ...accounts]);
-    assert.match(list, /;;;LS\)/);
-    assert.doesNotMatch(list, /;;;(WD|AU|BU|IU)\)/);
-  });
-
-  it("is the owner's alone in a directory that has its parent's list, or one open to a group of every user", async (t: TestContext) => {
-    if (process.platform !== "win32") return t.skip("Windows access lists");
-    for (const args of [["/grant", ...accounts], ["/inheritance:r", "/grant:r", ...accounts, "*S-1-5-11:(OI)(CI)M"]]) {
+    for (const args of [["/grant", ...accounts], ["/inheritance:r", "/grant:r", ...accounts]]) {
       const list = await listAfterAdd(args);
       assert.match(list, /D:P/);
       assert.doesNotMatch(list, /;;;(LS|WD|AU|BU|IU)\)/);
+    }
+  });
+
+  it("a list counts as the service's only when each entry is a plain one for an account that belongs there", () => {
+    const service = "S-1-5-21-1-2-3-1001";
+    const allowed = new Set(["S-1-5-18", "S-1-5-32-544", service]);
+    const own = `(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;${service})`;
+    assert.equal(allowsOnlyWin32(`O:BAG:SYD:PAI${own}`, allowed), true);
+    assert.equal(allowsOnlyWin32(`O:BAG:SYD:AI${own}`, allowed), false, "the parent's list");
+    assert.equal(allowsOnlyWin32("O:BAG:SYD:PAI", allowed), false, "no entry");
+    assert.equal(allowsOnlyWin32("O:BAG:SY", allowed), false, "no list");
+    for (const more of ["(A;;FR;;;WD)", "(A;;FR;;;AU)", "(A;;FR;;;S-1-5-21-1-2-3-1002)", '(XA;;FX;;;WD;(@User.Title=="x"))', `(XA;;FX;;;${service};(@User.Title=="x"))`, "(D;;FR;;;SY)", "(A;;FR;;;SY", "x"]) {
+      assert.equal(allowsOnlyWin32(`O:BAG:SYD:PAI${own}${more}`, allowed), false, more);
     }
   });
 });
