@@ -38,7 +38,7 @@ import {
   statementIssuer,
   type StatementIssuer,
 } from "./anchor-cli.ts";
-import { assertEd25519PublicKey, writeNewKeys } from "./keys.ts";
+import { assertEd25519PublicKey, assertKeyPair, writeNewKeys } from "./keys.ts";
 import { lockHolderAlive } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
@@ -298,6 +298,7 @@ export function loadOrCreateWitnessKeys(stateDir: string): WitnessKeyPair {
   const pair = loadOrCreatePair(join(dir, "witness.private.pem"), join(dir, "witness.public.pem"));
   if (!pair) throw new Error("witness-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness");
+  assertKeyPair(pair, "witness");
   return pair;
 }
 
@@ -357,6 +358,7 @@ export function loadOrCreateWitnessExtractKeys(
   if (own.some((key) => others.some((other) => samePublicKey(key, other)))) {
     throw new Error("witness-extract-key-not-separate");
   }
+  assertKeyPair(pair, "witness-extract");
   return pair;
 }
 

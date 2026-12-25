@@ -1332,6 +1332,11 @@ not start unless each is answered with 401 or 403, or the entry says
 `downstream-http-credential-undecided` or `downstream-http-credential-required`,
 change the child, or the proxy before it, first.
 
+**Keys that do not belong together.** A body or a witness whose private and public
+file are of two different keys no longer starts (`effect-public-key-mismatch`,
+`witness-public-key-mismatch`, `witness-extract-public-key-mismatch`). 0.13.1 started
+and signed rows that nobody could verify; it refused only for the record key.
+
 **With `VERAX_OPERATOR_PANEL_PORT` set,** the first passkey enrolled at the
 panel is the body's first registered operator, as one enrolled at the door is.
 From then on `POST /api/approve` and `POST /api/resume` on the main listener ask
@@ -1610,9 +1615,12 @@ a person took the file away, and a start row that was cut short made `verify`
 fail; it goes to `starts.jsonl.torn` at the next start. The files of
 a new set of keys are written before the first one gets its name. Where a name needs
 space too, or a file system has no hard links, a full disk or a stop at that moment
-can still leave the witness, or a `VERAX_KEYS_DIR`, short of a key file. Such a set is
-refused, as `keys-partial`, `witness-keys-partial` or `witness-extract-keys-partial`,
-with nothing signed yet: take its files away and start again.
+can still leave the witness, or a `VERAX_KEYS_DIR`, with a key file that is missing or
+cut short. The start is then refused: as `keys-partial`, `witness-keys-partial` or
+`witness-extract-keys-partial`, as a public key that `is not ed25519`, or as
+`effect-public-key-mismatch` and its two witness forms. If nothing was ever signed
+with these keys, take their files away and start again; otherwise put them back from
+a copy.
 
 A body under `verax serve` that is told to stop while it is still starting
 finishes the start and closes what it opened. Up to 0.13.1 it could end with its lock file in place,

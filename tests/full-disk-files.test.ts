@@ -13,7 +13,7 @@ import { copyDefinition } from "../packages/body/src/definitions.ts";
 import { readStartSummary, recordBodyStart } from "../packages/body/src/heartbeat.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { persistPolicySnapshot } from "../packages/body/src/policy-store.ts";
-import { loadOrCreateWitnessKeys } from "../packages/body/src/witness.ts";
+import { loadOrCreateWitnessExtractKeys, loadOrCreateWitnessKeys } from "../packages/body/src/witness.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { privateTempDir } from "./private-temp.ts";
@@ -52,7 +52,7 @@ type Fault = { at: number; other?: () => void; full?: "once" | "from-here"; link
  * `run` has fewer operations.
  */
 function stoppedAt({ at, other, full: noSpace, links }: Fault, run: () => void): boolean {
-  const calls = ["writeFileSync", "linkSync", "copyFileSync", "rmSync", "unlinkSync", "renameSync"] as const;
+  const calls = ["writeFileSync", "linkSync", "rmSync", "unlinkSync", "renameSync"] as const;
   const real = Object.fromEntries(calls.map((name) => [name, fs[name]])) as Record<string, (...args: unknown[]) => unknown>;
   const patched = fs as unknown as Record<string, unknown>;
   const now = performance.now;
@@ -256,6 +256,30 @@ describe("a file that a full disk cut short", () => {
     assert.equal(asked, 1);
     rmSync(join(state, "ledger.lock"));
     await new FileLedger(state).close();
+  });
+
+  it("keys that do not belong together sign nothing", () => {
+    const [one, two] = ["pair-one", "pair-two"].map((name) => join(home, name));
+    for (const load of [loadOrCreateSigners, loadOrCreateWitnessKeys, (dir: string) => loadOrCreateWitnessExtractKeys(dir, "", {})]) {
+      load(one!);
+      load(two!);
+    }
+    const kinds = {
+      effect: loadOrCreateSigners,
+      witness: loadOrCreateWitnessKeys,
+      "witness-extract": (dir: string) => loadOrCreateWitnessExtractKeys(dir, "", {}),
+    };
+    for (const [which, load] of Object.entries(kinds)) {
+      const file = join(one!, "keys", `${which}.private.pem`);
+      const own = readFileSync(file);
+      for (const other of [readFileSync(join(two!, "keys", `${which}.private.pem`)), Buffer.from("no key")]) {
+        writeFileSync(file, other);
+        assert.throws(() => load(one!), { message: `${which}-public-key-mismatch`, code: 78 });
+        assert.deepEqual(readFileSync(file), other);
+      }
+      writeFileSync(file, own);
+      load(one!);
+    }
   });
 
   it("the copy of a downstream manifest is finished, and one with other bytes is still refused", () => {

@@ -1829,13 +1829,18 @@ export class FileLedger implements Ledger {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") throw this.lockedError();
       throw err;
     }
+    let fault: unknown;
     try {
-      try {
-        writeFileSync(fd, body, { encoding: "utf8" });
-      } finally {
-        closeSync(fd);
-      }
+      writeFileSync(fd, body, { encoding: "utf8" });
     } catch (err) {
+      fault = err;
+    }
+    try {
+      closeSync(fd);
+    } catch (err) {
+      fault ??= err;
+    }
+    if (fault !== undefined) {
       // This call made the file a moment ago. Without an owner in it, it would keep every later start out.
       // One try: later the name can be that of another body's lock.
       try {
@@ -1843,7 +1848,7 @@ export class FileLedger implements Ledger {
       } catch {
         // the fault that is thrown says more
       }
-      throw err;
+      throw fault;
     }
     this.startLockBeat();
   }

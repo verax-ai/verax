@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
-import { constants, copyFileSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { onceLetGo, whenLetGo } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
@@ -20,6 +20,24 @@ export class KeyAlgorithmError extends Error {
     super(`${which} public key is not ed25519`);
     this.name = "KeyAlgorithmError";
   }
+}
+
+export class KeyPairError extends Error {
+  readonly code = EX_CONFIG;
+  constructor(which: string) {
+    super(`${which}-public-key-mismatch`);
+    this.name = "KeyPairError";
+  }
+}
+
+/** What is signed with one key and read with another is a record nobody can verify: that stops the start. */
+export function assertKeyPair(keys: KeyPair, which: string): void {
+  try {
+    if (publicKeyDer(keys.publicKeyPem).equals(publicKeyDerFromPrivate(keys.privateKeyPem))) return;
+  } catch {
+    // A file that is no key does not belong to the other one either.
+  }
+  throw new KeyPairError(which);
 }
 
 /** A public key this process will verify with. Anything but Ed25519 stops start. */
@@ -71,8 +89,8 @@ function giveName(from: string, path: string): boolean {
         linkSync(from, path);
       } catch (err) {
         if (taken(err)) throw err;
-        // Some file systems have no links.
-        copyFileSync(from, path, constants.COPYFILE_EXCL);
+        // Some file systems have no links. `copyFileSync` would take the file away again when it fails.
+        writeFileSync(path, readFileSync(from), { mode: 0o600, flag: "wx" });
       }
     });
     return true;
@@ -216,6 +234,8 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
   };
   assertEd25519PublicKey(loaded.recordSigner.publicKeyPem, "record");
   assertEd25519PublicKey(loaded.effectSigner.publicKeyPem, "effect");
+  // The record keys are compared where the ledger is opened.
+  assertKeyPair(loaded.effectSigner, "effect");
   return loaded;
 }
 
