@@ -550,6 +550,20 @@ describe("anchor reading, verify policy, report, and pendingAnchors", () => {
     }
   });
 
+  it("names every bad line of a file with very many", async () => {
+    // More problems than one call takes as arguments.
+    const many = 200_000;
+    const dir = copyLedger(false);
+    try {
+      writeFileSync(join(dir, "checkpoint-anchors.jsonl"), "{\n".repeat(many));
+      const { problems } = await verifyLedger(dir, pinned());
+      assert.equal(problems.length, many);
+      assert.equal(problems.at(-1), `anchor line ${many} is not JSON`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("pins verify on a directory with no records and a v: 3 row to the exact base answer", async () => {
     const { dir, cleanup } = withAnchorFile(`${JSON.stringify(validRegisterRow())}\n`);
     try {

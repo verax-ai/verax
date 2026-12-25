@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -222,6 +222,15 @@ function syntheticFailingCoverage(): Observation[] {
 }
 
 describe("signing coverage", () => {
+  it("has the rows of docs/STATUS.md", () => {
+    const status = readFileSync(join(root, "docs", "STATUS.md"), "utf8");
+    const table = status.split("| Record type | Algorithm | Status | Policy |\n| --- | --- | --- | --- |\n");
+    assert.equal(table.length, 2);
+    const written = table[1]!.split("\n\n")[0]!.split("\n");
+    const rows = signingCoverageMatrix().map((row) => `| ${row.recordType} | ${row.algorithm} | ${row.status} | ${row.policy} |`);
+    assert.deepEqual(written.sort(), rows.sort());
+  });
+
   it("lists direct signing sites and leaves transitive CLI callers out of the matrix", () => {
     const matrix = signingCoverageMatrix();
     const direct = findDirectSigningCalls(root);
