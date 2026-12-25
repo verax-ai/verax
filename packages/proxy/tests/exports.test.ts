@@ -94,6 +94,18 @@ const ALLOWED = new Set([
   "ALG_EDDSA",
   // verax crypto reports the payload-hash algorithm checkpointStatement writes.
   "HASH_SHA256",
+  // The SHA-512 route: verax anchor hashes, registers and checks with these, the
+  // anchor service with the same ones, and verifyLedger reads the rows back.
+  "anchorEntryHashSha512",
+  "checkpointStatementSha512",
+  "verifySha512ReceiptPair",
+  "HASH_SHA512",
+  // The service issues the pair under this label, and only where Node has ML-DSA-87.
+  "VDS_RFC9162_SHA512",
+  "mlDsa87Supported",
+  // verax crypto reports what the pair needs and the hash its proof uses.
+  "RECEIPT_SHA512_PAIR_ACCEPTANCE",
+  "RECEIPT_SHA512_PROOF_HASH",
   // verax crypto reports the COSE algorithms verifyCoseSignature accepts, in check order.
   "RECEIPT_ACCEPTANCE",
   // verax crypto reports the hash the receipt inclusion proof uses.
