@@ -112,6 +112,30 @@ const MESSAGE_TOO_LARGE = "downstream-message-too-large";
 /** Set when a child sent a message over the bound. The child is then detached. */
 type Overflow = { hit: boolean; detach: () => void };
 
+/**
+ * What the connections to a child over HTTP follow of the calls: how long one may take, and the
+ * last event id of each call still waiting.
+ */
+type Waiting = { timeoutMs: number; eventIds: Set<string> };
+
+/** The client answers a call at its own time limit. Its connection ends this much later. */
+const CONNECTION_GRACE_MS = 1_000;
+
+/** Aborts after `ms`, or with `signal`. The timer does not keep the process alive. */
+function endsAfter(ms: number, signal: AbortSignal | null | undefined): AbortSignal {
+  const end = new AbortController();
+  const stop = (): void => {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+    end.abort();
+  };
+  const timer = setTimeout(stop, ms);
+  timer.unref();
+  signal?.addEventListener("abort", stop, { once: true });
+  if (signal?.aborted) stop();
+  return end.signal;
+}
+
 function tripOverflow(overflow: Overflow): void {
   if (overflow.hit) return;
   overflow.hit = true;
@@ -747,10 +771,10 @@ async function deleteProbeSession(url: string, sessionId: string, timeoutMs: num
   }
 }
 
-function httpTransport(spec: DownstreamSpec, overflow: Overflow): StreamableHTTPClientTransport {
+function httpTransport(spec: DownstreamSpec, overflow: Overflow, waiting: Waiting): StreamableHTTPClientTransport {
   if (spec.url === undefined) throw new Error("downstream-url-invalid");
   return new StreamableHTTPClientTransport(new URL(spec.url), {
-    fetch: boundedFetch(overflow),
+    fetch: boundedFetch(overflow, waiting),
     requestInit: {
       // The child's address is the operator's document, not a place the
       // child may name. Following a redirect would rewrite that document
@@ -768,10 +792,18 @@ function httpTransport(spec: DownstreamSpec, overflow: Overflow): StreamableHTTP
  * A JSON answer is one message. On an event stream each event is one, and an
  * empty line ends it; a stream that ends its lines with a bare CR is counted
  * as a single message.
+ *
+ * A call that ran out of time is answered by the client, which leaves its request
+ * open and takes a broken event stream up again. A child that never finishes would
+ * gather a connection for every such call, so each request of a call ends with it.
  */
-function boundedFetch(overflow: Overflow): (url: string | URL, init?: RequestInit) => Promise<Response> {
+function boundedFetch(overflow: Overflow, waiting: Waiting): (url: string | URL, init?: RequestInit) => Promise<Response> {
   return async (url, init) => {
-    const res = await fetch(url, init);
+    const resumes = init?.method === "GET" ? new Headers(init.headers).get("last-event-id") : null;
+    // 405 is how a server without such a stream answers, and the client then leaves it.
+    if (resumes !== null && !waiting.eventIds.has(resumes)) return new Response(null, { status: 405 });
+    const ofCall = init?.method === "POST" || resumes !== null;
+    const res = await fetch(url, ofCall ? { ...init, signal: endsAfter(waiting.timeoutMs + CONNECTION_GRACE_MS, init?.signal) } : init);
     if (res.body === null) return res;
     // Events only where every version of the client reads events: a success
     // whose media type is exactly this. An error answer is read whole as text,
@@ -1060,8 +1092,9 @@ export async function listDownstreamOnce(
 ): Promise<{ tools: Record<string, unknown>; stderr: string }> {
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
+  const waiting: Waiting = { timeoutMs, eventIds: new Set() };
   const stderrChunks: Buffer[] = [];
-  const transport = spec.url !== undefined ? httpTransport(spec, overflow) : stdioTransport(spec, stderrChunks);
+  const transport = spec.url !== undefined ? httpTransport(spec, overflow, waiting) : stdioTransport(spec, stderrChunks);
   const client = new Client({ name: "verax-downstream-pin", version: "0.0.0" });
   overflow.detach = () => void transport.close().catch(() => undefined);
   // On stdio the client's read buffer enforces the bound and closes the child.
@@ -1110,7 +1143,8 @@ export async function openDownstream(
   }
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
-  const transport = spec.url !== undefined ? httpTransport(spec, overflow) : stdioTransport(spec);
+  const waiting: Waiting = { timeoutMs, eventIds: new Set() };
+  const transport = spec.url !== undefined ? httpTransport(spec, overflow, waiting) : stdioTransport(spec);
   const client = httpDownstreamClient();
   // Closing the transport ends every call still waiting on this child at once,
   // an event stream included, instead of at its timeout.
@@ -1160,6 +1194,7 @@ export async function openDownstream(
         // A child that sent one message over the bound is not asked again.
         if (overflow.hit) throw new DownstreamCallError(spec.prefix, childName, new Error(MESSAGE_TOO_LARGE));
         let raw: Awaited<ReturnType<Client["callTool"]>>;
+        let lastEventId: string | undefined;
         try {
           // Mutation check: stub this call and the allow test expecting
           // "pong":true from the child goes red.
@@ -1170,10 +1205,20 @@ export async function openDownstream(
               },
             },
             CallToolResultSchema,
-            { timeout: timeoutMs },
+            {
+              timeout: timeoutMs,
+              // A stream is taken up again by its last id only.
+              onresumptiontoken: (id) => {
+                if (lastEventId !== undefined) waiting.eventIds.delete(lastEventId);
+                lastEventId = id;
+                waiting.eventIds.add(id);
+              },
+            },
           );
         } catch (err) {
           throw new DownstreamCallError(spec.prefix, childName, overflow.hit ? new Error(MESSAGE_TOO_LARGE) : err);
+        } finally {
+          if (lastEventId !== undefined) waiting.eventIds.delete(lastEventId);
         }
         const result = asTextResult(raw);
         if (result.isError) {

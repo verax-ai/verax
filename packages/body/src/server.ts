@@ -913,7 +913,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
       await bumpUnauthenticated(config.stateDir);
       // The issuer signed this token, so the reason goes to its holder and to the body's own output.
       const claim = err instanceof CustomerClaimError ? err.code : null;
-      if (claim !== null) process.stderr.write(`verax: ${claim}\n`);
+      if (claim !== null) process.stderr.write(`verax: ${terminalText(claim)}\n`);
       send(res, 401, { error: claim ?? "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
     }

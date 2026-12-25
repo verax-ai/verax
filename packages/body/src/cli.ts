@@ -449,7 +449,7 @@ async function dispatchCli(
     if (refusedAsOption(stateDir, stderr)) return 64;
     const kept = actAsOwner(stateDir);
     if (kept) {
-      stderr.write(`unlock-failed:${kept}\n`);
+      stderr.write(`unlock-failed:${terminalText(kept)}\n`);
       return 1;
     }
     return runUnlock(stateDir, (s) => stderr.write(s), { force });
