@@ -131,13 +131,20 @@ function newChildCall(): ChildCall {
 /** What the client still sends when a call is over, its cancellation, gets this long. */
 const CONNECTION_GRACE_MS = 1_000;
 
-async function asChildCall<T>(send: () => Promise<T>): Promise<T> {
+/** `child.waiting` counts the calls to one child that have no answer yet. */
+async function asChildCall<T>(child: { waiting: number }, timeoutMs: number, send: () => Promise<T>): Promise<T> {
   const call = newChildCall();
+  child.waiting += 1;
   try {
     return await childCall.run(call, send);
   } finally {
-    call.over = true;
-    setTimeout(call.stop, CONNECTION_GRACE_MS).unref();
+    child.waiting -= 1;
+    // A child may answer one call on the stream of another, so this call's streams
+    // stay for the calls waiting now, and all of those are over within `timeoutMs`.
+    setTimeout(() => {
+      call.over = true;
+      setTimeout(call.stop, CONNECTION_GRACE_MS).unref();
+    }, child.waiting > 0 ? timeoutMs : 0).unref();
   }
 }
 
@@ -807,7 +814,7 @@ function httpTransport(spec: DownstreamSpec, overflow: Overflow, timeoutMs: numb
  *
  * A call that ran out of time is answered by the client, which leaves its request
  * open and takes a broken event stream up again. A child that never finishes would
- * gather a connection for every such call, so every request of a call ends with it.
+ * gather a connection for every such call, so every request of a call is ended after it.
  */
 function boundedFetch(overflow: Overflow, timeoutMs: number): (url: string | URL, init?: RequestInit) => Promise<Response> {
   return async (url, init) => {
@@ -1188,6 +1195,7 @@ export async function openDownstream(
     throw err;
   }
   const tools: DownstreamTool[] = [];
+  const child = { waiting: 0 };
   for (const tool of offered) {
     const name = prefixedName(spec.prefix, tool.name);
     const childName = tool.name;
@@ -1211,7 +1219,7 @@ export async function openDownstream(
         try {
           // Mutation check: stub this call and the allow test expecting
           // "pong":true from the child goes red.
-          raw = await asChildCall(() => client.request(
+          raw = await asChildCall(child, timeoutMs, () => client.request(
             { method: "tools/call",
               params: { name: childName, arguments: call.arguments,
                 ...(spec.effectKeyPem ? { _meta: { "io.cedulon/decision": { ref, deciderId: "verax-proxy", prefix: spec.prefix } } } : {}),

@@ -22,6 +22,7 @@ type Child = {
   breaks?: "initialize" | "tools/list";
   /** What the body answers to a request of the child's own. */
   onAnswer?: (res: ServerResponse) => void;
+  timeoutMs?: number;
 };
 
 const ATTACH: Record<string, unknown> = {
@@ -30,7 +31,7 @@ const ATTACH: Record<string, unknown> = {
 };
 
 /** A tool server on loopback that counts its open requests and answers a call the way `onCall` says. */
-async function child({ onCall, onResume, onListen, onAnswer, breaks }: Child) {
+async function child({ onCall, onResume, onListen, onAnswer, breaks, timeoutMs = TIMEOUT_MS }: Child) {
   let asked: unknown;
   const open = new Set<ServerResponse>();
   const resumed: string[] = [];
@@ -68,7 +69,7 @@ async function child({ onCall, onResume, onListen, onAnswer, breaks }: Child) {
     await new Promise((done) => server.close(done));
   });
   const { port } = server.address() as { port: number };
-  const session = await openDownstream(parseDownstreamJson(JSON.stringify({ prefix: "slow", url: `http://127.0.0.1:${port}/mcp`, timeoutMs: TIMEOUT_MS })));
+  const session = await openDownstream(parseDownstreamJson(JSON.stringify({ prefix: "slow", url: `http://127.0.0.1:${port}/mcp`, timeoutMs })));
   closers.unshift(() => session.close());
   const call = () => session.tools[0]!.fn({ name: "slow.ask", arguments: {} }, { brain: "b", scopes: new Set<string>() }, "r");
   return { call, open, resumed };
@@ -143,6 +144,20 @@ describe("a tool server behind a URL that does not finish", () => {
     assert.equal(await closesAll(slow.open), 0);
   });
 
+  it("a stream left open behind its answer is closed while more calls keep coming", async () => {
+    const streams: ServerResponse[] = [];
+    const slow = await child({
+      onCall: ({ id, res }) => {
+        streams.push(events(res));
+        setTimeout(() => res.write(event(id, text("done"))), 200);
+      },
+    });
+    const calls: Promise<unknown>[] = [];
+    for (const end = Date.now() + 2_500; Date.now() < end; await later(100)) calls.push(slow.call());
+    assert.equal(slow.open.has(streams[0]!), false);
+    await Promise.allSettled(calls);
+  });
+
   for (const breaks of ["initialize", "tools/list"] as const) {
     it(`a child whose answer to ${breaks} comes over a stream that broke is still attached`, async () => {
       const slow = await child({ breaks, onCall: ({ id, res }) => events(res).end(event(id, text("attached"))) });
@@ -165,6 +180,45 @@ describe("a tool server behind a URL that does not finish", () => {
     assert.equal(answers, 20);
     assert.equal(await closesAll(slow.open, 1), 1);
     assert.deepEqual((await slow.call()).content, text("still served").content);
+  });
+
+  for (const [how, bring] of [
+    ["comes on the stream of another call", (b: ServerResponse, answer: string) => void setTimeout(() => b.write(answer), 1_500)],
+    ["comes on the stream of another call that broke", (b: ServerResponse) => void setTimeout(() => b.end("retry: 20\nid: e1\ndata: \n\n"), 300)],
+  ] as const) {
+    it(`an answer that ${how} arrives, although that call is over`, async () => {
+      const calls: Call[] = [];
+      let late = "";
+      const slow = await child({
+        timeoutMs: 2_500,
+        onCall: (call) => {
+          calls.push(call);
+          if (calls.length < 2) return;
+          const [a, b] = calls as [Call, Call];
+          for (const { res } of calls) events(res).write(": wait\n\n");
+          late = event(a.id, text("late"));
+          a.res.write(event(b.id, text("at once")));
+          bring(b.res, late);
+        },
+        onResume: (_last, res) => events(res).end(late),
+      });
+      const said = await Promise.all([slow.call(), slow.call()]);
+      assert.deepEqual(said.map((one) => (one.content[0] as { text: string }).text).sort(), ["at once", "late"]);
+      assert.equal(await closesAll(slow.open), 0);
+    });
+  }
+
+  it("a stream taken up again without a name still brings the answer", async () => {
+    let asked: unknown;
+    const slow = await child({
+      onCall: ({ id, res }) => {
+        asked = id;
+        events(res).end("retry: 20\nid: e1\ndata: \n\n");
+      },
+      onResume: (_last, res) => events(res).end(": nothing yet\n\n"),
+      onListen: (res) => (asked === undefined ? events(res).write(": standing\n\n") : events(res).end(event(asked, text("without a name")))),
+    });
+    assert.deepEqual((await slow.call()).content, text("without a name").content);
   });
 
   it("a stream that breaks while its call still waits is taken up again, and the call gets its answer", async () => {
