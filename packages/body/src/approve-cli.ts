@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+
+import { verifyDecisionRecord } from "@cedulon/core";
 import {
   approvalDispatchArgs,
   approvePending,
@@ -13,6 +15,7 @@ import {
   loadApprovalsFromDir,
   loadPolicy,
   DISPLAY_ESCAPE_CLASS,
+  terminalText,
   type ApprovalRow,
   type Policy,
 } from "@verax-ai/proxy";
@@ -20,7 +23,7 @@ import { boundOnDisk } from "./approval-bound.ts";
 import { EX_CONFIG } from "./config.ts";
 import { heldSpend, type HeldSpend } from "./held-spend.ts";
 import { cliCodeCheckPassedAlready, defaultElevated, directoryAccess, elevatedCommandCodeRefusal, elevatedStateDirRefusal, readWindowsMachineRoots, stateDirFor, SystemToolError, unreadableSentence, windowsProgramDataRefusal, type ToolExec, type WindowsMachineRoots } from "./install.ts";
-import { loadOrCreateSigners } from "./keys.ts";
+import { assertRecordKeyTrust, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
 import { modelIdentityFromState } from "./model-pin.ts";
 
 function policyFromSnapshot(stateDir: string, policyHash: string): Policy | null {
@@ -331,12 +334,32 @@ export async function runApprove(
   }
   // The record key is the ledger's: it is read when the ledger opens, and the
   // approval itself never holds it. It is read only after the lock is taken,
-  // so a queued approval neither creates nor reads a key.
+  // so a queued approval neither creates nor reads a key. A held call was
+  // signed, so its key exists: one that is not found is not made here. An
+  // approved spend writes its effect row too, and that row is signed as well.
   let ledger: FileLedger;
+  let recordPublicKeyPem = "";
   try {
+    let effectSigner: FileLedger["effectSigner"];
     ledger = new FileLedger(stateDir, {
-      loadRecordSigner: () => loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR).recordSigner,
+      loadRecordSigner: () => {
+        const keysDir = resolveKeysDir(stateDir, env.VERAX_KEYS_DIR);
+        if (!existsSync(join(keysDir, "record.private.pem"))) {
+          throw new Error(
+            `record-key-missing: ${terminalText(keysDir)} holds no record key. If the body keeps its keys in another directory, set VERAX_KEYS_DIR to it, as verax.env does.`,
+          );
+        }
+        const signers = loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR);
+        recordPublicKeyPem = assertRecordKeyTrust({
+          stateDir,
+          ...(env.VERAX_KEYS_DIR !== undefined ? { keysDir: env.VERAX_KEYS_DIR } : {}),
+          recordSigner: signers.recordSigner,
+        });
+        effectSigner = signers.effectSigner;
+        return signers.recordSigner;
+      },
     });
+    ledger.effectSigner = effectSigner;
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.startsWith("ledger-locked")) {
@@ -354,6 +377,10 @@ export async function runApprove(
     if (!defer) {
       writeErr("approve-unknown-ref\n");
       return 78;
+    }
+    if (!verifyDecisionRecord(defer, recordPublicKeyPem)) {
+      writeErr("approve-record-key-mismatch: the record key here did not sign this hold, so nothing was approved\n");
+      return 1;
     }
     const policy = policyForApprove(stateDir, defer.claims.policyHash, env, isElevated);
     const waitingSubject = rows.find((row) => row.ref === ref)?.subject;

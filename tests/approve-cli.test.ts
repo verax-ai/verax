@@ -1,12 +1,13 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy } from "@verax-ai/proxy";
+import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy, verifyLedger } from "@verax-ai/proxy";
 import { resolveApproveRef, runApprove } from "../packages/body/src/approve-cli.ts";
 import { defaultElevated } from "../packages/body/src/install.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
@@ -434,6 +435,109 @@ describe("verax approve CLI", () => {
       noRecs.some((rec) => rec.claims.decision === "allow"),
       false,
     );
+  });
+
+  describe("with the body stopped", () => {
+    const spendPolicy = {
+      version: 1,
+      default: "deny",
+      approvalTtlMs: 86_400_000,
+      rules: [
+        {
+          id: "spend",
+          tool: "spend",
+          requires: ["verax:pay"],
+          mode: "approve",
+          text: "A payment is held for an operator.",
+          spend: { maxAmountMinor: 5000, currency: "USD", payees: ["sample-merchant"], dailyMaxMinor: 10_000 },
+        },
+      ],
+    };
+    /** A held spend, written the way the body writes it, with its keys in `keysDir` or in the state directory. */
+    const holdSpend = async (keysDir?: string) => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-approve-stopped-"));
+      persistPolicySnapshot(dir, loadPolicy(spendPolicy).hash, spendPolicy);
+      const signers = loadOrCreateSigners(dir, keysDir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
+      const proxy = createProxy({
+        policy: loadPolicy(spendPolicy),
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => Date.now(),
+        nonce: () => "d-spend",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call(
+        {
+          name: "spend",
+          arguments: { amountMinor: 100, currency: "USD", payee: "sample-merchant", reference: "demo-1", _ref: "d-spend" },
+        },
+        { brain: "brain-1", scopes: new Set(["verax:pay"]) },
+      );
+      await ledger.close();
+      return { dir, signers };
+    };
+    const approve = async (dir: string, env: NodeJS.ProcessEnv = {}) => {
+      const err: string[] = [];
+      const code = await runApprove(
+        ["approve", dir, "d-spend"],
+        (s) => err.push(s),
+        () => undefined,
+        { isTTY: true, ask: async () => "100" },
+        { elevated: () => false, env },
+      );
+      return { code, err: err.join("") };
+    };
+    const allows = (dir: string) =>
+      readFileSync(join(dir, "decisions.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line !== "" && (JSON.parse(line) as { claims: { decision: string } }).claims.decision === "allow").length;
+
+    it("an approved spend leaves a ledger that verifies", async () => {
+      const { dir, signers } = await holdSpend();
+      assert.deepEqual(await approve(dir), { code: 0, err: "" });
+      const result = await verifyLedger(dir, {
+        publicKeyPem: signers.recordSigner.publicKeyPem,
+        effectPublicKeyPem: signers.effectSigner.publicKeyPem,
+      });
+      assert.deepEqual(result.problems, []);
+      assert.equal(result.ok, true);
+    });
+
+    it("keys in a directory of their own: used when it is named, refused and not made anew when it is not", async () => {
+      const keysDir = join(mkdtempSync(join(tmpdir(), "verax-approve-keys-")), "k");
+      const { dir, signers } = await holdSpend(keysDir);
+      const blind = await approve(dir);
+      assert.equal(blind.code, 1);
+      assert.match(blind.err, /VERAX_KEYS_DIR/);
+      assert.equal(existsSync(join(dir, "keys")), false);
+      assert.equal(allows(dir), 0);
+      assert.deepEqual(await approve(dir, { VERAX_KEYS_DIR: keysDir }), { code: 0, err: "" });
+      const result = await verifyLedger(dir, {
+        publicKeyPem: signers.recordSigner.publicKeyPem,
+        effectPublicKeyPem: signers.effectSigner.publicKeyPem,
+      });
+      assert.deepEqual(result.problems, []);
+    });
+
+    it("refuses with a record key that did not sign the hold", async () => {
+      const { dir } = await holdSpend();
+      rmSync(join(dir, "keys"), { recursive: true });
+      loadOrCreateSigners(dir);
+      const other = await approve(dir);
+      assert.equal(other.code, 1);
+      assert.match(other.err, /approve-record-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    it("refuses when the record key files are of two different keys", async () => {
+      const { dir } = await holdSpend();
+      writeFileSync(join(dir, "keys", "record.public.pem"), generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
+      const mixed = await approve(dir);
+      assert.equal(mixed.code, 1);
+      assert.match(mixed.err, /record-public-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
   });
 
   it("checks the amount before queueing while the ledger stays locked", async () => {
