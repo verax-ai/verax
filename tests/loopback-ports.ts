@@ -1,5 +1,6 @@
 /** Taking and finding ports on the two loopback addresses, for the tests that open a listener on both. */
-import { createServer, type AddressInfo, type Server } from "node:net";
+import { randomInt } from "node:crypto";
+import { createServer, type Server } from "node:net";
 
 import { noIpv6Loopback } from "../packages/body/src/loopback.ts";
 
@@ -27,16 +28,24 @@ const hasIpv6 = await bind(0, V6).then(
 export const noV6 = hasIpv6 ? false : "this host has no IPv6 loopback";
 export const LOOPBACKS: readonly string[] = hasIpv6 ? [V4, V6] : [V4];
 
-/** A port that was free a moment ago on both addresses, or on 127.0.0.1 where that is the only one. */
+/**
+ * A port that was free a moment ago on both addresses, or on 127.0.0.1 where that is the only one. It is below the
+ * ports that a system hands out for port 0 (from 32768 on Linux, 49152 on Windows and macOS): one of those can go to
+ * another test between this look and the use.
+ */
 export async function freePort(...besides: number[]): Promise<number> {
-  for (let tries = 0; tries < 20; tries += 1) {
-    const v4 = await bind(0, V4);
-    const { port } = v4.address() as AddressInfo;
-    const v6 = hasIpv6 ? await bind(port, V6).catch(() => null) : undefined;
-    await release(v4);
-    if (v6 === null) continue;
-    if (v6) await release(v6);
-    if (!besides.includes(port)) return port;
+  for (let tries = 0; tries < 50; tries += 1) {
+    const port = randomInt(20_000, 32_000);
+    if (besides.includes(port)) continue;
+    const taken: Server[] = [];
+    try {
+      for (const host of LOOPBACKS) taken.push(await bind(port, host));
+      return port;
+    } catch {
+      // In use, or held back by the system.
+    } finally {
+      for (const server of taken) await release(server);
+    }
   }
   throw new Error("no port is free on both loopbacks");
 }

@@ -2,7 +2,6 @@ import { strict as assert } from "node:assert";
 import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
-import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -25,25 +24,10 @@ import {
   type DesktopHooks,
 } from "../src/desktop.ts";
 import { CREDENTIALS_FILE } from "../src/operator-credentials.ts";
+import { freePort } from "../../../tests/loopback-ports.ts";
 
 /** What the spawn hook hands back; named through the hook so this file does not import the process module. */
 type SpawnedChild = ReturnType<NonNullable<DesktopHooks["spawn"]>>;
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createNetServer();
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close(() => reject(new Error("free-port")));
-        return;
-      }
-      const port = addr.port;
-      server.close(() => resolve(port));
-    });
-    server.once("error", reject);
-  });
-}
 
 function stateWithLock(pid: number, port?: number): string {
   const dir = mkdtempSync(join(tmpdir(), "verax-desktop-mode-"));
@@ -613,7 +597,7 @@ describe("verax desktop body launch", () => {
     let bodyEnv: NodeJS.ProcessEnv | undefined;
     const sid = "S-1-5-21-1";
     try {
-      const [issuerPort, bodyPort, panelPort] = await Promise.all([freePort(), freePort(), freePort()]);
+      const [issuerPort, bodyPort, panelPort] = [await freePort(), await freePort(), await freePort()];
       const code = await runDesktop(
         { stateDir: dir, issuerPort, bodyPort, panelPort, browser: "fake-browser.mjs" },
         (line) => err.push(line),
