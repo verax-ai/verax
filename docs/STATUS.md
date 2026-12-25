@@ -1915,9 +1915,7 @@ The static scanner in `tests/signing-coverage-scan.ts` still lists
 direct signing sites, and its 17-form fixtures still run. Every scanned
 direct site must be observed in the unit run, or appear in
 `tests/signing-observe-unreached.ts` with the reason no test reaches it.
-The current Node 24 run covers all 26 scanned direct sites once the
-matrix is regenerated with `anchor-receipt-sha512`. Transitive
-CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
+Transitive CLI callers (`main`, `runCli`, `dispatchCli`) are not producing sites.
 `packages/body/src/desktop.ts` removes `NODE_OPTIONS` from desktop
 children on purpose, so the observation preload does not run there.
 `static-site-unobserved` catches a new signing site that the static
@@ -1928,7 +1926,7 @@ only in a process without the preload.
 
 After the unit files finish, `tests/signing-observe-final.ts` compares
 the matrix with the observations both ways. Node 22 stops the ML-DSA
-probe at key generation, so `crypto-inventory.ts:317` is not observed
+probe at key generation, so `probeSign` in `crypto-inventory.ts` is not observed
 there, and Node 22 does not name the ML-DSA-87 key type, so
 `issueReceiptPair` refuses before signing and `anchor-receipt-sha512`
 is not observed there either; both differences are listed in
