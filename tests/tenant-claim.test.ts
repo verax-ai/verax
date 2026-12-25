@@ -98,8 +98,9 @@ describe("the claim that names the customer", () => {
   });
 
   test("null and an empty text name no customer", async () => {
+    assert.equal((await put({ sub: "plain" }, "of-plain")).status, 200);
     for (const claims of [{ tenant: null }, { tenant: "" }, { org: null }, { tenant: null, org: "" }]) {
-      assert.match((await ask({ sub: "kept", ...claims }, "memory.get", { id: "of-kept" })).text, /kept by of-kept/, JSON.stringify(claims));
+      assert.match((await ask({ sub: "plain", ...claims }, "memory.get", { id: "of-plain" })).text, /kept by of-plain/, JSON.stringify(claims));
     }
   });
 });
