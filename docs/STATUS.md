@@ -1727,8 +1727,8 @@ others still verifies.
 
 A name of more than 1,024 bytes in UTF-8 is now refused as `tool-name-too-long`, unless
 something that is looked at earlier, such as the halt switch, has already refused the call
-under its own word. In each of these cases the record says `tool-name-too-long` in place
-of the name, and its `requestHash` still covers the name. Before a signed decision record
+under its own word. The record says `tool-name-too-long` in place of the name, or `tool`
+if the name held a canary, and its `requestHash` still covers the name. Before a signed decision record
 is written, the body also checks that its own reader can decode it, and does not write one
 it cannot: such a call does not run and gets an error.
 
