@@ -660,13 +660,15 @@ path on Linux, `sudo stat -f '%u %Su'` on macOS. Do the same for the directories
   it: a service that cannot read its keys does not start.
 - It has the name of another account, or you cannot rule out that another account had
   the number for a time: that account could read the keys and change the records, the
-  rules and the settings. Do not use any of these directories again. Move them, as they
-  are, into a directory that only root can enter, and keep them as evidence:
-  `sudo mkdir -m 700 /root/verax-old`, then `sudo mv` with the path. Then install without
-  them, which makes new keys. Tell whoever verifies your records that the old keys are
-  not to be trusted from the time of that uninstall. Replace the passwords and tokens
-  that `verax.env` and the files it names held, and do not copy old settings without
-  reading them.
+  rules and the settings. Do not use any of these directories again. Keep them as
+  evidence, with the owner and the times they have now: move each into a directory that
+  only root can enter, on the same disk. For the state directory that is
+  `sudo mkdir -m 700 /var/lib/verax-old` and `sudo mv /var/lib/verax /var/lib/verax-old/`
+  on Linux; on macOS the same beside it, in `/Library/Application Support`. Then install
+  without them, which makes new keys. Tell whoever verifies your records that the old
+  keys are not to be trusted from the time of that uninstall. Replace the passwords and
+  tokens that `verax.env` and the files it names held, and do not copy old settings
+  without reading them.
 
 `verax uninstall --keep-state` stops the service and leaves the state directory.
 On Windows it keeps `verax-svc`. On Linux and macOS it keeps `verax` / `_verax`

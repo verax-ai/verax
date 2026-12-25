@@ -2916,11 +2916,10 @@ function unitText(nodeBin: string, cliBin: string, envFile: string, stateDir: st
 }
 
 const UPGRADE_NOTES = "https://github.com/verax-ai/verax/blob/main/docs/STATUS.md#upgrading-an-installed-service";
-function namelessUidHint(dir: string, owner: string | undefined): string {
-  if (owner !== undefined && /^[0-9]+$/.test(owner)) {
-    return `. If this directory is from a previous Verax and no other account has had its user number since, run chown -R root ${shQuoted(dir)}, then the same command. If one may have had it, read ${UPGRADE_NOTES} first`;
-  }
-  return owner === undefined || owner === "" ? "" : `. If this directory is from a previous Verax, another account got its user number and could read its keys. Read ${UPGRADE_NOTES} first`;
+/** The state directory an older `uninstall --keep-state` left. macOS gives a number only, so both systems get one sentence. */
+function keptStateHint(owner: string | undefined): string {
+  if (owner === undefined || owner === "" || owner === "0") return "";
+  return `. If this directory is from a previous Verax, another account may have had its user number since. Read ${UPGRADE_NOTES} before you change its owner or install`;
 }
 
 function darwinRefuses(
@@ -2933,7 +2932,7 @@ function darwinRefuses(
   if (fact.symlink) return fail(EX_CONFIG, `refusing: ${dir} is a symlink`);
   if (fact.exists && !markerExists) {
     if (force && fact.ownerUid === 0) return null;
-    return fail(EX_CONFIG, `refusing: ${dir} was not created by verax install${namelessUidHint(dir, fact.ownerUid?.toString())}`);
+    return fail(EX_CONFIG, `refusing: ${dir} was not created by verax install${keptStateHint(fact.ownerUid?.toString())}`);
   }
   return null;
 }
@@ -2942,7 +2941,7 @@ function linuxOwnedByUs(fact: { exists: boolean; symlink: boolean; owner: string
   if (!fact) return null;
   if (fact.symlink) return fail(EX_CONFIG, `refusing: ${dir} is a symlink`);
   if (fact.exists && fact.owner !== "root" && fact.owner !== "verax") {
-    return fail(EX_CONFIG, `refusing: ${dir} is not owned by root or verax${namelessUidHint(dir, fact.owner)}`);
+    return fail(EX_CONFIG, `refusing: ${dir} is not owned by root or verax${keptStateHint(fact.owner)}`);
   }
   return null;
 }

@@ -1537,7 +1537,7 @@ for (const platform of ["linux", "darwin"] as const) {
         on.setOwnerName("UNKNOWN");
         const nobody = await on.run("install", "--force");
         assert.deepEqual([nobody.code, on.digest() === was], [78, true], nobody.err);
-        assert.match(nobody.err, /run chown -R root /);
+        assert.match(nobody.err, /another account may have had its user number since/);
       } finally {
         on.close();
       }
@@ -1629,30 +1629,23 @@ describe("linux keep-state and leftovers", () => {
     }
   });
 
-  it("a nameless uid on a leftover state dir names chown -R root", () => {
-    const plan = planInstall("linux", linuxEnv, {
-      ...linuxOpts,
-      force: true,
-      stateExists: true,
-      linuxState: { exists: true, symlink: false, owner: "999" },
-    });
-    if (plan.ok) throw new Error("accepted a nameless owner");
-    assert.match(plan.message, /not owned by root or verax/);
-    assert.match(plan.message, /no other account has had its user number since, run chown -R root/);
-    assert.match(plan.message, /#upgrading-an-installed-service/);
-  });
-
-  it("a kept state directory that another account owns is not to be taken back, and the refusal says where to read", () => {
-    const plan = planInstall("linux", linuxEnv, {
-      ...linuxOpts,
-      force: true,
-      stateExists: true,
-      linuxState: { exists: true, symlink: false, owner: "somebody" },
-    });
-    if (plan.ok) throw new Error("accepted the directory of another account");
-    assert.match(plan.message, /another account got its user number and could read its keys/);
-    assert.match(plan.message, /#upgrading-an-installed-service/);
-    assert.doesNotMatch(plan.message, /chown/);
+  it("a kept state directory of a number or of another account is refused with the notes to read, on Linux and macOS", () => {
+    const refusal = (plan: ReturnType<typeof planInstall>): string => {
+      if (plan.ok) throw new Error("accepted a directory that is not ours");
+      return plan.message;
+    };
+    const said = [
+      ...["999", "somebody"].map((owner) =>
+        refusal(planInstall("linux", linuxEnv, { ...linuxOpts, force: true, stateExists: true, linuxState: { exists: true, symlink: false, owner } })),
+      ),
+      refusal(planInstall("darwin", darwinEnv, { ...darwinOpts, force: true, stateExists: true, darwinState: { exists: true, symlink: false, ownerUid: 301 } })),
+    ];
+    for (const message of said) {
+      assert.match(message, /another account may have had its user number since\. Read \S+#upgrading-an-installed-service before you change its owner/);
+      assert.doesNotMatch(message, /chown/);
+    }
+    const ours = refusal(planInstall("darwin", darwinEnv, { ...darwinOpts, stateExists: true, darwinState: { exists: true, symlink: false, ownerUid: 0 } }));
+    assert.match(ours, /was not created by verax install$/m);
   });
 
   it("an account whose uid no longer matches the marker is not ours", () => {
