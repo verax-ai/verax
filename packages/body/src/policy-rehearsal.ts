@@ -122,6 +122,9 @@ function word(decision: "allow" | "deny" | "defer"): "allow" | "deny" | "held" {
 function outsidePolicy(reason: string): string {
   if (reason === "halted") return "a halt is not a policy decision";
   if (reason === "ledger-disk-low") return "a disk refusal depends on free space the record does not keep";
+  if (reason === "bearer-revoked" || reason === "bearer-expired" || reason === "revocation-unreadable") {
+    return "the caller's token no longer held, which is not a policy decision";
+  }
   if (reason === "rate-limited" || reason === "daily-limited") {
     return "a rate or daily refusal depends on counters the record does not keep";
   }

@@ -889,7 +889,11 @@ export function createProxy(deps: ProxyDeps) {
     approvals,
     inputsLog,
     syncControlRecords,
-    async call(call: ToolCall, principal: Principal): Promise<ToolResult> {
+    /**
+     * `credentialRefusal` names why the caller's credential no longer holds, or is null while it does.
+     * It is asked when the call's turn comes: the door looked once, for a whole batch.
+     */
+    async call(call: ToolCall, principal: Principal, credentialRefusal?: () => string | null): Promise<ToolResult> {
       if (stateDir) {
         // Halt (file or process flag) is checked before the queue can authorize
         // a spend or any other pending tool. approvePending uses the same gate.
@@ -956,6 +960,29 @@ export function createProxy(deps: ProxyDeps) {
           timestampMs,
         });
         return denied("halted", ref);
+      }
+      async function denyUnrun(reasonCode: string): Promise<ToolResult> {
+        const ref = deps.nonce();
+        await writeRecordOrUnrecorded({
+          profile,
+          decision: "deny",
+          reasonCode,
+          ref,
+          requestHash,
+          inputs: preMetaInputs,
+          effectHash: null,
+          subject: call.name,
+          timestampMs,
+        });
+        return denied(reasonCode, ref);
+      }
+      async function denyIfCredentialGone(): Promise<ToolResult | null> {
+        const reasonCode = credentialRefusal?.() ?? null;
+        return reasonCode === null ? null : await denyUnrun(reasonCode);
+      }
+      async function denyIfDiskLow(): Promise<ToolResult | null> {
+        if (!stateDir || diskProbe.freeBytes(stateDir) >= deps.policy.limits.diskFreeBytes) return null;
+        return await denyUnrun("ledger-disk-low");
       }
       async function denyIfModelChanged(inputs: DecisionInputs, checked?: ModelIdentity | null): Promise<ToolResult | null> {
         const view = checked !== undefined ? checked : await deps.modelIdentity?.(principal.brain);
@@ -1069,20 +1096,9 @@ export function createProxy(deps: ProxyDeps) {
         const halted = await denyIfHalted();
         if (halted) return halted;
       }
-      if (stateDir && diskProbe.freeBytes(stateDir) < deps.policy.limits.diskFreeBytes) {
-        const ref = deps.nonce();
-        await writeRecordOrUnrecorded({
-          profile,
-          decision: "deny",
-          reasonCode: "ledger-disk-low",
-          ref,
-          requestHash,
-          inputs: preMetaInputs,
-          effectHash: null,
-          subject: call.name,
-          timestampMs,
-        });
-        return denied("ledger-disk-low", ref);
+      {
+        const full = await denyIfDiskLow();
+        if (full) return full;
       }
       const given = readRef(call.arguments);
       const labelled = sessionTool(dispatched.name);
@@ -1093,10 +1109,11 @@ export function createProxy(deps: ProxyDeps) {
         if (stateDir) await syncControlRecords();
         // The replay already ran outside this queue. The clear file writes, so it stays here.
         if (labelled) await applySessionClears();
-        // A call that waited here behind another admission reads the halt flag again.
-        {
-          const halted = await denyIfHalted();
-          if (halted) return { kind: "done", result: halted };
+        // A call that waited here behind another admission reads the halt flag again,
+        // and with it whether its credential and the disk still hold.
+        for (const check of [denyIfHalted, denyIfCredentialGone, denyIfDiskLow]) {
+          const refused = await check();
+          if (refused) return { kind: "done", result: refused };
         }
         {
           const caught = await denyIfCanary();

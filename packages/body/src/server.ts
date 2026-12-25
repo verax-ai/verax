@@ -277,10 +277,19 @@ export function loopbackHostDecision(hostHeader: string | undefined, bindPort: n
  * and the body has since arrived. A missing `exp` is dead too.
  */
 export function bearerStillLive(payload: { jti?: unknown; exp?: unknown }, stateDir: string): boolean {
+  return bearerRefusal(payload, stateDir) === null;
+}
+
+/** Why a bearer that verified no longer holds. The word goes into the signed deny of a call that waited. */
+function bearerRefusal(
+  payload: { jti?: unknown; exp?: unknown },
+  stateDir: string,
+): "bearer-revoked" | "revocation-unreadable" | "bearer-expired" | null {
   const jti = typeof payload.jti === "string" ? payload.jti : "";
-  if (jti === "" || isRevokedJti(stateDir, jti)) return false;
-  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) return false;
-  return payload.exp * 1000 > Date.now();
+  const refusal = jti === "" ? "revoked" : revocationRefusal(stateDir, jti);
+  if (refusal !== null) return refusal === "revoked" ? "bearer-revoked" : refusal;
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) return "bearer-expired";
+  return payload.exp * 1000 > Date.now() ? null : "bearer-expired";
 }
 
 function isProtectedResourcePath(pathname: string, audience: string): boolean {
@@ -697,6 +706,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
             ...(typeof bag.org === "string" ? { org: bag.org } : {}),
             ...(typeof bag.jti === "string" ? { jti: bag.jti } : {}),
           },
+          () => bearerRefusal(bag, config.stateDir),
         );
       } catch (err) {
         if (err instanceof LedgerDenyUnrecorded) {
@@ -1074,6 +1084,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
                     ...(verified.principal.tenant ? { tenant: verified.principal.tenant } : {}),
                     ...(verified.principal.org ? { org: verified.principal.org } : {}),
                     ...(typeof verified.payload.jti === "string" ? { jti: verified.payload.jti } : {}),
+                    exp: verified.payload.exp,
                   },
                 },
               }),

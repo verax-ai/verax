@@ -556,7 +556,9 @@ true.
 - Witness: `verax witness` signs effect rows from a second process and writes
   durable checkpoints; without it the witness class stays `self`.
 - Halt and revoke: `verax halt` turns every further call into a signed deny;
-  a revoked token id is refused before any record is written.
+  a request with a revoked token id is refused before any record is written.
+  A call that was already waiting in the body when its token was revoked or
+  ran out gets a signed deny and does not run.
 - Reconcile: `verax reconcile` matches recorded spends against a card
   statement export and names the matched, ghost and authorized-but-unpaid
   rows.
