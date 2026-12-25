@@ -436,7 +436,7 @@ export function Observatory({
         <h2>{copy["rail.ledger.agents"]}</h2>
         {brains.length === 0 ? <p className="muted">{copy.disconnected}</p> : (
           <ul className="rail-ledger" data-testid="rail-ledger-agents">
-            {brains.map((b) => <li key={b}>{b}</li>)}
+            {brains.map((b) => <li key={b}>{shownText(b)}</li>)}
           </ul>
         )}
         {/* The roster is a document the body serves, not a measurement: its
@@ -984,7 +984,7 @@ function AgentsTable({
                 {open
                   ? group.rows.map((row) => (
                       <tr key={row.brain} className={waits !== null && waits(row.brain) > 0 ? "agent-row has-pending" : "agent-row"}>
-                        <td>{row.roster?.label ?? row.brain}</td>
+                        <td>{row.roster?.label ?? shownText(row.brain)}</td>
                         <td>{row.roster?.group ?? ""}</td>
                         <td>{stateWord(row)}</td>
                         <td>{row.decisions}</td>
@@ -1153,7 +1153,7 @@ function DetailPane({
               show is the thing this screen exists to replace. */}
           <h3>{copy["question.did"]}</h3>
           <p>
-            {action.record.claims.subject} · {shortHash(action.record.claims.ref)}
+            {shownText(action.record.claims.subject)} · {shortHash(action.record.claims.ref)}
           </p>
           {spend ? (
             <section className="spend-fields" data-testid="spend-fields">
@@ -1207,8 +1207,8 @@ function DetailPane({
             </p>
           ) : inputs ? (
             <p>
-              {inputs.principal.brain} · {inputs.principal.scopes.join(", ")} ·{" "}
-              {inputs.inputs.map((i) => `${i.id} ${shortHash(i.versionHash)} ${i.validFromMs}–${i.validUntilMs}`).join("; ") || copy["inputs.none"]}
+              {shownText(inputs.principal.brain)} · {shownText(inputs.principal.scopes.join(", "))} ·{" "}
+              {inputs.inputs.map((i) => `${shownText(i.id)} ${shortHash(i.versionHash)} ${i.validFromMs}–${i.validUntilMs}`).join("; ") || copy["inputs.none"]}
             </p>
           ) : (
             <p className="muted">{copy.disconnected}</p>

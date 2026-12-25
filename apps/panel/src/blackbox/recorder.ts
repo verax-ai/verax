@@ -1,5 +1,6 @@
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { approvalForRef } from "../records/approval-state.ts";
+import { shownText } from "../records/shown-text.ts";
 
 /**
  * The black box reads the ledger the way a flight recorder is read after an
@@ -145,7 +146,7 @@ export function chainFor(
 ): ChainLink[] {
   const c = action.record.claims;
   const links: ChainLink[] = [
-    { id: "request", state: "done", say: "request", detail: `${c.subject} / ${brainOf(action)}`, code: short(c.requestHash) },
+    { id: "request", state: "done", say: "request", detail: `${shownText(c.subject)} / ${shownText(brainOf(action))}`, code: short(c.requestHash) },
   ];
 
   if (action.rule === null) links.push({ id: "rule", state: "missing", say: "rule.none", detail: null, code: short(c.policyHash) });
@@ -206,7 +207,8 @@ export function chainFor(
 }
 
 function who(approver: { id: string; via?: string }): string {
-  return approver.via ? `${approver.id} / ${approver.via}` : approver.id;
+  const id = shownText(approver.id);
+  return approver.via ? `${id} / ${approver.via}` : id;
 }
 
 export type RecordHealth = {

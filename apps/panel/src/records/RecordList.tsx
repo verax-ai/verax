@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { panelCopy } from "../copy.ts";
 import { SampleLink } from "./SampleLink.tsx";
 import { fillCopy } from "../fill.ts";
+import { shownText } from "./shown-text.ts";
 import type { ReconcileCardReport } from "../ReconcileCard.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { filterActions, filterActive, type RecordFilter } from "./filter.ts";
@@ -89,7 +90,7 @@ export function RecordList({
   const source = [
     brains.length === 0
       ? copy["records.source.noAgents"]
-      : fillCopy(copy["records.source.agents"], { agents: brains.join(", ") }),
+      : fillCopy(copy["records.source.agents"], { agents: brains.map((b) => shownText(b)).join(", ") }),
     copy["records.source.noProjects"],
   ].join(" · ");
   return (
@@ -108,7 +109,7 @@ export function RecordList({
               <option value="">{copy["records.filter.agent.all"]}</option>
               {brains.map((b) => (
                 <option key={b} value={b}>
-                  {b}
+                  {shownText(b)}
                 </option>
               ))}
             </select>
@@ -119,7 +120,7 @@ export function RecordList({
               <option value="">{copy["records.filter.tool.all"]}</option>
               {tools.map((t) => (
                 <option key={t} value={t}>
-                  {t}
+                  {shownText(t)}
                 </option>
               ))}
             </select>

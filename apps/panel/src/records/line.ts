@@ -69,7 +69,7 @@ function asked(action: RailAction, approvals: readonly PendingApproval[], lang: 
     const money = formatMinor(snap.amount, snap.currency, lang);
     return money !== null ? `${subject} ${money} → ${payee}` : `${subject} → ${payee}`;
   }
-  return subject;
+  return shownText(subject);
 }
 
 export function recordLine(
