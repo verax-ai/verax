@@ -1724,17 +1724,17 @@ Guard: `queued-calls`.
 `verax approve` also works while the body is not running. Up to 0.13.1 it then
 signed the allow with the record key, but did not give the ledger the key for effect
 rows. The effect row of an approved `spend` had no signature, and from then on
-`verax verify` answered
-`NOT VERIFIED` for that ledger. The effect row is now signed too. A ledger that already
-holds such a row stays `NOT VERIFIED`; no version repairs it, because that would mean
-writing a signed row again. The allow of that spend is signed, and still verifies.
+`verax verify` answered `NOT VERIFIED` for that ledger. The effect row is now signed
+too. Verax does not repair an unsigned effect row that is already there: that ledger
+stays `NOT VERIFIED`. The allow of that spend is signed and can still be verified with
+the record key that signed it.
 
 With the body stopped, `verax approve` now also stops, and approves nothing, when:
 
 - there is no record key where it looks (`record-key-missing`). When none of the four
   key files was there, it used to make new ones and sign with them. If the body keeps
-  its keys in another directory, set
-  `VERAX_KEYS_DIR` for the command too, as `verax.env` does;
+  its keys outside `<stateDir>/keys`, set `VERAX_KEYS_DIR` to the same directory for
+  the command;
 - the two record key files are of different keys (`record-public-key-mismatch`);
 - the record key did not sign the hold, or another line under its ref
   (`approve-record-key-mismatch`);
@@ -1744,10 +1744,12 @@ With the body stopped, `verax approve` now also stops, and approves nothing, whe
 A held `spend` whose row names the rule of another tool is refused as `rule-missing`,
 with the body running or not: the daily cap is that of the rule for `spend`.
 
-Verax has no command that changes the record key. When the key files are replaced and
-the body goes on in the same state directory, `verax verify` answers `NOT VERIFIED` with
-the old key and with the new one, and neither the start nor `verax doctor` warns of it.
-To use new keys, start a new state directory and keep the old one with its public keys.
+Verax has no command that changes the record key. When all four key files are replaced
+and the body goes on writing in the same state directory, `verax verify` answers
+`NOT VERIFIED` with the old keys and with the new ones. By default neither the start nor
+`verax doctor` looks at whether the record key is still the one that signed the earlier
+records. To use new keys, start a new state directory and keep the old one with its
+public keys.
 
 ## The length of a tool name — since 0.14.0
 

@@ -616,7 +616,8 @@ describe("verax approve CLI", () => {
       const { dir } = await holdSpend();
       const row = loadApprovalsFromDir(dir).find((r) => r.ref === "d-spend")!;
       // One on this UTC day and one on the next: midnight may fall between here and the approval.
-      for (const [ref, approvedAtMs] of [["d-today", Date.now()], ["d-next", Date.now() + 86_400_000]] as const) {
+      const now = Date.now();
+      for (const [ref, approvedAtMs] of [["d-today", now], ["d-next", now + 86_400_000]] as const) {
         const spent = { ...row, ref, status: "approved", approvedAtMs, args: { ...row.args, amountMinor: 9_950 } };
         appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(spent)}\n`);
       }

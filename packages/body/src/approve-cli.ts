@@ -360,7 +360,7 @@ export async function runApprove(
         const keysDir = resolveKeysDir(stateDir, env.VERAX_KEYS_DIR);
         if (!existsSync(join(keysDir, "record.private.pem"))) {
           throw new Error(
-            `record-key-missing: ${terminalText(keysDir)} holds no record key. If the body keeps its keys in another directory, set VERAX_KEYS_DIR to it, as verax.env does.`,
+            `record-key-missing: ${terminalText(keysDir)} holds no record key. If the body keeps its keys in another directory, set VERAX_KEYS_DIR to it.`,
           );
         }
         const signers = loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR);
