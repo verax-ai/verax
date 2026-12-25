@@ -217,6 +217,13 @@ describe("token revocations in the ledger", () => {
         "verax-proxy: revoke skipped revoked-jti.jsonl:2\n",
         "verax-proxy: revoke not recorded revoked-jti.jsonl:3: the id is longer than 256 characters\n",
       ]);
+
+      // The next sync reads the same lines again and has nothing new to say about them.
+      const before = said.mock.callCount();
+      revokeLine(dir, { jti: "ok-2", by: "op" });
+      await proxy.syncControlRecords();
+      assert.deepEqual((await revokes(ledger, dir)).map((row) => row.jti), ["ok-1", "ok-2"]);
+      assert.deepEqual(said.mock.calls.slice(before).map((call) => String(call.arguments[0])).filter((line) => line.includes("revoke")), []);
     } finally {
       said.mock.restore();
       ledger.close();

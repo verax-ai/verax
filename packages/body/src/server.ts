@@ -36,7 +36,7 @@ import {
   type AuditRequest,
 } from "./audit-handlers.ts";
 import { LedgerDenyUnrecorded, terminalText } from "@verax-ai/proxy";
-import { createVerifier, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
+import { createVerifier, CustomerClaimError, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
 import { bumpMetric, bumpUnauthenticated } from "./metrics.ts";
 import { isRevokedJti, revocationRefusal } from "./revoke.ts";
 import { canonicalizeDirPath, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
@@ -905,13 +905,16 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
     let verified: Awaited<ReturnType<typeof verify>>;
     try {
       verified = await verify(token);
-    } catch {
+    } catch (err) {
       retainCarried = false;
       carried = undefined;
       carriedTooLarge = false;
       await stopBufferingBody(req, res);
       await bumpUnauthenticated(config.stateDir);
-      send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
+      // The issuer signed this token, so the reason goes to its holder and to the body's own output.
+      const claim = err instanceof CustomerClaimError ? err.code : null;
+      if (claim !== null) process.stderr.write(`verax: ${claim}\n`);
+      send(res, 401, { error: claim ?? "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
     }
     const jti = typeof verified.payload.jti === "string" ? verified.payload.jti : "";

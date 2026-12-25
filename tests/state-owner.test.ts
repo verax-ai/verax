@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir, userInfo } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, describe, it, type TestContext } from "node:test";
 
@@ -148,6 +149,23 @@ describe("a command in a state directory of another account", () => {
 
   it("the record names the account that typed the command", () => {
     assert.equal(invokedBy(), userInfo().username);
+  });
+
+  it("and still names it after the command became the owner", async (t: TestContext) => {
+    const dir = temp();
+    const as = root({ [basename(dir)]: service });
+    const real = userInfo();
+    const seen = t.mock.method(os, "userInfo", () => ({ ...real, username: as.sys.getuid?.() === 0 ? "root" : "verax-svc" }));
+    syncBuiltinESMExports();
+    t.after(() => {
+      seen.mock.restore();
+      syncBuiltinESMExports();
+    });
+    // A module of its own: the one above has already been asked.
+    const fresh = (await import(`../packages/body/src/state-owner.ts?${basename(dir)}`)) as { actAsOwner: typeof actAsOwner; invokedBy: typeof invokedBy };
+    assert.equal(fresh.actAsOwner(dir, as.sys), null);
+    assert.equal(userInfo().username, "verax-svc");
+    assert.equal(fresh.invokedBy(), "root");
   });
 });
 

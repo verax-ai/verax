@@ -563,8 +563,8 @@ true.
   statement export and names the matched, ghost and authorized-but-unpaid
   rows.
 - Tenant key: memory and inbox are stored under a key derived from the
-  token's issuer and subject; another tenant's id is answered with a signed
-  deny.
+  token's issuer and subject, and its `tenant` or `org` claim; another tenant's
+  id is answered with a signed deny.
 - Bounds: rate and daily counters, a disk-low refusal (HTTP 507) when a deny
   could not be recorded, and an egress allow-list; counters that cannot be
   read fail closed.
