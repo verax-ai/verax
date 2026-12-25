@@ -1222,7 +1222,8 @@ export class FileLedger implements Ledger {
     this.activeId = open.id;
     this.applyActivePaths();
     const owned = () => this.assertLockHeld();
-    for (const path of this.logs()) settleTail(path, owned, "keep");
+    // The body's start rows stand beside the ledger, and only the holder of its lock writes them.
+    for (const path of [...this.logs(), join(this.dir, "starts.jsonl")]) settleTail(path, owned, "keep");
     for (const path of [this.copyDecisionsPath, this.copyEffectsPath]) settleTail(path, owned);
     let activeDecisions: SignedDecisionRecord[] = [];
     try {

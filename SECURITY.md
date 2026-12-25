@@ -73,7 +73,7 @@ passes 1 MiB before that message, or does not parse, is refused as
 child refusing the probe. Any other status, a JSON-RPC `error`, a
 connection error, or a timeout before the headers is
 `downstream-http-credential-undecided`. The `tools/list` and the
-`tools/call` go out only after a refused `initialize`, and since 0.15.0. The
+`tools/call` go out only after a refused `initialize`, and since 0.14.0. The
 call names a tool that does not exist. `"unauthenticated":
 "acknowledged"` is the only way to attach it anyway, and that field is
 part of the pin. `verax doctor --env-file` loads the file the way `verax

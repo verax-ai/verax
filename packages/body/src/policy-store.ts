@@ -12,7 +12,7 @@ function snapshotPath(stateDir: string, hash: string): string {
 
 /**
  * Write <stateDir>/policies/<policyHash>.json once; existing bytes are hash-checked. A file that is
- * no JSON was cut short by a stop or a full disk, up to 0.14.0: `document` is what its name says it held.
+ * no JSON was cut short by a stop or a full disk, up to 0.13.1: `document` is what its name says it held.
  */
 export function persistPolicySnapshot(stateDir: string, hash: string, document: unknown): void {
   if (!HASH_RE.test(hash)) {

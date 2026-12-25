@@ -469,7 +469,8 @@ export function httpCredentialFinding(
       id: `downstream-http-credential-undecided:${prefix}`,
       detail:
         `child ${prefix}: the probe could not decide whether ${PROBE_REQUESTS} sent with no credential were each refused. ` +
-        "An agent that can reach it can call it with no decision record.",
+        "An agent that can reach it can call it with no decision record. " +
+        "Let it, or the proxy before it, answer 401 or 403 to every request without the credential.",
     };
   }
   return null;

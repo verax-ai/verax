@@ -76,7 +76,7 @@ export function renameWhenLetGo(from: string, to: string, before?: () => void): 
   });
 }
 
-export function writeFileAtomic(path: string, text: string, prepare?: (tmp: string) => void, mode = 0o600, before?: () => void): void {
+export function writeFileAtomic(path: string, text: string | Uint8Array, prepare?: (tmp: string) => void, mode = 0o600, before?: () => void): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {

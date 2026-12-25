@@ -38,7 +38,7 @@ import {
   statementIssuer,
   type StatementIssuer,
 } from "./anchor-cli.ts";
-import { assertEd25519PublicKey } from "./keys.ts";
+import { assertEd25519PublicKey, writeNewKeys } from "./keys.ts";
 import { lockHolderAlive } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
@@ -271,10 +271,6 @@ function statusPath(stateDir: string): string {
   return join(stateDir, "witness-status.jsonl");
 }
 
-function writePemAtomic(path: string, pem: string): void {
-  writeFileAtomic(path, pem);
-}
-
 /** The same writer the listen file goes through, so its test measures it. */
 export const writeListenForTest = writeFileAtomic;
 
@@ -292,8 +288,7 @@ function loadOrCreatePair(priv: string, pub: string): WitnessKeyPair | null {
             publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
             privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
           };
-          writePemAtomic(priv, created.privateKeyPem);
-          writePemAtomic(pub, created.publicKeyPem);
+          writeNewKeys([[priv, created.privateKeyPem], [pub, created.publicKeyPem]]);
           return created;
         })();
 }

@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { writeFileAtomic } from "./atomic-write.ts";
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
@@ -31,17 +33,10 @@ export function copyDefinition(stateDir: string, definitionsDir: string, digest:
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
-  if (existing !== undefined) {
-    if (existing.equals(bytes)) return;
+  if (existing?.equals(bytes)) return;
+  // The beginning of these bytes and no more: a stop or a full disk cut the copy short, up to 0.13.1.
+  if (existing !== undefined && !bytes.subarray(0, existing.length).equals(existing)) {
     throw new Error(`downstream-manifest-conflict:${digest}`);
   }
-  mkdirSync(join(stateDir, "definitions"), { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(dest, bytes, { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const raced = readFileSync(dest);
-    if (raced.equals(bytes)) return;
-    throw new Error(`downstream-manifest-conflict:${digest}`);
-  }
+  writeFileAtomic(dest, bytes);
 }

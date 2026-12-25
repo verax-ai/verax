@@ -1,6 +1,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
 
 export type KeyPair = { privateKeyPem: string; publicKeyPem: string };
@@ -44,9 +45,24 @@ function pair(): KeyPair {
 }
 
 function writePemAtomic(path: string, pem: string): void {
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, pem, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, path);
+  writeFileAtomic(path, pem);
+}
+
+/**
+ * Makes the files of a new set of keys, or none of them. A set that is short of a file is refused
+ * at every later start, so what a full disk stopped is taken away again, the newest file first.
+ * `made` holds the files that are this call's own.
+ */
+export function writeNewKeys(files: readonly (readonly [path: string, pem: string])[], made: string[] = []): void {
+  try {
+    for (const [path, pem] of files) {
+      writePemAtomic(path, pem);
+      made.push(path);
+    }
+  } catch (err) {
+    for (const path of made.reverse()) rmSync(path, { force: true });
+    throw err;
+  }
 }
 
 /** False when the file is there already. Of two processes that make it at once, one is told true. */
@@ -181,9 +197,7 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
           const record = pair();
           const effect = pair();
           if (!writePemFirst(recPriv, record.privateKeyPem)) return null;
-          writePemAtomic(recPub, record.publicKeyPem);
-          writePemAtomic(effPriv, effect.privateKeyPem);
-          writePemAtomic(effPub, effect.publicKeyPem);
+          writeNewKeys([[recPub, record.publicKeyPem], [effPriv, effect.privateKeyPem], [effPub, effect.publicKeyPem]], [recPriv]);
           return { recordSigner: record, effectSigner: effect };
         })()
       : null;
