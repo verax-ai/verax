@@ -651,7 +651,7 @@ and the group, and writes the install marker beside the state directory
 before the code directory is removed. Then `verax install --force` installs over
 the kept state. `--force` reads `verax.env`: lines you added stay, and a `--port`
 or `--operator-door` you pass replaces only those settings, and `--panel-port` also
-closes an operator door at `http://localhost`, whose place the panel takes. An
+closes an operator door at `localhost`, whose place the panel takes. An
 `--operator-door`, also one with the address that is there already, takes a
 `VERAX_OPERATOR_BIND` away: an HTTPS door then listens at `127.0.0.1:8788`, so look at
 the proxy in front of it. With a new
@@ -672,7 +672,8 @@ your own, or one that you changed, is under the code directory, because it takes
 directory away whole: move the file, and if `verax.env` names it, write its new path
 there. It stops as well at settings that the install after it would refuse whatever
 its flags. A setting that a flag puts right does not stop it, so run `verax install`
-first: it names everything while the service still runs.
+first: it names everything while the service still runs. Type it once more with the
+flags you mean to use, those in the printed command as well: they are checked with it.
 
 On Linux and macOS the kept directory belongs to root while the install runs. A file
 in it that has a second name (a hard link) stops the install, because giving the
@@ -692,7 +693,7 @@ On Windows, `uninstall --keep-state` still removes the invoking account's
 commands, and changes nothing. A flagless upgrade leaves the panel as the kept
 settings had it: shut stays shut. `--panel-port` opens it. Where the panel is shut and
 no door is set at `localhost`, the second of the printed commands has that flag in it:
-leave it out to keep the panel shut. `--no-panel` removes
+put `--no-panel` in its place to keep the panel shut, which also removes
 `panel.json` and `panel-identity.pem`. A first install that failed part of the
 way can be typed again. After one that was stopped, by a closed window or a
 power cut, the same command goes on, or names what comes first: `verax
@@ -1445,8 +1446,9 @@ and takes both as its own. Before going back, end a pairing code that is still
 good (`verax operator enroll` without `--panel` replaces it), and if anything on
 0.13.1 will sign in at `localhost` with this state directory (a door, a main
 listener with `VERAX_RP_ID=localhost`, the development issuer), take the panel
-passkeys out of use with `verax operator remove`. `verax operator list` marks
-them `panel`.
+passkeys out of use with `verax operator remove --state <dir> --id <id>`.
+`verax operator list --state <dir>` marks them `panel`. Unsigned approvals and resumes
+over HTTP do not come back with that, on 0.13.1 either.
 
 ## Extract roots, the guarantee and effect completeness — since 0.14.0
 
