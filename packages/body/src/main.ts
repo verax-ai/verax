@@ -69,7 +69,7 @@ export async function main(
     const again = (reason: string): BodyStart => ({ ok: false, code: 1, reason, drain: true });
     if (err?.code === "EADDRINUSE") return again(`${err.address}:${err.port} is in use by another program (EADDRINUSE)`);
     if (err?.code === "ENOSPC" || err?.code === "EDQUOT") {
-      return again(`no space for ${env.VERAX_STATE_DIR?.trim() || "the state directory"} (${err.message}); free some, and the body can start`);
+      return again(`${err.message}; free some space, and the body can start (VERAX_STATE_DIR is ${env.VERAX_STATE_DIR?.trim() ?? ""})`);
     }
     throw err;
   });

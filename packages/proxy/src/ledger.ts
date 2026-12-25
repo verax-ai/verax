@@ -1821,10 +1821,22 @@ export class FileLedger implements Ledger {
 
   private acquireLock(): void {
     const body = this.lockBody();
+    let fd: number;
     try {
-      writeFileSync(this.lockPath, body, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      fd = openSync(this.lockPath, "wx", 0o600);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "EEXIST") throw this.lockedError();
+      throw err;
+    }
+    try {
+      try {
+        writeFileSync(fd, body, { encoding: "utf8" });
+      } finally {
+        closeSync(fd);
+      }
+    } catch (err) {
+      // This call made the file. Without an owner in it, it would keep every later start out.
+      unlinkSync(this.lockPath);
       throw err;
     }
     this.startLockBeat();

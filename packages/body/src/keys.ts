@@ -59,9 +59,15 @@ function writePemFirst(path: string, pem: string): boolean {
     throw err;
   }
   try {
-    writeFileSync(fd, pem, { encoding: "utf8" });
-  } finally {
-    closeSync(fd);
+    try {
+      writeFileSync(fd, pem, { encoding: "utf8" });
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    // This call made the file. Half a key on a full disk would have to be taken away by hand.
+    unlinkSync(path);
+    throw err;
   }
   return true;
 }

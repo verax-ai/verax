@@ -37,8 +37,8 @@ function napSync(ms: number): void {
 export function writeFileAtomic(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
   try {
+    writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
     chmodSync(tmp, 0o600);
     // Nothing comes after the rename: a caller that is told of a fault has the old file.
     for (let attempt = 0; ; attempt += 1) {

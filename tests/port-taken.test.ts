@@ -84,7 +84,7 @@ describe("a part that stops says why", () => {
       const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
       clearTimeout(timer);
       assert.equal(code, 1, said);
-      assert.equal(said.trim().split("\n").at(-1), `no space for ${dir} (ENOSPC: no space left on device, open); free some, and the body can start`);
+      assert.equal(said.trim().split("\n").at(-1), `ENOSPC: no space left on device, open; free some space, and the body can start (VERAX_STATE_DIR is ${dir})`);
       assert.doesNotMatch(said, /\n\s+at /, said);
       assert.equal(readFileSync(join(dir, "decisions.jsonl"), "utf8"), half);
       assert.equal(existsSync(join(dir, "ledger.lock")), false);

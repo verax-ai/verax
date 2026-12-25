@@ -473,7 +473,7 @@ async function dispatchCli(
       const attached = attachBodyLog(logPath);
       if (!attached.ok) {
         stderr.write(`${terminalText(attached.reason)}\n`);
-        return 78;
+        return attached.code;
       }
       stderr.write("verax serve starting\n");
     }
