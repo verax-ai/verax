@@ -1334,8 +1334,10 @@ change the child, or the proxy before it, first.
 
 **Keys that do not belong together.** A body or a witness whose private and public
 file are of two different keys no longer starts (`effect-public-key-mismatch`,
-`witness-public-key-mismatch`, `witness-extract-public-key-mismatch`). 0.13.1 started
-and signed rows that nobody could verify; it refused only for the record key.
+`witness-public-key-mismatch`, `witness-extract-public-key-mismatch`). 0.13.1 refused
+only for the record key. With such an effect key it signed rows that nobody could
+verify; with such a witness key the body refused the witness's answers and signed the
+effect rows itself.
 
 **With `VERAX_OPERATOR_PANEL_PORT` set,** the first passkey enrolled at the
 panel is the body's first registered operator, as one enrolled at the door is.
@@ -1362,7 +1364,8 @@ body first. Measured with both versions on one machine:
 rows and checkpoints with one key. The 0.14.0 witness keeps that key for
 checkpoints and signs effect rows with `keys/witness-extract.private.pem`,
 which it makes on its first start. A `keys` directory the witness can only read has
-to hold that Ed25519 pair before the upgrade. Two things follow for `verax verify` and
+to hold that Ed25519 pair, `witness-extract.private.pem` and
+`witness-extract.public.pem`, before the upgrade. Two things follow for `verax verify` and
 `verax report`:
 
 - Rows under both keys. If you pin keys, give both, the old one twice:
