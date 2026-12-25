@@ -314,7 +314,7 @@ describe("a disk that fails under the ledger", () => {
         };
         await add("r-0");
         failNext(file, FAULTS["half a line, and only the count says so"]!, stuck);
-        await assert.rejects(add("r-1"), /ledger-short-write/);
+        await assert.rejects(add("r-1"), { code: "ENOSPC", message: /^ledger-short-write:/ });
         ledgerFs.open = realOpen;
         const whole = () => readFileSync(path, "utf8").endsWith("\n");
         assert.deepEqual([ledger.unsettled, whole()], [stuck, !stuck]);

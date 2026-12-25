@@ -73,7 +73,7 @@ describe("calls that wait behind others", () => {
   }
 
   /** `more` gives the arguments of a call something of their own. Without it each call is about its own item. */
-  async function send(token: string, kind: string, calls = CALLS, more?: () => Record<string, unknown>): Promise<{ status: number; answers: string[] }> {
+  async function send(token: string, kind: string, calls = CALLS, more?: (id: number) => Record<string, unknown>): Promise<{ status: number; answers: string[] }> {
     const res = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`, {
       method: "POST",
       headers: {
@@ -88,7 +88,7 @@ describe("calls that wait behind others", () => {
           method: "tools/call",
           params: {
             name: "memory.put",
-            arguments: { id: `${kind}-${id}`, body: "x", source: { kind: "test" }, validUntilMs: 4_102_444_800_000, ...more?.() },
+            arguments: { id: `${kind}-${id}`, body: "x", source: { kind: "test" }, validUntilMs: 4_102_444_800_000, ...more?.(id) },
           },
         })),
       ),
@@ -251,25 +251,15 @@ describe("calls that wait behind others", () => {
   it("tells a retry that waited for a call which then did not run that it did not run", async () => {
     const token = await issuer.sign();
     const from = counts();
-    const { freeBytes } = diskProbe;
-    let looks = 0;
-    diskProbe.freeBytes = (dir) => {
-      looks += 1;
-      return freeBytes(dir);
-    };
-    try {
-      // Two looks for each: the second call has had its turn too, and waits for the first.
-      const got = await whileAllowed(
-        "retry",
-        revoke(token),
-        () => send(token, "retry", 2, () => ({ id: "retry", _ref: "retry-1" })),
-        () => looks >= 4 && since(from).decisions.length === 1,
-      );
-      assert.deepEqual(got, { status: 200, answers: ["denied:bearer-revoked", "denied:not-run-halted"] });
-    } finally {
-      diskProbe.freeBytes = freeBytes;
-    }
-    assert.deepEqual(since(from), { decisions: ["allow/allow"], effects: ["memory.put:halted"] });
+    // Turns are taken one after the other: when the third call has its allow, the second waits for the first.
+    const got = await whileAllowed(
+      "retry",
+      revoke(token),
+      () => send(token, "retry", 3, (id) => (id < 2 ? { id: "retry", _ref: "retry-1" } : {})),
+      () => since(from).decisions.length === 2,
+    );
+    assert.deepEqual(got, { status: 200, answers: ["denied:bearer-revoked", "denied:not-run-halted", "denied:bearer-revoked"] });
+    assert.deepEqual(since(from), { decisions: ["allow/allow", "allow/allow"], effects: ["memory.put:halted", "memory.put:halted"] });
     assert.equal(written("retry"), 0);
   });
 

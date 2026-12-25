@@ -974,20 +974,7 @@ export function createProxy(deps: ProxyDeps) {
           ? inputsWithoutSource(resolved.inputs)
           : resolved.inputs;
       async function denyIfHalted(): Promise<ToolResult | null> {
-        if (!stateDir || !isProxyHalted(stateDir)) return null;
-        const ref = deps.nonce();
-        await writeRecord({
-          profile,
-          decision: "deny",
-          reasonCode: "halted",
-          ref,
-          requestHash,
-          inputs: preMetaInputs,
-          effectHash: null,
-          subject: call.name,
-          timestampMs,
-        });
-        return denied("halted", ref);
+        return stateDir && isProxyHalted(stateDir) ? await denyUnrun("halted") : null;
       }
       async function denyUnrun(reasonCode: string): Promise<ToolResult> {
         const ref = deps.nonce();

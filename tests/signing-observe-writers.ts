@@ -13,12 +13,12 @@ export type DecisionWriterRule = {
 export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   {
     recordType: "tool-decision",
-    writers: ["packages/proxy/src/proxy.ts:381", "packages/proxy/src/proxy.ts:371"],
+    writers: ["packages/proxy/src/proxy.ts:394", "packages/proxy/src/proxy.ts:384"],
     hasResultOf: false,
   },
   {
     recordType: "result-decision",
-    writers: ["packages/proxy/src/proxy.ts:381"],
+    writers: ["packages/proxy/src/proxy.ts:394"],
     hasResultOf: true,
   },
   {
@@ -67,7 +67,7 @@ export function defaultDecisionWriterFor(recordType: string | null): DecisionWri
   if (rule) {
     return { kind: "product", writer: rule.writers[0]!, hasResultOf: rule.hasResultOf };
   }
-  return { kind: "product", writer: "packages/proxy/src/proxy.ts:381", hasResultOf: false };
+  return { kind: "product", writer: "packages/proxy/src/proxy.ts:394", hasResultOf: false };
 }
 
 export function matchesDecisionWriterRule(

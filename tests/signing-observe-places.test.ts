@@ -34,8 +34,8 @@ const PINNED_WRITER_SITES = [
   "packages/proxy/src/approvals.ts:886",
   "packages/proxy/src/control-sync.ts:502",
   "packages/proxy/src/operator-removal-sync.ts:187",
-  "packages/proxy/src/proxy.ts:371",
-  "packages/proxy/src/proxy.ts:381",
+  "packages/proxy/src/proxy.ts:384",
+  "packages/proxy/src/proxy.ts:394",
   "packages/proxy/src/revoke-sync.ts:211",
   "packages/proxy/src/session-taint.ts:335",
 ] as const;
@@ -52,12 +52,12 @@ const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/proxy/src/approvals.ts", line: 886, enclosing: "approvePendingUnlocked", kind: "writer" },
   { file: "packages/proxy/src/control-sync.ts", line: 502, enclosing: "writeDecision", kind: "writer" },
   { file: "packages/proxy/src/ledger.ts", line: 127, enclosing: "LedgerWriter", kind: "declaration" },
-  { file: "packages/proxy/src/ledger.ts", line: 750, enclosing: "inOneTurn", kind: "declaration" },
-  { file: "packages/proxy/src/ledger.ts", line: 750, enclosing: "inOneTurn", kind: "forwarding" },
-  { file: "packages/proxy/src/ledger.ts", line: 816, enclosing: "MemoryLedger.appendDecisionChained", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 852, enclosing: "MemoryLedger.exclusive", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 1969, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 2030, enclosing: "FileLedger.exclusive", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 752, enclosing: "inOneTurn", kind: "declaration" },
+  { file: "packages/proxy/src/ledger.ts", line: 752, enclosing: "inOneTurn", kind: "forwarding" },
+  { file: "packages/proxy/src/ledger.ts", line: 818, enclosing: "MemoryLedger.appendDecisionChained", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 854, enclosing: "MemoryLedger.exclusive", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 1971, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 2032, enclosing: "FileLedger.exclusive", kind: "ledger" },
   { file: "packages/proxy/src/operator-removal-sync.ts", line: 187, enclosing: "writeRemoval", kind: "writer" },
   { file: "packages/proxy/src/proxy.ts", line: 384, enclosing: "writeRecord", kind: "writer" },
   { file: "packages/proxy/src/proxy.ts", line: 394, enclosing: "writeRecord", kind: "writer" },
@@ -305,7 +305,7 @@ describe("signing observe decision places and pinned mentions", () => {
         assert.equal(signs.length, 2, `${layer}: expected 2 signs, got ${signs.length}`);
         assert.deepEqual(signs[0]?.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:381",
+          writer: "packages/proxy/src/proxy.ts:394",
           hasResultOf: false,
         });
         assert.deepEqual(signs[1]?.decisionWriter, { kind: "fixture" });

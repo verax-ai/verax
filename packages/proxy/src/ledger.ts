@@ -476,7 +476,9 @@ export async function appendDurable(path: string, line: string, opts: AppendOpts
     try {
       const { bytesWritten } = await fh.write(line);
       // A full disk can take a part of a line and report no fault but the count.
-      if (bytesWritten !== end - size) throw new Error(`ledger-short-write:${bytesWritten}/${end - size}`);
+      if (bytesWritten !== end - size) {
+        throw Object.assign(new Error(`ledger-short-write:${bytesWritten}/${end - size}`), { code: "ENOSPC" });
+      }
       if (!opts.unsynced) await fh.sync();
     } catch (err) {
       if (!(await takeBack(path, size, end, opts.owned))) unsettledFiles.add(path);
