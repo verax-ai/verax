@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -45,6 +45,50 @@ describe("a part that stops says why", () => {
       assert.equal(existsSync(join(dir, "ledger.lock")), false);
     } finally {
       await release(other);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a body whose disk is full at the start ends with one line and code 1, and cuts nothing", async () => {
+    const dir = privateTempDir("verax-disk-full-");
+    const half = '{"claims":{"decision":"al';
+    try {
+      writeFileSync(join(dir, "decisions.jsonl"), half, { mode: 0o600 });
+      // The copy of a half line is the first thing such a start writes to the ledger's files.
+      const full = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+        const open = fs.openSync;
+        fs.openSync = (path, ...rest) => {
+          if (!String(path).endsWith(".torn")) return open(path, ...rest);
+          throw Object.assign(new Error("ENOSPC: no space left on device, open"), { code: "ENOSPC" });
+        };
+        syncBuiltinESMExports();`;
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^VERAX_(?!SIGNING_OBSERVE)/.test(name)));
+      const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(full)}`, "--experimental-strip-types", join(root, "packages", "body", "src", "main.ts")], {
+        cwd: root,
+        env: {
+          ...env,
+          VERAX_ISSUER: "https://issuer.example",
+          VERAX_JWKS_URL: "https://issuer.example/jwks",
+          VERAX_AUDIENCE: "verax",
+          VERAX_STATE_DIR: dir,
+          VERAX_POLICY_FILE: join(root, "packages", "proxy", "policy", "default.json"),
+          VERAX_BIND: `${V4}:0`,
+          NODE_NO_WARNINGS: "1",
+        },
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true,
+      });
+      let said = "";
+      child.stderr.on("data", (chunk) => (said += String(chunk)));
+      const timer = setTimeout(() => child.kill(), 60_000);
+      const code = await new Promise<number | null>((resolve) => child.once("close", resolve));
+      clearTimeout(timer);
+      assert.equal(code, 1, said);
+      assert.equal(said.trim().split("\n").at(-1), `no space for ${dir} (ENOSPC: no space left on device, open); free some, and the body can start`);
+      assert.doesNotMatch(said, /\n\s+at /, said);
+      assert.equal(readFileSync(join(dir, "decisions.jsonl"), "utf8"), half);
+      assert.equal(existsSync(join(dir, "ledger.lock")), false);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

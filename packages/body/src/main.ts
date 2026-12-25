@@ -66,8 +66,12 @@ export async function main(
   watchDesktopParent({ env });
   const started = await startBody(env, argv).catch((err: NodeJS.ErrnoException & { address?: string; port?: number }): BodyStart => {
     // Code 1, as for any other failure that can pass: a service manager starts the body again.
-    if (err?.code !== "EADDRINUSE") throw err;
-    return { ok: false, code: 1, reason: `${err.address}:${err.port} is in use by another program (EADDRINUSE)`, drain: true };
+    const again = (reason: string): BodyStart => ({ ok: false, code: 1, reason, drain: true });
+    if (err?.code === "EADDRINUSE") return again(`${err.address}:${err.port} is in use by another program (EADDRINUSE)`);
+    if (err?.code === "ENOSPC" || err?.code === "EDQUOT") {
+      return again(`no space for ${env.VERAX_STATE_DIR?.trim() || "the state directory"} (${err.message}); free some, and the body can start`);
+    }
+    throw err;
   });
   if (!started.ok) {
     process.stderr.write(`${terminalText(started.reason)}\n`);

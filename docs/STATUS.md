@@ -1586,6 +1586,10 @@ that a service manager starts it again. Up to 0.14.0 it ended with a stack
 trace and the same code. When a part of `verax desktop` stops, its last lines,
 eight at most, stand under `desktop-child-exited`, without any token.
 
+A body that finds no space on its disk at the start says that in one line too,
+with the state directory, and ends with code 1. A half line that a full disk
+left at the end of a ledger file is cut only when its copy fits on the disk.
+
 ## Ledger lines with a repeated member name — since 0.14.0
 
 `verax verify` refuses a JSON line that repeats a member name, as
