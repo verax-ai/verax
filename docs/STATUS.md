@@ -747,9 +747,11 @@ lock the state directory against a leftover process of the service account.
   leave `source` off `_inputs`, including for a tool whose own classes are
   all `allow`. Both fail closed; neither happens without those keys.
 - `approvals.jsonl` is not signed. Every row an approval, the terminal, the
-  operator door or the ledger API uses is held to the signed defer, but the
-  daily cap still sums the amounts of earlier approved rows as the file
-  states them.
+  operator door or the ledger API uses is held to the signed defer in its
+  arguments and its agent, but the daily cap still sums the amounts of
+  earlier approved rows as the file states them, and the time a held call
+  runs out is read from the row as well. Someone who can write the state
+  directory while the body is stopped can move that time.
 - `explain()` of a result record checks that record and its binding to the
   call; findings on the call itself are reported by `explain()` of the call
   and by `verax verify`.
@@ -1716,6 +1718,34 @@ later retry is answered `outcome-unknown`. A tool that is already at work, a dow
 too, is not interrupted.
 
 Guard: `queued-calls`.
+
+## Approving while the body is stopped — since 0.14.0
+
+`verax approve` also works while the body is not running. Up to 0.13.1 it then
+opened the ledger with the record key alone. When the held call was a `spend`, the
+allow was signed but its effect row was not, and from then on `verax verify` answered
+`NOT VERIFIED` for that ledger. The effect row is now signed too. A ledger that already
+holds such a row stays `NOT VERIFIED`; no version repairs it, because that would mean
+writing a signed row again. The allow of that spend is signed, and still verifies.
+
+With the body stopped, `verax approve` now also stops, and approves nothing, when:
+
+- there is no record key where it looks (`record-key-missing`). It used to make a new
+  key there and sign with it. If the body keeps its keys in another directory, set
+  `VERAX_KEYS_DIR` for the command too, as `verax.env` does;
+- the two record key files are of different keys (`record-public-key-mismatch`);
+- the record key did not sign the hold, or another line under its ref
+  (`approve-record-key-mismatch`);
+- the hold's line in `index.jsonl` does not say what the signed hold says
+  (`approve-index-mismatch`).
+
+A held `spend` whose row names the rule of another tool is refused as `rule-missing`,
+with the body running or not: the daily cap is that of the rule for `spend`.
+
+Verax has no command that changes the record key. When the key files are replaced and
+the body goes on in the same state directory, `verax verify` answers `NOT VERIFIED` with
+the old key and with the new one, and neither the start nor `verax doctor` warns of it.
+To use new keys, start a new state directory and keep the old one with its public keys.
 
 ## The length of a tool name — since 0.14.0
 
