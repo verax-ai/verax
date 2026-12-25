@@ -161,6 +161,8 @@ assert.equal(settings(), envBefore);
 
 // An access list on macOS outlives a change of owner and mode: the upgrade has to take it off.
 if (mac) ok(["sudo", "chmod", "+a", "everyone allow add_file,delete_child", join(stateDir, "keys")]);
+veraxOk("halt", stateDir);
+veraxOk("resume", stateDir);
 veraxOk("uninstall", "--keep-state");
 assert.ok(hasAccount(), `${account} went away with --keep-state`);
 assert.ok(!existsSync(codeDir));
@@ -200,6 +202,8 @@ if (from === "pr") {
   veraxOk("uninstall", "--keep-state");
   assert.ok(hasAccount(), `${account} went away after a half install`);
 }
+// Up to 0.13.1 what an administrator's command wrote was root's. The upgrade gives it to the service.
+if (from !== "pr" && !win) assert.match(ok(["sudo", "find", stateDir, "!", "-user", account]), /halt-history\.jsonl/);
 veraxOk(...upgrade);
 
 // No port and no door were named again: both are the ones it had.
@@ -213,6 +217,19 @@ await put("after");
 await has("after");
 if (mac) assert.doesNotMatch(ok(["sudo", "ls", "-led", join(stateDir, "keys")]), /allow/);
 if (keptMarker) assert.ok(!present(keptMarker), "the kept marker outlived a finished install");
+
+// What an administrator types beside the running service: the service has to be able to read what each command wrote.
+veraxOk("halt", stateDir);
+assert.match((await call("memory.get", { id: "after" })).text, /denied:halted/);
+veraxOk("resume", stateDir);
+await has("after");
+const canary = /^cny_[0-9a-f]+$/m.exec(veraxOk("canary", "add", "--state", stateDir))?.[0];
+assert.ok(canary, "no canary id");
+await has("after");
+veraxOk("taint", "clear", stateDir, "--session", "nobody");
+veraxOk("canary", "remove", "--state", stateDir, canary);
+await has("after");
+if (!win) assert.equal(ok(["sudo", "find", stateDir, "!", "-user", account]), "", "a file the service does not own");
 veraxOk("verify", stateDir);
 
 veraxOk("uninstall");

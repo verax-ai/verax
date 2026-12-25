@@ -1,0 +1,173 @@
+import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { after, describe, it, type TestContext } from "node:test";
+
+import { runCanary } from "../packages/body/src/canary-cli.ts";
+import { runHalt } from "../packages/body/src/halt.ts";
+import { actAsOwner, invokedBy, type AccountSys } from "../packages/body/src/state-owner.ts";
+import { runWatch } from "../packages/body/src/watch.ts";
+
+const made: string[] = [];
+const temp = (): string => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-owner-")));
+  made.push(dir);
+  return dir;
+};
+after(() => {
+  for (const dir of made) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+});
+
+type Owner = { uid: number; gid: number; isDirectory?: boolean };
+
+/** Root on Linux, over a disk whose owners are the ones named here. */
+function root(owners: Record<string, Owner>, stuck?: "setgroups" | "setuid" | "silent"): { sys: AccountSys; calls: string[] } {
+  const calls: string[] = [];
+  let uid = 0;
+  let gid = 0;
+  const step = (name: string, value: string): void => {
+    if (stuck === name) throw new Error("EPERM");
+    calls.push(`${name} ${value}`);
+  };
+  return {
+    calls,
+    sys: {
+      platform: "linux",
+      getuid: () => uid,
+      getgid: () => gid,
+      setgroups: (groups) => step("setgroups", groups.join()),
+      setgid: (next) => (step("setgid", String(next)), (gid = next), undefined),
+      setuid: (next) => (step("setuid", String(next)), stuck === "silent" ? undefined : (uid = next), undefined),
+      look: (path) => {
+        const owner = owners[basename(path)];
+        return owner ? { uid: owner.uid, gid: owner.gid, isDirectory: owner.isDirectory ?? false } : null;
+      },
+    },
+  };
+}
+
+const service = { uid: 998, gid: 997, isDirectory: true };
+
+describe("a command in a state directory of another account", () => {
+  it("root becomes the owner before it writes: groups, group, user", () => {
+    const dir = temp();
+    const as = root({ [basename(dir)]: service, "decisions.jsonl": { uid: 998, gid: 997 } });
+    assert.equal(actAsOwner(dir, as.sys), null);
+    assert.deepEqual(as.calls, ["setgroups 997", "setgid 997", "setuid 998"]);
+  });
+
+  it("keeps no part of root when the directory's group is root's", () => {
+    const dir = temp();
+    const as = root({ [basename(dir)]: { ...service, gid: 0 } });
+    assert.equal(actAsOwner(dir, as.sys), null);
+    assert.deepEqual(as.calls, ["setgroups 65534", "setgid 65534", "setuid 998"]);
+  });
+
+  it("looks at the directory a link leads to", () => {
+    const dir = temp();
+    const link = join(temp(), "link");
+    symlinkSync(dir, link, "junction");
+    const as = root({ [basename(dir)]: service, link: { uid: 0, gid: 0 } });
+    assert.equal(actAsOwner(link, as.sys), null);
+    assert.equal(as.calls.at(-1), "setuid 998");
+  });
+
+  it("changes nothing where root's files are the body's own, for anyone else, on Windows and where nothing is", () => {
+    const dir = temp();
+    const name = basename(dir);
+    for (const owners of [
+      { [name]: { ...service, uid: 0 } },
+      { [name]: service, "decisions.jsonl": { uid: 0, gid: 0 } },
+      { [name]: service, "starts.jsonl": { uid: 0, gid: 0 } },
+      { [name]: { ...service, isDirectory: false } },
+    ]) {
+      const as = root(owners);
+      assert.equal(actAsOwner(dir, as.sys), null);
+      assert.deepEqual(as.calls, [], JSON.stringify(owners));
+    }
+    const as = root({ [name]: service });
+    assert.equal(actAsOwner(dir, { ...as.sys, getuid: () => 1000 }), null);
+    assert.equal(actAsOwner(dir, { ...as.sys, platform: "win32" }), null);
+    assert.equal(actAsOwner(join(dir, "nothing"), as.sys), null);
+    assert.deepEqual(as.calls, []);
+    assert.equal(existsSync(join(dir, "nothing")), false);
+  });
+
+  it("says so when the account does not change", () => {
+    const dir = temp();
+    assert.equal(actAsOwner(dir, root({ [basename(dir)]: service }, "setgroups").sys), "cannot-change-account");
+    assert.equal(actAsOwner(dir, root({ [basename(dir)]: service }, "setuid").sys), "cannot-change-account");
+    assert.equal(actAsOwner(dir, root({ [basename(dir)]: service }, "silent").sys), "account-did-not-change");
+  });
+
+  it("the record names the account that typed the command", () => {
+    assert.equal(invokedBy(), userInfo().username);
+  });
+});
+
+describe("a stop whose history line cannot be written", () => {
+  // A directory at the name of the history file: the switch is written, the line after it is not.
+  const blocked = (): string => {
+    const dir = temp();
+    writeFileSync(join(dir, "decisions.jsonl"), "");
+    mkdirSync(join(dir, "halt-history.jsonl"));
+    return dir;
+  };
+
+  it("verax halt says halted, and ends with 1", () => {
+    const dir = blocked();
+    let said = "";
+    assert.equal(runHalt(dir, (s) => (said += s)), 1);
+    assert.match(said, /^halted, but halt-history\.jsonl has no line for it: E/);
+    assert.equal(existsSync(join(dir, "halted")), true);
+  });
+
+  it("verax watch says halted", async () => {
+    const dir = blocked();
+    let out = "";
+    let err = "";
+    const code = await runWatch([dir, "--once"], { stdout: { write: (s: string) => (out += s) }, stderr: { write: (s: string) => (err += s) } });
+    assert.equal(code, 3);
+    assert.equal((JSON.parse(out) as { actionResult: string }).actionResult, "halted");
+    assert.match(err, /^verax-watch: E/);
+  });
+});
+
+describe("the canary file on Windows", () => {
+  const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+  // LOCAL SERVICE stands in for the service's account.
+  const accounts = ["*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-19:(OI)(CI)M"];
+
+  async function listAfterAdd(args: string[]): Promise<string> {
+    const dir = temp();
+    const mine = /S-1-[0-9-]+/.exec(spawnSync(join(dirname(icacls), "whoami.exe"), ["/user"], { encoding: "utf8" }).stdout)?.[0];
+    assert.ok(mine);
+    const set = spawnSync(icacls, [dir, ...args, `*${mine}:(OI)(CI)F`], { encoding: "utf8" });
+    assert.equal(set.status, 0, set.stderr);
+    let out = "";
+    let err = "";
+    assert.equal(await runCanary(["add", "--state", dir], { write: (s: string) => (out += s) }, { write: (s: string) => (err += s) }, {}), 0, err);
+    assert.match(out, /^cny_/);
+    const saved = join(temp(), "acl.txt");
+    assert.equal(spawnSync(icacls, [join(dir, "canaries.json"), "/save", saved], { encoding: "utf8" }).status, 0);
+    return readFileSync(saved, "utf16le");
+  }
+
+  it("stays readable for the accounts of a directory that names its own", async (t: TestContext) => {
+    if (process.platform !== "win32") return t.skip("Windows access lists");
+    const list = await listAfterAdd(["/inheritance:r", "/grant:r", ...accounts]);
+    assert.match(list, /;;;LS\)/);
+    assert.doesNotMatch(list, /;;;(WD|AU|BU|IU)\)/);
+  });
+
+  it("is the owner's alone in a directory that has its parent's list, or one open to a group of every user", async (t: TestContext) => {
+    if (process.platform !== "win32") return t.skip("Windows access lists");
+    for (const args of [["/grant", ...accounts], ["/inheritance:r", "/grant:r", ...accounts, "*S-1-5-11:(OI)(CI)M"]]) {
+      const list = await listAfterAdd(args);
+      assert.match(list, /D:P/);
+      assert.doesNotMatch(list, /;;;(LS|WD|AU|BU|IU)\)/);
+    }
+  });
+});

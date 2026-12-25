@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { userInfo } from "node:os";
 import { join } from "node:path";
 
 import { canonical } from "@cedulon/core";
@@ -14,6 +13,7 @@ import {
 } from "@verax-ai/proxy";
 import { closeIncidentsOnResume } from "./incidents.ts";
 import { markHistoryUnavailable } from "./memory-store.ts";
+import { actAsOwner, invokedBy } from "./state-owner.ts";
 
 /**
  * The proxy refuses every call while `<stateDir>/halted` is a regular file, or
@@ -119,14 +119,6 @@ function isSwitchPathBlocked(stateDir: string): boolean {
     return !statSync(join(stateDir, SWITCH)).isFile();
   } catch {
     return false;
-  }
-}
-
-function cliUser(): string {
-  try {
-    return userInfo().username || "unknown";
-  } catch {
-    return "unknown";
   }
 }
 
@@ -293,10 +285,14 @@ export function runHalt(
     writeErr(`halt-failed: not-a-state-dir: ${oneLine(stateDir)}: ${checked.problem}; nothing was halted\n`);
     return 1;
   }
+  // A stop is written also when this fails: whose file it is matters less.
+  const kept = actAsOwner(stateDir);
+  if (kept) writeErr(`note: ${kept}; written as ${invokedBy()}\n`);
   try {
-    haltBody(stateDir, cliUser(), "cli");
+    haltBody(stateDir, invokedBy(), "cli");
   } catch (err) {
-    writeErr(`halt-failed: ${oneLine(err)}\n`);
+    // The switch comes first, the line in the history after it: a full disk can keep the second out.
+    writeErr(readHalt(stateDir).halted ? `halted, but ${HISTORY} has no line for it: ${oneLine(err)}\n` : `halt-failed: ${oneLine(err)}\n`);
     return 1;
   }
   if (!readHalt(stateDir).halted) {
@@ -331,8 +327,13 @@ export function runResume(
     writeErr("not halted\n");
     return 0;
   }
+  const kept = actAsOwner(stateDir);
+  if (kept) {
+    writeErr(`resume-failed: ${kept}\n`);
+    return 1;
+  }
   try {
-    resumeBody(stateDir, cliUser(), "cli", Date.now(), undefined, process.env.VERAX_KEYS_DIR);
+    resumeBody(stateDir, invokedBy(), "cli", Date.now(), undefined, process.env.VERAX_KEYS_DIR);
   } catch (err) {
     writeErr(`resume-failed: ${oneLine(err)}\n`);
     return 1;

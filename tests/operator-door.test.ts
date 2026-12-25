@@ -31,7 +31,8 @@ import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { runVerify } from "../packages/body/src/verify-cli.ts";
 import { readOperatorDoor, type OperatorDoorConfig } from "../packages/body/src/config.ts";
 import { heldSpend } from "../packages/body/src/held-spend.ts";
-import { lookWithoutFollowing, pairingWriter, runOperator, type OperatorSys } from "../packages/body/src/operator-cli.ts";
+import { pairingWriter, runOperator, type OperatorSys } from "../packages/body/src/operator-cli.ts";
+import { lookWithoutFollowing } from "../packages/body/src/state-owner.ts";
 import {
   credentialsPath,
   hasRegisteredOperator,

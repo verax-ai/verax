@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
 import { join } from "node:path";
 import { lockBeatOf, lockState } from "@verax-ai/proxy";
+import { invokedBy } from "./state-owner.ts";
 
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -41,15 +41,6 @@ export function readLockFile(path: string): LockRecord | null {
     return record;
   } catch {
     return null;
-  }
-}
-
-function operatorName(): string {
-  try {
-    const name = userInfo().username;
-    return name.length > 0 ? name : "unknown";
-  } catch {
-    return "unknown";
   }
 }
 
@@ -139,7 +130,7 @@ export function runUnlock(
       return 1;
     }
   }
-  const operator = operatorName();
+  const operator = invokedBy();
   const base = existing
     ? {
         removedPid: existing.pid,

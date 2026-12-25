@@ -1770,6 +1770,31 @@ gone, made new keys in the place it looked and wrote on. Such a ledger stays
 body does. It used to look in `<stateDir>/keys` alone and made keys there. Beside a body
 that keeps its keys elsewhere and has notes, it planted nothing.
 
+## Commands typed as root beside a service — since 0.14.0
+
+`verax halt`, `resume`, `unlock`, `approve`, `taint clear`, `canary`, `memory rehead` and
+`memory reattest`, and the halt that `verax watch` makes, write as the account that owns
+the state directory. Root becomes that account before the command writes, and the record
+still names the account that typed it. `verax operator` already did. Root stays root in a
+directory of its own, and where `starts.jsonl` or `decisions.jsonl` is root's: that body
+runs as root, as in a container with a directory of the host. Where root may not change
+its account, `halt` and `watch` write as root and say so, and the other commands stop. On
+Windows the file `verax canary add` writes gets the accounts of the state directory when
+that has an access list of its own with no group of every user in it, as an installed one
+has; in any other directory it is still the owner's alone.
+
+Up to 0.13.1 these files were root's and the service could not read them. After
+`sudo verax canary add` or `memory rehead` it refused every call; after `taint clear`,
+every call the taint check looks at; after `unlock` it did not start again over a stale
+lock; after `halt` the stop held, but the signed record of it and of later stops was
+missing. `verax canary add` as an administrator on Windows did the same. A link that the
+service's account had put at such a name also took root's write to the file it led to. An
+upgrade with `verax install` gives the files back to the service. In a directory you set
+up yourself, give them back with `sudo chown -R <account> <stateDir>`.
+
+`verax halt` now says `halted, but halt-history.jsonl has no line for it` with exit 1 when
+the stop holds and only its line could not be written, for example on a full disk.
+
 ## Files of the state directory that nothing signs
 
 `verax verify` reads the signed records. It does not answer `NOT VERIFIED` because of a

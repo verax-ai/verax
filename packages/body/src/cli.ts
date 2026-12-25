@@ -25,6 +25,7 @@ import { runReconcile } from "./reconcile-cli.ts";
 import { runReport } from "./report-cli.ts";
 import { runVerify } from "./verify-cli.ts";
 import { clearStaleLockAtStart, runUnlock } from "./unlock.ts";
+import { actAsOwner } from "./state-owner.ts";
 import { runWitness } from "./witness.ts";
 import { runWatch } from "./watch.ts";
 import { runCanary } from "./canary-cli.ts";
@@ -446,6 +447,11 @@ async function dispatchCli(
       return 78;
     }
     if (refusedAsOption(stateDir, stderr)) return 64;
+    const kept = actAsOwner(stateDir);
+    if (kept) {
+      stderr.write(`unlock-failed:${kept}\n`);
+      return 1;
+    }
     return runUnlock(stateDir, (s) => stderr.write(s), { force });
   }
   if (argv[0] === "init") {

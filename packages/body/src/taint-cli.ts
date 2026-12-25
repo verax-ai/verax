@@ -4,9 +4,9 @@
  * next sync. A tool call has no path here.
  */
 import { readdirSync, statSync } from "node:fs";
-import { userInfo } from "node:os";
 
 import { appendTaintClearLine, terminalText } from "@verax-ai/proxy";
+import { actAsOwner, invokedBy } from "./state-owner.ts";
 
 const USAGE = `usage: verax taint clear <stateDir> --session <jti>
 
@@ -39,14 +39,6 @@ function stateProblem(stateDir: string): string | null {
   return "no ledger files there";
 }
 
-function cliUser(): string {
-  try {
-    return userInfo().username || "unknown";
-  } catch {
-    return "unknown";
-  }
-}
-
 export function runTaint(
   argv: readonly string[],
   stdout: { write(s: string): unknown },
@@ -71,8 +63,13 @@ export function runTaint(
     stderr.write(`taint-clear-failed: ${problem}\n`);
     return 1;
   }
+  const kept = actAsOwner(stateDir);
+  if (kept) {
+    stderr.write(`taint-clear-failed: ${kept}\n`);
+    return 1;
+  }
   try {
-    appendTaintClearLine(stateDir, { session, by: cliUser(), atMs: Date.now() });
+    appendTaintClearLine(stateDir, { session, by: invokedBy(), atMs: Date.now() });
   } catch (err) {
     const message = err instanceof Error ? err.message : "taint-clear-failed";
     stderr.write(`taint-clear-failed: ${terminalText(message.replace(/[\r\n]+/g, " ").slice(0, 300))}\n`);

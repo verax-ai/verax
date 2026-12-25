@@ -15,9 +15,10 @@ import {
   type Principal,
 } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "./config.ts";
-import { restrictToOwnerWin32 } from "./install.ts";
+import { namesItsAccountsWin32, restrictToOwnerWin32 } from "./install.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
 import { memoryStoreFor, type MemoryStore } from "./memory-store.ts";
+import { actAsOwner } from "./state-owner.ts";
 
 const USAGE = `verax canary add [--state <dir>] [--label <text>] [--shape api-key|bearer|password|card]
 verax canary list [--state <dir>]
@@ -64,10 +65,15 @@ function resolveState(flags: Flags, env: NodeJS.ProcessEnv): string | { error: s
   return dir;
 }
 
-/** POSIX mode 0600. Windows: the current user, Administrators and SYSTEM, as init --local does. */
-function ownerOnly(path: string): void {
+/**
+ * POSIX mode 0600. Windows: a state directory with a list of its own gives the file what it gives
+ * the ledger, so the body can read it when it runs as another account. In any other directory the
+ * file is for the current user, Administrators and SYSTEM, as init --local does.
+ */
+function ownerOnly(stateDir: string): void {
+  const path = join(stateDir, CANARY_FILE);
   if (process.platform === "win32") {
-    restrictToOwnerWin32(path);
+    if (!namesItsAccountsWin32(stateDir)) restrictToOwnerWin32(path);
     return;
   }
   chmodSync(path, 0o600);
@@ -117,6 +123,11 @@ export async function runCanary(
     stderr.write(`${state.error}\n`);
     return state.code;
   }
+  const kept = actAsOwner(state);
+  if (kept) {
+    stderr.write(`canary: ${kept}\n`);
+    return 1;
+  }
   try {
     if (command === "add") {
       if (parsed.rest.length !== 0 || parsed.iss !== null || parsed.sub !== null) {
@@ -133,7 +144,7 @@ export async function runCanary(
         ...(shape !== undefined ? { shape } : {}),
       });
       try {
-        ownerOnly(join(state, CANARY_FILE));
+        ownerOnly(state);
       } catch {
         try {
           retireCanary(state, created.id);
@@ -168,7 +179,7 @@ export async function runCanary(
         return 1;
       }
       try {
-        ownerOnly(join(state, CANARY_FILE));
+        ownerOnly(state);
       } catch {
         stderr.write("canary: owner-only failed\n");
         return 1;

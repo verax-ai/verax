@@ -1,5 +1,4 @@
 import { existsSync, readFileSync } from "node:fs";
-import { userInfo } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -25,6 +24,7 @@ import { heldSpend, type HeldSpend } from "./held-spend.ts";
 import { cliCodeCheckPassedAlready, defaultElevated, directoryAccess, elevatedCommandCodeRefusal, elevatedStateDirRefusal, readWindowsMachineRoots, stateDirFor, SystemToolError, unreadableSentence, windowsProgramDataRefusal, type ToolExec, type WindowsMachineRoots } from "./install.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
 import { modelIdentityFromState } from "./model-pin.ts";
+import { actAsOwner, invokedBy } from "./state-owner.ts";
 
 function policyFromSnapshot(stateDir: string, policyHash: string): Policy | null {
   const snap = join(stateDir, "policies", `${policyHash}.json`);
@@ -56,15 +56,6 @@ function policyForApprove(stateDir: string, policyHash: string, env: NodeJS.Proc
     }
   }
   return policyFromSnapshot(stateDir, policyHash);
-}
-
-function operatorName(): string {
-  try {
-    const name = userInfo().username;
-    return name.length > 0 ? name : "unknown";
-  } catch {
-    return "unknown";
-  }
 }
 
 export function resolveApproveRef(
@@ -269,6 +260,11 @@ export async function runApprove(
       return 78;
     }
   }
+  const kept = actAsOwner(stateDir);
+  if (kept) {
+    writeErr(`approve-failed:${kept}\n`);
+    return 1;
+  }
   if (directoryAccess(stateDir) === "unreadable") {
     writeErr(`${unreadableSentence(stateDir, "approve")}\n`);
     return 77;
@@ -377,7 +373,7 @@ export async function runApprove(
   } catch (err) {
     const msg = err instanceof Error ? err.message : "";
     if (msg.startsWith("ledger-locked")) {
-      enqueueApprovalCommand(stateDir, { ref, approverId: operatorName(), atMs: Date.now(), via });
+      enqueueApprovalCommand(stateDir, { ref, approverId: invokedBy(), atMs: Date.now(), via });
       writeOut("approve-queued\n");
       return 0;
     }
@@ -416,7 +412,7 @@ export async function runApprove(
       now: () => Date.now(),
       nonce: () => crypto.randomUUID(),
       ref,
-      approverId: operatorName(),
+      approverId: invokedBy(),
       via,
       policyHash: defer.claims.policyHash,
       approvals,

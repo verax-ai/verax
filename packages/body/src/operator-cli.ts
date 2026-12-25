@@ -1,4 +1,3 @@
-import { lstatSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { terminalText } from "@verax-ai/proxy";
@@ -23,20 +22,10 @@ import {
   panelPublicFromPrivate,
   type PanelPublicJwk,
 } from "./panel-identity.ts";
-
-type Seen = { uid: number; gid: number; isDirectory: boolean };
+import { becomeOwner, realAccountSys, type AccountSys } from "./state-owner.ts";
 
 /** What `runOperator` asks of the process and the disk. Tests stand in for it. */
-export type OperatorSys = {
-  platform: NodeJS.Platform;
-  getuid?: () => number;
-  getgid?: () => number;
-  setgroups?: (groups: number[]) => void;
-  setgid?: (gid: number) => void;
-  setuid?: (uid: number) => void;
-  /** lstat: a link is seen as a link, not as what it points at. Null when there is nothing there. */
-  look: (path: string) => Seen | null;
-};
+export type OperatorSys = AccountSys;
 
 export type PairingWriter =
   | { kind: "as-is"; stateDir: string }
@@ -68,39 +57,6 @@ export function pairingWriter(stateDir: string, sys: Pick<OperatorSys, "platform
   if (seen.gid === 0) return { kind: "refuse", reason: `state-dir-group-is-roots:${dir}` };
   return { kind: "become", stateDir: dir, uid: seen.uid, gid: seen.gid };
 }
-
-/** Groups first, then the group, then the user: after the last one there is no way back. Null when it held. */
-export function becomeOwner(sys: OperatorSys, uid: number, gid: number): string | null {
-  if (!sys.setgroups || !sys.setgid || !sys.setuid || !sys.getuid || !sys.getgid) return "cannot-change-account";
-  try {
-    sys.setgroups([gid]);
-    sys.setgid(gid);
-    sys.setuid(uid);
-  } catch {
-    return "cannot-change-account";
-  }
-  return sys.getuid() === uid && sys.getgid() === gid ? null : "account-did-not-change";
-}
-
-/** What is at the path itself. A link is a link here, whatever it points at. */
-export function lookWithoutFollowing(path: string): Seen | null {
-  try {
-    const st = lstatSync(path);
-    return { uid: st.uid, gid: st.gid, isDirectory: st.isDirectory() };
-  } catch {
-    return null;
-  }
-}
-
-const realSys: OperatorSys = {
-  platform: process.platform,
-  getuid: process.getuid?.bind(process),
-  getgid: process.getgid?.bind(process),
-  setgroups: process.setgroups?.bind(process),
-  setgid: process.setgid?.bind(process),
-  setuid: process.setuid?.bind(process),
-  look: lookWithoutFollowing,
-};
 
 const USAGE =
   "verax operator enroll --state <dir> [--panel]\n" +
@@ -136,7 +92,7 @@ async function panelRefusal(stateDir: string): Promise<string | null> {
   return answer === "silent" ? `nothing answers at ${panel.value.origin}` : `what answers at ${panel.value.origin} is not the panel of this service`;
 }
 
-export async function runOperator(argv: string[], sys: OperatorSys = realSys): Promise<number> {
+export async function runOperator(argv: string[], sys: OperatorSys = realAccountSys): Promise<number> {
   const verb = argv[1];
   if (verb !== "enroll" && verb !== "list" && verb !== "remove") {
     process.stderr.write(USAGE);

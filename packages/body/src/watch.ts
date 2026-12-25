@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
+import { terminalText } from "@verax-ai/proxy";
 import { haltBody, notStateDir, readHalt } from "./halt.ts";
+import { actAsOwner } from "./state-owner.ts";
 import { readHeartbeat } from "./health-extras.ts";
 import { isLoopbackHost } from "./config.ts";
 
@@ -145,9 +147,14 @@ export async function runWatch(argv: readonly string[], hooks: WatchHooks = {}):
         refused = notStateDir(opts.stateDir!);
         if (refused) actionResult = "halt-failed";
         else try {
+          // As `verax halt` does: the stop is written also when this fails.
+          const kept = actAsOwner(opts.stateDir!);
+          if (kept) stderr.write(`verax-watch: ${kept}\n`);
           haltBody(opts.stateDir!, "verax-watch", "cli", now);
-          if (!readHalt(opts.stateDir!).halted) actionResult = "halt-failed";
-        } catch { actionResult = "halt-failed"; }
+        } catch (err) {
+          stderr.write(`verax-watch: ${terminalText(err instanceof Error ? err.message : String(err))}\n`);
+        }
+        if (!refused && !readHalt(opts.stateDir!).halted) actionResult = "halt-failed";
       }
       stdout.write(`${JSON.stringify({ event: "silence", atMs: now, reason, action: opts.action, actionResult })}\n`);
       if (actionResult === "halt-failed") { stderr.write(`verax-watch: ${refused ?? "could not persist halt"}\n`); return 3; }
