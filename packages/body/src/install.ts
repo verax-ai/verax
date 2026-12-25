@@ -5679,8 +5679,11 @@ async function execute(
       let ran = call(resolved, step.stdin, step.env, step.cwd);
       // npm says "invalid attestation" of whatever kept it from checking one, a lost connection as well.
       // A package that was changed fails every time, so asking again lets none of them through.
-      for (let asked = 1; asked < AUDIT_TRIES && ran.status !== 0 && isNpmArgv(resolved) && resolved.includes("signatures"); asked += 1) {
-        io.stderr.write(`npm could not confirm every signature; asking again (${asked + 1} of ${AUDIT_TRIES})\n`);
+      // An npm that was stopped from outside (no exit code) is not asked again.
+      for (let asked = 1; asked < AUDIT_TRIES && ran.status !== null && ran.status !== 0 && isNpmArgv(resolved) && resolved.includes("signatures"); asked += 1) {
+        // The names tell a support person whether npm stumbles over one package or over another each time.
+        const named = [...`${ran.stdout ?? ""}`.matchAll(/^((?:@[\w.-]+\/)?[\w.-]+@\d[\w.+-]*) \(/gm)].slice(0, 5).map((one) => one[1]);
+        io.stderr.write(`npm could not confirm ${named.length > 0 ? named.join(", ") : "every signature"}; asking again (${asked + 1} of ${AUDIT_TRIES})\n`);
         ran = call(resolved, step.stdin, step.env, step.cwd);
       }
       if (powershellScriptStep(resolved, step.stdin)) {

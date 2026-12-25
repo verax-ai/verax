@@ -132,7 +132,7 @@ adminCopy(from === "pr" ? packed : [`@verax-ai/body@${from}`]);
 const first = ["install", ...(from === "pr" ? ["--from-tarballs", tarballs] : []), "--port", String(PORT), "--operator-door", DOOR];
 // 0.13.1 asks npm for the attestations once, and npm calls one invalid whatever kept it from checking it. Later versions ask again themselves.
 let done = verax(...first);
-for (let tries = 1; tries < 3 && from !== "pr" && done.text.includes("invalid attestation"); tries += 1) {
+for (let tries = 1; tries < 3 && from === "0.13.1" && done.status !== 0 && done.text.includes("invalid attestation"); tries += 1) {
   console.log(done.text);
   done = verax(...first);
 }

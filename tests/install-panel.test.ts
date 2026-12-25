@@ -319,8 +319,8 @@ type Extra = {
   terminal?: boolean;
   /** What the installed CLI answers to `operator enroll`. */
   enroll?: ExecResult;
-  /** Whether this call of a tool fails. */
-  fails?: (command: string) => boolean;
+  /** Whether this call of a tool fails, or what it gives back. */
+  fails?: (command: string) => boolean | { status: number | null; stdout: string; stderr: string };
 };
 
 type Fake = {
@@ -473,7 +473,8 @@ async function windowsInstall(opts: { panel?: boolean; answerIdentity?: boolean 
       ...(extra.terminal !== undefined ? { terminal: extra.terminal } : {}),
       exec: (argv2, stdin) => {
         const blob = argv2.join("\n");
-        if (extra.fails?.(blob)) return { status: 1, stdout: "", stderr: "stopped\n" };
+        const fails = extra.fails?.(blob);
+        if (fails) return fails === true ? { status: 1, stdout: "", stderr: "stopped\n" } : fails;
         if (argv2[2] === "operator") {
           asked.push(argv2.slice(1).join(" "));
           if (argv2[3] === "enroll") return extra.enroll ?? { status: 0, stdout: "12345678\n", stderr: "" };
@@ -661,6 +662,37 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     }
   });
 
+  it("names the packages npm stumbled over, and does not ask an npm again that was stopped from outside", async () => {
+    const on = await windowsInstall();
+    const install = ["install", "--port", String(on.port), "--no-panel"];
+    const audits = (asked: string[]) => asked.filter((one) => one.includes("signatures")).length;
+    // As npm 10.9.3 prints it.
+    const said = (name: string) => ({
+      status: 1,
+      stdout: `audited 109 packages in 3s\n\n1 package has an invalid attestation:\n\n${name} (https://registry.npmjs.org/)\n\nSomeone might have tampered with this package since it was published on the registry!\n\n`,
+      stderr: "",
+    });
+    try {
+      const names = ["re2js@2.8.7", "@cedulon/cose@0.19.0"];
+      const asked: string[] = [];
+      const failed = await on.run(install, {
+        fails: (command) => (asked.push(command), command.includes("signatures") && said(names[audits(asked) - 1] ?? names[1]!)),
+      });
+      assert.equal(failed.code, 1, failed.err);
+      assert.match(failed.err, /npm could not confirm re2js@2\.8\.7; asking again \(2 of 3\)\nnpm could not confirm @cedulon\/cose@0\.19\.0; asking again \(3 of 3\)\n/);
+      assert.match(failed.err, /might have tampered/);
+      asked.length = 0;
+      const stopped = await on.run(install, {
+        fails: (command) => (asked.push(command), command.includes("signatures") && { status: null, stdout: "", stderr: "" }),
+      });
+      assert.equal(stopped.code, 1, stopped.err);
+      assert.equal(audits(asked), 1);
+      assert.deepEqual([existsSync(on.codeDir), existsSync(join(on.data, "Verax")), on.account.exists], [false, false, false]);
+    } finally {
+      await on.close();
+    }
+  });
+
   it("a first install that failed at any step can be typed again", async () => {
     const on = await windowsInstall();
     const install = ["install", "--port", String(on.port), "--no-panel"];
@@ -741,7 +773,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     try {
       const done = await on.run(["install", "--port", String(on.port), "--no-panel"], {
         fails: (command) => {
-          if (command.includes("audit")) writeFileSync(theirs, "");
+          if (command.includes("signatures")) writeFileSync(theirs, "");
           return false;
         },
       });
@@ -786,7 +818,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       held = false;
       const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
         fails: (command) => {
-          if (!command.includes("audit")) return false;
+          if (!command.includes("signatures")) return false;
           if (!held) hold(join(on.codeDir, "scanned"), 1_500);
           held = true;
           return true;
@@ -799,7 +831,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       held = false;
       const good = await on.run(["install", "--port", String(on.port), "--no-panel"], {
         fails: (command) => {
-          if (held || !command.includes("audit")) return false;
+          if (held || !command.includes("signatures")) return false;
           held = true;
           const temp = readdirSync(join(on.data, "Verax")).find((name) => name.startsWith("install-tmp-")) ?? "";
           hold(join(on.data, "Verax", temp, "scanned"), 30_000);
