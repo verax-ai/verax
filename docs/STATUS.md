@@ -1480,9 +1480,10 @@ over HTTP do not come back with that, on 0.13.1 either.
 
 ## Extract roots, the guarantee and effect completeness — since 0.14.0
 
-`verax verify` names every key that answered for an effect row: `extractRoots`
+`verax verify` lists every key that answered for an effect row: `extractRoots`
 in `--json` and the `extract roots` line, each with its witness class, rows,
-windows, key source and any decider key it shares. It also says what the result
+windows, key source and any decider key it shares. Only `--json` identifies the
+key, by its `spkiSha256`. It also says what the result
 rests on that the files cannot show: `conditions`, `guarantee` and the
 `guarantee` line. Decision profile -04 MUST-DP-9 asks a verifier to state the
 extract root and to downgrade the guarantee when that root is the Decider or
