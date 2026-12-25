@@ -1794,10 +1794,15 @@ other kinds was refused with an error and left no record.
   repaired, or has no `content`, is withheld as `result-unrecordable:<ref>`. The effect says
   in each case that the tool ran, and its `resultHash` covers the answer the agent got.
 
+While a canary is active, one call with a value nested 80,000 levels deep, about 160 KB, also
+kept the body from answering anyone for 41 seconds, because the search for the canary copied
+the path at each level. It now takes well under a second at the largest body the door
+takes, and a canary found past 32 levels is recorded as `arguments` without the path.
+
 A claim of the token itself with half a character in it still leaves no record; the call does
 not run. A ledger that already holds an allow without its effect stays `NOT VERIFIED`.
 
-Guard: `unrecordable`.
+Guards: `unrecordable`, `canary-depth`.
 
 ## Commands typed as root beside a service — since 0.14.0
 

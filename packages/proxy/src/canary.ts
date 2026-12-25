@@ -615,7 +615,7 @@ function findAny(text: string, rows: readonly Prepared[]): Prepared | null {
 }
 
 function whereFor(segments: readonly string[], value: string): string {
-  if (segments.length === 0) return "arguments";
+  if (segments.length === 0 || segments.length > MAX_DEPTH) return "arguments";
   if (segments.some((seg) => !SAFE_SEGMENT.test(seg) || seg.includes(value))) return "arguments";
   const path = `arguments.${segments.join(".")}`;
   return path.includes(value) ? "arguments" : path;
@@ -625,8 +625,13 @@ function subjectOf(hit: Prepared, toolName: string): string {
   return toolName.includes(hit.value) ? "tool" : toolName || "tool";
 }
 
-function located(hit: Prepared, segments: readonly string[], toolName: string): CanaryMatch {
-  return { id: hit.id, where: whereFor(segments, hit.value), subject: subjectOf(hit, toolName) };
+/** The way to a value, last step first. Steps are shared: a copy at each level is the square of the depth, and the caller picks that. */
+type Path = { step: string; up: Path } | null;
+
+function located(hit: Prepared, path: Path, toolName: string): CanaryMatch {
+  const segments: string[] = [];
+  for (let at = path; at !== null; at = at.up) segments.push(at.step);
+  return { id: hit.id, where: whereFor(segments.reverse(), hit.value), subject: subjectOf(hit, toolName) };
 }
 
 /**
@@ -674,10 +679,10 @@ export function matchCanary(
     };
     return pick(false) ?? (rows.some((row) => row.number) ? pick(true) : null);
   };
-  const stack: { value: unknown; segments: string[]; depth: number }[] = [{ value: args, segments: [], depth: 0 }];
-  const absorb = (text: string, segments: string[], number: boolean): CanaryMatch | null => {
+  const stack: { value: unknown; path: Path; depth: number }[] = [{ value: args, path: null, depth: 0 }];
+  const absorb = (text: string, path: Path, number: boolean): CanaryMatch | null => {
     const rawHit = findRaw(text, active);
-    if (rawHit) return located(rawHit, segments, toolName);
+    if (rawHit) return located(rawHit, path, toolName);
     if (limited) return null;
     if (chars + text.length > MAX_CHARS) {
       const hit = joinedHit([...leaves, { text, number }], false);
@@ -686,7 +691,7 @@ export function matchCanary(
       return null;
     }
     const encodedHit = findEncoded(text, active);
-    if (encodedHit) return located(encodedHit, segments, toolName);
+    if (encodedHit) return located(encodedHit, path, toolName);
     chars += text.length;
     leaves.push({ text, number });
     return null;
@@ -696,18 +701,18 @@ export function matchCanary(
     if (frame.depth > MAX_DEPTH) limited = true;
     const cur = frame.value;
     if (typeof cur === "string") {
-      const hit = absorb(cur, frame.segments, false);
+      const hit = absorb(cur, frame.path, false);
       if (hit) return hit;
       continue;
     }
     if (typeof cur === "number") {
-      const hit = absorb(String(cur), frame.segments, true);
+      const hit = absorb(String(cur), frame.path, true);
       if (hit) return hit;
       continue;
     }
     if (Array.isArray(cur)) {
       for (let i = cur.length - 1; i >= 0; i -= 1) {
-        stack.push({ value: cur[i], segments: [...frame.segments, String(i)], depth: frame.depth + 1 });
+        stack.push({ value: cur[i], path: { step: String(i), up: frame.path }, depth: frame.depth + 1 });
       }
       continue;
     }
@@ -716,9 +721,9 @@ export function matchCanary(
       const keys = Object.keys(rec);
       for (let i = keys.length - 1; i >= 0; i -= 1) {
         const key = keys[i]!;
-        const keyHit = absorb(key, frame.segments, false);
+        const keyHit = absorb(key, frame.path, false);
         if (keyHit) return keyHit;
-        stack.push({ value: rec[key], segments: [...frame.segments, key], depth: frame.depth + 1 });
+        stack.push({ value: rec[key], path: { step: key, up: frame.path }, depth: frame.depth + 1 });
       }
     }
   }
