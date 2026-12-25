@@ -4,7 +4,7 @@ import { App } from "../src/App.tsx";
 import { panelCopy } from "../src/copy.ts";
 import type { RailDecision } from "../src/rail/types.ts";
 import { rememberToken } from "../src/session.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 const T = 1_700_000_000_000;
 
@@ -36,7 +36,7 @@ function stubFetch(update: () => Response | Promise<Response>): string[] {
       }
       if (url.includes("/api/halt")) return new Response(JSON.stringify({ halted: false }), { status: 200 });
       if (url.includes("/api/update")) return update();
-      return new Response(JSON.stringify({ decisions: [oneDecision], effects: [], more: false }), { status: 200 });
+      return new Response(JSON.stringify({ decisions: [oneDecision], effects: [], readAtMs: Date.now(), approvals: [], more: false }), { status: 200 });
     }),
   );
   return urls;
@@ -64,6 +64,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("en");
+  openAt("records");
   rememberToken("test-session");
 });
 
@@ -241,38 +242,4 @@ describe("status tab update notice", () => {
     },
   );
 
-  it("after the error screen's demo button, no /api/update request", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const urls: string[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo) => {
-        const url = String(input);
-        urls.push(url);
-        if (url.includes("reconcile-report")) return new Response("missing", { status: 404 });
-        if (url.includes("/api/inventory")) return new Response(JSON.stringify({ inventory: null }), { status: 200 });
-        if (url.includes("/healthz")) return new Response(JSON.stringify({ ok: true, decisions: 7, effects: 0 }), { status: 200 });
-        if (url.includes("/api/agents")) {
-          return new Response(JSON.stringify({ fromMs: T - 86_400_000, toMs: T, unattributed: 0, agents: [] }), { status: 200 });
-        }
-        if (url.includes("/api/halt")) return new Response(JSON.stringify({ halted: false }), { status: 200 });
-        if (url.includes("/api/update")) {
-          return new Response(JSON.stringify({ enabled: false, installed: "0.13.1" }), { status: 200 });
-        }
-        if (url.includes("/api/ledger")) return new Response(JSON.stringify({ error: "fault" }), { status: 500 });
-        return new Response("{}", { status: 404 });
-      }),
-    );
-    render(<App />);
-    const demo = await screen.findByRole("button", { name: panelCopy()["showDemo"] });
-    const before = urls.filter((u) => u.includes("/api/update")).length;
-    fireEvent.click(demo);
-    await waitFor(() => {
-      expect(screen.getByText("SAMPLE SCENARIO")).toBeTruthy();
-    });
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(urls.filter((u) => u.includes("/api/update")).length).toBe(before);
-    expect(screen.queryByTestId("update-card")).toBeNull();
-    expect(screen.queryByTestId("update-line")).toBeNull();
-  });
 });

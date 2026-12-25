@@ -162,7 +162,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 462,
+        "line": 535,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -214,15 +214,19 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/init-local.ts",
-        "line": 276,
+        "line": 237,
         "column": 6,
-        "function": "runInitLocalBody"
+        "function": "signLocalAgentToken"
       }
     ],
     "verifiers": [
       {
         "module": "packages/body/src/auth.ts",
         "function": "<anonymous>"
+      },
+      {
+        "module": "packages/body/src/local-token.ts",
+        "function": "careForToken"
       }
     ],
     "verifierReason": null,
@@ -270,7 +274,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 462,
+        "line": 535,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -292,7 +296,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 484,
+        "line": 557,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -419,7 +423,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 484,
+        "line": 557,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -439,6 +443,28 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "status": "classic only",
     "reason": null,
     "policy": "effect-signer-or-witness-extract-key"
+  },
+  {
+    "recordType": "panel-identity",
+    "sites": [
+      {
+        "path": "packages/body/src/panel-identity.ts",
+        "line": 51,
+        "column": 10,
+        "function": "signPanelIdentity"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/body/src/panel-identity.ts",
+        "function": "panelIdentityHolds"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "panel-identity"
   },
   {
     "recordType": "pq-mldsa-self-test",
@@ -614,7 +640,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2286,
+        "line": 2447,
         "column": 10,
         "function": "signWindow"
       }

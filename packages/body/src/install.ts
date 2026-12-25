@@ -15,21 +15,39 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
+import { lookup } from "node:dns/promises";
 import { get } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { userInfo as osUserInfo } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { terminalLines, terminalText } from "@verax-ai/proxy";
+import { renameWhenLetGo, writeFileAtomic, whenLetGo } from "./atomic-write.ts";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
+import { connectText, psQuoted, shQuoted } from "./connect-text.ts";
+import { DEFAULT_PANEL_PORT, doorListener, keptSettingsRefusal, type Listener, mainListener, prepareSettings, readEnvFile, settingsThere } from "./env-upgrade.ts";
+import {
+  askPanelIdentity,
+  makePanelIdentity,
+  PANEL_IDENTITY_FILE,
+  PANEL_RECORD_FILE,
+  panelRecordText,
+  type PanelRecord,
+} from "./panel-identity.ts";
 import { INSTALL_HEALTH_NONCE } from "./health-extras.ts";
 import { parseOperatorDoorFlag, runInitLocal } from "./init-local.ts";
+import { ipv6LoopbackPortFree } from "./loopback.ts";
 import { NPM_REGISTRY } from "./npm-registry.ts";
 import { psModuleImports, type PsModule } from "./ps-module-imports.ts";
 
@@ -39,11 +57,40 @@ export const ELEVATION_LINE = "verax install needs an elevated shell (Administra
 
 const POSIX_CLI = "/opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js";
 
-/** The tarball Node under `/opt/verax-node`, plus the distribution `/usr/bin/node`. Neither is `env node`. */
+/** The tarball Node under `/opt/verax-node`, and the distribution `/usr/bin/node`. Neither is `env node`. */
+function posixRootOwnedNodes(platform: "linux" | "darwin"): string[] {
+  return [`/opt/verax-node/node-v${process.versions.node}-${platform}-${process.arch}/bin/node`, "/usr/bin/node"];
+}
+
 export function posixRootOwnedCommand(platform: "linux" | "darwin", command: string): string {
-  const os = platform === "darwin" ? "darwin" : "linux";
-  const node = `/opt/verax-node/node-v${process.versions.node}-${os}-${process.arch}/bin/node`;
-  return `sudo ${node} ${POSIX_CLI} ${command} or sudo /usr/bin/node ${POSIX_CLI} ${command}`;
+  return posixRootOwnedNodes(platform)
+    .map((node) => `sudo ${node} ${POSIX_CLI} ${command}`)
+    .join(" or ");
+}
+
+/** The Node that runs this, when only root can change it and every directory above it. */
+export function closedNode(
+  platform: "linux" | "darwin",
+  node = process.execPath,
+  stat: (path: string) => { uid: number; mode: number } = statSync,
+): string | null {
+  try {
+    const above = trustTargets(node, platform).map((entry) => ({ path: entry.path, at: stat(entry.path) }));
+    return above.every(({ at }) => at.uid === 0 && (at.mode & 0o022) === 0) ? (above[0]?.path ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One line to copy, with a Node this machine has. Both usual places, when it has none that is known to be root's. */
+export function posixRootOwnedLine(
+  platform: "linux" | "darwin",
+  command: string,
+  has: (path: string) => boolean = existsSync,
+  running: string | null = closedNode(platform),
+): string {
+  const node = running ?? posixRootOwnedNodes(platform).find((path) => has(path));
+  return node ? `sudo ${/^[\w./@+-]+$/.test(node) ? node : shQuoted(node)} ${POSIX_CLI} ${command}` : posixRootOwnedCommand(platform, command);
 }
 
 /** Names the administrator-owned copy. A same-user elevated shell is not that copy. */
@@ -734,6 +781,7 @@ const USER_TOKEN_WRITER = [
   "const file = process.env.VERAX_TOKEN_PATH ?? \"\";",
   "const token = readFileSync(0, \"utf8\");",
   "if (dir === \"\" || file === \"\") process.exit(78);",
+  "process.on(\"uncaughtException\", (err) => { console.error(err.message); process.exit(1); });",
   "let st;",
   "try { st = lstatSync(dir); } catch (err) {",
   "  if (err && err.code !== \"ENOENT\") { console.error(err.message); process.exit(78); }",
@@ -840,6 +888,10 @@ export type PlanOpts = {
   force?: boolean;
   /** The operator door to open with the service. Off when absent. */
   operatorDoor?: OperatorDoorConfig;
+  /** The panel's port. Null shuts it. Absent leaves the plan as it was. */
+  panelPort?: number | null;
+  panelRecord?: PanelRecord;
+  panelKeyPem?: string;
   /**
    * Test-only. Prefixes the fixed POSIX install roots. Not read from CLI argv.
    * Win32 ignores it.
@@ -892,7 +944,7 @@ export type PlanOpts = {
   /** Windows `verax-svc`. Absent means the account is not there yet. */
   winAccount?: { exists: boolean; createdByUs: boolean };
   /** Linux login `verax`. Absent means the account is not there yet. `createdGroup` is the marker's claim that this install's useradd made the group. */
-  linuxAccount?: { exists: boolean; createdByUs: boolean; createdGroup?: boolean };
+  linuxAccount?: { exists: boolean; createdByUs: boolean; createdGroup?: boolean; uid?: number; gid?: number };
   /** Owner name of an existing `%ProgramData%\\Verax`. */
   winRootOwner?: string;
   /** icacls text of an existing `%ProgramData%\\Verax`. */
@@ -903,9 +955,11 @@ export type PlanOpts = {
   invokingHome?: string;
   /** macOS `_verax` uid/gid chosen from the free 200–400 range. */
   darwinAccount?: { uid: number; gid: number; createUser: boolean; createGroup: boolean; recordUser: boolean; recordGroup: boolean };
-  darwinState?: { exists: boolean; symlink: boolean };
+  darwinState?: { exists: boolean; symlink: boolean; ownerUid?: number };
+  /** `/Library/Application Support/Verax` before this install. */
+  darwinParent?: { exists: boolean; symlink: boolean; ownerUid?: number; mode?: number };
   /** `/Library/Verax` before this install. */
-  darwinRoot?: { exists: boolean; symlink: boolean };
+  darwinRoot?: { exists: boolean; symlink: boolean; ownerUid?: number };
   /** uid and gid of SUDO_USER, already checked against `id` and SUDO_UID/SUDO_GID. */
   invokingIds?: { uid: number; gid: number };
   /**
@@ -913,6 +967,15 @@ export type PlanOpts = {
    * Absent on the default plan, so a plan that does not pass it is unchanged.
    */
   parentModuleLocks?: readonly string[];
+  /** Local issuer writes and places a token. An organisation issuer leaves the agent token alone. */
+  issuerKind?: "local" | "organisation";
+  issuer?: string;
+  /** Prepared `verax.env` text. Init writes this instead of rebuilding the file. */
+  envText?: string;
+  /** The kept `verax.env` as it was read before anything changed. */
+  envWas?: string;
+  /** The audience the service will check. The new local token is made for it. */
+  audience?: string;
 };
 
 export type PlanOp =
@@ -922,11 +985,13 @@ export type PlanOp =
   | { op: "write"; path: string; contents: string; mode?: number; exclusive?: boolean }
   | { op: "lock-root"; path: string; create: boolean }
   | { op: "lock-parent-modules"; paths: string[] }
-  | { op: "init"; stateDir: string; port: number; days: number; force: boolean; noOwnerGrant: boolean; operatorDoor?: string }
+  | { op: "init"; stateDir: string; port: number; days: number; force: boolean; noOwnerGrant: boolean; operatorDoor?: string; envText?: string; envWas?: string; audience?: string }
+  | { op: "take-state"; path: string; mode: number; accountUid?: number; tree?: boolean }
   | { op: "user-token"; tokenDir: string; tokenPath: string; uid: number; gid: number }
   | { op: "place-token"; path: string }
   | { op: "remove"; path: string }
   | { op: "wait-healthz"; port: number; timeoutMs: number; nonce: string }
+  | { op: "wait-panel"; record: PanelRecord; timeoutMs: number }
   | { op: "print"; text: string }
   | { op: "stage-tarballs"; files: { source: string; sha256: string; dest: string }[] }
   | {
@@ -994,11 +1059,20 @@ export type InstallHooks = {
   ancestorStat?: (dir: string) => { uid: number; mode: number; symlink?: boolean } | null;
   /** Test-only stand-in for the uid/gid child that writes the POSIX agent token. */
   spawnUserToken?: (spec: UserTokenSpawn) => ExecResult;
+  /** Test-only stand-in for taking the kept state directory, which only root can do. */
+  takeState?: TakeState;
   /**
    * Machine ProgramData and Program Files. When omitted, install and uninstall
    * read them from HKLM. A shell value that differs is refused.
    */
   windowsMachineRoots?: WindowsMachineRoots;
+  /**
+   * Test-only. Whether that port is free, in place of a bind. CLI argv cannot set it.
+   * The default panel port and the next free one are chosen with this when it is set.
+   */
+  portFree?: PortFree;
+  /** Test-only. Whether the output is a terminal. CLI argv cannot set it. */
+  terminal?: boolean;
 };
 
 type Paths = { codeDir: string; stateDir: string; tokenPath: string };
@@ -1012,6 +1086,7 @@ const POSIX_INSTALL_ROOTS = [
   "/Library/LaunchDaemons",
   "/etc/systemd/system",
   "/Library/Verax",
+  "/var/lib/verax-install.json",
   "/var/lib/verax",
   "/opt/verax",
 ] as const;
@@ -1029,12 +1104,14 @@ function fixedPosix(posixRoot?: string) {
   return {
     linuxCode: at("/opt/verax"),
     linuxState: at("/var/lib/verax"),
+    linuxKeptMarker: at("/var/lib/verax-install.json"),
     systemdUnit: at("/etc/systemd/system/verax.service"),
     darwinRoot: at(DARWIN_ROOT),
     darwinCode: at(DARWIN_CODE),
     darwinStateParent: at(DARWIN_STATE_PARENT),
     darwinState: at(DARWIN_STATE),
     darwinMarker: at(DARWIN_MARKER),
+    darwinKeptMarker: at(`${DARWIN_STATE_PARENT}/install-kept.json`),
     darwinPlist: at(DARWIN_PLIST),
   };
 }
@@ -2713,35 +2790,22 @@ function dscl(args: readonly string[]): PlanOp {
   return { op: "argv", argv: toolArgv("dscl", [".", ...args], "darwin") };
 }
 
-/** PowerShell single quotes: `'` is `''`. */
-function psSingleQuoted(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
-}
-
-/** POSIX single quotes: `'` is `'\''`. */
-function shSingleQuoted(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
 export function successText(
   platform: InstallPlatform,
-  info: { codeDir: string; stateDir: string; tokenPath: string; port: number; operatorDoor?: OperatorDoorConfig },
+  info: {
+    codeDir: string;
+    stateDir: string;
+    tokenPath: string;
+    port: number;
+    operatorDoor?: OperatorDoorConfig;
+    issuerKind?: "local" | "organisation";
+    issuer?: string;
+    panelPort?: number;
+  },
 ): string {
   const origin = `http://127.0.0.1:${info.port}`;
-  const claude =
-    platform === "win32"
-      ? `claude mcp add --transport http verax ${origin}/mcp --header "Authorization: Bearer $(Get-Content -Raw ${psSingleQuoted(info.tokenPath)})"`
-      : `claude mcp add --transport http verax ${origin}/mcp --header "Authorization: Bearer $(cat ${shSingleQuoted(info.tokenPath)})"`;
-  const mcp = [
-    "{",
-    '  "mcpServers": {',
-    '    "verax": {',
-    `      "url": "${origin}/mcp",`,
-    '      "headers": { "Authorization": "Bearer <token from your issuer>" }',
-    "    }",
-    "  }",
-    "}",
-  ].join("\n");
+  const connect = connectText(`${origin}/mcp`, info.tokenPath);
+  const organisation = info.issuerKind === "organisation";
   const approve =
     platform === "win32"
       ? info.operatorDoor
@@ -2754,8 +2818,8 @@ export function successText(
       : `Uninstall from the root-owned Node: ${posixRootOwnedCommand(platform, "uninstall")}`;
   const enroll =
     platform === "win32"
-      ? `& "$env:ProgramFiles\\verax-cli\\verax.cmd" operator enroll --state ${psSingleQuoted(info.stateDir)}`
-      : posixRootOwnedCommand(platform, `operator enroll --state ${shSingleQuoted(info.stateDir)}`);
+      ? `& "$env:ProgramFiles\\verax-cli\\verax.cmd" operator enroll --state ${psQuoted(info.stateDir)}`
+      : posixRootOwnedCommand(platform, `operator enroll --state ${shQuoted(info.stateDir)}`);
   const door = info.operatorDoor
     ? [
         `operator door ${info.operatorDoor.bindHost}:${info.operatorDoor.bindPort} for ${info.operatorDoor.origin}`,
@@ -2763,19 +2827,30 @@ export function successText(
         `Type the code at ${info.operatorDoor.origin}/ on the device whose passkey it is for. The same page signs in and approves.`,
       ]
     : [];
+  const panel =
+    info.panelPort !== undefined
+      ? [`panel http://localhost:${info.panelPort}`, "In a normal window, type verax panel"]
+      : [];
   return [
     `code ${info.codeDir}`,
     `state ${info.stateDir}`,
     "service is running",
-    `agent token ${info.tokenPath}`,
+    organisation
+      ? `agents take their tokens from ${terminalText(info.issuer ?? "the issuer")}, unchanged`
+      : `agent token ${info.tokenPath}`,
     ...door,
+    ...panel,
     "",
-    "Claude Code:",
-    claude,
-    "",
-    "Cursor / generic mcp.json:",
-    mcp,
-    "",
+    ...(organisation
+      ? []
+      : [
+          "Claude Code:",
+          platform === "win32" ? connect.powershell : connect.sh,
+          "",
+          "Cursor / generic mcp.json:",
+          connect.json,
+          "",
+        ]),
     approve,
     uninstall,
     "",
@@ -2840,14 +2915,25 @@ function unitText(nodeBin: string, cliBin: string, envFile: string, stateDir: st
   ].join("\n");
 }
 
+function namelessUidHint(dir: string, owner: string | undefined): string {
+  if (owner !== undefined && /^[0-9]+$/.test(owner)) {
+    return `. If this directory is from a previous Verax, run chown -R root ${shQuoted(dir)}, then the same command`;
+  }
+  return "";
+}
+
 function darwinRefuses(
-  fact: { exists: boolean; symlink: boolean } | undefined,
+  fact: { exists: boolean; symlink: boolean; ownerUid?: number } | undefined,
   dir: string,
   markerExists: boolean,
+  force = false,
 ): InstallPlan | null {
   if (!fact) return null;
   if (fact.symlink) return fail(EX_CONFIG, `refusing: ${dir} is a symlink`);
-  if (fact.exists && !markerExists) return fail(EX_CONFIG, `refusing: ${dir} was not created by verax install`);
+  if (fact.exists && !markerExists) {
+    if (force && fact.ownerUid === 0) return null;
+    return fail(EX_CONFIG, `refusing: ${dir} was not created by verax install${namelessUidHint(dir, fact.ownerUid?.toString())}`);
+  }
   return null;
 }
 
@@ -2855,7 +2941,7 @@ function linuxOwnedByUs(fact: { exists: boolean; symlink: boolean; owner: string
   if (!fact) return null;
   if (fact.symlink) return fail(EX_CONFIG, `refusing: ${dir} is a symlink`);
   if (fact.exists && fact.owner !== "root" && fact.owner !== "verax") {
-    return fail(EX_CONFIG, `refusing: ${dir} is not owned by root or verax`);
+    return fail(EX_CONFIG, `refusing: ${dir} is not owned by root or verax${namelessUidHint(dir, fact.owner)}`);
   }
   return null;
 }
@@ -3013,28 +3099,35 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     const ownerBad = opts.winRootOwner !== undefined && !adminOrSystem(opts.winRootOwner);
     const aclBad = opts.winRootAcl !== undefined && rootDaclRejected(opts.winRootAcl);
     if (opts.veraxRootExists && (!opts.markerExists || ownerBad || aclBad)) {
-      const why = `refusing: ${root} was not created by verax install`;
+      const why = `refusing: ${root} was not created by verax install. If nothing in it is yours, remove it, then run the same command`;
       return fail(EX_CONFIG, opts.winRootAcl ? refuseAcl(opts.winRootAcl, why) : why);
     }
     if (opts.stateExists && !opts.markerExists) {
       return fail(EX_CONFIG, `refusing: ${paths.stateDir} was not created by verax install`);
     }
     if (opts.winAccount?.exists && !opts.winAccount.createdByUs) {
-      return fail(EX_CONFIG, `refusing: ${VERAX_SVC} already exists and was not created by verax install`);
+      return fail(
+        EX_CONFIG,
+        `refusing: ${VERAX_SVC} already exists and was not created by verax install. If the account is left from an install that was stopped, run net user ${VERAX_SVC} /delete, then the same command`,
+      );
     }
   } else if (platform === "linux") {
     if (opts.linuxAccount?.exists && !opts.linuxAccount.createdByUs) {
-      return fail(EX_CONFIG, "refusing: verax already exists and was not created by verax install");
+      return fail(EX_CONFIG, "refusing: verax already exists and was not created by verax install. If the account is left from an install that was stopped, run userdel verax, then the same command");
     }
     const stateOwn = linuxOwnedByUs(opts.linuxState, paths.stateDir);
     if (stateOwn) return stateOwn;
     const codeOwn = linuxOwnedByUs(opts.linuxCode, paths.codeDir);
     if (codeOwn) return codeOwn;
   } else {
-    const stateFact = darwinRefuses(opts.darwinState, paths.stateDir, Boolean(opts.markerExists));
+    const stateFact = darwinRefuses(opts.darwinState, paths.stateDir, Boolean(opts.markerExists), Boolean(opts.force));
     if (stateFact) return stateFact;
-    const rootFact = darwinRefuses(opts.darwinRoot, fixed.darwinRoot, Boolean(opts.markerExists));
+    const rootFact = darwinRefuses(opts.darwinRoot, fixed.darwinRoot, Boolean(opts.markerExists), Boolean(opts.force));
     if (rootFact) return rootFact;
+    const parent = opts.darwinParent;
+    if (parent?.exists && (parent.symlink || (parent.ownerUid ?? 0) !== 0 || ((parent.mode ?? 0) & 0o022) !== 0)) {
+      return fail(EX_CONFIG, `refusing: ${fixed.darwinStateParent} is not a directory that only root can change`);
+    }
   }
   if (platform === "linux" || platform === "darwin") {
     const held = installAncestorPlanRefusal(
@@ -3046,7 +3139,12 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     );
     if (held) return held;
   }
-  if (opts.stateExists && !opts.force) return fail(EX_CONFIG, `refusing: ${paths.stateDir} already exists`);
+  if (opts.stateExists && !opts.force) {
+    return fail(
+      EX_CONFIG,
+      `refusing: ${paths.stateDir} already exists\nrun the same command with --force to keep the records`,
+    );
+  }
   const cliBin = cliBinFor(paths.codeDir, platform);
   const envFile = (platform === "win32" ? path.win32 : path.posix).join(paths.stateDir, "verax.env");
   const logFile = (platform === "win32" ? path.win32 : path.posix).join(paths.stateDir, "body.log");
@@ -3094,10 +3192,26 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
   if (tokenWho && "error" in tokenWho) return fail(EX_CONFIG, tokenWho.error);
   const ops: PlanOp[] = [];
   if (platform === "win32") {
-    ops.push({ op: "lock-root", path: path.win32.dirname(paths.stateDir), create: !opts.veraxRootExists });
+    const root = path.win32.dirname(paths.stateDir);
+    // The packages take minutes. An install that is stopped meanwhile leaves the root and the account, and without
+    // this file neither the next install nor an uninstall would know them for its own. It names the account only
+    // when this run has made it: before that, one of that name is somebody else's.
+    const started = (extra: { createdAccount?: boolean }): PlanOp => ({
+      op: "write",
+      path: path.win32.join(root, "install.json"),
+      contents: installMarkerText(opts, paths, extra),
+      mode: 0o644,
+    });
+    ops.push(
+      { op: "lock-root", path: root, create: !opts.veraxRootExists },
+      ...(opts.markerExists ? [] : [started({})]),
+      privateTempPlan(platform, tempDir),
+      ...windowsAccountOps(winPassword, winCreate, tempDir),
+      ...(winCreate ? [started({ createdAccount: true })] : []),
+    );
+  } else {
+    ops.push(privateTempPlan(platform, tempDir));
   }
-  ops.push(privateTempPlan(platform, tempDir));
-  if (platform === "win32") ops.push(...windowsAccountOps(winPassword, winCreate, tempDir));
   ops.push({ op: "mkdir", path: paths.codeDir, mode: 0o755 });
   if (platform === "win32") {
     ops.push(setOwner(paths.codeDir), grantService(paths.codeDir, "RX"), resetInherit(paths.codeDir));
@@ -3147,11 +3261,36 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     );
   }
   ops.push({ op: "manifest", dir: paths.codeDir });
+  if (platform !== "win32" && typeof opts.panelPort === "number" && opts.panelRecord) {
+    ops.push({
+      op: "write",
+      path: path.posix.join(paths.codeDir, PANEL_RECORD_FILE),
+      contents: panelRecordText(opts.panelRecord),
+      mode: 0o644,
+    });
+  }
   if (platform === "darwin") {
+    const parentExists = opts.darwinParent?.exists === true || opts.darwinState?.exists === true;
+    if (parentExists) {
+      ops.push({ op: "take-state", path: fixed.darwinStateParent, mode: 0o755 });
+    } else {
+      ops.push(
+        { op: "mkdir", path: fixed.darwinStateParent, mode: 0o755 },
+        { op: "argv", argv: toolArgv("chown", ["root:wheel", fixed.darwinStateParent], "darwin") },
+        { op: "argv", argv: toolArgv("chmod", ["0755", fixed.darwinStateParent], "darwin") },
+      );
+    }
+  }
+  if ((platform === "linux" || platform === "darwin") && opts.force && opts.stateExists) {
+    const accountUid = platform === "linux" ? opts.linuxAccount?.uid : opts.darwinAccount?.uid;
     ops.push(
-      { op: "mkdir", path: fixed.darwinStateParent, mode: 0o755 },
-      { op: "argv", argv: toolArgv("chown", ["root:wheel", fixed.darwinStateParent], "darwin") },
-      { op: "argv", argv: toolArgv("chmod", ["0755", fixed.darwinStateParent], "darwin") },
+      { op: "take-state", path: paths.stateDir, mode: 0o700, tree: true, ...(accountUid !== undefined ? { accountUid } : {}) },
+      {
+        op: "take-state",
+        path: path.posix.join(paths.stateDir, "local-issuer"),
+        mode: 0o700,
+        ...(accountUid !== undefined ? { accountUid } : {}),
+      },
     );
   }
   ops.push({ op: "mkdir", path: paths.stateDir, mode: 0o700, ...(opts.force && opts.stateExists ? { existingOk: true } : {}) });
@@ -3175,20 +3314,18 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
         argv: toolArgv("useradd", ["--system", "-U", "--no-create-home", "-d", "/", "--shell", "/usr/sbin/nologin", "verax"], "linux"),
       });
     }
-    ops.push(
-      {
-        op: "write",
-        path: path.posix.join(paths.codeDir, "install.json"),
-        contents: installMarkerText(opts, paths, {
-          createdUser: true,
-          // -U creates the group in this install. Uninstall removes it only when the marker's gid matches.
-          createdGroup: createAccount || Boolean(opts.linuxAccount?.createdGroup),
-        }),
-        mode: 0o644,
-      },
-      { op: "argv", argv: toolArgv("chown", ["verax:verax", paths.stateDir], "linux") },
-      { op: "argv", argv: toolArgv("chmod", ["0700", paths.stateDir], "linux") },
-    );
+    ops.push({
+      op: "write",
+      path: path.posix.join(paths.codeDir, "install.json"),
+      contents: installMarkerText(opts, paths, {
+        createdUser: createAccount || Boolean(opts.linuxAccount?.createdByUs),
+        // -U creates the group in this install. Uninstall removes it only when the marker's gid matches.
+        createdGroup: createAccount || Boolean(opts.linuxAccount?.createdGroup),
+        ...(opts.linuxAccount?.uid !== undefined ? { accountUid: opts.linuxAccount.uid } : {}),
+        ...(opts.linuxAccount?.gid !== undefined ? { accountGid: opts.linuxAccount.gid } : {}),
+      }),
+      mode: 0o644,
+    });
   } else {
     const account = opts.darwinAccount ?? { uid: 280, gid: 280, createUser: true, createGroup: true, recordUser: true, recordGroup: true };
     if (account.createGroup) {
@@ -3222,8 +3359,6 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     ops.push(
       { op: "argv", argv: toolArgv("chown", ["root:wheel", fixed.darwinMarker], "darwin") },
       { op: "argv", argv: toolArgv("chmod", ["0644", fixed.darwinMarker], "darwin") },
-      { op: "argv", argv: toolArgv("chown", [`${DARWIN_USER}:${DARWIN_USER}`, paths.stateDir], "darwin") },
-      { op: "argv", argv: toolArgv("chmod", ["0700", paths.stateDir], "darwin") },
     );
   }
   const healthNonce = randomBytes(32).toString("hex");
@@ -3259,16 +3394,32 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     force: Boolean(opts.force),
     noOwnerGrant: true,
     ...(opts.operatorDoor ? { operatorDoor: opts.operatorDoor.origin } : {}),
+    ...(opts.envText ? { envText: opts.envText } : {}),
+    ...(opts.envWas !== undefined ? { envWas: opts.envWas } : {}),
+    ...(opts.audience ? { audience: opts.audience } : {}),
   });
   // Before the service starts, so /healthz can echo a value only this install wrote.
   ops.push({ op: "write", path: noncePath, contents: `${healthNonce}\n`, mode: 0o600 });
+  const panelKeyPath = (platform === "win32" ? path.win32 : path.posix).join(paths.stateDir, PANEL_IDENTITY_FILE);
+  const panelRecordPath =
+    platform === "win32" ? path.win32.join(path.win32.dirname(paths.tokenPath), PANEL_RECORD_FILE) : path.posix.join(paths.codeDir, PANEL_RECORD_FILE);
+  if (typeof opts.panelPort === "number" && opts.panelKeyPem) {
+    ops.push({ op: "write", path: panelKeyPath, contents: opts.panelKeyPem, mode: 0o600 });
+  } else if (opts.panelPort === null) {
+    ops.push({ op: "remove", path: panelKeyPath }, { op: "remove", path: panelRecordPath });
+  }
+  const placeLocalToken = opts.issuerKind !== "organisation";
   if (platform === "win32" && tokenWho && "principal" in tokenWho) {
-    ops.push(
-      resetInherit(paths.stateDir),
-      setOwner(paths.stateDir),
-      { op: "place-token", path: paths.tokenPath },
-      grantFile(paths.tokenPath, tokenWho.principal, "R"),
-    );
+    ops.push(resetInherit(paths.stateDir), setOwner(paths.stateDir));
+    if (placeLocalToken) {
+      ops.push({ op: "place-token", path: paths.tokenPath }, grantFile(paths.tokenPath, tokenWho.principal, "R"));
+    }
+    if (typeof opts.panelPort === "number" && opts.panelRecord) {
+      ops.push(
+        { op: "write", path: panelRecordPath, contents: panelRecordText(opts.panelRecord), mode: 0o644 },
+        grantFile(panelRecordPath, tokenWho.principal, "R"),
+      );
+    }
     ops.push(
       windowsTaskRegisterOp(winPassword, opts.execPath, cliBin, envFile, logFile, tempDir),
       { op: "argv", argv: windowsPowerShellArgv(WINDOWS_TASK_START) },
@@ -3278,7 +3429,11 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     ops.push(
       { op: "argv", argv: toolArgv("chown", ["-R", "verax:verax", paths.stateDir], "linux") },
       { op: "argv", argv: toolArgv("chmod", ["0700", paths.stateDir], "linux") },
-      { op: "user-token", tokenDir, tokenPath: paths.tokenPath, uid: posixIds.uid, gid: posixIds.gid },
+    );
+    if (placeLocalToken) {
+      ops.push({ op: "user-token", tokenDir, tokenPath: paths.tokenPath, uid: posixIds.uid, gid: posixIds.gid });
+    }
+    ops.push(
       { op: "write", path: fixed.systemdUnit, contents: unitText(opts.execPath, cliBin, envFile, paths.stateDir, logFile), mode: 0o644 },
       { op: "argv", argv: toolArgv("systemctl", ["daemon-reload"], "linux") },
       { op: "argv", argv: toolArgv("systemctl", ["enable", "--now", "verax"], "linux") },
@@ -3289,7 +3444,11 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
     ops.push(
       { op: "argv", argv: toolArgv("chown", ["-R", `${DARWIN_USER}:${DARWIN_USER}`, paths.stateDir], "darwin") },
       { op: "argv", argv: toolArgv("chmod", ["0700", paths.stateDir], "darwin") },
-      { op: "user-token", tokenDir, tokenPath: paths.tokenPath, uid: posixIds.uid, gid: posixIds.gid },
+    );
+    if (placeLocalToken) {
+      ops.push({ op: "user-token", tokenDir, tokenPath: paths.tokenPath, uid: posixIds.uid, gid: posixIds.gid });
+    }
+    ops.push(
       { op: "write", path: fixed.darwinPlist, contents: plistText(opts.execPath, cliBin, envFile, errFile, logFile), mode: 0o644 },
       { op: "argv", argv: toolArgv("chown", ["root:wheel", fixed.darwinPlist], "darwin") },
       { op: "argv", argv: toolArgv("chmod", ["0644", fixed.darwinPlist], "darwin") },
@@ -3298,13 +3457,21 @@ export function planInstall(platform: InstallPlatform, env: NodeJS.ProcessEnv, o
       { op: "argv", argv: toolArgv("launchctl", ["enable", `system/${DARWIN_LABEL}`], "darwin") },
     );
   }
-  ops.push(
-    { op: "wait-healthz", port: limited.port, timeoutMs: HEALTH_WAIT_MS, nonce: healthNonce },
-    {
-      op: "print",
-      text: successText(platform, { ...paths, port: limited.port, ...(opts.operatorDoor ? { operatorDoor: opts.operatorDoor } : {}) }),
-    },
-  );
+  ops.push({ op: "wait-healthz", port: limited.port, timeoutMs: HEALTH_WAIT_MS, nonce: healthNonce });
+  if (typeof opts.panelPort === "number" && opts.panelRecord) {
+    ops.push({ op: "wait-panel", record: opts.panelRecord, timeoutMs: HEALTH_WAIT_MS });
+  }
+  ops.push({
+    op: "print",
+    text: successText(platform, {
+      ...paths,
+      port: limited.port,
+      ...(opts.operatorDoor ? { operatorDoor: opts.operatorDoor } : {}),
+      ...(opts.issuerKind ? { issuerKind: opts.issuerKind } : {}),
+      ...(opts.issuer ? { issuer: opts.issuer } : {}),
+      ...(typeof opts.panelPort === "number" ? { panelPort: opts.panelPort } : {}),
+    }),
+  });
   if (platform === "win32") tagWinTemp(ops, tempDir);
   const bare = bareSidAccount(ops);
   if (bare) return fail(EX_CONFIG, `refusing icacls account ${bare}: a SID needs a leading *`);
@@ -3514,6 +3681,8 @@ export function planUninstall(
     posixRoot?: string;
     /** Invoking user SID. Windows removes `%ProgramData%\\Verax\\agent-token\\<sid>`. */
     userSid?: string;
+    /** The invoking user's home as the machine gives it. Without it the usual place is taken. */
+    invokingHome?: string;
     windowsMachineRoots?: WindowsMachineRoots;
   },
 ): InstallPlan {
@@ -3526,7 +3695,7 @@ export function planUninstall(
       throw err;
     }
   }
-  const located = pathsFor(platform, env, opts.posixRoot, undefined, opts.userSid, machine);
+  const located = pathsFor(platform, env, opts.posixRoot, opts.invokingHome, opts.userSid, machine);
   if (!located.ok) return fail(located.code, located.message);
   if (platform === "win32") {
     try {
@@ -3537,6 +3706,7 @@ export function planUninstall(
     }
   }
   const { paths } = located;
+  const fixed = fixedPosix(platform === "win32" ? undefined : opts.posixRoot);
   const ops: PlanOp[] = [];
   if (platform === "win32") {
     ops.push(
@@ -3546,36 +3716,39 @@ export function planUninstall(
   } else if (platform === "linux") {
     ops.push(
       { op: "argv", argv: toolArgv("systemctl", ["disable", "--now", "verax"], "linux"), optional: true },
-      { op: "remove", path: "/etc/systemd/system/verax.service" },
+      { op: "remove", path: fixed.systemdUnit },
       { op: "argv", argv: toolArgv("systemctl", ["daemon-reload"], "linux"), optional: true },
     );
   } else {
     ops.push(
       { op: "argv", argv: toolArgv("launchctl", ["bootout", `system/${DARWIN_LABEL}`], "darwin"), optional: true },
-      { op: "remove", path: DARWIN_PLIST },
+      { op: "remove", path: fixed.darwinPlist },
     );
   }
   if (platform === "win32" && paths.tokenPath !== "") {
     ops.push({ op: "remove", path: path.win32.dirname(paths.tokenPath) });
   }
   ops.push({ op: "remove", path: paths.codeDir });
-  if (platform === "darwin") ops.push({ op: "remove", path: DARWIN_MARKER }, { op: "remove", path: DARWIN_ROOT });
+  if (platform === "darwin") ops.push({ op: "remove", path: fixed.darwinMarker }, { op: "remove", path: fixed.darwinRoot });
   if (!opts.keepState) ops.push({ op: "remove", path: paths.stateDir });
   if (platform === "win32" && opts.removeWinAccount) {
     ops.push({ op: "argv", argv: toolArgv("net", ["user", VERAX_SVC, "/delete"], "win32"), optional: true });
   }
-  if (platform === "linux" && opts.removeLinuxUser) {
+  if (platform === "linux" && opts.removeLinuxUser && !opts.keepState) {
     ops.push({ op: "argv", argv: toolArgv("userdel", ["verax"], "linux"), optional: true });
   }
-  if (platform === "linux" && opts.removeLinuxGroup) {
+  if (platform === "linux" && opts.removeLinuxGroup && !opts.keepState) {
     ops.push({ op: "argv", argv: toolArgv("groupdel", ["verax"], "linux"), optional: true });
   }
-  if (platform === "darwin" && opts.removeDarwinUser) {
+  if (platform === "darwin" && opts.removeDarwinUser && !opts.keepState) {
     ops.push(dscl(["-delete", `/Users/${DARWIN_USER}`]));
   }
-  if (platform === "darwin" && opts.removeDarwinGroup) {
+  if (platform === "darwin" && opts.removeDarwinGroup && !opts.keepState) {
     ops.push(dscl(["-delete", `/Groups/${DARWIN_USER}`]));
   }
+  // Last: it says which account is the install's own.
+  if (!opts.keepState && platform === "linux") ops.push({ op: "remove", path: fixed.linuxKeptMarker });
+  if (!opts.keepState && platform === "darwin") ops.push({ op: "remove", path: fixed.darwinKeptMarker });
   return { ok: true, ops, ...paths };
 }
 
@@ -3996,13 +4169,23 @@ function parseFlag(argv: readonly string[], name: string): { value?: string; err
 
 function parseInstallArgs(
   argv: readonly string[],
-): { port: number; days: number; force: boolean; fromTarballs?: string; operatorDoor?: OperatorDoorConfig } | { error: string } {
+): {
+  port?: number;
+  days: number;
+  force: boolean;
+  fromTarballs?: string;
+  operatorDoor?: OperatorDoorConfig;
+  /** Null with --no-panel. */
+  panelPort?: number | null;
+} | { error: string } {
   const body = argv[0] === "install" ? argv.slice(1) : argv;
-  let port = DEFAULT_PORT;
+  let port: number | undefined;
   let days = DEFAULT_DAYS;
   let force = false;
   let fromTarballs: string | undefined;
   let operatorDoor: OperatorDoorConfig | undefined;
+  let panelPort: number | undefined;
+  let noPanel = false;
   for (let i = 0; i < body.length; i += 1) {
     const a = body[i]!;
     if (a === "--operator-door") {
@@ -4016,6 +4199,10 @@ function parseInstallArgs(
       force = true;
       continue;
     }
+    if (a === "--no-panel") {
+      noPanel = true;
+      continue;
+    }
     if (a === "--from-tarballs") {
       const raw = body[i + 1] ?? "";
       i += 1;
@@ -4023,28 +4210,56 @@ function parseInstallArgs(
       fromTarballs = raw;
       continue;
     }
-    if (a === "--port" || a === "--days") {
+    if (a === "--port" || a === "--days" || a === "--panel-port") {
       const raw = body[i + 1] ?? "";
       i += 1;
       if (!/^[0-9]+$/.test(raw)) {
-        return { error: a === "--port" ? "--port wants an integer from 1024 to 65535" : "--days wants an integer from 1 to 90" };
+        return {
+          error:
+            a === "--days"
+              ? "--days wants an integer from 1 to 90"
+              : a === "--panel-port"
+                ? "--panel-port wants an integer from 1024 to 65535"
+                : "--port wants an integer from 1024 to 65535",
+        };
       }
       if (a === "--port") port = Number(raw);
+      else if (a === "--panel-port") panelPort = Number(raw);
       else days = Number(raw);
       continue;
     }
     return { error: `flag-unknown:${a}` };
   }
-  if (!Number.isInteger(port) || port < MIN_PORT || port > MAX_PORT) {
+  if (port !== undefined && (!Number.isInteger(port) || port < MIN_PORT || port > MAX_PORT)) {
     return { error: "--port wants an integer from 1024 to 65535" };
+  }
+  if (panelPort !== undefined && (!Number.isInteger(panelPort) || panelPort < MIN_PORT || panelPort > MAX_PORT)) {
+    return { error: "--panel-port wants an integer from 1024 to 65535" };
   }
   if (!Number.isInteger(days) || days < 1 || days > MAX_DAYS) {
     return { error: "--days wants an integer from 1 to 90" };
   }
-  if (operatorDoor && operatorDoor.bindPort === port) {
+  if (operatorDoor && port !== undefined && operatorDoor.bindPort === port) {
     return { error: `--operator-door listens on ${operatorDoor.bindPort}, which --port has taken` };
   }
-  return { port, days, force, ...(fromTarballs ? { fromTarballs } : {}), ...(operatorDoor ? { operatorDoor } : {}) };
+  if (panelPort !== undefined && noPanel) return { error: "--panel-port and --no-panel cannot be used together" };
+  if (panelPort !== undefined && port !== undefined && panelPort === port) {
+    return { error: `--panel-port listens on ${panelPort}, which --port has taken` };
+  }
+  if (panelPort !== undefined && operatorDoor && operatorDoor.bindPort === panelPort) {
+    return { error: `--panel-port listens on ${panelPort}, which --operator-door has taken` };
+  }
+  if (panelPort !== undefined && operatorDoor?.rpID === "localhost") {
+    return { error: "--panel-port opens the panel at localhost, where no operator door stands beside it: leave one of the two flags out, or name in --operator-door the https origin another device opens" };
+  }
+  return {
+    port,
+    days,
+    force,
+    ...(fromTarballs ? { fromTarballs } : {}),
+    ...(operatorDoor ? { operatorDoor } : {}),
+    ...(noPanel ? { panelPort: null } : panelPort !== undefined ? { panelPort } : {}),
+  };
 }
 
 /** Hash name of each file line in `MANIFEST.sha256`. */
@@ -4054,7 +4269,8 @@ function hashFile(file: string): string {
   return createHash(INSTALL_MANIFEST_HASH).update(readFileSync(file)).digest("hex");
 }
 
-function writeManifest(dir: string): void {
+/** A line for each file under `dir`. */
+function manifestLines(dir: string): string[] {
   const files: string[] = [];
   const walk = (current: string): void => {
     for (const name of readdirSync(current)) {
@@ -4067,8 +4283,66 @@ function writeManifest(dir: string): void {
   };
   walk(dir);
   files.sort();
-  const lines = files.map((rel) => `${hashFile(path.join(dir, ...rel.split("/")))}  ${rel}`);
-  writeFileSync(path.join(dir, "MANIFEST.sha256"), `${lines.join("\n")}\n`);
+  return files.map((rel) => `${hashFile(path.join(dir, ...rel.split("/")))}  ${rel}`);
+}
+
+function writeManifest(dir: string): void {
+  let lines: string[] | null = null;
+  for (let attempt = 0; lines === null; attempt += 1) {
+    try {
+      lines = manifestLines(dir);
+    } catch (err) {
+      // A scanner puts files of its own there and takes them away. One that went between its name and its content is looked for again.
+      if (attempt >= 20 || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  }
+  // Whole or not there: what it does not name is taken for the administrator's own.
+  writeFileAtomic(path.join(dir, "MANIFEST.sha256"), `${lines.join("\n")}\n`, undefined, 0o644);
+}
+
+/** Written after the list, or left by an install that was stopped. On macOS the marker and the staging directory are one level up. */
+const OWN_LEFTOVER = /^(\.\.\/)?(\.install-tmp-[0-9a-f]+\/|(install\.json|MANIFEST\.sha256|panel\.json)(\.[0-9]+\.[0-9a-f]+\.tmp)?$)/;
+
+/** Without its list, what an install is known to put into the code directory. */
+const NPM_PLACES = /^(node_modules\/|package(-lock)?\.json$)/;
+
+/**
+ * The refusal for the first file under `removed` that is not as the install left it. An uninstall takes the
+ * directory away whole, and rules of the administrator's own would go with it, in a file of their own or in one
+ * that came with a package. A list that is lost, or that an older release was stopped in writing, says nothing:
+ * then only what npm does not make is taken for the administrator's.
+ */
+export function foreignFileRefusal(removed: string, codeDir: string): string | null {
+  if (!existsSync(removed)) return null;
+  const known = new Map<string, string>();
+  let whole = false;
+  let at = path.join(codeDir, "MANIFEST.sha256");
+  const own = (rel: string, full: string): boolean =>
+    OWN_LEFTOVER.test(rel) || (whole ? known.has(rel) && known.get(rel) === hashFile(full) : NPM_PLACES.test(rel));
+  const walk = (dir: string): string | null => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      at = path.join(dir, entry.name);
+      const rel = path.relative(codeDir, at).split(path.sep).join("/");
+      const found = entry.isDirectory() ? walk(at) : own(rel, at) ? null : at;
+      if (found) return found;
+    }
+    return null;
+  };
+  try {
+    let text = "";
+    try {
+      text = readFileSync(at, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    const lines = text.split("\n");
+    whole = lines.pop() === "" && lines.length > 0 && lines.every((line) => /^[0-9a-f]{64} {2}./.test(line));
+    for (const line of whole ? lines : []) known.set(line.slice(66), line.slice(0, 64));
+    const found = walk(removed);
+    return found && `refusing: ${terminalText(found)} is not of the install, or was changed after it, and an uninstall removes the whole directory. Move it; if verax.env names it, write its new path there`;
+  } catch {
+    return `refusing: ${terminalText(at)} could not be read`;
+  }
 }
 
 function applyLeafMode(target: string, mode: number): void {
@@ -4161,6 +4435,17 @@ export function serviceHealthIsNonce(port: number, nonce: string, timeoutMs = 1_
   return waitHealth(port, timeoutMs, { stdout: { write() { return undefined; } }, stderr: { write() { return undefined; } } }, nonce);
 }
 
+async function waitPanel(record: PanelRecord, timeoutMs: number): Promise<boolean> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if ((await askPanelIdentity(record)) === "yes") return true;
+    const left = timeoutMs - (Date.now() - start);
+    if (left <= 0) break;
+    await new Promise((r) => setTimeout(r, Math.min(200, left)));
+  }
+  return false;
+}
+
 async function waitHealth(port: number, timeoutMs: number, io: InstallIo, nonce: string): Promise<boolean> {
   const start = Date.now();
   let nextMark = 10_000;
@@ -4250,9 +4535,10 @@ function ownerModeLine(platform: InstallPlatform, dir: string, exec: (argv: stri
   return `${owner} ${mode} ${name}`;
 }
 
+/** For an administrator's terminal, out of a file the service's account can write to. */
 function tailFile(file: string, n: number): string | null {
   try {
-    return cappedTail(readFileSync(file, "utf8"), n);
+    return terminalLines(cappedTail(readFileSync(file, "utf8"), n));
   } catch {
     return null;
   }
@@ -4597,13 +4883,14 @@ function mkdirNewChain(dir: string, platform: InstallPlatform): string[] {
 /**
  * Create the install scratch directory, refuse a planted path or reparse point,
  * and lock the Windows DACL to Administrators + SYSTEM before any file is written.
- * Returns an error sentence, or the parent directories this call created.
+ * Returns an error sentence, or null. The parent directories it makes go into `createdParents`.
  */
 function applyPrivateTemp(
   step: Extract<PlanOp, { op: "private-temp" }>,
   exec: ToolExec,
   platform: NodeJS.Platform,
-): { error: string } | { parents: string[] } {
+  createdParents: string[],
+): { error: string } | null {
   const plat: InstallPlatform = platform === "win32" ? "win32" : platform === "darwin" ? "darwin" : "linux";
   const parent = plat === "win32" ? path.win32.dirname(step.path) : path.posix.dirname(step.path);
   if (existsSync(parent) && pathIsReparse(parent, exec, platform)) {
@@ -4613,10 +4900,10 @@ function applyPrivateTemp(
     const why = pathIsReparse(step.path, exec, platform) ? "is a reparse point" : "already exists";
     return { error: `refusing: ${step.path} ${why}\n` };
   }
-  const parents = existsSync(parent) ? [] : mkdirNewChain(parent, plat);
+  if (!existsSync(parent)) createdParents.push(...mkdirNewChain(parent, plat));
   mkdirSync(step.path, { mode: step.mode ?? 0o700 });
   if (pathIsReparse(step.path, exec, platform)) {
-    rmSync(step.path, { recursive: true, force: true });
+    removeTree(step.path);
     return { error: `refusing: ${step.path} is a reparse point\n` };
   }
   if (plat === "win32") {
@@ -4632,11 +4919,11 @@ function applyPrivateTemp(
     const reset = exec(toolArgv("icacls", windowsResetInheritArgs(step.path), "win32"), undefined, systemToolEnv("win32", step.path));
     const resetOk = (reset.status ?? 1) === 0 || directoryIsEmpty(step.path);
     if ((owner.status ?? 1) !== 0 || (grant.status ?? 1) !== 0 || !resetOk) {
-      rmSync(step.path, { recursive: true, force: true });
+      removeTree(step.path);
       const detail = (owner.stderr || owner.stdout || grant.stderr || grant.stdout || reset.stderr || reset.stdout || "icacls failed").trim();
       return { error: `icacls failed: ${detail}\n` };
     }
-    return { parents };
+    return null;
   }
   try {
     chmodSync(step.path, 0o700);
@@ -4648,11 +4935,11 @@ function applyPrivateTemp(
   const chowned = exec(toolArgv("chown", [ownerName, step.path], spec));
   const chmodded = exec(toolArgv("chmod", ["0700", step.path], spec));
   if ((chowned.status ?? 1) !== 0 || (chmodded.status ?? 1) !== 0) {
-    rmSync(step.path, { recursive: true, force: true });
+    removeTree(step.path);
     const detail = (chowned.stderr || chmodded.stderr || "chown failed").trim();
     return { error: `${detail || "private temp ownership failed"}\n` };
   }
-  return { parents };
+  return null;
 }
 
 function removeEmptyDirs(dirs: readonly string[]): void {
@@ -4785,9 +5072,9 @@ function applyLockRoot(
     `${SYSTEM_SID}:(OI)(CI)F`,
   ], "win32"), undefined, env);
   if ((owner.status ?? 1) !== 0 || (grant.status ?? 1) !== 0) {
-    if (step.create) rmSync(root, { recursive: true, force: true });
+    const stays = step.create ? giveUpRoot(root, exec) : "";
     const detail = (owner.stderr || owner.stdout || grant.stderr || grant.stdout || "icacls failed").trim();
-    return { error: `icacls failed: ${detail}\n` };
+    return { error: `icacls failed: ${detail}\n${stays}` };
   }
   if (step.create) {
     let names: string[] = [];
@@ -4797,16 +5084,16 @@ function applyLockRoot(
       names = ["unreadable"];
     }
     if (names.length > 0) {
+      const stays = giveUpRoot(root, exec);
       const child = path.win32.join(root, names[0] ?? "");
-      rmSync(root, { recursive: true, force: true });
-      return { error: `refusing: ${child} appeared in ${root}\n` };
+      return { error: `refusing: ${terminalText(child)} appeared in ${root}. If nothing in it is yours, remove ${root}, then run the same command\n${stays}` };
     }
   }
   const read = exec(windowsSddlArgv(root), undefined, env);
   const text = `${read.stdout ?? ""}\n${read.stderr ?? ""}`;
   if ((read.status ?? 1) !== 0 || rootDaclRejected(text)) {
-    if (step.create) rmSync(root, { recursive: true, force: true });
-    return { error: `refusing: ${root} was not created by verax install\n` };
+    const stays = step.create ? giveUpRoot(root, exec) : "";
+    return { error: `refusing: ${root} was not created by verax install\n${stays}` };
   }
   return { ok: true };
 }
@@ -4912,9 +5199,17 @@ type CreatedThisRun = {
   winTask: boolean;
   codeDir: boolean;
   stateDir: boolean;
+  /** The Windows root over the state and the token, when this run made it. Left behind, it stops the next install. */
+  winRoot: string;
   serviceFile: string;
   /** Parent `node_modules` directories this run's create script printed. */
   parentModules: string[];
+  /** Identity files this run wrote. */
+  panelFiles: string[];
+  /** The kept settings as they were before this run wrote its own. */
+  settings: { path: string; was: string; text: string } | null;
+  /** What this run wrote there. */
+  settingsText: string | null;
 };
 
 function rememberCreatedAccount(created: CreatedThisRun, argv: readonly string[]): void {
@@ -4948,9 +5243,71 @@ function captureLinuxIds(created: CreatedThisRun, exec: ToolExec): void {
   }
 }
 
+/** On Windows a virus scanner holds new files for a moment, and a program that has just ended holds its own. */
+function removeTree(target: string): void {
+  rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+/** What is in it when it stays, or null when it is gone. A file that a scanner holds is given a second. */
+function removeEmptyRoot(root: string): string[] | null {
+  for (let n = 0; ; n += 1) {
+    try {
+      rmdirSync(root);
+      return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      if (n < 10) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+        continue;
+      }
+      try {
+        return readdirSync(root);
+      } catch {
+        return [];
+      }
+    }
+  }
+}
+
+/**
+ * A root that this run made and does not trust. A file that anybody could put there before the root was closed may
+ * be an `install.json`, and in a closed root the next install would take it for its own. Open again, the root is
+ * refused. When it cannot be opened, that one file goes: without it the root is refused too. Returns what to say
+ * when neither worked.
+ */
+function giveUpRoot(root: string, exec: ToolExec): string {
+  if (removeEmptyRoot(root) === null) return "";
+  const env = systemToolEnv("win32");
+  const reset = exec(toolArgv("icacls", [root, "/reset"], "win32"), undefined, env);
+  const read = exec(windowsSddlArgv(root), undefined, env);
+  if ((reset.status ?? 1) === 0 && (read.status ?? 1) === 0 && rootDaclRejected(read.stdout ?? "")) return "";
+  const file = path.win32.join(root, "install.json");
+  // The one name, and nothing below it: a directory of that name is no record, and what is in it is somebody else's.
+  for (let n = 0; ; n += 1) {
+    try {
+      if (lstatSync(file).isDirectory()) return "";
+      unlinkSync(file);
+      return "";
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+      if (n === 10) return `${file} is not from this install and could not be removed. Remove ${root} before the next install\n`;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+}
+
+/** The root this run made. What an administrator has put there meanwhile is not this run's to remove. */
+function takeBackRoot(root: string, io: InstallIo): void {
+  removeRollbackPath(path.win32.join(root, "agent-token"), io);
+  const stays = removeEmptyRoot(root);
+  if (stays === null) return;
+  const what = stays.length > 0 ? `: ${terminalText(stays.slice(0, 5).join(", "))} ${stays.length === 1 ? "is" : "are"} not from this install` : "";
+  io.stderr.write(`${root} stays${what}. If nothing in it is yours, remove it before the next install\n`);
+}
+
 function removeRollbackPath(target: string, io: InstallIo): void {
   try {
-    rmSync(target, { recursive: true, force: true });
+    removeTree(target);
   } catch (err) {
     const message = err instanceof Error ? err.message : "remove failed";
     io.stderr.write(`rm exit 1: ${message}\n`);
@@ -5061,7 +5418,7 @@ function restoreInstallMarker(saved: MarkerPrior | null, io: InstallIo): void {
   }
   try {
     mkdirSync(path.dirname(saved.path), { recursive: true });
-    writeFileSync(saved.path, saved.prior);
+    writeFileAtomic(saved.path, saved.prior, undefined, 0o644);
   } catch (err) {
     const message = err instanceof Error ? err.message : "restore failed";
     io.stderr.write(`rm exit 1: ${message}\n`);
@@ -5074,6 +5431,73 @@ function windowsTaskStillRegistered(): string {
 
 function windowsTaskRemovalUnconfirmed(): string {
   return `scheduled task ${TASK_NAME} could not be confirmed removed; check with schtasks /Query /TN "${TASK_NAME}"\n`;
+}
+
+const changedMeanwhile = (path: string): string => `${path} was changed while this install ran, and is left as it is`;
+
+/** Throws when the settings are not `text` any more, or are there where none were (`null`). For a file that somebody holds it throws what is worth another try. */
+function sameSettings(file: string, text: string | null): void {
+  const there = settingsThere(file) ? readEnvFile(file) : null;
+  if (there !== null && !there.ok && there.held) throw Object.assign(new Error(there.reason), { code: "EBUSY" });
+  if (there === null ? text !== null : !there.ok || there.text !== text) throw new Error(changedMeanwhile(file));
+}
+
+/**
+ * The state goes with what this run made. Settings in it that this run did not write are somebody's: they are set
+ * beside `made` first, the outermost directory of this run, which the next install wants gone. The state stays when
+ * they cannot be.
+ */
+function removeMadeState(stateDir: string, made: string, wrote: string | null, io: InstallIo): void {
+  const file = path.join(stateDir, "verax.env");
+  if (settingsThere(file)) {
+    try {
+      whenLetGo(() => sameSettings(file, wrote));
+    } catch {
+      const kept = `${made}-verax.env.${randomBytes(4).toString("hex")}`;
+      try {
+        renameWhenLetGo(file, kept);
+        io.stderr.write(`${file} is not from this install. It is kept as ${kept}\n`);
+      } catch (err) {
+        io.stderr.write(`${file} is not from this install, and ${stateDir} stays with it: ${err instanceof Error ? err.message : String(err)}\n`);
+        return;
+      }
+    }
+  }
+  removeRollbackPath(stateDir, io);
+}
+
+/**
+ * An upgrade that is taken back gives the settings back too: a flag that kept the service from
+ * answering must not be what the next install reads as the owner's own. The new file is written
+ * beside the old one, owned as that one is, and takes its place. Only over what this install wrote:
+ * what somebody else wrote there since is theirs.
+ */
+function putBackSettings(saved: CreatedThisRun["settings"], io: InstallIo): void {
+  if (saved === null) return;
+  const there = readEnvFile(saved.path);
+  if (there.ok && there.text === saved.was) return;
+  const tmp = `${saved.path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    const { uid, gid, mode } = lstatSync(saved.path);
+    const fd = openSync(tmp, "wx", 0o600);
+    try {
+      writeFileSync(fd, saved.was);
+      if (process.platform !== "win32") {
+        fchownSync(fd, uid, gid);
+        fchmodSync(fd, mode & 0o777);
+      }
+    } finally {
+      closeSync(fd);
+    }
+    renameWhenLetGo(tmp, saved.path, () => sameSettings(saved.path, saved.text));
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Not made, or already in its place.
+    }
+    io.stderr.write(`the settings from before this install were not put back: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
 }
 
 function rollbackCreatedThisRun(
@@ -5117,7 +5541,15 @@ function rollbackCreatedThisRun(
   for (const dir of created.parentModules) discardCreatedParentModule(dir);
   restoreInstallMarker(markerPrior, io);
   if (created.serviceFile !== "") removeRollbackPath(created.serviceFile, io);
-  if (created.stateDir) removeRollbackPath(plan.stateDir, io);
+  for (const file of created.panelFiles) {
+    try {
+      unlinkSync(file);
+    } catch {
+      // Already gone with the directory this run created.
+    }
+  }
+  if (created.stateDir) removeMadeState(plan.stateDir, created.winRoot || plan.stateDir, created.settingsText, io);
+  else putBackSettings(created.settings, io);
   if (created.codeDir) removeRollbackPath(plan.codeDir, io);
 }
 
@@ -5130,6 +5562,8 @@ async function execute(
   installEnv?: NodeJS.ProcessEnv,
   healthTimeoutMs?: number,
   spawnUserToken?: (spec: UserTokenSpawn) => ExecResult,
+  keptMarkerPath?: string,
+  take: TakeState = takeState,
 ): Promise<number> {
   const tempStep = plan.ops.find((op): op is Extract<PlanOp, { op: "private-temp" }> => op.op === "private-temp");
   const tempDir = tempStep?.path;
@@ -5167,8 +5601,12 @@ async function execute(
     winTask: false,
     codeDir: false,
     stateDir: false,
+    winRoot: "",
     serviceFile: "",
     parentModules: [],
+    panelFiles: [],
+    settings: null,
+    settingsText: null,
   };
   let status = 0;
   const finish = (code: number): number => {
@@ -5178,12 +5616,11 @@ async function execute(
   try {
   for (const step of plan.ops) {
     if (step.op === "private-temp") {
-      const applied = applyPrivateTemp(step, call, platform);
-      if ("error" in applied) {
+      const applied = applyPrivateTemp(step, call, platform, createdParents);
+      if (applied) {
         io.stderr.write(applied.error.endsWith("\n") ? applied.error : `${applied.error}\n`);
         return finish(EX_CONFIG);
       }
-      createdParents.push(...applied.parents);
       createdTemps.push(step.path);
       continue;
     }
@@ -5212,7 +5649,7 @@ async function execute(
         io.stderr.write(applied.error.endsWith("\n") ? applied.error : `${applied.error}\n`);
         return finish(EX_CONFIG);
       }
-      if (step.create) createdParents.push(step.path);
+      if (step.create) created.winRoot = step.path;
       continue;
     }
     if (step.op === "lock-parent-modules") {
@@ -5231,6 +5668,12 @@ async function execute(
         io.stderr.write(resolved.error.endsWith("\n") ? resolved.error : `${resolved.error}\n`);
         return finish(EX_CONFIG);
       }
+      // Looked at before the packages were fetched, which takes a while, and once more where it counts.
+      const outside = platform === "win32" && resolved.includes("/T") && resolved[1]?.startsWith(plan.stateDir) ? outsideRefusal(plan.stateDir, platform) : null;
+      if (outside) {
+        io.stderr.write(`${outside}\n`);
+        return finish(EX_CONFIG);
+      }
       const ran = call(resolved, step.stdin, step.env, step.cwd);
       if (powershellScriptStep(resolved, step.stdin)) {
         const failed = (ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "");
@@ -5241,7 +5684,7 @@ async function execute(
           }
           // The script prints the SID only after New-LocalUser succeeded, so a later failure leaves the account.
           if (/VERAX_SVC_SID:S-1-/i.test(ran.stdout ?? "")) rememberCreatedAccount(created, resolved);
-          if (step.rollbackDir) rmSync(step.rollbackDir, { recursive: true, force: true });
+          if (step.rollbackDir) removeTree(step.rollbackDir);
           const detail = redactSecrets(ran.stderr ?? "", step.argv, step.stdin).trim();
           const code = ran.status ?? 1;
           const tool = systemToolName(resolved[0] ?? "") || "powershell";
@@ -5258,7 +5701,7 @@ async function execute(
       }
       if (isNpmArgv(resolved) && (ran.status ?? 1) !== 0 && !step.optional) {
         reportNpmFailure(platform, tempDir, resolved, ran, call, io);
-        if (ran.status !== EX_CONFIG && step.rollbackDir) rmSync(step.rollbackDir, { recursive: true, force: true });
+        if (ran.status !== EX_CONFIG && step.rollbackDir) removeTree(step.rollbackDir);
         const code = ran.status ?? 1;
         const detail = redactSecrets((ran.stderr || ran.stdout || "").trim(), step.argv, step.stdin);
         io.stderr.write(`npm exit ${code}${detail ? `: ${detail.split("\n")[0]}` : ""}\n`);
@@ -5272,7 +5715,7 @@ async function execute(
       if ((ran.status ?? 1) !== 0 && !step.optional) {
         const resetDir = inheritResetDir(resolved);
         if (resetDir !== null && directoryIsEmpty(resetDir)) continue;
-        if (step.rollbackDir) rmSync(step.rollbackDir, { recursive: true, force: true });
+        if (step.rollbackDir) removeTree(step.rollbackDir);
         const detail = redactSecrets((ran.stderr || ran.stdout || "").trim(), step.argv, step.stdin);
         const code = ran.status ?? 1;
         const tool = step.argv.includes("signatures")
@@ -5326,8 +5769,8 @@ async function execute(
         const codeDir = resolved[resolved.indexOf("--prefix") + 1] ?? "";
         const problem = verifyRegistryInstall(codeDir, expected);
         if (problem) {
-          if (step.rollbackDir) rmSync(step.rollbackDir, { recursive: true, force: true });
-          io.stderr.write(`${problem}\n`);
+          if (step.rollbackDir) removeTree(step.rollbackDir);
+          io.stderr.write(`${terminalText(problem)}\n`);
           return finish(1);
         }
       }
@@ -5365,11 +5808,20 @@ async function execute(
         if (platform === "linux") contents = stampLinuxAccountIds(contents, created);
       }
       mkdirSync(path.dirname(step.path), { recursive: true });
-      writeFileSync(step.path, contents, { encoding: "utf8", mode: step.mode ?? 0o644, flag: step.exclusive ? "wx" : "w" });
+      const nonce = step.path.endsWith(INSTALL_HEALTH_NONCE);
+      const identity = step.path.endsWith(PANEL_IDENTITY_FILE) || step.path.endsWith(PANEL_RECORD_FILE);
+      if (isInstallMarker(step.path) || nonce || identity) {
+        writeFileAtomic(step.path, contents, undefined, step.mode ?? (nonce || step.path.endsWith(PANEL_IDENTITY_FILE) ? 0o600 : 0o644));
+      } else {
+        writeFileSync(step.path, contents, { encoding: "utf8", mode: step.mode ?? 0o644, flag: step.exclusive ? "wx" : "w" });
+      }
       if (service && !priorService) created.serviceFile = step.path;
+      // One of an earlier install goes too: no service has it, and the next install makes its own.
+      if (identity) created.panelFiles.push(step.path);
       continue;
     }
     if (step.op === "init") {
+      const file = path.join(step.stateDir, "verax.env");
       const code = await runInitLocal(
         [
           "--local",
@@ -5379,12 +5831,31 @@ async function execute(
           "--port",
           String(step.port),
           ...(step.force ? ["--force"] : []),
-          ...(step.operatorDoor ? ["--operator-door", step.operatorDoor] : []),
+          ...(step.envText || !step.operatorDoor ? [] : ["--operator-door", step.operatorDoor]),
         ],
         io,
-        { quiet: true, noOwnerGrant: step.noOwnerGrant, env: installEnv, installed: true },
+        {
+          quiet: true,
+          noOwnerGrant: step.noOwnerGrant,
+          env: installEnv,
+          installed: true,
+          displayTokenPath: plan.tokenPath,
+          port: step.port,
+          ...(step.envText ? { envText: step.envText, beforeSettings: () => sameSettings(file, step.envWas ?? null) } : {}),
+          ...(step.audience ? { audience: step.audience } : {}),
+        },
       );
       if (code !== 0) return finish(code);
+      created.settingsText = step.envText ?? null;
+      if (step.envWas !== undefined && step.envText !== undefined) created.settings = { path: file, was: step.envWas, text: step.envText };
+      continue;
+    }
+    if (step.op === "take-state") {
+      const taken = take(step, platform === "darwin" ? (dir) => call(toolArgv("chmod", ["-N", dir], "darwin")).status === 0 : undefined);
+      if (taken) {
+        io.stderr.write(`${terminalText(taken)}\n`);
+        return finish(EX_CONFIG);
+      }
       continue;
     }
     if (step.op === "place-token") {
@@ -5429,14 +5900,23 @@ async function execute(
       if ((ran.status ?? 1) !== 0) {
         const detail = `${ran.stderr || ran.stdout || "token was not written"}`.trim();
         io.stderr.write(detail.endsWith("\n") ? detail : `${detail}\n`);
-        return finish(EX_CONFIG);
+        return finish(ran.status === EX_CONFIG ? EX_CONFIG : 1);
       }
       continue;
     }
     if (step.op === "remove") {
-      rmSync(step.path, { recursive: true, force: true });
+      removeTree(step.path);
       continue;
     }
+    // After the last thing that has to hold: until then it is the one record of whose account this is.
+    const dropKeptMarker = (): void => {
+      if (!keptMarkerPath) return;
+      try {
+        unlinkSync(keptMarkerPath);
+      } catch {
+        // The relocated marker is gone, or this install never kept one.
+      }
+    };
     if (step.op === "wait-healthz") {
       if (!(await waitHealth(step.port, healthTimeoutMs ?? step.timeoutMs, io, step.nonce))) {
         io.stderr.write(`install-health-timeout:${step.port}\n`);
@@ -5444,6 +5924,16 @@ async function execute(
         return finish(1);
       }
       if (platform === "linux") writeSelinuxSuccess(call, io);
+      if (!plan.ops.some((op) => op.op === "wait-panel")) dropKeptMarker();
+      continue;
+    }
+    if (step.op === "wait-panel") {
+      if (!(await waitPanel(step.record, healthTimeoutMs ?? step.timeoutMs))) {
+        const { port, origin } = new URL(step.record.origin);
+        io.stderr.write(`install-panel-timeout:${port}\nthe service answers, but the panel of this install does not answer at ${origin}\n`);
+        return finish(1);
+      }
+      dropKeptMarker();
       continue;
     }
     io.stdout.write(step.text.endsWith("\n") ? step.text : `${step.text}\n`);
@@ -5454,7 +5944,9 @@ async function execute(
     throw err;
   } finally {
     if (status !== 0) rollbackCreatedThisRun(created, plan, call, io, markerPrior);
-    for (const dir of createdTemps) rmSync(dir, { recursive: true, force: true });
+    // One that stays is said, and does not undo an install that holds.
+    for (const dir of createdTemps) removeRollbackPath(dir, io);
+    if (status !== 0 && created.winRoot !== "") takeBackRoot(created.winRoot, io);
     if (status !== 0) removeEmptyDirs(createdParents);
   }
 }
@@ -5522,14 +6014,6 @@ function installMarkerText(
   return `${JSON.stringify(body, null, 2)}\n`;
 }
 
-function posixPresence(dir: string): { exists: boolean; symlink: boolean } {
-  try {
-    return { exists: true, symlink: lstatSync(dir).isSymbolicLink() };
-  } catch {
-    return { exists: false, symlink: false };
-  }
-}
-
 function usedDarwinIds(text: string): Set<number> {
   const used = new Set<number>();
   for (const line of text.split(/\r?\n/)) {
@@ -5544,6 +6028,10 @@ function firstFreeDarwinId(used: Set<number>): number | null {
   return null;
 }
 
+function darwinListed(list: string | undefined): boolean {
+  return (list ?? "").split(/\r?\n/).some((row) => row.trim().split(/\s+/)[0] === DARWIN_USER);
+}
+
 function pickDarwinAccount(
   exec: (argv: string[]) => ExecResult,
   flags: { createdUser: boolean; createdGroup: boolean },
@@ -5551,35 +6039,39 @@ function pickDarwinAccount(
   const user = exec(toolArgv("id", ["-u", DARWIN_USER], "darwin"));
   const userExists = user.status === 0;
   if (userExists && !flags.createdUser) {
-    return { error: `refusing: ${DARWIN_USER} already exists and was not created by verax install` };
+    return { error: `refusing: ${DARWIN_USER} already exists and was not created by verax install. If the account is left from an install that was stopped, run dscl . -delete /Users/${DARWIN_USER}, then the same command` };
   }
   const group = exec(toolArgv("dscl", [".", "-read", `/Groups/${DARWIN_USER}`, "PrimaryGroupID"], "darwin"));
   const groupExists = group.status === 0;
   if (groupExists && !flags.createdGroup) {
-    return { error: `refusing: group ${DARWIN_USER} already exists and was not created by verax install` };
+    return { error: `refusing: group ${DARWIN_USER} already exists and was not created by verax install. If it is left from an install that was stopped, run dscl . -delete /Groups/${DARWIN_USER}, then the same command` };
   }
-  let uid = 280;
-  let gid = 280;
+  let uid: number;
+  let gid: number;
   if (!userExists) {
     const listed = exec(toolArgv("dscl", [".", "-list", "/Users", "UniqueID"], "darwin"));
     if ((listed.status ?? 1) !== 0) return { error: "dscl failed to list user ids" };
+    if (darwinListed(listed.stdout)) return { error: `the id of ${DARWIN_USER} could not be read; run the command again` };
     const free = firstFreeDarwinId(usedDarwinIds(listed.stdout ?? ""));
     if (free === null) return { error: "no free UniqueID in 200-400" };
     uid = free;
   } else {
     const read = exec(toolArgv("dscl", [".", "-read", `/Users/${DARWIN_USER}`, "UniqueID"], "darwin"));
     const n = Number((read.stdout ?? "").match(/(\d+)/)?.[1]);
-    if (Number.isInteger(n)) uid = n;
+    if (read.status !== 0 || !Number.isInteger(n)) return { error: `the id of ${DARWIN_USER} could not be read; run the command again` };
+    uid = n;
   }
   if (!groupExists) {
     const listed = exec(toolArgv("dscl", [".", "-list", "/Groups", "PrimaryGroupID"], "darwin"));
     if ((listed.status ?? 1) !== 0) return { error: "dscl failed to list group ids" };
+    if (darwinListed(listed.stdout)) return { error: `the id of group ${DARWIN_USER} could not be read; run the command again` };
     const free = firstFreeDarwinId(usedDarwinIds(listed.stdout ?? ""));
     if (free === null) return { error: "no free PrimaryGroupID in 200-400" };
     gid = free;
   } else {
     const n = Number((group.stdout ?? "").match(/(\d+)/)?.[1]);
-    if (Number.isInteger(n)) gid = n;
+    if (!Number.isInteger(n)) return { error: `the id of group ${DARWIN_USER} could not be read; run the command again` };
+    gid = n;
   }
   return {
     uid,
@@ -5591,7 +6083,87 @@ function pickDarwinAccount(
   };
 }
 
-function markerFlags(file: string): {
+const MARKER_LIMIT = 64 * 1024;
+
+/** Regular file, no symlink, at most 64 KiB. POSIX also requires owner root. */
+/** Null when there is none, or none of ours. A disk that does not give it is an error, not an answer. */
+function readMarkerText(file: string, posix: boolean, ownerOk?: (uid: number) => boolean): string | null {
+  const owned = ownerOk ?? ((uid: number) => uid === 0);
+  let fd: number | undefined;
+  try {
+    const listed = lstatSync(file);
+    if (listed.isSymbolicLink() || !listed.isFile() || listed.size > MARKER_LIMIT) return null;
+    if (posix && !owned(listed.uid)) return null;
+    fd = openSync(file, constants.O_RDONLY | (posix ? (constants.O_NOFOLLOW ?? 0) : 0));
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size > MARKER_LIMIT) return null;
+    if (posix && !owned(opened.uid)) return null;
+    const buf = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < buf.length) {
+      const n = readSync(fd, buf, offset, buf.length - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    return buf.subarray(0, offset).toString("utf8");
+  } catch (err) {
+    if (["ENOENT", "ENOTDIR", "ELOOP"].includes((err as NodeJS.ErrnoException).code ?? "")) return null;
+    throw err;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+type InstallMarker = { path: string; text: string };
+
+/**
+ * A marker cut short in its writing is no JSON and says nothing. `whole`: it has what every install writes.
+ * `says` counts what an uninstall can use of it.
+ */
+function markerObject(file: string, text: string | null): (InstallMarker & { whole: boolean; says: number }) | null {
+  try {
+    const parsed = JSON.parse(text ?? "null") as Record<string, unknown> | null;
+    if (text === null || typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const whole = typeof parsed.version === "string" && typeof parsed.codeDir === "string";
+    const made = ["createdAccount", "createdUser", "createdGroup"].filter((key) => parsed[key] === true).length;
+    const ids = ["accountUid", "accountGid"].filter((key) => Number.isInteger(parsed[key])).length;
+    // An id can be asked of the system again. That the account is the install's own is written nowhere else.
+    return { path: file, text, whole, says: made * 10 + ids + (typeof parsed.accountSid === "string" ? 1 : 0) + (whole ? 1 : 0) };
+  } catch {
+    return null;
+  }
+}
+
+/** The primary marker, unless the relocated copy says more. Throws when neither is whole and one could not be read. */
+function readInstallMarker(primary: string, kept: string | undefined, posix: boolean, ownerOk?: (uid: number) => boolean): InstallMarker | null {
+  let failed: unknown;
+  const [first, second] = [primary, kept].map((file) => {
+    try {
+      return file === undefined ? null : markerObject(file, readMarkerText(file, posix, ownerOk));
+    } catch (err) {
+      failed = err;
+      return null;
+    }
+  });
+  const best = second && second.says > (first?.says ?? -1) ? second : first;
+  if (failed !== undefined && !best?.whole) throw failed;
+  return best ? { path: best.path, text: best.text } : null;
+}
+
+/** Relocated trees are written by the test runner, not root. */
+function ownerCheck(posixRoot: string | undefined): (uid: number) => boolean {
+  return posixRoot ? () => true : (uid) => uid === 0;
+}
+
+function markerFlags(file: string, kept?: string, posix = false, ownerOk?: (uid: number) => boolean): MarkerFlags {
+  try {
+    return flagsOf(posix || kept ? readInstallMarker(file, kept, posix, ownerOk)?.text : readFileSync(file, "utf8"));
+  } catch {
+    return flagsOf(undefined);
+  }
+}
+
+type MarkerFlags = {
   createdAccount: boolean;
   createdUser: boolean;
   createdGroup: boolean;
@@ -5600,10 +6172,13 @@ function markerFlags(file: string): {
   accountSid?: string;
   parentModuleDirs: string[];
   createdTask: boolean;
-} {
+};
+
+function flagsOf(text: string | undefined): MarkerFlags {
   const empty = { createdAccount: false, createdUser: false, createdGroup: false, parentModuleDirs: [] as string[], createdTask: false };
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+    if (text === undefined) return empty;
+    const parsed = JSON.parse(text) as {
       createdAccount?: unknown;
       createdUser?: unknown;
       createdGroup?: unknown;
@@ -5634,13 +6209,42 @@ function markerFlags(file: string): {
   }
 }
 
-function ourMarker(file: string): boolean {
+function ourMarker(file: string, kept?: string, posix = false, ownerOk?: (uid: number) => boolean): boolean {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { version?: unknown; codeDir?: unknown };
+    const text = posix || kept ? readInstallMarker(file, kept, posix, ownerOk)?.text : readFileSync(file, "utf8");
+    if (text === undefined || text === null) return false;
+    const parsed = JSON.parse(text) as { version?: unknown; codeDir?: unknown };
     return typeof parsed.version === "string" && typeof parsed.codeDir === "string";
   } catch {
     return false;
   }
+}
+
+function markerVersion(file: string, kept?: string, posix = false, ownerOk?: (uid: number) => boolean): string | undefined {
+  try {
+    const text = posix || kept ? readInstallMarker(file, kept, posix, ownerOk)?.text : readMarkerText(file, false) ?? readFileSync(file, "utf8");
+    if (!text) return undefined;
+    const parsed = JSON.parse(text) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function accountIdsMatch(recordedUid: number | undefined, recordedGid: number | undefined, liveUid: number | undefined, liveGid: number | undefined): boolean {
+  if (recordedUid !== undefined && liveUid !== recordedUid) return false;
+  if (recordedGid !== undefined && liveGid !== recordedGid) return false;
+  return true;
+}
+
+function compareVersions(left: string, right: string): number {
+  const a = left.split(".").map((part) => Number(part));
+  const b = right.split(".").map((part) => Number(part));
+  for (let i = 0; i < 3; i += 1) {
+    const d = (Number.isInteger(a[i]) ? a[i]! : 0) - (Number.isInteger(b[i]) ? b[i]! : 0);
+    if (d !== 0) return d;
+  }
+  return 0;
 }
 
 /** Existing token parent: real directory the agent cannot steal, or a refusal sentence. */
@@ -5829,20 +6433,108 @@ function pathIsReparse(file: string, exec: (argv: string[]) => ExecResult, platf
   return exec(toolArgv("fsutil", ["reparsepoint", "query", file], "win32")).status === 0;
 }
 
+/** Takes the macOS access list off a directory: it can let an account write where owner and mode do not. */
+type ClearAcl = (dir: string) => boolean;
+
+/** Opens a directory without following a link, and makes it root's. `mode` absent only takes away what group and others may change. */
+function takeStateDir(dir: string, mode?: number, accountUid?: number, clearAcl?: ClearAcl): string | null {
+  let listed: Stats;
+  try {
+    listed = lstatSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return `refusing: ${dir} could not be read`;
+  }
+  if (listed.isSymbolicLink() || !listed.isDirectory()) return `refusing: ${dir} is not a directory`;
+  let fd: number;
+  try {
+    fd = openSync(dir, constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0));
+  } catch {
+    return `refusing: ${dir} could not be opened`;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (opened.uid !== 0 && (accountUid === undefined || opened.uid !== accountUid)) {
+      return `refusing: ${dir} is not owned by root or the recorded account`;
+    }
+    if (mode === 0o755 && (opened.mode & 0o022) !== 0) {
+      return `refusing: ${dir} can be changed by group or others`;
+    }
+    fchownSync(fd, 0, 0);
+    fchmodSync(fd, mode ?? opened.mode & 0o755);
+    if (clearAcl && !clearAcl(dir)) return `refusing: the access list of ${dir} could not be removed`;
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : `refusing: ${dir} could not be taken`;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Every directory under `dir`, outermost first: what is above a name is root's before the name is read. */
+function takeStateTree(dir: string, mode?: number, accountUid?: number, clearAcl?: ClearAcl): string | null {
+  const refused = takeStateDir(dir, mode, accountUid, clearAcl);
+  if (refused || !existsSync(dir)) return refused;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const inner = takeStateTree(path.join(dir, entry.name), undefined, accountUid, clearAcl);
+    if (inner) return inner;
+  }
+  return null;
+}
+
+/**
+ * The refusal for the first file under `dir` that has another name. `chown -R` would
+ * give the service account that other file too, wherever its name is.
+ */
+export function secondNameRefusal(dir: string): string | null {
+  if (!existsSync(dir)) return null;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const name = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const inner = secondNameRefusal(name);
+      if (inner) return inner;
+    } else if ((lstatSync(name, { throwIfNoEntry: false })?.nlink ?? 1) > 1) {
+      // A file that a running service removes meanwhile has no name at all.
+      return `refusing: ${terminalText(name)} has a second name (a hard link). Put a copy in its place, then run the same command`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The install gives the kept directory another owner, file by file, and the service could write there. On Windows
+ * `icacls /T` goes through a link to a directory too, and would give what is behind it other rights.
+ */
+function outsideRefusal(stateDir: string, platform: NodeJS.Platform): string | null {
+  const link = platform === "win32" ? windowsRemovalRefusal(stateDir) : null;
+  return link ? terminalText(link) : secondNameRefusal(stateDir);
+}
+
+export type TakeState = (step: Extract<PlanOp, { op: "take-state" }>, clearAcl?: ClearAcl) => string | null;
+
+const takeState: TakeState = (step, clearAcl) =>
+  step.tree
+    ? (takeStateTree(step.path, step.mode, step.accountUid, clearAcl) ?? secondNameRefusal(step.path))
+    : takeStateDir(step.path, step.mode, step.accountUid, clearAcl);
+
 function linuxFact(dir: string, exec: (argv: string[]) => ExecResult): { exists: boolean; symlink: boolean; owner: string } {
   try {
     lstatSync(dir);
   } catch {
     return { exists: false, symlink: false, owner: "" };
   }
-  const owner = exec(toolArgv("stat", ["-c", "%U", dir], "linux"));
+  let owner = (exec(toolArgv("stat", ["-c", "%U", dir], "linux")).stdout ?? "").trim();
   let symlink = false;
   try {
-    symlink = lstatSync(dir).isSymbolicLink();
+    const st = lstatSync(dir);
+    symlink = st.isSymbolicLink();
+    // What stat prints for a uid that no account has any more.
+    if (owner === "UNKNOWN") owner = String(st.uid);
   } catch {
     symlink = false;
   }
-  return { exists: true, symlink, owner: (owner.stdout ?? "").trim() };
+  return { exists: true, symlink, owner };
 }
 
 /** Resolved path: root-owned and not group- or other-writable. A sticky ancestor is kept. The symlink itself is not the object. */
@@ -5981,9 +6673,11 @@ export function windowsInvokingSid(exec: (argv: string[]) => ExecResult = defaul
   return invokingSid(exec);
 }
 
-function markerSource(file: string): string | undefined {
+function markerSource(file: string, kept?: string, posix = false, ownerOk?: (uid: number) => boolean): string | undefined {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { source?: unknown };
+    const text = posix || kept ? readInstallMarker(file, kept, posix, ownerOk)?.text : readFileSync(file, "utf8");
+    if (!text) return undefined;
+    const parsed = JSON.parse(text) as { source?: unknown };
     return typeof parsed.source === "string" ? parsed.source : undefined;
   } catch {
     return undefined;
@@ -6390,13 +7084,174 @@ function resolveInvokingIds(
   return { uid: Number(uid), gid: Number(gid) };
 }
 
+/**
+ * Said after the install has held, and nothing here undoes it or changes its exit. The passkeys are read and the code
+ * is written by the installed CLI, which gives up being root first: the service can write in that directory.
+ */
+function tellPanelPairing(opts: {
+  platform: InstallPlatform;
+  stateDir: string;
+  execPath: string;
+  codeDir: string;
+  io: InstallIo;
+  terminal: boolean;
+  exec?: ToolExec;
+}): void {
+  const run = opts.exec ?? ((argv: string[]) => spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", windowsHide: true, shell: false, timeout: 30_000 }));
+  const operator = (...args: string[]): ExecResult =>
+    run([opts.execPath, cliBinFor(opts.codeDir, opts.platform), "operator", ...args, "--state", opts.stateDir]);
+  const say = (line: string): unknown => opts.io.stdout.write(`${line}\n`);
+  const quoted = opts.platform === "win32" ? psQuoted : shQuoted;
+  const command = adminCopy(opts.platform, opts.execPath, `operator enroll --panel --state ${quoted(opts.stateDir)}`);
+  const failed = (ran: ExecResult): void => {
+    say(`No pairing code was made: ${terminalText((ran.stderr ?? "").trim() || "the installed CLI did not answer")}`);
+    say(`To make one, good for five minutes: ${command}`);
+  };
+  const listed = operator("list");
+  if (listed.status !== 0) return failed(listed);
+  if (/\tin use\tpanel$/m.test(listed.stdout ?? "")) {
+    say("Sign in at the panel with your passkey.");
+    return;
+  }
+  if (!opts.terminal) {
+    say(`A pairing code for a new panel passkey, good for five minutes: ${command}`);
+    return;
+  }
+  const made = operator("enroll", "--panel");
+  const code = (made.stdout ?? "").trim();
+  if (made.status !== 0 || !/^[0-9]{8}$/.test(code)) return failed(made);
+  // An earlier code that this one ends.
+  const also = (made.stderr ?? "").trim();
+  if (also !== "") say(terminalText(also));
+  say(`Your pairing code for the panel, good for five minutes: ${code}`);
+  say(`For another code: ${command}`);
+}
+
 export async function runInstall(argv: readonly string[], hooks: InstallHooks = {}): Promise<number> {
   beginWinOwnerRun();
   try {
-  return await runInstallBody(argv, hooks);
+    return await runInstallBody(argv, hooks);
+  } catch (err) {
+    // A disk that is full, a file that cannot be written: what this run made is taken back by now.
+    if (typeof (err as NodeJS.ErrnoException).code !== "string") throw err;
+    const io = hooks.io ?? { stdout: process.stdout, stderr: process.stderr };
+    io.stderr.write(`verax install stopped: ${terminalText((err as Error).message)}\n`);
+    return 1;
   } finally {
     endWinOwnerRun();
   }
+}
+
+function adminCopy(platform: InstallPlatform, execPath: string, command: string): string {
+  return platform === "win32"
+    ? `& "$env:ProgramFiles\\verax-cli\\verax.cmd" ${command}`
+    : `sudo ${shQuoted(execPath)} ${POSIX_CLI} ${command}`;
+}
+
+function installedUpgradeText(opts: {
+  platform: InstallPlatform;
+  codeDir: string;
+  bodyVersion: string;
+  installed: string | undefined;
+  source: string | undefined;
+  execPath: string;
+  /** The flags of this command, quoted for a shell. */
+  flags: string;
+  fromTarballs: boolean;
+  /** What stands in the way, or null. */
+  problem: string | null;
+  /** How the panel is opened, when the second line does not do it. */
+  panel: string[];
+}): string {
+  const newer = opts.installed !== undefined && compareVersions(opts.installed, opts.bodyVersion) > 0;
+  const first = newer
+    ? `refusing: ${opts.codeDir} already exists`
+    : `refusing: ${opts.codeDir} already exists. To upgrade, run verax uninstall --keep-state first`;
+  const lines = [
+    first,
+    opts.installed ? `installed ${terminalText(opts.installed)}` : "installed version could not be read",
+    `this command ${opts.bodyVersion}`,
+  ];
+  if (newer) return `${lines.join("\n")}\n`;
+  if (opts.problem) lines.push(opts.problem);
+  const same = opts.installed === opts.bodyVersion;
+  if (same) lines.push("upgrade is not needed");
+  lines.push(same ? "To reinstall:" : "To upgrade:");
+  lines.push(adminCopy(opts.platform, opts.execPath, "uninstall --keep-state"));
+  lines.push(adminCopy(opts.platform, opts.execPath, `install --force${opts.flags}`));
+  if (opts.source === "tarballs" && !opts.fromTarballs) {
+    lines.push("this install was made from tarballs; add --from-tarballs");
+  }
+  lines.push("The service stops between these two lines.");
+  lines.push("Records, rules, passkeys, and settings stay.");
+  lines.push("Agents that use the local token reconnect with the new token.");
+  lines.push(...opts.panel);
+  return `${lines.join("\n")}\n`;
+}
+
+/** Whether a port is free on the loopback addresses that a listener takes. */
+type PortFree = (port: number, on: Listener) => Promise<boolean>;
+
+const loopbacksFree: PortFree = async (port, { v4, v6 }) =>
+  (!v4 || (await loopbackPortFree(port))) && (!v6 || (await ipv6LoopbackPortFree(port)));
+
+/** The first port of `wanted` that another program has. What the running service holds itself is no obstacle. */
+async function busyPort(
+  wanted: readonly Listener[],
+  held: readonly Listener[] = [],
+  portFree: PortFree = loopbacksFree,
+): Promise<number | null> {
+  // A name is asked for as `listen` asks for it, and one address is taken.
+  const six = [...wanted, ...held].some((one) => one.named) && (await lookup("localhost").catch(() => null))?.family === 6;
+  const taken = (one: Listener): Listener => (one.named ? { port: one.port, v4: !six, v6: six } : one);
+  for (const { port, v4, v6 } of wanted.map(taken)) {
+    const own = held.map(taken).filter((one) => one.port === port);
+    const more = { port, v4: v4 && !own.some((one) => one.v4), v6: v6 && !own.some((one) => one.v6) };
+    if ((more.v4 || more.v6) && !(await portFree(port, more))) return port;
+  }
+  return null;
+}
+
+/** The first free port from `start` that none of `others` is. */
+async function freePanelPort(start: number, others: readonly (number | undefined)[], portFree?: PortFree): Promise<number | null> {
+  for (let port = start; port <= MAX_PORT; port += 1) {
+    if (!others.includes(port) && (await busyPort([{ port, v4: true, v6: true }], [], portFree)) === null) return port;
+  }
+  return null;
+}
+
+/** By the shell's own word, which decides nothing but which refusal comes first. */
+function codeDirSeen(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, posixRoot: string | undefined): boolean {
+  try {
+    if (platform !== "win32") return existsSync(codeDirFor(platform, env, posixRoot));
+    return existsSync(path.win32.join(env.ProgramFiles?.trim() || WINDOWS_CANONICAL_ROOTS.programFiles, "Verax"));
+  } catch {
+    return false;
+  }
+}
+
+/** POSIX: a real directory of root or of the recorded account, which group and others cannot change. */
+function stateOwnerSound(stateDir: string, accountUid: number | undefined, rootOwned: (uid: number) => boolean): boolean {
+  try {
+    const st = lstatSync(stateDir);
+    return st.isDirectory() && (st.mode & 0o022) === 0 && (rootOwned(st.uid) || (accountUid !== undefined && st.uid === accountUid));
+  } catch {
+    return false;
+  }
+}
+
+/** Windows: the Verax root as the install left it. Below a sound root nobody else can put a directory. */
+function windowsRootSound(root: string, stateDir: string, sddl: Map<string, SddlHit> | null, exec: ToolExec): boolean {
+  const hit = sddlOrMiss(sddl ?? new Map(), root);
+  return (
+    hit.status === 0 &&
+    ourMarker(path.win32.join(root, "install.json")) &&
+    // An OWNER RIGHTS entry can make the list read sound while the owner is a user.
+    adminOrSystem(sddlOwner(hit.text) ?? "") &&
+    !rootDaclRejected(hit.text) &&
+    !pathIsReparse(root, exec, "win32") &&
+    !pathIsReparse(stateDir, exec, "win32")
+  );
 }
 
 async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {}): Promise<number> {
@@ -6433,13 +7288,17 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     io.stderr.write(`${parsed.error}\n`);
     return EX_CONFIG;
   }
-  if (!(await loopbackPortFree(parsed.port))) {
-    io.stderr.write(`port-busy:${parsed.port}\n`);
-    return EX_CONFIG;
-  }
-  if (parsed.operatorDoor && !(await loopbackPortFree(parsed.operatorDoor.bindPort))) {
-    io.stderr.write(`port-busy:${parsed.operatorDoor.bindPort}\n`);
-    return EX_CONFIG;
+  // A named port that another program holds is said before any tool runs. An installed service holds its own: that is answered below.
+  if (!codeDirSeen(platform, env, hooks.posixRoot)) {
+    const taken = await busyPort([
+      ...(parsed.port !== undefined ? [mainListener(parsed.port)] : []),
+      ...(parsed.operatorDoor ? [doorListener(parsed.operatorDoor)] : []),
+      ...(typeof parsed.panelPort === "number" ? [{ port: parsed.panelPort, v4: true, v6: true }] : []),
+    ], [], hooks.portFree);
+    if (taken !== null) {
+      io.stderr.write(`port-busy:${taken}\n`);
+      return EX_CONFIG;
+    }
   }
   const exec = hooks.exec ?? defaultExec;
   const resolvedEnv = invokingEnv(platform, env, exec);
@@ -6471,6 +7330,35 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     throw err;
   }
   const exists = hooks.stateExists ? hooks.stateExists(stateDir) : existsSync(stateDir);
+  const codeDir = codeDirFor(platform, plannedEnv, posixRoot, adopted);
+  const pathJoin = platform === "win32" ? path.win32 : path.posix;
+  const envPath = pathJoin.join(stateDir, "verax.env");
+  const policyFile = pathJoin.join(stateDir, "policy.json");
+  const localJwksFile = pathJoin.join(stateDir, "local-issuer", "jwks.json");
+  const markerPrimary =
+    platform === "win32"
+      ? path.win32.join(path.win32.dirname(stateDir), "install.json")
+      : platform === "darwin"
+        ? fixed.darwinMarker
+        : path.posix.join(codeDir, "install.json");
+  const markerKept = platform === "linux" ? fixed.linuxKeptMarker : platform === "darwin" ? fixed.darwinKeptMarker : undefined;
+  const rootOwned = ownerCheck(posixRoot);
+  const settings = (tokenFile: string, force: boolean, panelPort = parsed.panelPort) =>
+    prepareSettings({
+      envPath,
+      stateDir,
+      policyFile,
+      codeRoot: platform === "darwin" ? fixed.darwinRoot : codeDir,
+      localJwksFile,
+      tokenFile,
+      installed: markerVersion(markerPrimary, markerKept, platform !== "win32", rootOwned),
+      force,
+      flags: {
+        ...(parsed.port !== undefined ? { port: parsed.port } : {}),
+        ...(parsed.operatorDoor ? { operatorDoor: parsed.operatorDoor } : {}),
+        ...(panelPort !== undefined ? { panelPort } : {}),
+      },
+    });
   const trustPlat = platform === "win32" || platform === "linux" || platform === "darwin" ? platform as InstallPlatform : null;
   const trustFiles = trustPlat ? [...trustTargets(layout.execPath, trustPlat), ...trustTargets(layout.npmCli, trustPlat)] : [];
   if (platform === "win32") {
@@ -6500,12 +7388,13 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     // npm (run by this install) and the installed body resolve bare specifiers
     // through every ancestor's node_modules. Each one on disk is judged as an object.
     const moduleExists = hooks.moduleDirExists ?? existsSync;
-    const starts = [
-      (trustPlat === "win32" ? path.win32 : path.posix).dirname(layout.npmCli),
-      codeDirFor(trustPlat, plannedEnv, posixRoot, adopted),
+    // What a stopped install left in the code directory is not: while that directory is there, the answer below is to take it away.
+    const dirs = [
+      ...moduleSearchDirs((trustPlat === "win32" ? path.win32 : path.posix).dirname(layout.npmCli), trustPlat, moduleExists),
+      ...parentModuleDirsOutside(codeDirFor(trustPlat, plannedEnv, posixRoot, adopted), trustPlat, moduleExists),
     ];
     const seen = new Set<string>();
-    for (const dir of starts.flatMap((start) => moduleSearchDirs(start, trustPlat, moduleExists))) {
+    for (const dir of dirs) {
       const key = trustPlat === "win32" ? dir.toLowerCase() : dir;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -6558,6 +7447,65 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
       }
     }
   }
+  if (trustPlat && existsSync(codeDir)) {
+    const posix = trustPlat !== "win32";
+    // A directory that another account made may hold settings that point this elevated process anywhere.
+    const ours = posix
+      ? stateOwnerSound(stateDir, markerFlags(markerPrimary, markerKept, true, rootOwned).accountUid, rootOwned)
+      : windowsRootSound(path.win32.dirname(stateDir), stateDir, sddlPlan, exec);
+    const located = pathsFor(trustPlat, plannedEnv, posixRoot, invokingHome, posix ? undefined : invokingSid(exec), adopted);
+    const tokenFile = located.ok ? located.paths.tokenPath : "";
+    const read = ours ? settings(tokenFile, true) : null;
+    // The running service holds the ports it has. One it does not have yet must be free.
+    const taken = read?.ok ? await busyPort(read.listens, read.held, hooks.portFree) : null;
+    const quoted = posix ? shQuoted : psQuoted;
+    let flags = [
+      ...(parsed.port !== undefined ? [` --port ${parsed.port}`] : []),
+      ...(argv.includes("--days") ? [` --days ${parsed.days}`] : []),
+      ...(parsed.operatorDoor ? [` --operator-door ${parsed.operatorDoor.origin}`] : []),
+      ...(parsed.fromTarballs ? [` --from-tarballs ${quoted(parsed.fromTarballs)}`] : []),
+      ...(parsed.panelPort === null ? [" --no-panel"] : parsed.panelPort !== undefined ? [` --panel-port ${parsed.panelPort}`] : []),
+    ].join("");
+    const panel: string[] = [];
+    if (parsed.panelPort === undefined && read?.ok && read.panelPort !== null) {
+      panel.push(`The panel of this service is at http://localhost:${read.panelPort}.`);
+    } else if (parsed.panelPort === undefined && read === null) {
+      panel.push(`To open the panel, add --panel-port ${DEFAULT_PANEL_PORT} to the install line.`);
+    } else if (parsed.panelPort === undefined && read?.ok && read.panelPort === null) {
+      const free = await freePanelPort(DEFAULT_PANEL_PORT, [read.port, read.door?.bindPort], hooks.portFree);
+      const open = free === null ? "" : ` --panel-port ${free}`;
+      if (read.door?.rpID !== "localhost") flags += open;
+      else if (!parsed.operatorDoor && open !== "") {
+        panel.push(
+          "The operator door at localhost stays. To have the panel in its place, where passkeys are enrolled again, the second line is:",
+          adminCopy(trustPlat, layout.execPath, `install --force${flags}${open}`),
+        );
+      }
+    }
+    io.stderr.write(
+      installedUpgradeText({
+        platform: trustPlat,
+        codeDir,
+        bodyVersion: layout.bodyVersion,
+        installed: markerVersion(markerPrimary, markerKept, posix, rootOwned),
+        source: markerSource(markerPrimary, markerKept, posix, rootOwned),
+        execPath: layout.execPath,
+        flags,
+        fromTarballs: parsed.fromTarballs !== undefined,
+        problem:
+          foreignFileRefusal(trustPlat === "darwin" ? fixedPosix(posixRoot).darwinRoot : codeDir, codeDir) ??
+          (read === null
+            ? `the settings were not read: ${stateDir} is not a directory of this install`
+            : !read.ok
+              ? read.error
+              : taken !== null
+                ? `port-busy:${taken}`
+                : outsideRefusal(stateDir, trustPlat)),
+        panel,
+      }),
+    );
+    return EX_CONFIG;
+  }
   if (platform === "linux") {
     const refusal = linuxSelinuxNodeRefusal(exec, layout.execPath);
     if (refusal) {
@@ -6578,6 +7526,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
   let darwinAccount: PlanOpts["darwinAccount"];
   let darwinState: PlanOpts["darwinState"];
   let darwinRoot: PlanOpts["darwinRoot"];
+  let darwinParent: PlanOpts["darwinParent"];
   if (platform === "win32") {
     const root = path.win32.dirname(stateDir);
     const marker = path.win32.join(root, "install.json");
@@ -6585,7 +7534,10 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     const priorMarker = markerFlags(marker);
     scheduledTaskOwned = priorMarker.createdTask;
     const probed = exec(toolArgv("net", ["user", VERAX_SVC], "win32"));
-    winAccount = { exists: probed.status === 0, createdByUs: priorMarker.createdAccount };
+    const exists = probed.status === 0;
+    // The record outlives an uninstall. An account of this name that has another SID since then is somebody else's.
+    const live = exists && priorMarker.createdAccount && priorMarker.accountSid !== undefined ? windowsServiceSid(exec) : null;
+    winAccount = { exists, createdByUs: priorMarker.createdAccount && (live === null || live === priorMarker.accountSid) };
     try {
       lstatSync(root);
       veraxRootExists = true;
@@ -6594,6 +7546,11 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     }
     if (pathIsReparse(root, exec, platform)) reparsePath = root;
     else if (pathIsReparse(stateDir, exec, platform)) reparsePath = stateDir;
+    const outside = reparsePath === undefined && parsed.force ? outsideRefusal(stateDir, platform) : null;
+    if (outside) {
+      io.stderr.write(`${outside}\n`);
+      return EX_CONFIG;
+    }
     if (veraxRootExists) {
       const text = sddlOrMiss(sddlPlan ?? new Map(), root).text;
       winRootAcl = text;
@@ -6604,13 +7561,38 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     linuxState = linuxFact(stateDir, exec);
     linuxCode = linuxFact(codeDir, exec);
     const probed = exec(toolArgv("id", ["verax"], "linux"));
-    const prior = markerFlags(path.posix.join(codeDir, "install.json"));
-    linuxAccount = { exists: probed.status === 0, createdByUs: prior.createdUser, createdGroup: prior.createdGroup };
+    const prior = markerFlags(path.posix.join(codeDir, "install.json"), fixed.linuxKeptMarker, true, rootOwned);
+    const live = linuxPasswdLine(exec);
+    const liveGid = linuxGroupGid(exec);
+    const idsOk = accountIdsMatch(prior.accountUid, prior.accountGid, live?.uid, liveGid ?? undefined);
+    linuxAccount = {
+      exists: probed.status === 0,
+      createdByUs: prior.createdUser && idsOk,
+      createdGroup: prior.createdGroup && idsOk,
+      ...(live?.uid !== undefined ? { uid: live.uid } : {}),
+      ...(liveGid !== null ? { gid: liveGid } : {}),
+    };
   } else if (platform === "darwin") {
-    markerExists = ourMarker(fixed.darwinMarker);
-    darwinState = posixPresence(stateDir);
-    darwinRoot = posixPresence(fixed.darwinRoot);
-    const picked = pickDarwinAccount(exec, markerFlags(fixed.darwinMarker));
+    markerExists = ourMarker(fixed.darwinMarker, fixed.darwinKeptMarker, true, rootOwned);
+    const presence = (dir: string): { exists: boolean; symlink: boolean; ownerUid?: number; mode?: number } => {
+      try {
+        const st = lstatSync(dir);
+        return { exists: true, symlink: st.isSymbolicLink(), ownerUid: rootOwned(st.uid) ? 0 : st.uid, mode: st.mode };
+      } catch {
+        return { exists: false, symlink: false };
+      }
+    };
+    darwinState = presence(stateDir);
+    darwinRoot = presence(fixed.darwinRoot);
+    darwinParent = presence(fixed.darwinStateParent);
+    const prior = markerFlags(fixed.darwinMarker, fixed.darwinKeptMarker, true, rootOwned);
+    const liveUid = darwinNumber(exec, `/Users/${DARWIN_USER}`, "UniqueID") ?? undefined;
+    const liveGid = darwinNumber(exec, `/Users/${DARWIN_USER}`, "PrimaryGroupID") ?? undefined;
+    const idsOk = accountIdsMatch(prior.accountUid, prior.accountGid, liveUid, liveGid);
+    const picked = pickDarwinAccount(exec, {
+      createdUser: prior.createdUser && idsOk,
+      createdGroup: prior.createdGroup && idsOk,
+    });
     if ("error" in picked) {
       io.stderr.write(`${picked.error}\n`);
       return EX_CONFIG;
@@ -6668,12 +7650,10 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     : [];
   const packed = parsed.fromTarballs ? collectTarballs(parsed.fromTarballs, platform, exec, io, sddlPlan) : undefined;
   if (packed && "error" in packed) return packed.code;
-  const plan = planInstall(platform as InstallPlatform, plannedEnv, {
+  const facts = {
     ...layout,
-    port: parsed.port,
     days: parsed.days,
     force: parsed.force,
-    ...(parsed.operatorDoor ? { operatorDoor: parsed.operatorDoor } : {}),
     posixRoot,
     stateExists: exists,
     veraxRootExists,
@@ -6692,6 +7672,7 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     darwinAccount,
     darwinState,
     darwinRoot,
+    darwinParent,
     invokingIds,
     parentModuleLocks,
     ancestorStat: hooks.ancestorStat,
@@ -6699,6 +7680,54 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     ...(packed && !("error" in packed)
       ? { fromTarballs: packed.dir, tarballFiles: packed.files, tarballDigests: packed.digests, tarballSddl: packed.sddl, tarballModes: packed.modes }
       : {}),
+  };
+  // Every refusal of the plan first: only then is a kept settings file ours to open.
+  const checked = planInstall(platform as InstallPlatform, plannedEnv, { ...facts, port: parsed.port ?? DEFAULT_PORT });
+  if (!checked.ok) {
+    io.stderr.write(checked.message);
+    return checked.code;
+  }
+  let prepared = settings(checked.tokenPath, parsed.force);
+  if (!prepared.ok) {
+    io.stderr.write(`${prepared.error}\n`);
+    return EX_CONFIG;
+  }
+  if (prepared.panelByDefault && prepared.panelPort !== null) {
+    const wanted = prepared.panelPort;
+    const free = await freePanelPort(wanted, [prepared.port, prepared.door?.bindPort], hooks.portFree);
+    if (free !== null && free !== wanted) {
+      prepared = settings(checked.tokenPath, parsed.force, free);
+      if (!prepared.ok) {
+        io.stderr.write(`${prepared.error}\n`);
+        return EX_CONFIG;
+      }
+      io.stdout.write(`port ${wanted} is taken, so the panel opens at ${free}\n`);
+    }
+  }
+  const busy = await busyPort(prepared.listens, [], hooks.portFree);
+  if (busy !== null) {
+    io.stderr.write(`port-busy:${busy}\n`);
+    return EX_CONFIG;
+  }
+  if (prepared.doorGoes) {
+    io.stdout.write("The panel takes the place of the operator door at localhost. Passkeys are enrolled again at the panel.\n");
+  }
+  const made = prepared.panelPort !== null ? makePanelIdentity() : null;
+  const panelRecord =
+    made && prepared.panelPort !== null
+      ? { origin: `http://localhost:${prepared.panelPort}`, publicKey: made.publicKey, version: 1 as const }
+      : undefined;
+  const plan = planInstall(platform as InstallPlatform, plannedEnv, {
+    ...facts,
+    port: prepared.port,
+    ...(prepared.door ? { operatorDoor: prepared.door } : {}),
+    issuerKind: prepared.issuerKind,
+    issuer: prepared.issuer,
+    audience: prepared.audience,
+    envText: prepared.text,
+    ...(prepared.was !== null ? { envWas: prepared.was } : {}),
+    panelPort: prepared.panelPort,
+    ...(panelRecord ? { panelRecord, panelKeyPem: made!.privateKeyPem } : {}),
   });
   if (!plan.ok) {
     io.stderr.write(plan.message);
@@ -6709,15 +7738,51 @@ async function runInstallBody(argv: readonly string[], hooks: InstallHooks = {})
     io.stderr.write(`refusing: ${plan.codeDir} already exists. To upgrade, run verax uninstall --keep-state first\n`);
     return EX_CONFIG;
   }
-  return execute(plan, exec, io, platform, hooks.copyFile ?? copyFileSync, plannedEnv, hooks.healthTimeoutMs, hooks.spawnUserToken);
+  const done = await execute(
+    plan,
+    exec,
+    io,
+    platform,
+    hooks.copyFile ?? copyFileSync,
+    plannedEnv,
+    hooks.healthTimeoutMs,
+    hooks.spawnUserToken,
+    markerKept,
+    hooks.takeState,
+  );
+  if (done === 0 && prepared.panelPort !== null) {
+    tellPanelPairing({
+      platform: platform as InstallPlatform,
+      stateDir: plan.stateDir,
+      execPath: layout.execPath,
+      codeDir: plan.codeDir,
+      io,
+      terminal: hooks.terminal ?? (hooks.io === undefined && Boolean(process.stdout.isTTY)),
+      ...(hooks.exec ? { exec: hooks.exec } : {}),
+    });
+  } else if (done === 0 && parsed.panelPort === undefined && !parsed.operatorDoor) {
+    const free = await freePanelPort(DEFAULT_PANEL_PORT, [prepared.port, prepared.door?.bindPort], hooks.portFree);
+    if (free !== null) io.stdout.write(`The panel is shut, as it was. To open it, run uninstall --keep-state and then install --force --panel-port ${free}.\n`);
+  }
+  return done;
 }
 
 /** A non-zero tool result that means the install artifact is already gone. `net` prints this number in every language. */
 function toolAlreadyAbsent(ran: ExecResult): boolean {
-  if ((ran.status ?? 1) === 0) return false;
+  if (ran.status === null || ran.status === 0) return false;
   const text = `${ran.stdout ?? ""}\n${ran.stderr ?? ""}`.toLowerCase();
   if (text.trim() === "") return true;
-  return /cannot find the file specified|does not exist|could not be found|could not find|no such file|not found|not loaded|isn't loaded|is not loaded|helpmsg 2221/.test(text);
+  return /cannot find the file specified|does not exist|could not be found|could not find|no such (file|user|process)|not found|edsrecordnotfound|not loaded|isn't loaded|is not loaded|helpmsg 2221/.test(text);
+}
+
+/** Whether the tool itself said that it is gone. One that did not run, or that failed without a word, said nothing. */
+function saidAbsent(ran: ExecResult): boolean {
+  return ran.status !== EX_CONFIG && `${ran.stdout ?? ""}${ran.stderr ?? ""}`.trim() !== "" && toolAlreadyAbsent(ran);
+}
+
+/** `getent` has a status for no such account. */
+function accountAbsent(argv: readonly string[], ran: ExecResult): boolean {
+  return systemToolName(argv[0] ?? "") === "getent" ? ran.status === 2 : saidAbsent(ran);
 }
 
 function windowsTaskLookup(exec: ToolExec): ExecResult {
@@ -6768,7 +7833,7 @@ function accountDeleteAlreadyGone(argv: readonly string[], ran: ExecResult): boo
 
 function removalAlreadyGone(argv: readonly string[], ran: ExecResult): boolean {
   if (isAccountDeleteArgv(argv)) return accountDeleteAlreadyGone(argv, ran);
-  return toolAlreadyAbsent(ran);
+  return saidAbsent(ran);
 }
 
 function reportToolFailure(io: InstallIo, argv: readonly string[], ran: ExecResult): void {
@@ -6777,6 +7842,9 @@ function reportToolFailure(io: InstallIo, argv: readonly string[], ran: ExecResu
   const err = `${ran.stderr ?? ""}`.replace(/\s+$/, "");
   io.stderr.write(err === "" ? `${tool} exit ${code}\n` : `${tool} exit ${code}: ${err}\n`);
 }
+
+/** `unread`: the account is there and could not be looked at. That is no answer to whose it is. */
+type AccountVerdict = { remove: true } | { remove: false; line: string; unread?: boolean };
 
 const LINUX_SYSTEM_ID_MAX = 999;
 const LINUX_NOLOGIN = "/usr/sbin/nologin";
@@ -6808,9 +7876,9 @@ function linuxGroupGid(exec: ToolExec): number | null {
  * The login useradd creates: system uid, nologin shell, home `/` or none.
  * When the marker recorded a uid, the live uid must be that uid.
  */
-function linuxUserVerdict(exec: ToolExec, recordedUid?: number): { remove: true } | { remove: false; line: string } {
+function linuxUserVerdict(exec: ToolExec, recordedUid?: number): AccountVerdict {
   const account = linuxPasswdLine(exec);
-  if (!account) return { remove: false, line: "not removing account verax: live account is not the system user this install creates" };
+  if (!account) return { remove: false, unread: true, line: "not removing account verax: live account is not the system user this install creates" };
   const homeOk = account.home === "/" || account.home === "";
   const shape = linuxSystemId(account.uid) && account.shell === LINUX_NOLOGIN && homeOk;
   if (shape && (recordedUid === undefined || account.uid === recordedUid)) return { remove: true };
@@ -6822,15 +7890,15 @@ function linuxUserVerdict(exec: ToolExec, recordedUid?: number): { remove: true 
 }
 
 /** System gid, and when the marker recorded one, that gid. */
-function linuxGroupVerdict(exec: ToolExec, recordedGid?: number): { remove: true } | { remove: false; line: string } {
+function linuxGroupVerdict(exec: ToolExec, recordedGid?: number): AccountVerdict {
   const gid = linuxGroupGid(exec);
   if (gid !== null && linuxSystemId(gid) && (recordedGid === undefined || gid === recordedGid)) return { remove: true };
   if (recordedGid !== undefined && gid !== recordedGid) {
     const shown = gid === null ? "unknown" : String(gid);
-    return { remove: false, line: `not removing group verax: live gid ${shown} does not match marker gid ${recordedGid}` };
+    return { remove: false, unread: gid === null, line: `not removing group verax: live gid ${shown} does not match marker gid ${recordedGid}` };
   }
   const shown = gid === null ? "unknown" : String(gid);
-  return { remove: false, line: `not removing group verax: gid ${shown} is outside the system range` };
+  return { remove: false, unread: gid === null, line: `not removing group verax: gid ${shown} is outside the system range` };
 }
 
 function darwinNumber(exec: ToolExec, record: string, field: string): number | null {
@@ -6844,21 +7912,23 @@ function darwinUserVerdict(
   exec: ToolExec,
   recordedUid: number | undefined,
   recordedGid: number | undefined,
-): { remove: true } | { remove: false; line: string } {
+): AccountVerdict {
   const uid = darwinNumber(exec, `/Users/${DARWIN_USER}`, "UniqueID");
   const gid = darwinNumber(exec, `/Users/${DARWIN_USER}`, "PrimaryGroupID");
   if (recordedUid !== undefined && recordedGid !== undefined && uid === recordedUid && gid === recordedGid) return { remove: true };
   return {
     remove: false,
+    unread: uid === null || gid === null,
     line: `not removing user ${DARWIN_USER}: live uid ${uid ?? "unknown"} gid ${gid ?? "unknown"} does not match marker uid ${recordedUid ?? "unset"} gid ${recordedGid ?? "unset"}`,
   };
 }
 
-function darwinGroupVerdict(exec: ToolExec, recordedGid: number | undefined): { remove: true } | { remove: false; line: string } {
+function darwinGroupVerdict(exec: ToolExec, recordedGid: number | undefined): AccountVerdict {
   const gid = darwinNumber(exec, `/Groups/${DARWIN_USER}`, "PrimaryGroupID");
   if (recordedGid !== undefined && gid === recordedGid) return { remove: true };
   return {
     remove: false,
+    unread: gid === null,
     line: `not removing group ${DARWIN_USER}: live gid ${gid ?? "unknown"} does not match marker gid ${recordedGid ?? "unset"}`,
   };
 }
@@ -6874,11 +7944,12 @@ function windowsServiceSid(exec: ToolExec): string | null {
   return (ran.stdout ?? "").match(/S-1-[0-9-]+/i)?.[0]?.toUpperCase() ?? null;
 }
 
-function windowsAccountVerdict(exec: ToolExec, recordedSid: string | undefined): { remove: true } | { remove: false; line: string } {
+function windowsAccountVerdict(exec: ToolExec, recordedSid: string | undefined): AccountVerdict {
   const live = windowsServiceSid(exec);
   if (recordedSid !== undefined && live === recordedSid) return { remove: true };
   return {
     remove: false,
+    unread: live === null,
     line: `not removing account ${VERAX_SVC}: live SID ${live ?? "unknown"} does not match marker SID ${recordedSid ?? "unset"}`,
   };
 }
@@ -6934,7 +8005,7 @@ function removeInstallPath(target: string, io: InstallIo, platform: NodeJS.Platf
     }
   }
   try {
-    rmSync(target, { recursive: true, force: true });
+    removeTree(target);
   } catch (err) {
     const message = err instanceof Error ? err.message : "remove failed";
     io.stderr.write(`rm exit 1: ${message}\n`);
@@ -7010,10 +8081,27 @@ function executeUninstall(
     accountGid?: number;
     accountSid?: string;
     parentModuleDirs?: readonly string[];
+    posixRoot?: string;
+    marker: InstallMarker | null;
+    markerFile: string;
+    keptMarker?: string;
   },
 ): number {
   const lines: string[] = [];
   let any = false;
+  let unread = false;
+  const fixed = fixedPosix(opts.posixRoot);
+  const keptBefore = opts.keptMarker !== undefined && existsSync(opts.keptMarker);
+  if (opts.keptMarker) {
+    // Kept by every uninstall until its last step, so that one that stops half way can be run again and still
+    // knows the account. With no sound marker, one kept by an earlier run stays as it is.
+    try {
+      if (opts.marker?.path === opts.markerFile) writeFileAtomic(opts.keptMarker, opts.marker.text, undefined, 0o644);
+    } catch (err) {
+      io.stderr.write(`refusing: could not keep the install marker: ${err instanceof Error ? err.message : "write failed"}\n`);
+      return EX_CONFIG;
+    }
+  }
   const writeLines = (): void => {
     for (const line of lines) io.stdout.write(`${line}\n`);
   };
@@ -7033,7 +8121,7 @@ function executeUninstall(
   if (platform === "win32") {
     const queryArgv = toolArgv("schtasks", ["/Query", "/TN", TASK_NAME], "win32");
     const query = exec(queryArgv);
-    const absent = toolAlreadyAbsent(query) || (query.status === 1 && windowsTaskMissing(exec));
+    const absent = saidAbsent(query) || (query.status === 1 && windowsTaskMissing(exec));
     if ((query.status ?? 1) !== 0 && !absent) {
       reportToolFailure(io, queryArgv, query);
       return query.status ?? 1;
@@ -7050,7 +8138,7 @@ function executeUninstall(
       return failed;
     }
   } else if (platform === "linux") {
-    const unit = "/etc/systemd/system/verax.service";
+    const unit = fixed.systemdUnit;
     const failed = note(existsSync(unit), "systemd unit verax.service", () => {
       const stopped = runUninstallTool(exec, io, toolArgv("systemctl", ["disable", "--now", "verax"], "linux"));
       if (stopped !== null) return stopped;
@@ -7063,10 +8151,10 @@ function executeUninstall(
       return failed;
     }
   } else if (platform === "darwin") {
-    const failed = note(existsSync(DARWIN_PLIST), `launchd plist ${DARWIN_PLIST}`, () => {
+    const failed = note(existsSync(fixed.darwinPlist), `launchd plist ${fixed.darwinPlist}`, () => {
       const boot = runUninstallTool(exec, io, toolArgv("launchctl", ["bootout", `system/${DARWIN_LABEL}`], "darwin"));
       if (boot !== null) return boot;
-      return removeInstallPath(DARWIN_PLIST, io, platform);
+      return removeInstallPath(fixed.darwinPlist, io, platform);
     });
     if (failed !== null) {
       writeLines();
@@ -7080,12 +8168,12 @@ function executeUninstall(
     return codeFailed;
   }
   if (platform === "darwin") {
-    const markerFailed = note(existsSync(DARWIN_MARKER), DARWIN_MARKER, () => removeInstallPath(DARWIN_MARKER, io, platform));
+    const markerFailed = note(existsSync(fixed.darwinMarker), fixed.darwinMarker, () => removeInstallPath(fixed.darwinMarker, io, platform));
     if (markerFailed !== null) {
       writeLines();
       return markerFailed;
     }
-    const rootFailed = note(existsSync(DARWIN_ROOT), DARWIN_ROOT, () => removeInstallPath(DARWIN_ROOT, io, platform));
+    const rootFailed = note(existsSync(fixed.darwinRoot), fixed.darwinRoot, () => removeInstallPath(fixed.darwinRoot, io, platform));
     if (rootFailed !== null) {
       writeLines();
       return rootFailed;
@@ -7118,7 +8206,7 @@ function executeUninstall(
   if (platform === "win32" && opts.removeWinAccount) {
     const queryArgv = toolArgv("net", ["user", VERAX_SVC], "win32");
     const query = exec(queryArgv);
-    if ((query.status ?? 1) !== 0 && !toolAlreadyAbsent(query)) {
+    if ((query.status ?? 1) !== 0 && !accountAbsent(queryArgv, query)) {
       reportToolFailure(io, queryArgv, query);
       writeLines();
       return query.status ?? 1;
@@ -7129,6 +8217,7 @@ function executeUninstall(
       const verdict = windowsAccountVerdict(exec, opts.accountSid);
       if (!verdict.remove) {
         any = true;
+        unread ||= verdict.unread === true;
         lines.push(verdict.line);
       } else {
         const failed = note(true, `account ${VERAX_SVC}`, () =>
@@ -7144,7 +8233,7 @@ function executeUninstall(
   if (platform === "darwin" && opts.removeDarwinUser) {
     const queryArgv = toolArgv("id", ["-u", DARWIN_USER], "darwin");
     const query = exec(queryArgv);
-    if ((query.status ?? 1) !== 0 && !toolAlreadyAbsent(query)) {
+    if ((query.status ?? 1) !== 0 && !accountAbsent(queryArgv, query)) {
       reportToolFailure(io, queryArgv, query);
       writeLines();
       return query.status ?? 1;
@@ -7155,6 +8244,7 @@ function executeUninstall(
       const verdict = darwinUserVerdict(exec, opts.accountUid, opts.accountGid);
       if (!verdict.remove) {
         any = true;
+        unread ||= verdict.unread === true;
         lines.push(verdict.line);
       } else {
         const failed = note(true, `user ${DARWIN_USER}`, () =>
@@ -7170,7 +8260,7 @@ function executeUninstall(
   if (platform === "darwin" && opts.removeDarwinGroup) {
     const queryArgv = toolArgv("dscl", [".", "-read", `/Groups/${DARWIN_USER}`, "PrimaryGroupID"], "darwin");
     const query = exec(queryArgv);
-    if ((query.status ?? 1) !== 0 && !toolAlreadyAbsent(query)) {
+    if ((query.status ?? 1) !== 0 && !accountAbsent(queryArgv, query)) {
       reportToolFailure(io, queryArgv, query);
       writeLines();
       return query.status ?? 1;
@@ -7181,6 +8271,7 @@ function executeUninstall(
       const verdict = darwinGroupVerdict(exec, opts.accountGid);
       if (!verdict.remove) {
         any = true;
+        unread ||= verdict.unread === true;
         lines.push(verdict.line);
       } else {
         const failed = note(true, `group ${DARWIN_USER}`, () =>
@@ -7196,7 +8287,7 @@ function executeUninstall(
   if (platform === "linux" && opts.removeLinuxUser) {
     const queryArgv = toolArgv("id", ["verax"], "linux");
     const query = exec(queryArgv);
-    if ((query.status ?? 1) !== 0 && !toolAlreadyAbsent(query)) {
+    if ((query.status ?? 1) !== 0 && !accountAbsent(queryArgv, query)) {
       reportToolFailure(io, queryArgv, query);
       writeLines();
       return query.status ?? 1;
@@ -7207,6 +8298,7 @@ function executeUninstall(
       const verdict = linuxUserVerdict(exec, opts.accountUid);
       if (!verdict.remove) {
         any = true;
+        unread ||= verdict.unread === true;
         lines.push(verdict.line);
       } else {
         const failed = note(true, "account verax", () =>
@@ -7222,7 +8314,7 @@ function executeUninstall(
   if (platform === "linux" && opts.removeLinuxGroup) {
     const queryArgv = toolArgv("getent", ["group", "verax"], "linux");
     const query = exec(queryArgv);
-    if ((query.status ?? 1) !== 0 && !toolAlreadyAbsent(query)) {
+    if ((query.status ?? 1) !== 0 && !accountAbsent(queryArgv, query)) {
       reportToolFailure(io, queryArgv, query);
       writeLines();
       return query.status ?? 1;
@@ -7233,6 +8325,7 @@ function executeUninstall(
       const verdict = linuxGroupVerdict(exec, opts.accountGid);
       if (!verdict.remove) {
         any = true;
+        unread ||= verdict.unread === true;
         lines.push(verdict.line);
       } else {
         const failed = note(true, "group verax", () =>
@@ -7246,6 +8339,28 @@ function executeUninstall(
     }
   }
 
+  if (unread) {
+    writeLines();
+    io.stderr.write("the account could not be read; run verax uninstall again\n");
+    return 1;
+  }
+  if (!opts.keepState && opts.keptMarker && existsSync(opts.keptMarker)) {
+    const kept = opts.keptMarker;
+    const remove = () => removeInstallPath(kept, io, platform);
+    const keptFailed = keptBefore ? note(true, kept, remove) : remove();
+    if (keptFailed !== null) {
+      writeLines();
+      return keptFailed;
+    }
+  }
+  if (platform === "darwin" && !opts.keepState) {
+    try {
+      // Only when it is empty. Releases up to 0.13.1 do not install where it is left.
+      rmdirSync(fixed.darwinStateParent);
+    } catch {
+      // Not there, or something else is in it.
+    }
+  }
   if (!any) {
     io.stdout.write("nothing to remove\n");
     return 0;
@@ -7320,34 +8435,74 @@ export async function runUninstall(argv: readonly string[], hooks: InstallHooks 
     }
     throw err;
   }
-  const flags = markerFlags(markerFile);
+  const keptMarker = platform === "linux" ? fixed.linuxKeptMarker : platform === "darwin" ? fixed.darwinKeptMarker : undefined;
+  const posix = platform === "linux" || platform === "darwin";
+  let marker: InstallMarker | null;
+  try {
+    marker = readInstallMarker(markerFile, keptMarker, posix, ownerCheck(posixRoot));
+  } catch (err) {
+    const why = terminalText(err instanceof Error ? err.message : "read failed");
+    io.stderr.write(`refusing: the install marker could not be read (${why}), and it says which account is Verax's own; nothing was removed\n`);
+    return EX_CONFIG;
+  }
+  const flags = flagsOf(marker?.text);
   const userSid = platform === "win32" ? invokingSid(exec) : undefined;
   const plan = planUninstall(platform as InstallPlatform, plannedEnv, {
     keepState: parsed.keepState,
     removeWinAccount: flags.createdAccount && !parsed.keepState,
-    removeDarwinUser: flags.createdUser,
-    removeDarwinGroup: flags.createdGroup,
-    removeLinuxUser: flags.createdUser,
-    removeLinuxGroup: flags.createdGroup,
+    removeDarwinUser: flags.createdUser && !parsed.keepState,
+    removeDarwinGroup: flags.createdGroup && !parsed.keepState,
+    removeLinuxUser: flags.createdUser && !parsed.keepState,
+    removeLinuxGroup: flags.createdGroup && !parsed.keepState,
     posixRoot,
     userSid,
+    invokingHome: resolvedEnv.invokingHome,
     windowsMachineRoots: adopted,
   });
   if (!plan.ok) {
     io.stderr.write(plan.message);
     return plan.code;
   }
+  const codeRoot = platform === "darwin" ? fixed.darwinRoot : plan.codeDir;
+  if (parsed.keepState && existsSync(codeRoot)) {
+    const root = path.win32.dirname(plan.stateDir);
+    // As in the install: settings in a directory of another account's making are not followed.
+    const ours = posix
+      ? stateOwnerSound(plan.stateDir, flags.accountUid, ownerCheck(posixRoot))
+      : platform === "win32" && ourMarker(markerFile) && windowsRootSound(root, plan.stateDir, readSddlBatch(exec, [root]), exec);
+    const at = (...names: string[]): string => (platform === "win32" ? path.win32 : path.posix).join(plan.stateDir, ...names);
+    const settings = {
+      envPath: at("verax.env"),
+      stateDir: plan.stateDir,
+      policyFile: at("policy.json"),
+      codeRoot,
+      localJwksFile: at("local-issuer", "jwks.json"),
+      tokenFile: plan.tokenPath,
+    };
+    const problem =
+      foreignFileRefusal(codeRoot, plan.codeDir) ??
+      (ours ? keptSettingsRefusal(settings) : null) ??
+      (ours ? outsideRefusal(plan.stateDir, platform) : null);
+    if (problem) {
+      io.stderr.write(`${problem}; nothing was removed\n`);
+      return EX_CONFIG;
+    }
+  }
   return executeUninstall(platform, plan, exec, io, {
     keepState: parsed.keepState,
     removeWinAccount: flags.createdAccount && !parsed.keepState,
-    removeDarwinUser: flags.createdUser,
-    removeDarwinGroup: flags.createdGroup,
-    removeLinuxUser: flags.createdUser,
-    removeLinuxGroup: flags.createdGroup,
+    removeDarwinUser: flags.createdUser && !parsed.keepState,
+    removeDarwinGroup: flags.createdGroup && !parsed.keepState,
+    removeLinuxUser: flags.createdUser && !parsed.keepState,
+    removeLinuxGroup: flags.createdGroup && !parsed.keepState,
     accountUid: flags.accountUid,
     accountGid: flags.accountGid,
     accountSid: flags.accountSid,
     parentModuleDirs: flags.parentModuleDirs,
+    posixRoot,
+    marker,
+    markerFile,
+    keptMarker,
   });
 }
 

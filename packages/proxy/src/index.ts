@@ -47,6 +47,7 @@ export {
   loadDecisionRefsFromDir,
   loadDecisionRequestHashesFromDir,
   loadSignedForwardedHashesFromDir,
+  signedHoldsFromDir,
   loadEffectsFromDir,
   loadReconcileLedgerFromDir,
   parseCardCsv,

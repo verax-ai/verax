@@ -29,6 +29,8 @@ export type AgentsAnswer = {
   toMs: number;
   /** Pending first, then the most recently active; ties by name. */
   agents: AgentRow[];
+  /** Every decision of the window, those of `unattributed` too: what the rows of `agents` add up to can be less. */
+  totals: { allowed: number; denied: number; deferred: number };
   /** Decisions in the window whose inputs document was not found or did not match its hash. */
   unattributed: number;
   /** Approval lines left out for a repeated member name. Absent when none were. */
@@ -36,6 +38,11 @@ export type AgentsAnswer = {
   /** Decision lines left out of the window for a repeated member name. Absent when none were. */
   ledgerUnreadLines?: number;
 };
+
+/** Waits for an operator: nobody answered it, and its time is not up. */
+export function stillWaits(row: { status: string; expiresAtMs: number }, atMs: number): boolean {
+  return row.status === "pending" && row.expiresAtMs > atMs;
+}
 
 export async function agentsWindow(opts: {
   ledger: FileLedger;
@@ -56,7 +63,11 @@ export async function agentsWindow(opts: {
     return row;
   };
   let unattributed = 0;
+  const totals = { allowed: 0, denied: 0, deferred: 0 };
   for (const d of rows) {
+    if (d.claims.decision === "allow") totals.allowed += 1;
+    else if (d.claims.decision === "deny") totals.denied += 1;
+    else if (d.claims.decision === "defer") totals.deferred += 1;
     const ref = d.claims.ref;
     const brain = typeof ref === "string" ? inputs[ref]?.principal?.brain : undefined;
     if (typeof brain !== "string" || brain === "") {
@@ -70,9 +81,10 @@ export async function agentsWindow(opts: {
     else if (d.claims.decision === "defer") row.deferred += 1;
     if (row.lastMs === null || d.claims.timestampMs > row.lastMs) row.lastMs = d.claims.timestampMs;
   }
-  const approvals = loadApprovalLinesFromDir(opts.stateDir);
+  const at = Date.now();
+  const approvals = loadApprovalLinesFromDir(opts.stateDir, opts.ledger);
   for (const approval of approvals.rows) {
-    if (approval.status === "pending") rowFor(approval.brain).pending += 1;
+    if (stillWaits(approval, at)) rowFor(approval.brain).pending += 1;
   }
   const door = readInventoryFile(opts.inventoryFile);
   const parsed = door.inventory == null ? null : parseInventory(door.inventory);
@@ -93,6 +105,7 @@ export async function agentsWindow(opts: {
     fromMs: opts.fromMs,
     toMs: opts.toMs,
     agents,
+    totals,
     unattributed,
     ...(approvals.unread > 0 ? { unreadLines: approvals.unread } : {}),
     ...(ledgerUnread > 0 ? { ledgerUnreadLines: ledgerUnread } : {}),

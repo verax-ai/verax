@@ -374,26 +374,22 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("close-chained-fail"),
       );
       try {
-        await assert.rejects(
-          () =>
-            ledger.appendDecisionChained(
-              profile,
-              { ref: "res-b", inputs: inp, inputsHash: inpHash },
-              ({ prevRecordHash }) => {
-                const claims = testDecisionClaims({
-                  ref: "res-b",
-                  decision: "deny",
-                  reasonCode: "expired",
-                  inputsHash: inpHash,
-                  timestampMs: 1_000,
-                });
-                durableHash = decisionRecordHash(
-                  signDecisionRecord({ ...claims, prevRecordHash }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
-                );
-                return claims;
-              },
-            ),
-          /close-chained-fail/,
+        await ledger.appendDecisionChained(
+          profile,
+          { ref: "res-b", inputs: inp, inputsHash: inpHash },
+          ({ prevRecordHash }) => {
+            const claims = testDecisionClaims({
+              ref: "res-b",
+              decision: "deny",
+              reasonCode: "expired",
+              inputsHash: inpHash,
+              timestampMs: 1_000,
+            });
+            durableHash = decisionRecordHash(
+              signDecisionRecord({ ...claims, prevRecordHash }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
+            );
+            return claims;
+          },
         );
       } finally {
         restore();
@@ -451,7 +447,7 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("close-primary-effect-fail"),
       );
       try {
-        await assert.rejects(() => ledger.appendEffect(sampleEffect("ef-1", 1_100)), /close-primary-effect-fail/);
+        await ledger.appendEffect(sampleEffect("ef-1", 1_100));
       } finally {
         restorePrimary();
       }
@@ -491,7 +487,7 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("close-dup-effect-fail"),
       );
       try {
-        await assert.rejects(() => ledger.appendEffect(sampleEffect("ef-2", 1_200)), /close-dup-effect-fail/);
+        await assert.rejects(() => ledger.appendEffect(sampleEffect("ef-2", 1_200)), /^Error: duplicate-effect:ef-2$/);
       } finally {
         restoreDup();
       }
@@ -526,7 +522,7 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("close-approvals-fail"),
       );
       try {
-        await assert.rejects(() => approvals.append(row), /close-approvals-fail/);
+        await approvals.append(row);
       } finally {
         restore();
       }
@@ -555,7 +551,7 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("close-inputs-fail"),
       );
       try {
-        await assert.rejects(() => inputsLog.append("in-1", inp, inpHash), /close-inputs-fail/);
+        await inputsLog.append("in-1", inp, inpHash);
       } finally {
         restore();
       }

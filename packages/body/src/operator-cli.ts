@@ -1,6 +1,11 @@
 import { lstatSync } from "node:fs";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 
+import { terminalText } from "@verax-ai/proxy";
+
+import { readOperatorPanel } from "./config.ts";
+import { parseEnvLines, readEnvFile, settingsThere } from "./env-upgrade.ts";
+import { isFor, type Audience } from "./operator-audience.ts";
 import {
   credentialsPath,
   credentialsReadable,
@@ -11,6 +16,13 @@ import {
   removedPath,
 } from "./operator-credentials.ts";
 import { beginPairing, livePairing } from "./operator-pairing.ts";
+import {
+  askPanelIdentity,
+  loadPanelIdentityKey,
+  PANEL_IDENTITY_FILE,
+  panelPublicFromPrivate,
+  type PanelPublicJwk,
+} from "./panel-identity.ts";
 
 type Seen = { uid: number; gid: number; isDirectory: boolean };
 
@@ -91,9 +103,38 @@ const realSys: OperatorSys = {
 };
 
 const USAGE =
-  "verax operator enroll --state <dir>\n" +
+  "verax operator enroll --state <dir> [--panel]\n" +
   "verax operator list --state <dir>\n" +
   "verax operator remove --state <dir> --id <passkey id>\n";
+
+/**
+ * A code opens the panel, so in the directory of an installed service it is written only when the program at the
+ * panel's port holds that service's key. Another directory has no such key, and is not asked about. Settings that
+ * cannot be read do not say which of the two it is.
+ */
+async function panelRefusal(stateDir: string): Promise<string | null> {
+  const envPath = join(stateDir, "verax.env");
+  if (!settingsThere(envPath)) return null;
+  const read = readEnvFile(envPath);
+  if (!read.ok) return read.reason;
+  const parsed = parseEnvLines(read.text);
+  if (!parsed.ok) return parsed.reason;
+  if (parsed.values.get("VERAX_INSTALLED")?.trim() !== "1") return null;
+  const panel = readOperatorPanel({ VERAX_OPERATOR_PANEL_PORT: parsed.values.get("VERAX_OPERATOR_PANEL_PORT") }, { mainPort: 0, door: null });
+  if (!panel.ok) return panel.reason;
+  if (!panel.value) return "the panel of this service is shut";
+  const keyPath = join(stateDir, PANEL_IDENTITY_FILE);
+  let publicKey: PanelPublicJwk | null = null;
+  try {
+    publicKey = panelPublicFromPrivate(loadPanelIdentityKey(keyPath));
+  } catch {
+    // Said below.
+  }
+  if (!publicKey) return `${keyPath} cannot be read as an Ed25519 key`;
+  const answer = await askPanelIdentity({ origin: panel.value.origin, publicKey, version: 1 });
+  if (answer === "yes") return null;
+  return answer === "silent" ? `nothing answers at ${panel.value.origin}` : `what answers at ${panel.value.origin} is not the panel of this service`;
+}
 
 export async function runOperator(argv: string[], sys: OperatorSys = realSys): Promise<number> {
   const verb = argv[1];
@@ -103,6 +144,7 @@ export async function runOperator(argv: string[], sys: OperatorSys = realSys): P
   }
   let stateDir = "";
   let id = "";
+  let audience: Audience | undefined;
   for (let i = 2; i < argv.length; i += 1) {
     if (argv[i] === "--state") {
       stateDir = argv[++i] ?? "";
@@ -110,6 +152,10 @@ export async function runOperator(argv: string[], sys: OperatorSys = realSys): P
     }
     if (argv[i] === "--id" && verb === "remove") {
       id = argv[++i] ?? "";
+      continue;
+    }
+    if (argv[i] === "--panel" && verb === "enroll") {
+      audience = "panel";
       continue;
     }
     if (argv[i]?.startsWith("-")) {
@@ -138,8 +184,13 @@ export async function runOperator(argv: string[], sys: OperatorSys = realSys): P
     }
   }
   if (verb === "enroll") {
+    const refusal = audience === "panel" ? await panelRefusal(writer.stateDir) : null;
+    if (refusal) {
+      process.stderr.write(`${terminalText(refusal)}; no pairing code was written\n`);
+      return 78;
+    }
     const replaced = livePairing(writer.stateDir);
-    const { code } = beginPairing(writer.stateDir);
+    const { code } = beginPairing(writer.stateDir, Date.now(), audience);
     if (replaced) process.stderr.write("the earlier pairing code no longer works\n");
     process.stdout.write(`${code}\n`);
     return 0;
@@ -156,12 +207,15 @@ export async function runOperator(argv: string[], sys: OperatorSys = realSys): P
       process.stderr.write(`removed-list-unreadable:${removedPath(writer.stateDir)}\n`);
       return 78;
     }
-    // In the order they were enrolled: the file is only ever added to at its end.
+    // In the order they were enrolled: the file is only ever added to at its end. The service's account
+    // can write to it, and an administrator reads this list.
     for (const row of readCredentialsAt(credentialsPath(writer.stateDir))) {
-      process.stdout.write(`${row.id}\t${row.sub}\t${removed.has(row.id) ? "removed" : "in use"}\n`);
+      const where = isFor(row, "panel") ? "\tpanel" : "";
+      process.stdout.write(`${terminalText(row.id)}\t${terminalText(row.sub)}\t${removed.has(row.id) ? "removed" : "in use"}${where}\n`);
     }
     return 0;
   }
+  const row = readCredentialsAt(credentialsPath(writer.stateDir)).find((each) => each.id === id);
   const done = removeCredential(writer.stateDir, id);
   if (done === "unreadable") {
     process.stderr.write(`removed-list-unreadable:${removedPath(writer.stateDir)}\n`);
@@ -172,8 +226,11 @@ export async function runOperator(argv: string[], sys: OperatorSys = realSys): P
     return 78;
   }
   process.stdout.write(`${done}\n`);
-  if (readCredentials(writer.stateDir).length === 0) {
-    process.stdout.write("no passkey is left in use: verax operator enroll --state <dir> gives a code for a new one\n");
+  const panel = row !== undefined && isFor(row, "panel");
+  if (readCredentials(writer.stateDir, panel ? "panel" : undefined).length === 0) {
+    process.stdout.write(
+      `no passkey is left for ${panel ? "the panel" : "the operator door"}: verax operator enroll --state <dir>${panel ? " --panel" : ""} gives a code for a new one\n`,
+    );
   }
   return 0;
 }

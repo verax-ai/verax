@@ -9,7 +9,7 @@ import { Observatory, openingTab } from "../src/observatory/Observatory.tsx";
 import { loadDemoActions } from "../src/observatory/demo.ts";
 import { parseLedger } from "../src/rail/parse.ts";
 import type { PolicyBundle, RailAction } from "../src/rail/types.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const golden = join(root, "packages", "proxy", "tests", "fixtures", "ledger-golden");
@@ -53,26 +53,30 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
 });
 
 describe("observatory", () => {
-  it("renders three tabs, records first, and defaults to records", () => {
+  it("renders four tabs, the overview first, and opens on it", () => {
+    window.history.replaceState({}, "", "/?lang=tr");
     render(<Observatory actions={actions} status="ok" demo={false} />);
     const tabs = screen.getAllByRole("tab");
-    expect(tabs.map((t) => t.textContent)).toEqual(["Kayıtlar", "Kara kutu", "Genel durum"]);
-    expect(screen.getByRole("tab", { name: "Kayıtlar" }).getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByTestId("records-summary")).toBeTruthy();
+    expect(tabs.map((t) => t.textContent)).toEqual(["Genel bakış", "Kayıtlar", "Kara kutu", "Sistem durumu"]);
+    expect(screen.getByRole("tab", { name: "Genel bakış" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("overview")).toBeTruthy();
+    expect(screen.queryByTestId("records-summary")).toBeNull();
     expect(screen.queryByTestId("stage")).toBeNull();
     expect(document.querySelector("canvas")).toBeNull();
   });
 
-  it("opens on the tab the address names, and on records for a name it no longer has", () => {
+  it("opens on the tab the address names, and on the overview for a name it no longer has", () => {
     expect(openingTab("?tab=box")).toBe("box");
     expect(openingTab("?tab=status")).toBe("status");
-    expect(openingTab("?tab=galaxy")).toBe("records");
-    expect(openingTab("?focus=g-alpha")).toBe("records");
-    expect(openingTab("?tab=history")).toBe("records");
-    expect(openingTab("")).toBe("records");
+    expect(openingTab("?tab=records")).toBe("records");
+    expect(openingTab("?tab=galaxy")).toBe("overview");
+    expect(openingTab("?focus=g-alpha")).toBe("overview");
+    expect(openingTab("?tab=history")).toBe("overview");
+    expect(openingTab("")).toBe("overview");
   });
 
   it("names no galaxy anywhere on the screen or in the copy table", () => {
@@ -80,7 +84,7 @@ describe("observatory", () => {
     // still says galaxy is a leftover, not a feature.
     render(<Observatory actions={actions} status="ok" demo={false} inventory={sampleInventory} />);
     expect(document.querySelector("canvas")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(document.querySelector("canvas")).toBeNull();
     expect(document.body.textContent).not.toMatch(/Galaksi|Galaxy/);
     for (const lang of ["en", "tr"]) {
@@ -99,7 +103,7 @@ describe("observatory", () => {
         nowMs={sampleInventory.takenAtMs + 5_000}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const groups = screen.getByTestId("rail-inventory-groups");
     expect(groups.textContent).toMatch(/Team A/);
     expect(groups.querySelector("button")).toBeNull();
@@ -116,7 +120,7 @@ describe("observatory", () => {
         nowMs={sampleInventory.takenAtMs + 5_000}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.getByText("Ajanlar (defter)")).toBeTruthy();
     expect(screen.getByText("Gruplar (envanter, ölçülemedi)")).toBeTruthy();
     expect(screen.getByText("Ajanlar (envanter, ölçülemedi)")).toBeTruthy();
@@ -134,7 +138,7 @@ describe("observatory", () => {
 
   it("omits the inventory rail when the roster is not bound, and says so in one line", () => {
     render(<Observatory actions={[]} status="ok" demo={false} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.queryByTestId("rail-inventory-groups")).toBeNull();
     expect(screen.queryByTestId("rail-inventory-agents")).toBeNull();
     expect(screen.getByText("Ajanlar (defter)")).toBeTruthy();
@@ -152,7 +156,7 @@ describe("observatory", () => {
         nowMs={sampleInventory.takenAtMs + 5_000}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const line = screen.getByTestId("inventory-coverage").textContent ?? "";
     expect(line).toMatch(/0 \/ 3 ajan hesap veriyor/);
     expect(line).toMatch(/fixture-source/);
@@ -169,7 +173,7 @@ describe("observatory", () => {
         nowMs={sampleInventory.takenAtMs + 25 * 60 * 60 * 1000}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.getByTestId("inventory-coverage").textContent).toMatch(/bayat/);
     expect(screen.getByTestId("inventory-coverage").className).toMatch(/stale/);
   });
@@ -177,7 +181,7 @@ describe("observatory", () => {
   it("does not repeat the record list in the rail on the records tab", () => {
     render(<Observatory actions={actions} status="ok" demo={false} />);
     expect(screen.queryByTestId("rail-records")).toBeNull();
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     // Status keeps the roster rail. The records list and the decision detail
     // stay on the records tab, so this tab does not draw either of them.
     expect(screen.queryByTestId("rail-records")).toBeNull();
@@ -201,7 +205,7 @@ describe("observatory", () => {
     // bound, and a screen that stops saying so is claiming more than it has.
     expect(source).toContain(copy["records.source.noProjects"]);
     // Status keeps the roster rail. It is not a second copy of the records.
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(document.querySelector(".obs-left")).not.toBeNull();
     expect(screen.queryByTestId("rail-records")).toBeNull();
     expect(document.querySelector(".detail-pane")).toBeNull();
@@ -376,7 +380,7 @@ describe("observatory", () => {
     // is a thing the ledger says, or it does not belong here. The names live
     // in the pitch, which is where an explanation belongs.
     render(<Observatory actions={actions} status="ok" demo={false} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.queryByTestId("anatomy-document")).toBeNull();
     expect(document.body.textContent).not.toMatch(/Anatomi|yaklaşık/);
     expect(screen.queryByTestId("stage")).toBeNull();
@@ -429,7 +433,7 @@ describe("observatory", () => {
     const labels = [...document.querySelectorAll(".record-asked")].map((n) => n.textContent ?? "");
     expect(labels.length).toBe(6);
     expect(labels.every((t) => t !== "" && !/^n\d+$/.test(t))).toBe(true);
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.queryByTestId("rail-records")).toBeNull();
     expect(document.querySelector(".detail-pane")).toBeNull();
   });
@@ -437,7 +441,7 @@ describe("observatory", () => {
   it("writes what an empty ledger is, instead of looking broken", () => {
     render(<Observatory actions={[]} status="empty" demo={false} />);
     expect(screen.getByTestId("records-summary").textContent).toBe("Henüz karar üretilmedi.");
-    expect(screen.getByTestId("records-empty").textContent).toMatch(/bozuk bir ekran değil/);
+    expect(screen.getByTestId("records-empty").textContent).toMatch(/Verax çalışıyor\. Henüz karar verilmedi\./);
     expect(screen.queryByTestId("record-list")).toBeNull();
   });
 
@@ -453,7 +457,7 @@ describe("observatory", () => {
 
   it("does not draw unbound product names", () => {
     render(<Observatory actions={actions} status="ok" demo={false} />);
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const body = document.body.textContent ?? "";
     expect(body).not.toMatch(/Conarium/);
     expect(body).not.toMatch(/Tuğra|Tugra/);

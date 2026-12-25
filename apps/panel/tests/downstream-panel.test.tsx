@@ -32,7 +32,7 @@ function health(downstream: NonNullable<Healthz>["downstream"]): Healthz {
 
 function durumEkrani(h: Healthz) {
   render(<Observatory actions={[]} status="ok" demo={false} health={h} />);
-  fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
 }
 
 describe("durum ekranı bağlı ürünleri söyler", () => {

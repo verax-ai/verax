@@ -67,6 +67,31 @@ export function splitLedgerLines(text: string): LedgerLines {
 }
 
 /**
+ * The text without a last line that was never finished. The writer ends every
+ * row, so half a row at the end holds no call, and the rows before it are read.
+ */
+export function finishedLines(text: string): string {
+  const end = text.lastIndexOf("\n") + 1;
+  if (end === text.length) return text;
+  try {
+    JSON.parse(text.slice(end));
+    return text;
+  } catch {
+    return text.slice(0, end);
+  }
+}
+
+/** The whole file, or no text when it is not there. */
+export function readFileIfThere(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  }
+}
+
+/**
  * The ledger file at `path`, split as `splitLedgerLines` does. A missing file
  * has no lines. With `cut` the file is read as it stood when the cut was taken.
  */

@@ -1,13 +1,10 @@
 /* The black box as a flight recorder. One black ground, as everywhere in the
    panel: panels are drawn by their borders, never by a near-black fill. */
-/* One bold element, the tape; everything
+/* The colours, faces and corners are the page's (:root in style.css) and
+   inherit into this shadow tree. One bold element, the tape; everything
    around it is quiet. Colours carry meaning only: blue allowed, coral refused,
    amber held, pale blue an effect on record. */
-:host{display:block;color-scheme:dark;
-  --ground:#000;--line:#ffffff14;--line-2:#ffffff24;
-  --ink:#e9f1f7;--muted:#93a6bc;--faint:#5d6b80;
-  --allow:#5895ff;--deny:#ff6b61;--defer:#f0b54a;--effect:#aac8ff;
-  --display:"Manrope","Segoe UI",sans-serif;--body:"DM Sans","Segoe UI",sans-serif;--code:ui-monospace,"Cascadia Mono",Consolas,monospace}
+:host{display:block;color-scheme:dark}
 *{box-sizing:border-box}
 .cx{background:var(--ground);color:var(--ink);font:14px/1.55 var(--body);-webkit-font-smoothing:antialiased;min-height:100%}
 button{font:inherit;color:inherit;cursor:pointer;background:none;border:0}
@@ -27,14 +24,12 @@ p{margin:0}
 .rec-summary{font:600 clamp(20px,2.3vw,28px)/1.25 var(--display);letter-spacing:-.015em;max-width:62ch;font-variant-numeric:tabular-nums}
 .rec-source{display:flex;align-items:center;gap:10px}
 .src{font-size:12px;color:var(--muted);padding:4px 10px;border:1px solid var(--line-2);border-radius:999px}
-.src.sample{color:var(--defer);border-color:#f0b54a55}
-.ghost{padding:7px 12px;border:1px solid var(--line-2);border-radius:8px;font-size:13px;color:var(--ink)}
+.src.sample{color:var(--defer);border-color:color-mix(in srgb, var(--defer) 33%, transparent)}
+.ghost{padding:7px 12px;border:1px solid var(--line-2);border-radius:var(--round-s);font-size:13px;color:var(--ink)}
 .ghost:hover{border-color:#ffffff40}
-.primary{padding:9px 16px;border-radius:8px;background:var(--allow);color:#03101f;font-weight:600;font-size:13px}
-.primary:hover{background:#6fa2ff}
 
 /* The tape. */
-.tape{background:var(--ground);border:1px solid var(--line-2);border-radius:14px;padding:18px 20px 16px}
+.tape{background:var(--ground);border:1px solid var(--line-2);border-radius:var(--round);padding:18px 20px 16px}
 .tape.empty p{margin-top:10px;color:var(--muted)}
 .tape-top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
 .legend{list-style:none;margin:0;padding:0;display:flex;gap:16px;font-size:12px;color:var(--muted)}
@@ -70,7 +65,7 @@ p{margin:0}
 
 /* Chain and waiting side by side. */
 .rec-grid{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:22px;align-items:start}
-.chain,.queue,.health{background:var(--ground);border:1px solid var(--line-2);border-radius:14px;padding:20px 22px}
+.chain,.queue,.health{background:var(--ground);border:1px solid var(--line-2);border-radius:var(--round);padding:20px 22px}
 .chain-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
 .when{display:flex;gap:10px;align-items:baseline;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 
@@ -109,6 +104,8 @@ p{margin:0}
 .decision-buttons{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px}
 .decision-ask{flex-basis:100%;font-size:13px}
 .decision-ask small{display:block;margin-top:4px;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.held-request{flex-basis:100%;min-width:0;font-size:12px}
+.held-request p{margin:0 0 4px}
 .decision-said,.decision-scope{margin-top:16px;font-size:13px;color:var(--muted);max-width:44ch}
 .facts{margin:18px 0 0;display:grid;gap:10px;border-top:1px solid var(--line);padding-top:14px}
 .facts dt{font-size:12px;color:var(--faint)}
@@ -132,5 +129,5 @@ p{margin:0}
   .track{height:48px}
   .axis{margin-left:0}
   .health dl{grid-template-columns:1fr}
-  .ghost,.primary{min-height:44px}
+  .ghost{min-height:44px}
 }

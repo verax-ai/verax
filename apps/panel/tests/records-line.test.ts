@@ -99,6 +99,11 @@ describe("record line", () => {
     };
   }
 
+  it("writes a payee's hidden characters out", () => {
+    const line = recordLine(en, defer("d-1"), [{ ...row({ ref: "d-1", status: "pending" }), payee: "ads\u202e-meta" }], "en");
+    assert.equal(line.asked, "spend → ads\\u202e-meta");
+  });
+
   it("does not call a later-approved defer waiting", () => {
     const approvals = [
       row({ ref: "kart-test-2", status: "pending" }),

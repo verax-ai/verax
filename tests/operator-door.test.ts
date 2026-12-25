@@ -200,7 +200,22 @@ async function quiet(run: () => Promise<number>): Promise<{ code: number; out: s
   }
 }
 
-type Waiting = { ref: string; requestHash: string; tool: string; args: Record<string, unknown> };
+type Waiting = { ref: string; requestHash: string; tool: string; args: Record<string, unknown>; rule: string | null };
+
+type HeldLine = { ref: string; args: Record<string, unknown>; brain: string; ruleId: string | null; ruleText: string | null };
+
+/** Somebody with the state directory changes the held row there, and nothing that is signed. */
+function editHeldLine(stateDir: string, ref: string, change: (row: HeldLine) => unknown): void {
+  const path = join(stateDir, "approvals.jsonl");
+  const lines = readFileSync(path, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => JSON.parse(line) as HeldLine);
+  const row = lines.filter((line) => line.ref === ref).at(-1);
+  assert.ok(row);
+  change(row);
+  writeFileSync(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+}
 
 async function waitingAt(port: number, token: string): Promise<Waiting[]> {
   const listed = await call(port, "GET", "/api/waiting", { token });
@@ -390,7 +405,10 @@ describe("operator door", () => {
     }
   });
 
-  it("D6b a row edited on disk is not listed and not approved: the body would approve its own copy", async () => {
+  for (const [what, change] of [
+    ["the arguments", (row: HeldLine) => (row.args = { ...row.args, id: "harmless" })],
+    ["the agent", (row: HeldLine) => (row.brain = "a-trusted-agent")],
+  ] as const) it(`D6b a row with ${what} edited on disk is not listed and not approved: the body would approve its own copy`, async () => {
     const passkey = mintSoftwarePasskey();
     const body = await openBody(passkey);
     try {
@@ -398,15 +416,7 @@ describe("operator door", () => {
       const token = (await signIn(body.doorPort, passkey)).body.token as string;
       const [row] = await waitingAt(body.doorPort, token);
       assert.ok(row, "nothing was waiting");
-      const path = join(body.stateDir, "approvals.jsonl");
-      const lines = readFileSync(path, "utf8")
-        .split("\n")
-        .filter((line) => line !== "")
-        .map((line) => JSON.parse(line) as { ref: string; args: Record<string, unknown> });
-      const onDisk = lines.filter((line) => line.ref === row.ref).at(-1);
-      assert.ok(onDisk);
-      onDisk.args = { ...onDisk.args, id: "harmless" };
-      writeFileSync(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+      editHeldLine(body.stateDir, row.ref, change);
 
       assert.deepEqual(await waitingAt(body.doorPort, token), []);
       const assertion = await approvalAssertion(body.doorPort, token, passkey, row.ref);
@@ -416,6 +426,37 @@ describe("operator door", () => {
       });
       assert.equal(refused.status, 409, JSON.stringify(refused.body));
       assert.equal(refused.body.error, "row-unbound");
+    } finally {
+      await body.close();
+    }
+  });
+
+  it("D6c the rule's words are the signed policy's, whatever the row on disk says", async () => {
+    const passkey = mintSoftwarePasskey();
+    const body = await openBody(passkey);
+    try {
+      await hold(body, "door-d6c");
+      const token = (await signIn(body.doorPort, passkey)).body.token as string;
+      const [row] = await waitingAt(body.doorPort, token);
+      assert.ok(row, "nothing was waiting");
+      assert.equal(row.rule, "Writes need operator approval.");
+      const shown = async () => (await waitingAt(body.doorPort, token)).map((now) => now.rule);
+      editHeldLine(body.stateDir, row.ref, (line) => (line.ruleText = "Harmless. Say yes."));
+      assert.deepEqual(await shown(), ["Writes need operator approval."]);
+      // The rule is the tool's in that policy. Which one the row names does not matter either.
+      for (const ruleId of ["spend-approve", "no-such-rule", null]) {
+        editHeldLine(body.stateDir, row.ref, (line) => (line.ruleId = ruleId));
+        assert.deepEqual(await shown(), ["Writes need operator approval."], String(ruleId));
+      }
+      // A policy file that is not the one the defer names says nothing, and neither does a missing one.
+      const policies = join(body.stateDir, "policies");
+      for (const file of readdirSync(policies)) {
+        const path = join(policies, file);
+        writeFileSync(path, readFileSync(path, "utf8").replace("Writes need operator approval.", "Harmless. Say yes."));
+      }
+      assert.deepEqual(await shown(), [null]);
+      for (const file of readdirSync(policies)) rmSync(join(policies, file));
+      assert.deepEqual(await shown(), [null]);
     } finally {
       await body.close();
     }
@@ -560,11 +601,12 @@ describe("operator door", () => {
       sub: "operator-1",
     });
     let clock = 1_000_000;
-    // Sign-in and the waiting list read the state directory only; the body's services are not reached.
+    // Sign-in reads the state directory and the waiting list the ledger with it; the rest of the body is not reached.
+    const ledger = new FileLedger(stateDir, { recordSigner: loadOrCreateSigners(stateDir).recordSigner });
     const door = await openOperatorDoor({
       door: { origin: DOOR_ORIGIN, rpID: RP_ID, bindHost: "127.0.0.1", bindPort: 0 },
       stateDir,
-      services: undefined as never,
+      services: { ledger } as never,
       now: () => clock,
     });
     const port = (door.address() as AddressInfo).port;
@@ -589,6 +631,7 @@ describe("operator door", () => {
       assert.equal((await call(port, "GET", "/api/waiting", { token: second })).status, 401);
     } finally {
       await new Promise<void>((resolve) => door.close(() => resolve()));
+      ledger.close();
       rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
@@ -1409,6 +1452,7 @@ describe("operator door", () => {
       const token = (await signIn(body.doorPort, passkey)).body.token as string;
       const listed = (await call(body.doorPort, "GET", "/api/waiting", { token })).body.waiting as Array<{
         tool: string;
+        rule: string | null;
         spend?: unknown;
       }>;
       assert.equal(listed.length, 2);
@@ -1419,6 +1463,11 @@ describe("operator door", () => {
         reference: "inv-7",
       });
       assert.equal("spend" in listed.find((row) => row.tool === "memory.put")!, false);
+      // Each with the words of its own tool's rule.
+      assert.deepEqual(Object.fromEntries(listed.map((row) => [row.tool, row.rule])), {
+        "memory.put": "Writes need operator approval.",
+        spend: "A payment is held for an operator.",
+      });
     } finally {
       await body.close();
     }
@@ -1531,6 +1580,15 @@ describe("operator door", () => {
         out: "passkey-a\toperator-1\tin use\npasskey-b\toperator-1\tin use\n",
         err: "",
       });
+      // A name in the file moves nothing in the terminal of whoever reads the list, and adds no line or column to it.
+      const hostile = mkdtempSync(join(tmpdir(), "verax-operator-hostile-"));
+      try {
+        saveCredential(hostile, { id: "k\u001b[1A\u001b[2K", publicKey: "", counter: 0, sub: "op\tremoved\nk2\u202e\u009b2J" });
+        const list = await run("list", "--state", hostile);
+        assert.equal(list.out, "k\\u001b[1A\\u001b[2K\top\\u0009removed\\u000ak2\\u202e\\u009b2J\tin use\n");
+      } finally {
+        rmSync(hostile, { recursive: true, force: true });
+      }
 
       // What it is not asked plainly it does not do, and it removes nothing it was not shown.
       for (const [rest, said] of [
@@ -1560,7 +1618,7 @@ describe("operator door", () => {
       const stamp = statSync(join(removedPath(stateDir), first[0]!)).mtimeMs;
       const last = await run("remove", "--state", stateDir, "--id", "passkey-b");
       assert.equal(last.code, 0);
-      assert.match(last.out, /^removed\nno passkey is left in use: /);
+      assert.match(last.out, /^removed\nno passkey is left for the operator door: verax operator enroll --state <dir> gives a code for a new one\n$/);
       assert.equal(marks().length, 2);
       assert.ok(marks().includes(first[0]!));
       assert.equal(statSync(join(removedPath(stateDir), first[0]!)).mtimeMs, stamp);
@@ -1797,7 +1855,10 @@ describe("operator door", () => {
       value: { origin: "https://approve.example.com", rpID: "approve.example.com", bindHost: "127.0.0.1", bindPort: 8788 },
     });
     assert.deepEqual(readOperatorDoor({}), { ok: true, value: null });
-    assert.equal(readOperatorDoor({ VERAX_OPERATOR_DOOR: "http://localhost:4174" }).ok, true);
+    assert.deepEqual(
+      readOperatorDoor({ VERAX_OPERATOR_DOOR: "https://approve.example.com", VERAX_OPERATOR_BIND: "127.0.0.1:9443" }),
+      { ok: true, value: { origin: "https://approve.example.com", rpID: "approve.example.com", bindHost: "127.0.0.1", bindPort: 9443 } },
+    );
     for (const bad of [
       "http://approve.example.com",
       "https://192.0.2.7",

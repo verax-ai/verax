@@ -3,13 +3,14 @@
 // the assertion fails. A fix should turn that assertion green without weakening it.
 
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { EX_CONFIG } from "../packages/body/src/config.ts";
-import { installedBoundaryChecks, planInstall, runInstall, type ExecResult } from "../packages/body/src/install.ts";
+import { installedBoundaryChecks, planInstall, type ExecResult } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const winEnv = {
   ProgramFiles: "C:\\Program Files",
@@ -257,7 +258,7 @@ describe("attack R3", () => {
     assert.equal(npmrc.exclusive, true);
   });
 
-  it("W1 a raced child in a fresh root is refused and removed", { skip: process.platform !== "win32" && "creates real Windows paths" }, async () => {
+  it("W1 a raced child in a fresh root is refused, left alone, and refused by the next install", { skip: process.platform !== "win32" && "creates real Windows paths" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-w1-race-")));
     const data = join(root, "data");
     const verax = join(data, "Verax");
@@ -275,20 +276,24 @@ describe("attack R3", () => {
       if (paths) return { status: 0, stdout: sddlJson(paths, () => adminAcl), stderr: "" };
       return { status: 0, stdout: adminAcl, stderr: "" };
     };
+    const install = (): Promise<number> => runInstall(["install", "--port", "8801"], {
+      platform: "win32",
+      env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
+      windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
+      elevated: () => true,
+      codeProbe: () => false,
+      layout: { execPath: winOpts.execPath, bodyVersion: winOpts.bodyVersion, npmCli: winOpts.npmCli },
+      exec,
+      io: { stdout: { write: () => undefined }, stderr: { write: (s: string) => err.push(s) } },
+    });
     try {
-      const code = await runInstall(["install", "--port", "8801"], {
-        platform: "win32",
-        env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
-        windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
-        elevated: () => true,
-        codeProbe: () => false,
-        layout: { execPath: winOpts.execPath, bodyVersion: winOpts.bodyVersion, npmCli: winOpts.npmCli },
-        exec,
-        io: { stdout: { write: () => undefined }, stderr: { write: (s: string) => err.push(s) } },
-      });
-      assert.equal(code, EX_CONFIG);
-      assert.match(err.join(""), /keys/);
-      assert.equal(existsSync(verax), false);
+      assert.equal(await install(), EX_CONFIG);
+      assert.match(err.join(""), /keys appeared in /);
+      // Whoever made it still owns it. An administrator who deletes it with all below it may be led out of the root.
+      assert.deepEqual(readdirSync(verax), ["keys"]);
+      err.length = 0;
+      assert.equal(await install(), EX_CONFIG);
+      assert.match(err.join(""), /Verax was not created by verax install/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

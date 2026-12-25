@@ -51,6 +51,20 @@ export function parseLedger(
 }
 
 /**
+ * The effect of each call. A second one for the same call is refused, and the
+ * ledger keeps that refusal under the call's ref: it is not what the call did.
+ */
+export function effectsByRef(effects: readonly RailEffect[]): Map<string, RailEffect> {
+  const byRef = new Map<string, RailEffect>();
+  const refused = (effect: RailEffect) => effect.row.effectClass === "duplicate-effect";
+  for (const effect of effects) {
+    const other = byRef.get(effect.row.ref);
+    if (!other || (refused(other) === refused(effect) ? effect.row.timestampMs >= other.row.timestampMs : refused(other))) byRef.set(effect.row.ref, effect);
+  }
+  return byRef;
+}
+
+/**
  * The same reading from rows already parsed. /api/ledger answers JSON, and
  * the screen used to print each row back to a line to read it again: at
  * 100k rows that was the ledger parsed twice, every five seconds.
@@ -61,7 +75,7 @@ export function parseLedgerRows(
   policies?: PolicyStore | PolicyBundle | null,
   inputs?: Record<string, RailInputs> | null,
 ): RailAction[] {
-  const byRef = new Map(effects.map((e) => [e.row.ref, e]));
+  const byRef = effectsByRef(effects);
   const store = storeOf(policies);
   return [...decisions].reverse().map((record) => {
     const doc = record.claims.ref ? (inputs?.[record.claims.ref] ?? null) : null;

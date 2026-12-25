@@ -14,7 +14,7 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-export type LockRecord = { pid: number; startedAt: number; port?: number; bootId?: string; token?: string; beatMs?: number };
+export type LockRecord = { pid: number; startedAt: number; port?: number; panelPort?: number; bootId?: string; token?: string; beatMs?: number };
 
 /** A lock from before the body recorded its port has no `port`. That is still a lock. */
 export function readLockFile(path: string): LockRecord | null {
@@ -23,14 +23,16 @@ export function readLockFile(path: string): LockRecord | null {
       pid?: unknown;
       startedAt?: unknown;
       port?: unknown;
+      panelPort?: unknown;
       bootId?: unknown;
       token?: unknown;
       beatMs?: unknown;
     };
     if (typeof raw.pid !== "number" || typeof raw.startedAt !== "number" || !Number.isFinite(raw.startedAt)) return null;
     const record: LockRecord = { pid: raw.pid, startedAt: raw.startedAt };
-    if (typeof raw.port === "number" && Number.isInteger(raw.port) && raw.port > 0 && raw.port < 65536) {
-      record.port = raw.port;
+    for (const name of ["port", "panelPort"] as const) {
+      const port = raw[name];
+      if (typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65536) record[name] = port;
     }
     if (typeof raw.bootId === "string" && raw.bootId !== "") record.bootId = raw.bootId;
     if (typeof raw.token === "string") record.token = raw.token;
@@ -83,7 +85,16 @@ function restoreLock(claim: string, lockPath: string): void {
 export function runUnlock(
   stateDir: string,
   writeErr: (s: string) => void = (s) => process.stderr.write(s),
-  options: { force?: boolean; unlink?: (path: string) => void; afterJudge?: () => void; beforeMove?: () => void } = {},
+  options: {
+    force?: boolean;
+    /** The text of the one lock this is about: any other is left as it is. */
+    only?: string;
+    /** The caller has just watched that lock for its whole time, and it did not move. */
+    watched?: boolean;
+    unlink?: (path: string) => void;
+    afterJudge?: () => void;
+    beforeMove?: () => void;
+  } = {},
 ): number {
   const lockPath = join(stateDir, "ledger.lock");
   if (!existsSync(lockPath)) {
@@ -95,6 +106,10 @@ export function runUnlock(
     writeErr(existsSync(lockPath) ? "lock-unreadable\n" : "no-lock\n");
     return 1;
   }
+  if (options.only !== undefined && options.only !== judged) {
+    writeErr("lock-changed\n");
+    return 1;
+  }
   const existing = readLockFile(lockPath);
   let forcedQuiet = false;
   if (!existing) {
@@ -104,7 +119,9 @@ export function runUnlock(
     }
   } else {
     // A lock that beats is watched, so a body in another container that shares this pid is seen.
-    const state = lockState(lockPath, existing);
+    // Watched already, and of a process that is gone, it is not watched a second time.
+    const gone = options.only !== undefined && options.watched === true && lockState(lockPath, { ...existing, beatMs: undefined }) === "stale";
+    const state = gone ? "stale" : lockState(lockPath, existing);
     if (state === "gone") {
       writeErr("no-lock\n");
       return 1;

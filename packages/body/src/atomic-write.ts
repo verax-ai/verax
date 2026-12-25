@@ -19,7 +19,11 @@ import { dirname } from "node:path";
  *
  * The temporary name carries this process and a random suffix. A fixed `.tmp`
  * next to the destination is what two writers, or a crashed writer, collide
- * on.
+ * on. `prepare` gets that name before the rename: what the destination must
+ * not lack for a moment, such as its access list, is given to the file there.
+ *
+ * The temporary file is opened with `wx`, so a planted name is not followed
+ * or truncated. The mode is set on that file before the rename.
  */
 const napper = new Int32Array(new SharedArrayBuffer(4));
 
@@ -34,26 +38,52 @@ function napSync(ms: number): void {
   Atomics.wait(napper, 0, 0, ms);
 }
 
-export function writeFileAtomic(path: string, text: string): void {
+/** Half a second for whoever still reads what is being removed. False when it did not work until then. */
+export function onceLetGo(remove: () => void): boolean {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      remove();
+      return true;
+    } catch {
+      if (attempt >= 25) return false;
+      napSync(20);
+    }
+  }
+}
+
+/**
+ * Two seconds of patience for a file that is in somebody's hands. A reader holds it for
+ * microseconds when the machine is idle; the budget is for the machine that is not.
+ */
+export function whenLetGo(step: () => void): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      step();
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 100 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw err;
+      napSync(20);
+    }
+  }
+}
+
+/** `before` is asked ahead of every try, and what it throws ends them unless it says that the file is held. */
+export function renameWhenLetGo(from: string, to: string, before?: () => void): void {
+  whenLetGo(() => {
+    before?.();
+    renameSync(from, to);
+  });
+}
+
+export function writeFileAtomic(path: string, text: string, prepare?: (tmp: string) => void, mode = 0o600, before?: () => void): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
   try {
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        renameSync(tmp, path);
-        chmodSync(path, 0o600);
-        return;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        // Two seconds of patience. A reader holds this file for microseconds
-        // when the machine is idle; the budget is for the machine that is not.
-        if (attempt >= 100 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) {
-          throw err;
-        }
-        napSync(20);
-      }
-    }
+    writeFileSync(tmp, text, { encoding: "utf8", mode, flag: "wx" });
+    chmodSync(tmp, mode);
+    prepare?.(tmp);
+    renameWhenLetGo(tmp, path, before);
   } catch (err) {
     try {
       unlinkSync(tmp);

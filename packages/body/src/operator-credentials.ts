@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { OPERATOR_REMOVED_DIR, operatorRemovalMark, type LedgerMoment } from "@verax-ai/proxy";
 
 import { writeFileAtomic } from "./atomic-write.ts";
+import { isFor, type Audience } from "./operator-audience.ts";
 
 export const CREDENTIALS_FILE = "operator-credentials.json";
 export const DEFAULT_OPERATOR_SUB = "operator-1";
@@ -13,6 +14,8 @@ export type StoredCredential = {
   publicKey: string;
   counter: number;
   sub: string;
+  /** Set on a passkey enrolled at the panel. See `operator-audience.ts`. */
+  for?: Audience;
 };
 
 export type CredentialStore = {
@@ -76,14 +79,21 @@ function everyCredential(stateDir: string): StoredCredential[] {
 }
 
 /**
- * The passkeys that can be used: those in the file, less the removed. When
- * the list of the removed cannot be read there are none, since any of them
- * might be on it.
+ * The passkeys that can be used: those in the file, less the removed, and of
+ * them the panel's or, when no audience is named, the ones that are not the
+ * panel's. When the list of the removed cannot be read there are none, since
+ * any of them might be on it.
  */
-export function readCredentials(stateDir: string): StoredCredential[] {
+export function readCredentials(stateDir: string, audience?: Audience): StoredCredential[] {
   const removed = readRemoved(stateDir);
   if (!removed) return [];
-  return everyCredential(stateDir).filter((c) => !removed.has(c.id));
+  return everyCredential(stateDir).filter((c) => !removed.has(c.id) && isFor(c, audience));
+}
+
+/** Passkeys are enrolled here, and none of them, removed ones counted, was enrolled at this listener. */
+export function enrolledElsewhereOnly(stateDir: string, audience?: Audience): boolean {
+  const rows = everyCredential(stateDir);
+  return rows.length > 0 && !rows.some((c) => isFor(c, audience));
 }
 
 /** Whether this id was ever enrolled here, removed since or not. */
@@ -101,8 +111,8 @@ export function hasRegisteredOperator(stateDir: string): boolean {
   return existsSync(credentialsPath(stateDir));
 }
 
-export function findCredential(stateDir: string, id: string): StoredCredential | null {
-  return readCredentials(stateDir).find((c) => c.id === id) ?? null;
+export function findCredential(stateDir: string, id: string, audience?: Audience): StoredCredential | null {
+  return readCredentials(stateDir, audience).find((c) => c.id === id) ?? null;
 }
 
 /**

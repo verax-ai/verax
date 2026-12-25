@@ -72,7 +72,11 @@ export type Body = {
  * false for a body without one, or the door's own settings for a test that
  * needs the name and the port to agree, as a browser does.
  */
-export async function openBody(passkey: SoftwarePasskey | null, door: boolean | OperatorDoorConfig = true): Promise<Body> {
+export async function openBody(
+  passkey: SoftwarePasskey | null,
+  door: boolean | OperatorDoorConfig = true,
+  panel: OperatorDoorConfig | null = null,
+): Promise<Body> {
   const stateDir = mkdtempSync(join(tmpdir(), "verax-operator-door-"));
   if (passkey) {
     saveCredential(stateDir, {
@@ -99,6 +103,7 @@ export async function openBody(passkey: SoftwarePasskey | null, door: boolean | 
       tlsTerminated: false,
       operatorDoor:
         door === true ? { origin: DOOR_ORIGIN, rpID: RP_ID, bindHost: "127.0.0.1", bindPort: 0 } : door === false ? null : door,
+      operatorPanel: panel,
     });
   } catch (err) {
     rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

@@ -31,7 +31,7 @@ const VIEWS = [
 // asked for another language would be measuring a screen no one gets by
 // default -- the same fault as measuring a window size the product never
 // opens at.
-const TABS = ["Records", "Black box", "Status"] as const;
+const TABS = ["Overview", "Records", "Black box", "Status"] as const;
 
 /**
  * Turkish strings that are not also the English ones. A Turkish word made
@@ -48,7 +48,7 @@ const TURKISH_ONLY = Object.keys(trCopy)
   .map((k) => trCopy[k] as string)
   .filter((v) => v.length >= 4 && !v.includes("{"));
 
-const TAB_FILES = ["records", "box", "status"] as const;
+const TAB_FILES = ["overview", "records", "box", "status"] as const;
 
 // These screens are measured with no body behind them. The preview proxies
 // /api and /.well-known to VERAX_BODY_URL, 127.0.0.1:8787 by default, so a
@@ -84,7 +84,7 @@ function installScreenReaders(): void {
 after(killStragglers);
 
 describe("observatory layout", () => {
-  it("keeps three tabs, detail and timeline on screen; no overflow; 0 console errors", { timeout: 180_000 }, async () => {
+  it("keeps four tabs, and each one's first screen; no overflow; 0 console errors", { timeout: 180_000 }, async () => {
     mkdirSync(shotDir, { recursive: true });
     const preview = await startPreview({ viteJs, cwd: root, port: 4189, label: "panel-layout", env: NO_BODY });
     const ready = `${preview.base}/?demo=1`;
@@ -107,7 +107,30 @@ describe("observatory layout", () => {
             consoleErrors.push(`${url} ${text}`.trim());
           });
           await page.goto(ready, { waitUntil: "domcontentloaded" });
-          await page.getByRole("tab", { name: TABS[2] }).waitFor({ state: "visible", timeout: 30_000 });
+          await page.getByRole("tab", { name: TABS[3] }).waitFor({ state: "visible", timeout: 30_000 });
+          // The overview is what opens: four questions, each with its answer,
+          // and on a desktop none of the four has to be scrolled for.
+          await page.locator(".overview").waitFor({ state: "visible", timeout: 30_000 });
+          const opening = await page.evaluate(() => ({
+            cards: [...document.querySelectorAll(".cards .card")].map((card) => ({
+              asks: card.querySelector("h2")?.textContent ?? "",
+              says: card.querySelector(".card-says")?.textContent ?? "",
+              bottom: card.getBoundingClientRect().bottom,
+            })),
+            strip: document.querySelector(".obs-timeline") !== null,
+            stop: document.querySelector("[data-testid=stop-bar] button")?.getBoundingClientRect().bottom ?? null,
+          }));
+          if (opening.cards.length !== 4 || opening.cards.some((card) => card.asks === "" || card.says === "")) {
+            fails.push(`${view.name}: the overview asks and answers ${JSON.stringify(opening.cards)}`);
+          }
+          if (view.width > 800 && opening.cards.some((card) => card.bottom > view.height + 1)) {
+            fails.push(`${view.name}: a card of the overview ends below the first screen`);
+          }
+          if (opening.strip) fails.push(`${view.name}: the timeline is drawn on the overview`);
+          if (opening.stop === null || opening.stop > view.height) {
+            fails.push(`${view.name}: the stop button ends at ${opening.stop ?? "none"}, past the first screen`);
+          }
+          await page.getByRole("tab", { name: TABS[1] }).click();
           await page.locator(".obs-detail").waitFor({ state: "visible", timeout: 30_000 });
           await page.locator(".obs-timeline").waitFor({ state: "visible", timeout: 30_000 });
           const labels = await page.locator("[role=tab]").allTextContents();
@@ -367,7 +390,7 @@ describe("observatory layout", () => {
                 fails.push(`${view.name}/${TAB_FILES[t]}: controls on top of each other: ${overlaps.join(", ")}`);
               }
               const small = await page.evaluate(() =>
-                (window as ScreenWindow).__screenElements('button, [role="tab"]')
+                (window as ScreenWindow).__screenElements('button, [role="tab"], summary, select, input')
                   .map((el) => ({ el, r: el.getBoundingClientRect() }))
                   .filter(({ r }) => r.width > 0 && r.height > 0 && r.height < 44)
                   .map(({ el, r }) => `${(el.textContent ?? "").trim().slice(0, 16)} ${Math.round(r.width)}x${Math.round(r.height)}`),
@@ -405,21 +428,21 @@ describe("observatory layout", () => {
                 const w = window as ScreenWindow;
                 const text = w.__screenElements(".cx").map((el) => (el as HTMLElement).innerText).join(String.fromCharCode(10));
                 const controls = w.__screenElements(".tape .mark")[0]?.getBoundingClientRect();
-                const strip = document.querySelector(".obs-timeline")?.getBoundingClientRect();
                 return {
                   rail: document.querySelector(".obs-left") !== null,
                   detail: document.querySelector(".obs-detail") !== null,
                   openRecord: w.__screenElements(".chain .open").length,
                   product: /Conarium|Tugra|Tuğra|Cedulon/i.exec(text)?.[0] ?? null,
                   controlsBottom: controls ? Math.round(controls.bottom) : null,
-                  stripTop: strip ? Math.round(strip.top) : null,
+                  strip: document.querySelector(".obs-timeline") !== null,
                 };
               });
-              // The tape is what the tab is for: its marks sit above the
-              // timeline strip at every desktop size, not found by scrolling.
-              if (view.width > 800 && (box.controlsBottom === null || box.stripTop === null || box.controlsBottom > box.stripTop)) {
-                fails.push(`${view.name}/box: the tape's marks end at ${box.controlsBottom}, under the timeline at ${box.stripTop}`);
+              // The tape is what the tab is for: its marks are on the first
+              // screen at every desktop size, and no second strip repeats them.
+              if (view.width > 800 && (box.controlsBottom === null || box.controlsBottom > view.height)) {
+                fails.push(`${view.name}/box: the tape's marks end at ${box.controlsBottom}, past the first screen`);
               }
+              if (box.strip) fails.push(`${view.name}/box: the timeline repeats the tape`);
               if (box.rail || box.detail) fails.push(`${view.name}/box: rail ${box.rail}, detail ${box.detail} on a full-width tab`);
               if (box.openRecord === 0) fails.push(`${view.name}/box: no rail, and no other way into a record`);
               if (box.product !== null) fails.push(`${view.name}/box: names ${box.product}, which the body is not connected to`);
@@ -462,7 +485,7 @@ describe("observatory layout", () => {
           if (!back.search.includes("seat=g-alpha")) {
             fails.push(`round-trip: the restored address is ${back.search || "(empty)"}`);
           }
-          if (back.open === null || !/Status|Genel durum/.test(back.open)) {
+          if (back.open === null || !/Status|Sistem durumu/.test(back.open)) {
             fails.push(`round-trip: the open tab is ${back.open ?? "none"}, not the status tab the address named`);
           }
         }
@@ -489,9 +512,9 @@ describe("observatory layout", () => {
         const page = await browser.newPage({ viewport: { width: 1360, height: 880 } });
         await page.addInitScript(installScreenReaders);
         await page.goto(ready, { waitUntil: "domcontentloaded" });
-        await page.getByRole("tab", { name: "Genel durum" }).waitFor({ state: "visible", timeout: 30_000 });
-        const trTabs = ["Kayıtlar", "Kara kutu", "Genel durum"] as const;
-        const tabFiles = ["records", "box", "status"] as const;
+        await page.getByRole("tab", { name: "Sistem durumu" }).waitFor({ state: "visible", timeout: 30_000 });
+        const trTabs = ["Genel bakış", "Kayıtlar", "Kara kutu", "Sistem durumu"] as const;
+        const tabFiles = TAB_FILES;
         for (let t = 0; t < trTabs.length; t += 1) {
           await page.getByRole("tab", { name: trTabs[t] }).click();
           await page.waitForTimeout(200);
@@ -526,7 +549,7 @@ describe("observatory layout", () => {
     const shot = shotDirFor("VERAX_ONAY_KAYIT_20260912");
     mkdirSync(shot, { recursive: true });
     const preview = await startPreview({ viteJs, cwd: root, port: 4191, label: "panel-approve-390", env: NO_BODY });
-    const ready = `${preview.base}/?demo=1&lang=tr`;
+    const ready = `${preview.base}/?demo=1&lang=tr&tab=records`;
     try {
       const { browser, stopBrowser } = await launchBrowser(["--use-gl=swiftshader"]);
       try {
@@ -563,7 +586,7 @@ describe("observatory layout", () => {
       const { browser, stopBrowser } = await launchBrowser(["--use-gl=swiftshader"]);
       try {
         const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
-        await page.goto(`${preview.base}/?demo=1&lang=tr`, { waitUntil: "domcontentloaded" });
+        await page.goto(`${preview.base}/?demo=1&lang=tr&tab=records`, { waitUntil: "domcontentloaded" });
         await page.getByRole("tab", { name: "Kayıtlar" }).waitFor({ state: "visible", timeout: 30_000 });
         const waiting = page.locator(".record-row.defer").first();
         await waiting.waitFor({ state: "visible", timeout: 15_000 });

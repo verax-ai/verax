@@ -5,7 +5,7 @@ import { Observatory } from "../src/observatory/Observatory.tsx";
 import { loadDemoActions, loadDemoApprovals } from "../src/observatory/demo.ts";
 import { formatMinor } from "../src/records/money.ts";
 import type { PendingApproval } from "../src/rail/types.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 afterEach(() => {
   cleanup();
@@ -13,6 +13,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
 });
 
 /**
@@ -59,7 +60,7 @@ describe("one stored amount, three screens", () => {
     draw();
     const line = screen.getByTestId("record-list").textContent ?? "";
     const detail = screen.getByTestId("spend-fields").textContent ?? "";
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const status = screen.getByTestId("pending-approvals").textContent ?? "";
 
     for (const [where, text] of [

@@ -390,7 +390,7 @@ const GUARDED = [
 const ALLOWED_VALUES: Record<string, string[]> = {
   "packages/body/src/main.ts": [
     "(addr as AddressInfo).address", "(addr as AddressInfo).port", "doorAddr.address", "doorAddr.port",
-    "loaded.value.operatorDoor.origin",
+    "config.operatorDoor.origin", "panelAddr.address", "panelAddr.port", "config.operatorPanel.origin",
   ],
   "packages/proxy/src/approvals.ts": ["code", "drainMetrics.renameBusy"],
   // The demo's stdout: its own constants and counts. The temporary directory

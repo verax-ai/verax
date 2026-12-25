@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { FileLedger } from "@verax-ai/proxy";
 
+import { runUnlock } from "../packages/body/src/unlock.ts";
 import { refusedAsElevated } from "./elevated-refusal.ts";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "body", "src", "cli.ts");
@@ -148,5 +149,25 @@ describe("2 verax unlock CLI", () => {
     assert.equal(second.result, "removed");
     assert.equal(first.reason, "unreadable");
     assert.equal(second.reason, "unreadable");
+  });
+
+  it("a lock its caller has watched is not watched again, and only that one, of a process that is gone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-unlock-watched-"));
+    const path = join(dir, "ledger.lock");
+    const attempt = (lock: object, options: { only?: string; watched?: boolean }): [number, string, boolean, boolean] => {
+      const text = `${JSON.stringify(lock)}\n`;
+      writeFileSync(path, text);
+      let said = "";
+      const from = performance.now();
+      const code = runUnlock(dir, (s) => (said += s), { ...(options.watched ? { watched: true } : {}), ...("only" in options ? { only: options.only ?? text } : {}) });
+      return [code, said.split("\n")[0]!, existsSync(path), performance.now() - from >= 5 * 200];
+    };
+    const gone = { pid: deadPid(), startedAt: 1, token: "0".repeat(32), beatMs: 200 };
+    const lives = { pid: process.ppid, startedAt: Date.now(), token: "0".repeat(32), beatMs: 200 };
+    assert.deepEqual(attempt(gone, { only: undefined, watched: true }), [0, "", false, false]);
+    assert.deepEqual(attempt(gone, { only: undefined }), [0, "", false, true]);
+    assert.deepEqual(attempt(gone, { watched: true }), [0, "", false, true]);
+    assert.deepEqual(attempt(gone, { only: "another", watched: true }), [1, "lock-changed", true, false]);
+    assert.deepEqual(attempt(lives, { only: undefined, watched: true }), [1, `still-running:${process.ppid}`, true, true]);
   });
 });

@@ -92,6 +92,20 @@ npx @verax-ai/body demo --keep
 npx -y -p @verax-ai/body verax verify <the directory it printed>
 ```
 
+## Start with the panel
+
+In a normal terminal, with Node 22.6 or later:
+
+```sh
+npx @verax-ai/body install
+```
+
+It asks once, then sets Verax up in your own account, runs it in that terminal and opens the operator panel in your browser. Type the code from the terminal there, enroll a passkey, sign in, and the panel shows the line that connects your agent. The same command the next day goes on with the same records. Verax stops when you press Ctrl+C or close the window. Records stay on this machine, under `~/.verax/local`.
+
+An agent that runs in your account can reach those records and approve its own calls. For work that matters, install it as an administrator, as below.
+
+When an administrator has installed Verax on this computer, type `verax panel` in a normal window, not as administrator. It prints the panel's address, checks that what answers there is the panel the install recorded for your account, and then opens it in your browser. The first sign-in asks for a code of 8 digits, good for five minutes: the administrator window of a first install may show one, and `verax panel` shows the command that makes a new one. If the window does not know `verax`, type the administrator's copy in full: on Windows `& "$env:ProgramFiles\verax-cli\verax.cmd" panel`; on Linux and macOS `/opt/verax-cli/bin/verax panel`, which needs `node` on the PATH.
+
 ## Connect your agent
 
 Elevated `verax install` and `verax approve` run a copy of this program that only an administrator can change; a copy your account can change is refused. On Windows a passkey through the operator door (`verax install --operator-door <origin>`) approves without an elevated shell; without the door, an elevated CLI `approve` is the way. It has to be run from a separate administrator account, not this account elevated, because a same-user elevated shell inherits that user's environment variables and PowerShell profile, which the agent can set. Clear `NODE_OPTIONS` in that shell (`Remove-Item Env:NODE_OPTIONS`). Start that other account's PowerShell with `-NoProfile` (an elevated shell otherwise runs your `$PROFILE`, which your account can change):
@@ -110,9 +124,9 @@ sudo /opt/verax-node/<dir>/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/bo
 
 The command installs `@verax-ai/body` from the npm registry into an administrator-owned directory after signature checks, runs that Node, and keeps the ledger under a service account. On Windows the agent token is `%ProgramData%\Verax\agent-token\<your SID>\agent.token` (Administrators and SYSTEM have full control, your SID can read the file and read-execute the directory). On Linux and macOS a child process running as your uid writes `~/.verax/agent.token` from its stdin. It prints the Claude Code line that reads that file. Port 8787 taken? `verax install --port 8797`. Node must be the all-users installer from nodejs.org on Windows; a Node your account can rewrite is refused. On macOS the remedy extracts the official tarball as root into `/opt/verax-node` (root:wheel, not group- or other-writable). On Linux the same place, `/opt/verax-node` (root:root), which SELinux labels `usr_t`. On SELinux systems install requires Node labelled `bin_t` or `usr_t` (distribution Node is; a tarball under `/usr/local/lib` is not) and prints the one-line fix. The service then runs in `unconfined_service_t`. The service account and the file permissions are the boundary.
 
-Approve a held call with `verax approve`, or, when the install named an origin with `--operator-door`, from another device through the operator door with a passkey enrolled by a pairing code from `verax operator enroll`. The passkey panel (`verax desktop`) is not released yet. On Windows run the approve from a separate administrator account, not this account elevated, in a `-NoProfile` PowerShell after `Remove-Item Env:NODE_OPTIONS`: `& "$env:ProgramFiles\verax-cli\verax.cmd" approve`. Linux and macOS: that separate administrator session, then `sudo /usr/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve` or `sudo /opt/verax-node/<dir>/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve`. Uninstall the same way, with `uninstall` in place of `approve` or `install`.
+Approve a held call with `verax approve`, in the panel that `verax panel` opens, or, when the install named an origin with `--operator-door`, from another device through the operator door with a passkey enrolled by a pairing code from `verax operator enroll`. On Windows run the approve from a separate administrator account, not this account elevated, in a `-NoProfile` PowerShell after `Remove-Item Env:NODE_OPTIONS`: `& "$env:ProgramFiles\verax-cli\verax.cmd" approve`. Linux and macOS: that separate administrator session, then `sudo /usr/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve` or `sudo /opt/verax-node/<dir>/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve`. Uninstall the same way, with `uninstall` in place of `approve` or `install`.
 
-To try it in your own user, which is not a boundary:
+The parts of a setup in your own user, which is not a boundary, by hand:
 
 ```sh
 verax init --local ~/.verax
@@ -181,7 +195,7 @@ Not shown here: a real database (these are Conarium's sample rows); statement re
 
 | Package | What it is |
 | --- | --- |
-| [`@verax-ai/body`](https://www.npmjs.com/package/@verax-ai/body) | The MCP server and the `verax` command: serve, `install`, `uninstall`, `init`, `doctor`, `approve`, `operator`, `downstream`, `reconcile`, `witness`, `halt`, `resume`, `unlock` (`desktop` is not released yet). |
+| [`@verax-ai/body`](https://www.npmjs.com/package/@verax-ai/body) | The MCP server and the `verax` command: serve, `install`, `panel`, `uninstall`, `init`, `doctor`, `approve`, `operator`, `downstream`, `reconcile`, `witness`, `halt`, `resume`, `unlock` (`desktop` is not released yet). |
 | [`@verax-ai/proxy`](https://www.npmjs.com/package/@verax-ai/proxy) | The decision proxy the body is built on: policy, signed records, ledger, `explain`, reconcile. |
 | [`@verax-ai/inventory`](https://www.npmjs.com/package/@verax-ai/inventory) | The roster document a body serves and the panel lists, with its strict parser. |
 
@@ -533,8 +547,8 @@ true.
   approval (`policy-changed`). A release for a caller who is not the tenant
   on the held inputs and on the operator's allow is `principal-mismatch`.
   On Windows the CLI approve runs from a separate
-  administrator account. The passkey panel behind `verax desktop` is not
-  released yet. The approver's operator id is bound into the signed record
+  administrator account. In a setup in your own account the panel approves
+  with a passkey. The approver's operator id is bound into the signed record
   by hash.
 - Witness: `verax witness` signs effect rows from a second process and writes
   durable checkpoints; without it the witness class stays `self`.
@@ -557,8 +571,8 @@ true.
   `initialize` sent with none of those headers
   (`downstream-http-credential-required:<prefix>`), or whose probe cannot
   decide (`downstream-http-credential-undecided:<prefix>`). A body with a
-  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (`verax
-  install` writes it into `verax.env`). The probe's `initialize` is the one
+  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (an
+  administrator's `verax install` writes it into `verax.env`). The probe's `initialize` is the one
   the real connection sends: the same client name and version, the same
   capabilities, the same protocol version, and the same `Accept` and
   `Content-Type`, with none of the configured headers. It reads the stream
@@ -573,9 +587,9 @@ true.
   part of the pin. `verax doctor --env-file` loads the file the way `verax
   serve --env-file` does, fails when the probe sees a result or cannot
   decide, and warns for an acknowledgement. Doctor does not open `verax.env`
-  unless the flag names it. `verax init --local` does not write
-  `VERAX_INSTALLED` and only warns; at attach that warning is one line on
-  stderr. The probe shows that the downstream refuses an unauthenticated
+  unless the flag names it. `verax init --local`, and `verax install` in
+  your own account, do not write `VERAX_INSTALLED` and only warn; at attach
+  that warning is one line on stderr. The probe shows that the downstream refuses an unauthenticated
   `initialize` identical to the one Verax sends. It cannot check where else
   the downstream's own credential is stored.
 
@@ -662,12 +676,14 @@ vulnerability is in [`SECURITY.md`](SECURITY.md).
 
 ## What else is in the tree
 
-- `apps/panel` is the account-for screen: the records list, the black box and
-  the status view, read from the signed ledger. Private; it is not published.
-  The panel session uses the code flow; the access token stays in memory and
-  is dropped on refresh. Vite may still attach `VERAX_DEV_TOKEN` from
-  `.env.local` to `/api` when the request has no Authorization header
-  (desktop MCP brains and tests).
+- `apps/panel` is the account-for screen: the overview, the records list,
+  the black box and the status view, read from the signed ledger. The
+  workspace is private; the page built from it travels in `@verax-ai/body`
+  and signs in with a passkey at the panel's own listener. The page Vite
+  serves for development uses the code flow. In both the token stays in
+  memory and is dropped on refresh. Vite may still attach
+  `VERAX_DEV_TOKEN` from `.env.local` to `/api` when the request has
+  no Authorization header (desktop MCP brains and tests).
 - `scripts/dev-issuer.mjs` is development only; not a production
   authorization server. It serves `GET /authorize` (PKCE S256) and
   `POST /token`, writes a token to `--out`, and never prints one. It listens

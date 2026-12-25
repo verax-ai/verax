@@ -28,6 +28,7 @@ import {
 } from "./approval-signature.ts";
 import { historyTail } from "./halt.ts";
 import { INCIDENT_BY } from "./incidents.ts";
+import type { Audience } from "./operator-audience.ts";
 import {
   credentialsPath,
   findCredential,
@@ -78,9 +79,13 @@ export function gateControlSignature(opts: {
   env: NodeJS.ProcessEnv;
   action: ControlAction;
   assertion: unknown;
+  /** Whose passkeys may answer. Unnamed, the ones that are not the panel's. */
+  audience?: Audience;
+  /** The listener takes no unsigned resume, whatever the credentials file says by now. */
+  signed?: boolean;
 }): ControlGate {
   if (opts.assertion === undefined || opts.assertion === null) {
-    if (opts.action === "resume" && hasRegisteredOperator(opts.stateDir)) {
+    if (opts.action === "resume" && (opts.signed || hasRegisteredOperator(opts.stateDir))) {
       return { ok: false, status: 403, error: "resume-signature-required" };
     }
     return { ok: true };
@@ -89,7 +94,7 @@ export function gateControlSignature(opts: {
   if (!rp.ok) return { ok: false, status: 503, error: "passkey-closed", reason: rp.reason };
   const assertion = asAssertion(opts.assertion);
   if (!assertion) return { ok: false, status: 403, error: "control-signature-invalid" };
-  const stored = findCredential(opts.stateDir, assertion.id);
+  const stored = findCredential(opts.stateDir, assertion.id, opts.audience);
   if (!stored) return { ok: false, status: 403, error: "unknown-credential" };
   const { challenge, prev } = nextControlChallenge(opts.stateDir, opts.action);
   const verified = verifyAssertion({

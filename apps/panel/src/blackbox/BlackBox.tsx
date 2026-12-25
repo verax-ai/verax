@@ -1,31 +1,41 @@
 import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
+import sharedCss from "../shared.css?raw";
 import recorderCss from "./recorder.css?raw";
 import "./fonts.css";
 import { panelCopy, readLang, type Copy } from "../copy.ts";
 import { fillCopy } from "../fill.ts";
 import type { ApproveOutcome } from "../observatory/Observatory.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
-import { approveFailureText, approveOutcomeText } from "../records/approve-outcome.ts";
+import { ApproveResult, type EndedCall } from "../records/ApproveResult.tsx";
+import { approveFailureText, approveOutcomeText, endOf } from "../records/approve-outcome.ts";
 import { usePinnedApproval } from "../records/approve-pin.ts";
-import { buildAuditPack, downloadAuditPack } from "../audit-pack.ts";
-import { panelBuildStamp } from "../build-stamp.ts";
+import { HeldRequest, notApprovable } from "../records/HeldRequest.tsx";
+import { shownText } from "../records/shown-text.ts";
+import { Files, type FilesProps } from "../overview/Files.tsx";
 import { formatMinor } from "../records/money.ts";
 import { LocalTime } from "../records/LocalTime.tsx";
 import { localStamp, utcStamp } from "../records/time.ts";
 import { formatStamp } from "../records/timeline.ts";
-import { consoleView, splitMoney, type ConsoleView } from "./console.ts";
+import { consoleView, splitMoney, standsUnder, type ConsoleView } from "./console.ts";
 import { chainFor, gapWords, layTape, recordHealth, type ChainLink, type Tape, type TapeMark } from "./recorder.ts";
 
 export type BlackBoxProps = {
   actions: RailAction[];
   pending: PendingApproval[];
-  /** The body's own decision count when it gave one; otherwise the rows read. */
+  /** The body's own decision count, when it gave one. */
   decisions?: number;
+  /** Said while the rows are not the ledger's of now: before the first read, and after one that failed. Null when they are. */
+  behind: string | null;
+  /** Ledger lines the body met and could not read. */
+  unread: number;
+  /** The same of the approvals. */
+  waitingUnread: number;
+  /** What came of the last press that ended a call. Its row leaves the console with it. */
+  approved: EndedCall | null;
   demo: boolean;
-  /** Ledger rows for the audit pack, as the panel holds them. */
-  ledgerDecisions: readonly unknown[];
-  ledgerEffects: readonly unknown[];
+  /** The report and the audit pack, as the overview offers them. */
+  files: FilesProps;
   canApprove: boolean;
   onApprove?: (ref: string, requestHash: string) => Promise<ApproveOutcome>;
   onOpenRecord: (ref: string) => void;
@@ -46,11 +56,15 @@ export function BlackBox(props: BlackBoxProps) {
     const el = host.current;
     if (!el) return;
     const shadow = el.shadowRoot ?? el.attachShadow({ mode: "open" });
-    const style = document.createElement("style");
-    style.textContent = recorderCss;
+    // Not a <style> element: the page the body serves takes no inline style.
+    shadow.adoptedStyleSheets = [sharedCss, recorderCss].map((css) => {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      return sheet;
+    });
     const cx = document.createElement("div");
     cx.className = "cx";
-    shadow.replaceChildren(style, cx);
+    shadow.replaceChildren(cx);
     setMount(cx);
   }, []);
 
@@ -82,52 +96,40 @@ function Recorder(props: BlackBoxProps) {
   const lang = readLang();
   const view = consoleView(props.actions, props.pending);
   const tape = useMemo(() => layTape(props.actions), [props.actions]);
-  const health = recordHealth(props.actions, props.pending, props.decisions);
+  const health = recordHealth(props.actions, props.pending, props.demo ? props.actions.length : props.decisions);
+  const none = props.behind ?? (props.unread > 0 ? fillCopy(copy["records.unread"], { n: props.unread }) : copy["rec.tape.empty"]);
+  const summary =
+    health.decisions === null ? "rec.summary.here" : health.rows < health.decisions ? "rec.summary.part" : "rec.summary";
 
   const opening = view.kind === "none" ? null : view.defer;
   const newest = tape.marks[tape.marks.length - 1]?.action ?? null;
   const [picked, setPicked] = useState<RailAction | null>(null);
-  const selected = (picked && props.actions.includes(picked) ? picked : null) ?? opening ?? newest;
+  // The rows of the last minute are read anew every few seconds. The one picked is the same record, not the same object.
+  const same = (a: RailAction) => a === picked || (picked?.record.claims.ref != null && a.record.claims.ref === picked.record.claims.ref);
+  const selected = props.actions.find(same) ?? opening ?? newest;
 
   return (
     <div className="rec">
       <header className="rec-head">
         <p className="rec-summary">
-          {fillCopy(copy["rec.summary"], {
-            n: health.decisions,
-            agents: health.agents,
-            denied: health.denied,
-            waiting: health.waiting,
-          })}
+          {props.behind !== null && props.actions.length === 0
+            ? null
+            : `${fillCopy(copy[summary], { n: health.rows, total: health.decisions ?? "", agents: health.agents, denied: health.denied })} `}
+          {props.behind}
+          {props.waitingUnread > 0
+            ? ` ${fillCopy(copy["over.waiting.unread"], { n: props.waitingUnread })}`
+            : props.behind === null
+              ? fillCopy(copy["rec.summary.waiting"], { n: health.waiting })
+              : null}
         </p>
         <div className="rec-source">
-          <button
-            type="button"
-            className="ghost"
-            data-testid="box-audit"
-            onClick={() => {
-              const at = new Date();
-              downloadAuditPack(
-                buildAuditPack({
-                  demo: props.demo,
-                  decisions: props.ledgerDecisions,
-                  effects: props.ledgerEffects,
-                  buildStamp: panelBuildStamp,
-                  downloadedAt: at,
-                }),
-                at,
-              );
-            }}
-          >
-            {copy["box.audit"]}
-          </button>
           <span className={props.demo ? "src sample" : "src live"}>
             {props.demo ? copy["box.console.sample"] : copy["box.console.live"]}
           </span>
         </div>
       </header>
 
-      <TapeView copy={copy} lang={lang} tape={tape} selected={selected} onPick={setPicked} />
+      <TapeView copy={copy} lang={lang} tape={tape} none={none} selected={selected} onPick={setPicked} />
 
       <div className="rec-grid">
         <ChainView
@@ -140,9 +142,14 @@ function Recorder(props: BlackBoxProps) {
         <aside className="queue" aria-labelledby="rec-waiting-title">
           <h3 id="rec-waiting-title">{copy["rec.waiting.title"]}</h3>
           <WaitingBody copy={copy} lang={lang} view={view} {...props} />
+          {props.approved !== null && standsUnder(view, props.approved.ref) ? (
+            <ApproveResult copy={copy} ended={props.approved} className="quiet" />
+          ) : null}
           <p className="footnote">{props.demo ? copy["box.footnote.demo"] : copy["box.footnote"]}</p>
         </aside>
       </div>
+
+      <Files copy={copy} {...props.files} />
 
       <HealthView copy={copy} health={health} />
     </div>
@@ -159,12 +166,14 @@ function TapeView({
   copy,
   lang,
   tape,
+  none,
   selected,
   onPick,
 }: {
   copy: Copy;
   lang: "tr" | "en";
   tape: Tape;
+  none: string;
   selected: RailAction | null;
   onPick: (a: RailAction) => void;
 }) {
@@ -172,7 +181,7 @@ function TapeView({
     return (
       <section className="tape empty" aria-label={copy["rec.tape.aria"]}>
         <h2>{copy["rec.tape.title"]}</h2>
-        <p>{copy["rec.tape.empty"]}</p>
+        <p>{none}</p>
       </section>
     );
   }
@@ -298,6 +307,8 @@ function HealthView({ copy, health }: { copy: Copy; health: ReturnType<typeof re
   return (
     <section className="health" aria-labelledby="rec-health-title">
       <h3 id="rec-health-title">{copy["rec.health.title"]}</h3>
+      <details className="more">
+      <summary className="focusable">{copy["over.details"]}</summary>
       <dl>
         <div>
           <dt>{copy["rec.health.witness"]}</dt>
@@ -308,7 +319,7 @@ function HealthView({ copy, health }: { copy: Copy; health: ReturnType<typeof re
         </div>
         <div>
           <dt>{copy["rec.health.inputs"]}</dt>
-          <dd>{fillCopy(copy["rec.health.inputs.value"], { n: health.inputsBound, total: health.decisions })}</dd>
+          <dd>{fillCopy(copy["rec.health.inputs.value"], { n: health.inputsBound, total: health.rows })}</dd>
         </div>
         <div>
           <dt>{copy["rec.health.trust"]}</dt>
@@ -325,6 +336,7 @@ function HealthView({ copy, health }: { copy: Copy; health: ReturnType<typeof re
           <dd className="warn">{copy["rec.health.verify.value"]}</dd>
         </div>
       </dl>
+      </details>
     </section>
   );
 }
@@ -333,9 +345,14 @@ function WaitingBody({
   copy,
   lang,
   view,
+  behind,
+  waitingUnread,
   canApprove,
   onApprove,
 }: BlackBoxProps & { copy: Copy; lang: ReturnType<typeof readLang>; view: ConsoleView }) {
+  const missed = waitingUnread > 0 ? <p className="quiet">{fillCopy(copy["over.waiting.unread"], { n: waitingUnread })}</p> : null;
+  if (view.kind === "none" && missed) return missed;
+  if (view.kind === "none" && behind !== null) return <p className="quiet">{behind}</p>;
   if (view.kind === "none") {
     return (
       <div className="request">
@@ -347,9 +364,11 @@ function WaitingBody({
     );
   }
   const { row, resolution } = view;
-  const money = formatMinor(row.amount, row.currency, lang);
-  const parts = splitMoney(row.amount, row.currency, lang);
-  const payee = row.payee === undefined ? null : String(row.payee);
+  // Only a payment has an amount in minor units and a payee the policy lists.
+  const spend = row.subject === "spend";
+  const money = spend ? formatMinor(row.amount, row.currency, lang) : null;
+  const parts = spend ? splitMoney(row.amount, row.currency, lang) : null;
+  const payee = spend && row.payee !== undefined ? shownText(row.payee) : null;
   const approver = resolution?.inputs?.approver;
   const waiting = view.kind === "waiting";
   return (
@@ -357,24 +376,28 @@ function WaitingBody({
       <span className={`badge ${view.kind}`} data-testid="box-badge">
         {copy[`box.badge.${view.kind}`]}
       </span>
+      {missed}
+      {behind !== null ? <p className="quiet">{behind}</p> : null}
       <p className="who">
-        {row.brain}
+        {shownText(row.brain)}
         <span>
-          {row.subject}
+          {shownText(row.subject)}
           {payee === null ? "" : ` → ${payee}`}
         </span>
       </p>
-      <div className="amount" data-testid="box-amount">
-        {parts ? (
-          <>
-            {parts.whole}
-            <span>{parts.fraction}</span>
-          </>
-        ) : (
-          copy["spend.amount.unmeasured"]
-        )}
-      </div>
-      <p className="rule">{fillCopy(copy["box.request.rule"], { rule: row.ruleText ?? copy["line.rule.none"] })}</p>
+      {spend ? (
+        <div className="amount" data-testid="box-amount">
+          {parts ? (
+            <>
+              {parts.whole}
+              <span>{parts.fraction}</span>
+            </>
+          ) : (
+            copy["spend.amount.unmeasured"]
+          )}
+        </div>
+      ) : null}
+      <p className="rule">{fillCopy(copy["box.request.rule"], { rule: row.ruleText ?? copy["line.rule.missing"] })}</p>
       {waiting ? (
         <p className="quiet">
           <Expires when={copy["box.request.expires"]} ms={row.expiresAtMs} />
@@ -389,6 +412,7 @@ function WaitingBody({
             row={row}
             money={money}
             payee={payee}
+            behind={behind !== null}
             onApprove={onApprove}
           />
         ) : (
@@ -419,30 +443,43 @@ function ConsoleApprove({
   row,
   money,
   payee,
+  behind,
   onApprove,
 }: {
   copy: Copy;
   row: PendingApproval;
   money: string | null;
   payee: string | null;
+  /** The list this row is from is an old one: the call can have been answered since, so it is not offered. */
+  behind: boolean;
   onApprove: (ref: string, requestHash: string) => Promise<ApproveOutcome>;
 }) {
   const pin = usePinnedApproval(row);
 
-  if (pin.said !== null) {
+  const refused = notApprovable(copy, row);
+  if (refused !== null) {
     return (
-      <p className="decision-said" data-testid="box-approve-outcome">
-        {pin.said}
+      <p className="decision-said" data-testid="box-approve-unbound">
+        {refused}
       </p>
     );
   }
   if (!pin.asking) {
     return (
-      <div className="decision-buttons">
-        <button type="button" className="primary" onClick={() => pin.ask()}>
-          {copy["approve.button"]}
-        </button>
-      </div>
+      <>
+        {pin.said === null ? null : (
+          <p className="decision-said" data-testid="box-approve-outcome">
+            {pin.said.text}
+          </p>
+        )}
+        {behind || pin.said?.over ? null : (
+          <div className="decision-buttons">
+            <button type="button" className="primary" onClick={() => pin.ask()}>
+              {copy["approve.button"]}
+            </button>
+          </div>
+        )}
+      </>
     );
   }
   return (
@@ -450,33 +487,28 @@ function ConsoleApprove({
       <p className="decision-ask">
         {copy["approve.title"]}
         <small>
-          {row.subject}
+          {shownText(row.subject)}
           {money !== null ? ` · ${money}` : ""}
-          {payee === null ? "" : ` → ${payee}`} · {row.ruleText ?? copy["line.rule.none"]}
+          {payee === null ? "" : ` → ${payee}`} · {row.ruleText ?? copy["line.rule.missing"]}
         </small>
       </p>
+      <HeldRequest copy={copy} row={row} />
       <button
         type="button"
         className="primary"
-        disabled={pin.sending}
+        disabled={pin.sending || behind}
         onClick={() => {
           const started = pin.beginSend();
           if (!started) return;
           void onApprove(started.row.ref, started.row.requestHash).then(
-            (out) => {
-              if (!pin.acceptResult(started.epoch)) return;
-              pin.setSaid(approveOutcomeText(copy, out));
-            },
-            (err: unknown) => {
-              if (!pin.acceptResult(started.epoch)) return;
-              pin.setSaid(approveFailureText(copy, err));
-            },
+            (out) => pin.finish(started.epoch, approveOutcomeText(copy, out), endOf(out) !== null),
+            (err: unknown) => pin.finish(started.epoch, approveFailureText(copy, err), false),
           );
         }}
       >
         {pin.sending ? copy["approve.sending"] : copy["approve.yes"]}
       </button>
-      <button type="button" className="ghost" onClick={() => pin.dismiss()}>
+      <button type="button" className="ghost" disabled={pin.sending} onClick={() => pin.dismiss()}>
         {copy["approve.no"]}
       </button>
     </div>

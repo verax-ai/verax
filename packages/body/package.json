@@ -44,7 +44,7 @@
   ],
   "mcpName": "io.github.verax-ai/verax",
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node ../../scripts/build-panel.mjs",
     "prepack": "npm run build"
   },
   "repository": {

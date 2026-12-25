@@ -5,6 +5,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  fsyncSync,
   ftruncateSync,
   mkdirSync,
   openSync,
@@ -45,7 +46,7 @@ export const ledgerFs: {
     throw new Error("writeFileAtomic is not wired");
   },
 };
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
 
 ledgerFs.writeFileAtomic = writeFileAtomic;
@@ -57,6 +58,7 @@ import {
   type SignedEffectExtract,
 } from "@cedulon/effect-extract";
 import { readJsonlTail, seekOffsetByTimestamp, type TailVisit } from "./jsonl-tail.ts";
+import { effectsEndOf, effectsOf, lineAt, readLedgerPage, type LedgerFile, type LedgerPage, type LedgerPageAsk, type LedgerPageSource } from "./ledger-page.ts";
 import {
   copyRel,
   decisionIndexCount,
@@ -72,7 +74,7 @@ import {
   newPieceRow,
   nextPieceId,
   parseIndexText,
-  pieceOverlaps,
+  overlaps,
   readLedgerManifest,
   requireLedgerPiecePath,
   writeIndexStamp,
@@ -80,6 +82,12 @@ import {
   type LedgerIndexLine,
   type LedgerManifest,
   type LedgerPieceRow,
+  type StampRange,
+  ANY_STAMPS,
+  decisionStampsOf,
+  effectStampsOf,
+  stampsOf,
+  withStamp,
 } from "./ledger-manifest.ts";
 import { repeatedMemberDocument, repeatedMemberLine } from "./ledger-lines.ts";
 import { terminalText } from "./policy.ts";
@@ -120,6 +128,7 @@ export type LedgerWriter = {
 };
 
 const DEFAULT_WITNESS: WitnessClass = "self";
+const LEDGER_UNSETTLED = "ledger-unsettled: a line that did not reach the disk could not be taken out of its file; open the ledger again";
 
 function lineOf(value: unknown): string {
   return `${canonical(value)}\n`;
@@ -176,10 +185,11 @@ function parseJsonl<T>(text: string): T[] {
   return rows;
 }
 
-async function readJsonl<T>(dir: string, path: string): Promise<T[]> {
+/** The rows of a file, up to the byte `end`. */
+async function readJsonl<T>(dir: string, path: string, end: number): Promise<T[]> {
   let text: string;
   try {
-    text = await ledgerFs.readFile(path, "utf8");
+    text = (await ledgerFs.readFile(path)).subarray(0, end).toString("utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw err;
@@ -245,7 +255,7 @@ function readJsonlSync<T>(dir: string, path: string): T[] {
 export function readLedgerTail<T>(
   path: string,
   visit: (row: T) => TailVisit,
-  chunkBytesOrOpts?: number | { chunkBytes?: number; endOffset?: number; leftOut?: (line: string) => void },
+  chunkBytesOrOpts?: number | { chunkBytes?: number; endOffset?: number; leftOut?: (line: string, start: number) => void },
 ): Promise<T[]> {
   const opts =
     chunkBytesOrOpts === undefined
@@ -256,57 +266,70 @@ export function readLedgerTail<T>(
   return readJsonlTail<T>(path, visit, { open: ledgerFs.open, ...opts });
 }
 
-async function readPieceWindow<T>(
-  dir: string,
-  piece: LedgerPieceRow,
-  fileRel: string,
-  toMs: number,
-  tsOf: (row: T) => number,
-  visit: (row: T) => TailVisit,
-): Promise<{ rows: T[]; unread: number }> {
-  const path = requireLedgerPiecePath(dir, fileRel);
-  const seekTarget = toMs + WINDOW_SLACK_MS;
-  let unread = 0;
-  const leftOut = (): void => {
-    unread += 1;
-  };
-  const passOver = (): void => undefined;
-  if (piece.lastMs !== null && seekTarget < piece.lastMs) {
-    const endOffset = await seekOffsetByTimestamp(path, seekTarget, tsOf, {
-      open: ledgerFs.open,
-      leftOut: passOver,
-    });
-    const rows = await readLedgerTail(path, visit, { endOffset, leftOut });
-    return { rows, unread };
-  }
-  const rows = await readLedgerTail(path, visit, { leftOut });
-  return { rows, unread };
-}
+/** A piece as one read of a window finds it: its stamps, and the bytes of its file that may be read. */
+type PieceNow = { piece: LedgerPieceRow; stamps: StampRange; end: number };
 
 /**
- * How far past a window's lower edge the tail reader keeps looking before it
- * stops. Rows are in file order; their stamps are the clock's, and a clock
- * can be set back. A row stamped a minute before its neighbour is still seen.
+ * The rows of one piece's file stamped in [fromMs, toMs), read from its end.
+ * `stamps` says how far the clock went back in it, and so where a read may
+ * begin and stop: a row stands after another and is stamped at most `backMs`
+ * before it. `leftOut` names each line the walk left out for a repeated member.
  */
-export const WINDOW_SLACK_MS = 60_000;
+async function readPieceWindow<T>(
+  dir: string,
+  file: LedgerFile,
+  { piece, stamps, end }: PieceNow,
+  fromMs: number,
+  toMs: number,
+  tsOf: (row: T) => number,
+  take: () => "take" | "stop",
+): Promise<{ rows: T[]; leftOut: string[] }> {
+  const path = requireLedgerPiecePath(dir, piece[file]);
+  // No row that stands after one stamped this late is in the window.
+  const past = toMs + stamps.backMs;
+  const endOffset =
+    past <= stamps.maxMs
+      ? await seekOffsetByTimestamp(path, past, tsOf, { open: ledgerFs.open, endOffset: end, leftOut: () => undefined })
+      : end;
+  const leftOut: string[] = [];
+  const rows = await readLedgerTail<T>(
+    path,
+    (row) => {
+      const ts = tsOf(row);
+      if (ts >= toMs) return "skip";
+      // No row that stands before this one is stamped later than `ts + backMs`.
+      if (ts < fromMs) return ts + stamps.backMs < fromMs ? "stop" : "skip";
+      return take();
+    },
+    { endOffset, leftOut: (_line, start) => void leftOut.push(lineAt(piece, start)) },
+  );
+  return { rows, leftOut };
+}
 
 /** How much of an index to scan, from the end, while looking for its last newline. */
 const INDEX_TAIL_CHUNK = 64 * 1024;
 
 /**
  * A crash can stop a write after the last newline and leave a torn fragment.
- * On open, before the index is read: if nothing follows that newline, leave
+ * On open, before the file is read: if nothing follows that newline, leave
  * the file; if those bytes parse as a JSON object, the line was complete and
  * only its newline was lost, so append one; otherwise cut back to just after
  * the last newline, or to empty when the file has none. A complete line is
- * never cut. The count rule rebuilds a missing decision line, and the
- * active-piece repair writes a missing effect line.
+ * never cut. In the index, the count rule rebuilds a missing decision line,
+ * and the active-piece repair writes a missing effect line.
  *
- * Not done on append. A torn tail during a run is a crash, and that crash
- * ends the process. The last bytes may also be another append, still in
- * flight, and cutting them would drop a line that was about to finish.
+ * No caller was told that a torn line of a log is safe, and its call did not
+ * go on. The bytes are still evidence: with `keep` they go to `<file>.torn`,
+ * and reach the disk there, before they are cut, and one line on stderr says
+ * so. A stop between the two leaves them in both, never in neither.
+ *
+ * `owned` throws when the lock is another's by now: the file is then in use.
+ * It is asked before each of the two is written.
+ *
+ * Not done on append. The last bytes may be another append, still in flight,
+ * and cutting them would drop a line that was about to finish.
  */
-function settleIndexTail(path: string): void {
+function settleTail(path: string, owned: () => void, keep?: "keep"): void {
   let fd: number;
   try {
     fd = openSync(path, "r+");
@@ -316,20 +339,32 @@ function settleIndexTail(path: string): void {
   }
   try {
     const size = fstatSync(fd).size;
-    if (size === 0) return;
-    const lastNl = findLastNewline(fd, size);
-    const tailAt = lastNl + 1;
-    if (tailAt === size) return;
-    const tail = readExact(fd, tailAt, size - tailAt);
-    if (isJsonObject(tail)) {
-      const nl = Buffer.from([0x0a]);
-      writeSync(fd, nl, 0, 1, size);
-      return;
+    const tailAt = size === 0 ? 0 : findLastNewline(fd, size) + 1;
+    if (tailAt < size) {
+      const tail = readExact(fd, tailAt, size - tailAt);
+      const whole = isJsonObject(tail);
+      owned();
+      if (!whole && keep) keepTorn(path, tail);
+      owned();
+      if (whole) writeSync(fd, Buffer.from([0x0a]), 0, 1, size);
+      else ftruncateSync(fd, tailAt);
+      fsyncSync(fd);
     }
-    ftruncateSync(fd, tailAt);
+    unsettledFiles.delete(path);
   } finally {
     closeSync(fd);
   }
+}
+
+function keepTorn(path: string, tail: Buffer): void {
+  const fd = openSync(`${path}.torn`, "a", 0o600);
+  try {
+    writeFileSync(fd, Buffer.concat([tail, Buffer.from("\n")]));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  process.stderr.write(`verax-ledger: the last line of ${terminalText(path)} was never finished; it was moved to ${terminalText(basename(path))}.torn\n`);
 }
 
 function findLastNewline(fd: number, size: number): number {
@@ -369,7 +404,7 @@ function isJsonObject(buf: Buffer): boolean {
   return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
 }
 
-/** The index bytes `settleIndexTail` would leave, without touching the file. */
+/** The index bytes `settleTail` would leave, without touching the file. */
 function previewSettledIndex(buf: Buffer): Buffer {
   if (buf.length === 0) return buf;
   let lastNl = -1;
@@ -391,29 +426,67 @@ function previewSettledIndex(buf: Buffer): Buffer {
   return Buffer.from(buf.subarray(0, tailAt));
 }
 
+/** Files that end in a line that could not be finished and not be taken out. Opening the ledger settles them. */
+const unsettledFiles = new Set<string>();
+
+export type AppendOpts = {
+  /** Called when the line is safe, before anything else can fail. */
+  onDurable?: () => void;
+  /** Called with the place where the line begins, before it is written. */
+  begins?: (at: number) => void;
+  /** Throws when the file is no longer this writer's to cut. */
+  owned?: (() => void) | undefined;
+  /** Without fsync. For the ref index only: it is derived from the pieces, and the decision's own fsync stays the one per append. */
+  unsynced?: true;
+};
+
 /**
- * Write without fsync. For the ref index only: it is derived from the
- * pieces, a tail lost to a crash is settled on the next open, and the
- * decision's own fsync stays the one per append.
+ * One line at the end of a log: safe on the disk, or not in the file. A full
+ * disk can take half a line, and after a sync that failed nobody can say what
+ * the disk holds, so such a line is taken out again. The next line would else
+ * stand behind a torn one. When it cannot be taken out, nothing more is
+ * written behind it. One writer at a time.
  */
-async function appendPlain(path: string, line: string): Promise<void> {
+export async function appendDurable(path: string, line: string, opts: AppendOpts = {}): Promise<void> {
+  if (unsettledFiles.has(path)) throw new Error(LEDGER_UNSETTLED);
   const fh = await ledgerFs.open(path, "a");
   try {
-    await fh.write(line);
+    const size = statSync(path).size;
+    const end = size + Buffer.byteLength(line);
+    opts.begins?.(size);
+    try {
+      const { bytesWritten } = await fh.write(line);
+      // A full disk can take a part of a line and report no fault but the count.
+      if (bytesWritten !== end - size) throw new Error(`ledger-short-write:${bytesWritten}/${end - size}`);
+      if (!opts.unsynced) await fh.sync();
+    } catch (err) {
+      if (!(await takeBack(path, size, end, opts.owned))) unsettledFiles.add(path);
+      throw err;
+    }
+    opts.onDurable?.();
   } finally {
-    await fh.close();
+    // The line is safe or gone by now, whatever the close says.
+    await fh.close().catch(() => undefined);
   }
 }
 
-/** Write then fsync so a crash cannot drop a committed line. */
-export async function appendDurable(path: string, line: string, onDurable?: () => void): Promise<void> {
-  const fh = await ledgerFs.open(path, "a");
+/** Cuts the file back to `size`. False when that is not known to have worked. */
+async function takeBack(path: string, size: number, end: number, owned?: () => void): Promise<boolean> {
   try {
-    await fh.write(line);
-    await fh.sync();
-    onDurable?.();
-  } finally {
-    await fh.close();
+    const fh = await ledgerFs.open(path, "r+");
+    try {
+      // Looked at and cut in one step. With a lock that changed hands, what stands there can be the new owner's.
+      const now = fstatSync(fh.fd).size;
+      if (now < size || now > end) return false;
+      owned?.();
+      ftruncateSync(fh.fd, size);
+      await fh.sync();
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1004,6 +1077,8 @@ export class FileLedger implements Ledger {
   private lost = false;
   private tailHash: string | null = null;
   private readonly effectRefs = new Set<string>();
+  /** Where the line stands that this ledger is writing. No page and no window reads on from there. */
+  private unsafeFrom: Partial<Record<LedgerFile, number>> = {};
   private readonly byRef = new Map<string, DecisionIndexRow>();
   /** Decision lines seen for a ref. An effect marker is not one of these. */
   private readonly decisionLinesByRef = new Map<string, number>();
@@ -1117,13 +1192,19 @@ export class FileLedger implements Ledger {
     this.countedAt.length = 0;
     this.countsReadable = true;
     // Read and check every file this open will use before the first change.
-    // A repeated member name stops the open. The lock may still be created.
+    // A repeated member name stops the open. The lock may still be created,
+    // and a last line that was never finished is taken out first.
     assertJsonDocument(this.dir, manifestPath(this.dir));
     const stored = readLedgerManifest(this.dir);
     this.pieces = stored ? stored.pieces.map((p) => ({ ...p })) : [legacyPieceRow()];
-    const open = [...this.pieces].reverse().find((p) => !p.closed) ?? this.pieces[this.pieces.length - 1]!;
+    const open = [...this.pieces].reverse().find((p) => !p.closed);
+    // One write closes a piece and names the next. A list with none open is damaged, and a closed piece takes no more rows.
+    if (!open) throw new Error("ledger-manifest-invalid: no piece is open");
     this.activeId = open.id;
     this.applyActivePaths();
+    const owned = () => this.assertLockHeld();
+    for (const path of this.logs()) settleTail(path, owned, "keep");
+    for (const path of [this.copyDecisionsPath, this.copyEffectsPath]) settleTail(path, owned);
     let activeDecisions: SignedDecisionRecord[] = [];
     try {
       activeDecisions = readJsonlSync<SignedDecisionRecord>(this.dir, this.decisionsPath);
@@ -1174,7 +1255,7 @@ export class FileLedger implements Ledger {
       }
     }
 
-    settleIndexTail(indexFile);
+    settleTail(indexFile, owned);
     if (willRebuild) {
       writeFileAtomic(indexFile, indexLines.map((l) => lineOf(l)).join(""));
     }
@@ -1207,6 +1288,8 @@ export class FileLedger implements Ledger {
     if (open.firstMs === null && activeDecisions[0]) open.firstMs = activeDecisions[0].claims.timestampMs;
     if (activeDecisions.length > 0) open.lastMs = activeDecisions[activeDecisions.length - 1]!.claims.timestampMs;
     open.n = activeDecisions.length;
+    open.decisionStamps = this.countsReadable ? stampsOf(activeDecisions.map((d) => d.claims.timestampMs)) : ANY_STAMPS;
+    open.effectStamps = stampsOf(activeEffects.map((e) => e.row.timestampMs));
     this.effectCount = 0;
     for (const effect of activeEffects) {
       this.effectCount += 1;
@@ -1453,7 +1536,7 @@ export class FileLedger implements Ledger {
 
   private async writeIndexLine(text: string): Promise<void> {
     this.assertOwned();
-    await appendPlain(indexPath(this.dir), text);
+    await appendDurable(indexPath(this.dir), text, { unsynced: true, owned: () => this.assertLockHeld() });
   }
 
   private noteActiveStamp(ts: number): void {
@@ -1462,13 +1545,65 @@ export class FileLedger implements Ledger {
     piece.lastMs = ts;
   }
 
-  private persistManifest(): void {
-    const manifest: LedgerManifest = {
-      version: 1,
-      pieces: this.pieces,
-      countedAtMs: [...this.countedAt],
-    };
-    writeLedgerManifest(this.dir, manifest);
+  private widenDecisionStamps(ts: number): void {
+    const piece = this.activePiece();
+    piece.decisionStamps = withStamp(piece.decisionStamps, ts);
+  }
+
+  private widenEffectStamps(ts: number): void {
+    const piece = this.activePiece();
+    piece.effectStamps = withStamp(piece.effectStamps, ts);
+  }
+
+  /**
+   * True once a line that did not reach the disk could not be taken out of its
+   * file again. No new call is taken until the ledger is opened anew. A call
+   * that was running can still land its effect when that file is a sound one.
+   */
+  get unsettled(): boolean {
+    return [...this.logs(), indexPath(this.dir)].some((path) => unsettledFiles.has(path));
+  }
+
+  /** The files this ledger adds lines to, without the index. */
+  private logs(): string[] {
+    return [this.decisionsPath, this.effectsPath, this.inputsPath, join(this.dir, "approvals.jsonl")];
+  }
+
+  /** One line of the open piece. No reader goes past where it begins until it is safe. */
+  private async appendRow(file: LedgerFile, line: string, onDurable: () => void): Promise<void> {
+    try {
+      await appendDurable(this.openFile(file), line, {
+        owned: () => this.assertLockHeld(),
+        begins: (at) => {
+          this.unsafeFrom[file] = at;
+        },
+        onDurable: () => {
+          delete this.unsafeFrom[file];
+          onDurable();
+        },
+      });
+    } finally {
+      if (!unsettledFiles.has(this.openFile(file))) delete this.unsafeFrom[file];
+    }
+  }
+
+  private assertSettled(): void {
+    if (this.unsettled) throw new Error(LEDGER_UNSETTLED);
+  }
+
+  /** Throws when this ledger can take no more rows. Asked before a tool runs, whose effect would else have no row. */
+  assertWritable(): void {
+    this.assertOwned();
+    this.assertSettled();
+  }
+
+  private openFile(file: LedgerFile): string {
+    return file === "decisions" ? this.decisionsPath : this.effectsPath;
+  }
+
+  /** The bytes of an open file at this moment, without a line this ledger has not finished. */
+  private endNow(file: LedgerFile): number {
+    return this.unsafeFrom[file] ?? statSync(this.openFile(file), { throwIfNoEntry: false })?.size ?? 0;
   }
 
   private async fsyncPath(path: string): Promise<void> {
@@ -1508,11 +1643,7 @@ export class FileLedger implements Ledger {
     if (!manifestExists(this.dir) && closing.id === LEGACY_PIECE_ID) {
       this.ensurePieceFiles(closing);
     }
-    closing.closed = true;
-    closing.closedAtMs = Date.now();
-    closing.n = this.activeDecisionN;
-    closing.effectN = this.activeEffectN;
-    closing.lastHash = this.tailHash;
+    const { minMs, maxMs } = decisionStampsOf(closing);
     const nextId = nextPieceId(
       this.pieces.map((p) => p.id),
       closing.lastMs ?? Date.now(),
@@ -1520,17 +1651,20 @@ export class FileLedger implements Ledger {
     const next = newPieceRow(nextId);
     // The new piece's files exist before the manifest names them.
     this.ensurePieceFiles(next);
-    this.pieces.push(next);
+    const closed = { ...closing, closed: true, closedAtMs: Date.now(), n: this.activeDecisionN, effectN: this.activeEffectN, lastHash: this.tailHash };
+    const pieces = [...this.pieces.map((p) => (p === closing ? closed : p)), next];
     this.pruneCounted(Date.now());
-    this.persistManifest();
+    writeLedgerManifest(this.dir, { version: 1, pieces, countedAtMs: [...this.countedAt] });
+    // Only now: had the manifest not been written, readers and the next append would be in different pieces.
+    this.pieces = pieces;
     this.activeId = nextId;
     this.applyActivePaths();
     this.activeDecisionN = 0;
     this.activeEffectN = 0;
     try {
       await this.onPieceClose?.({
-        startMs: closing.firstMs ?? 0,
-        endMs: (closing.lastMs ?? 0) + 1,
+        startMs: Math.max(0, minMs),
+        endMs: (Number.isFinite(maxMs) ? maxMs : (closing.lastMs ?? 0)) + 1,
         pieceId: closing.id,
       });
     } catch {
@@ -1579,12 +1713,26 @@ export class FileLedger implements Ledger {
   /**
    * Record the port this process is listening on. Called once the socket is
    * bound, so the number is the one the kernel gave us. An older lock has no
-   * port; this rewrite keeps the pid, the start time, and the token.
+   * port; this rewrite keeps the pid, the start time, and the token. The
+   * panel's port goes with it when the body has one open.
    */
-  recordListenPort(port: number): void {
-    if (!Number.isInteger(port) || port <= 0 || port >= 65536) {
-      throw new Error("ledger-listen-port");
+  recordListenPort(port: number, panelPort?: number): void {
+    for (const each of panelPort === undefined ? [port] : [port, panelPort]) {
+      if (!Number.isInteger(each) || each <= 0 || each >= 65536) throw new Error("ledger-listen-port");
     }
+    this.rewriteLock({ port, ...(panelPort === undefined ? {} : { panelPort }) });
+  }
+
+  /**
+   * Takes the ports out of the lock before the sockets close. The lock is held
+   * until the last request is done, and nobody is to be sent to a port that
+   * answers no more meanwhile.
+   */
+  forgetListenPort(): void {
+    this.rewriteLock({});
+  }
+
+  private rewriteLock(ports: { port?: number; panelPort?: number }): void {
     this.assertOwned();
     const existing = readLock(this.lockPath);
     if (!existing || existing.token !== this.token) {
@@ -1597,7 +1745,7 @@ export class FileLedger implements Ledger {
       token: this.token,
       ...(existing.bootId ? { bootId: existing.bootId } : {}),
       ...(existing.beatMs !== undefined ? { beatMs: existing.beatMs } : {}),
-      port,
+      ...ports,
     })}\n`;
     writeFileAtomic(this.lockPath, body);
   }
@@ -1790,7 +1938,8 @@ export class FileLedger implements Ledger {
     entry: DecisionEntry,
     build: DecisionBuild,
   ): Promise<AppendedDecision> {
-    this.assertOwned();
+    // Before the inputs row, which would else name a record that never comes.
+    this.assertWritable();
     if (profile !== this.signingProfile()) throw new Error(PROFILE_CHANGED);
     const signer = this.#recordSigner;
     if (!signer) throw new Error(RECORD_SIGNER_MISSING);
@@ -1810,10 +1959,11 @@ export class FileLedger implements Ledger {
     const row = indexRowOf(signed);
     const built = this.buildIndexForDecision(row, own.inputs);
     this.assertOwned();
-    await appendDurable(this.decisionsPath, line, () => {
+    await this.appendRow("decisions", line, () => {
       this.tailHash = recordHash;
       this.lastDecisionMs = signed.claims.timestampMs;
       this.noteActiveStamp(signed.claims.timestampMs);
+      this.widenDecisionStamps(signed.claims.timestampMs);
       this.activeDecisionN += 1;
       this.decisionCount += 1;
       if (row) noteCounted(this.countedAt, row);
@@ -1877,44 +2027,41 @@ export class FileLedger implements Ledger {
     return { rows: window.rows, more: window.more, piecesTouched: window.piecesTouched };
   }
 
+  /** The pieces that can hold a stamp in [fromMs, toMs), the oldest first, each as it is at this moment. */
+  private piecesNow(file: LedgerFile, stampsOf: (piece: LedgerPieceRow) => StampRange, fromMs: number, toMs: number): PieceNow[] {
+    return this.pieces
+      .map((piece) => ({ piece, stamps: stampsOf(piece), end: piece.id === this.activeId ? this.endNow(file) : Number.MAX_SAFE_INTEGER }))
+      .filter(({ stamps }) => overlaps(stamps, fromMs, toMs));
+  }
+
   /**
    * The same decision window as `decisionsWindow`, with the count of lines
-   * the walk left out for a repeated member name.
+   * the walk left out for a repeated member name, and the piece that holds the
+   * oldest row of the answer.
    */
   async decisionsWindowUnread(
     fromMs: number,
     toMs: number,
     limit?: number,
-  ): Promise<{ rows: SignedDecisionRecord[]; more: boolean; piecesTouched: string[]; unread: number }> {
+  ): Promise<{ rows: SignedDecisionRecord[]; more: boolean; piecesTouched: string[]; oldestPiece?: string; unread: number }> {
     this.assertLoaded();
     const max = limit === undefined ? Number.POSITIVE_INFINITY : Math.max(0, Math.floor(limit));
-    const overlapping = this.pieces.filter((p) => pieceOverlaps(p, fromMs, toMs));
-    const piecesTouched = overlapping.map((p) => p.id);
+    const overlapping = this.piecesNow("decisions", decisionStampsOf, fromMs, toMs);
+    const piecesTouched = overlapping.map(({ piece }) => piece.id);
     let taken = 0;
     let more = false;
-    let stopOld = false;
     let unread = 0;
-    const newestFirst = [...overlapping].reverse();
+    let oldestPiece: string | undefined;
     const collected: SignedDecisionRecord[] = [];
-    for (let i = 0; i < newestFirst.length; i += 1) {
-      const piece = newestFirst[i]!;
-      if (stopOld) break;
+    for (const now of overlapping.reverse()) {
       const part = await readPieceWindow<SignedDecisionRecord>(
         this.dir,
-        piece,
-        piece.decisions,
+        "decisions",
+        now,
+        fromMs,
         toMs,
         (row) => row.claims.timestampMs,
-        (row) => {
-          const ts = row.claims.timestampMs;
-          if (ts >= toMs) return "skip";
-          if (ts < fromMs) {
-            if (ts < fromMs - WINDOW_SLACK_MS) {
-              stopOld = true;
-              return "stop";
-            }
-            return "skip";
-          }
+        () => {
           if (taken >= max) {
             more = true;
             return "stop";
@@ -1924,14 +2071,31 @@ export class FileLedger implements Ledger {
         },
       );
       collected.unshift(...part.rows);
-      unread += part.unread;
-      if (more || stopOld) break;
-      if (taken >= max && i + 1 < newestFirst.length) {
-        more = true;
-        break;
-      }
+      unread += part.leftOut.length;
+      if (part.rows.length > 0) oldestPiece = now.piece.id;
+      if (more) break;
     }
-    return { rows: collected, more, piecesTouched, unread };
+    return { rows: collected, more, piecesTouched, ...(oldestPiece !== undefined ? { oldestPiece } : {}), unread };
+  }
+
+  /**
+   * The newest rows, the rows before a place, or what was written after one,
+   * in the order the files hold them and whatever their stamps say. Null when
+   * `before` names no place in this ledger.
+   */
+  async page(ask: LedgerPageAsk): Promise<LedgerPage | null> {
+    this.assertLoaded();
+    return readLedgerPage(this.pageSource(), ask);
+  }
+
+  private pageSource(): LedgerPageSource {
+    return {
+      dir: this.dir,
+      pieces: [...this.pieces],
+      ends: { decisions: this.endNow("decisions"), effects: this.endNow("effects") },
+      hasEffect: (ref) => this.effectRefs.has(ref),
+      open: ledgerFs.open,
+    };
   }
 
   /** Effects stamped in [fromMs, toMs), read from the end of each overlapping piece. */
@@ -1941,43 +2105,36 @@ export class FileLedger implements Ledger {
 
   /**
    * The same effect window as `effectsWindow`, with the count of lines the
-   * walk left out for a repeated member name.
+   * walk left out for a repeated member name. With `of`, what a decision window
+   * answered, the effect of each of its rows comes too when it is stamped
+   * outside: the call ended later, or the clock was set back while it ran.
    */
   async effectsWindowUnread(
     fromMs: number,
     toMs: number,
+    of?: { rows: readonly SignedDecisionRecord[]; oldestPiece?: string },
   ): Promise<{ rows: LedgerEffect[]; unread: number }> {
     this.assertLoaded();
-    const overlapping = this.pieces.filter((p) => pieceOverlaps(p, fromMs, toMs));
-    const newestFirst = [...overlapping].reverse();
+    const source = this.pageSource();
+    const overlapping = this.piecesNow("effects", effectStampsOf, fromMs, toMs);
     const collected: LedgerEffect[] = [];
-    let unread = 0;
-    let stopOld = false;
-    for (const piece of newestFirst) {
-      if (stopOld) break;
-      const part = await readPieceWindow<LedgerEffect>(
-        this.dir,
-        piece,
-        piece.effects,
-        toMs,
-        (effect) => effect.row.timestampMs,
-        (effect) => {
-          const ts = effect.row.timestampMs;
-          if (ts >= toMs) return "skip";
-          if (ts < fromMs) {
-            if (ts < fromMs - WINDOW_SLACK_MS) {
-              stopOld = true;
-              return "stop";
-            }
-            return "skip";
-          }
-          return "take";
-        },
-      );
+    // The two reads can meet the same line.
+    const leftOut = new Set<string>();
+    for (const now of overlapping.reverse()) {
+      const part = await readPieceWindow<LedgerEffect>(this.dir, "effects", now, fromMs, toMs, (effect) => effect.row.timestampMs, () => "take");
       collected.unshift(...part.rows);
-      unread += part.unread;
+      for (const line of part.leftOut) leftOut.add(line);
     }
-    return { rows: collected, unread };
+    const oldest = source.pieces.findIndex((p) => p.id === of?.oldestPiece);
+    if (of !== undefined && oldest !== -1) {
+      const refused = (effect: LedgerEffect): boolean => effect.row.effectClass === "duplicate-effect";
+      const ended = new Set(collected.filter((effect) => !refused(effect)).map((effect) => effect.row.ref));
+      const open = of.rows.filter(({ claims }) => claims.ref !== null && !ended.has(claims.ref));
+      const outside = await effectsOf(source, open, oldest, await effectsEndOf(source));
+      collected.push(...outside.rows.filter((effect) => !refused(effect)));
+      for (const line of outside.leftOut) leftOut.add(line);
+    }
+    return { rows: collected, unread: leftOut.size };
   }
 
   async appendEffect(row: EffectRow, witnessClass: WitnessClass = DEFAULT_WITNESS, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void> {
@@ -2011,7 +2168,8 @@ export class FileLedger implements Ledger {
         ),
       );
       this.assertOwned();
-      await appendDurable(this.effectsPath, dup, () => {
+      await this.appendRow("effects", dup, () => {
+        this.widenEffectStamps(row.timestampMs);
         this.activeEffectN += 1;
         this.effectCount += 1;
       });
@@ -2024,7 +2182,8 @@ export class FileLedger implements Ledger {
     const effectIndexText = effectIndexLine ? lineOf(effectIndexLine) : null;
     const line = lineOf(stored);
     this.assertOwned();
-    await appendDurable(this.effectsPath, line, () => {
+    await this.appendRow("effects", line, () => {
+      this.widenEffectStamps(stored.row.timestampMs);
       this.activeEffectN += 1;
       this.effectCount += 1;
       if (isPrimary) this.effectRefs.add(row.ref);
@@ -2034,20 +2193,22 @@ export class FileLedger implements Ledger {
   }
 
   async decisions(): Promise<SignedDecisionRecord[]> {
-    this.assertLoaded();
-    const out: SignedDecisionRecord[] = [];
-    for (const piece of this.pieces) {
-      out.push(...(await readJsonl<SignedDecisionRecord>(this.dir, this.pieceFile(piece.decisions))));
-    }
-    return out;
+    return this.allRows("decisions");
   }
 
   async effects(): Promise<LedgerEffect[]> {
+    return this.allRows("effects");
+  }
+
+  /** Every row of every piece, as the ledger is when this is asked. */
+  private async allRows<T>(file: LedgerFile): Promise<T[]> {
     this.assertLoaded();
-    const out: LedgerEffect[] = [];
-    for (const piece of this.pieces) {
-      out.push(...(await readJsonl<LedgerEffect>(this.dir, this.pieceFile(piece.effects))));
-    }
+    const files = this.pieces.map((piece) => ({
+      path: this.pieceFile(piece[file]),
+      end: piece.id === this.activeId ? this.endNow(file) : Number.MAX_SAFE_INTEGER,
+    }));
+    const out: T[] = [];
+    for (const { path, end } of files) out.push(...(await readJsonl<T>(this.dir, path, end)));
     return out;
   }
 

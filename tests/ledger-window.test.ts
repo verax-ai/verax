@@ -2,16 +2,17 @@
 // 17 Sep 2026 with 100k decisions, the 24-hour window cost 1.5 s: the body
 // read the whole of decisions.jsonl, effects.jsonl and inputs.jsonl and
 // filtered in memory, so a window of 3% of the rows cost 40% of reading them
-// all. The files are append-only and time-ordered; the window is at the end.
+// all. The files are append-only; the window is at the end.
 //
 // This guard builds a ledger of 1200 decisions, asks for the last ten, and
 // checks two things through the ledgerFs seam of the built proxy: none of
 // the three files is read whole, and the bytes read stay near one chunk per
 // file. It also checks the answer against what a full read would filter to,
-// and that `limit` cuts the window from the newest end and says so.
+// and that `limit` cuts the window from the newest end and says so. The same
+// is asked by place, as the panel asks: `before=end`, `older`, `newer`, `after`.
 
 import { strict as assert } from "node:assert";
-import { mkdtempSync, statSync } from "node:fs";
+import { appendFileSync, mkdtempSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -19,10 +20,12 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 
+import { handleLedger } from "../packages/body/src/audit-handlers.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { ledgerFs as builtLedgerFs } from "../packages/proxy/dist/ledger.js";
 import { sha256Canonical } from "../packages/proxy/src/hash.ts";
 import { FileLedger, ledgerFs } from "../packages/proxy/src/ledger.ts";
+import { readLedgerManifest } from "../packages/proxy/src/ledger-manifest.ts";
 import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import type { DecisionInputs } from "../packages/proxy/src/types.ts";
 import { RECORD_SIGNER, appendTestRecord } from "../packages/proxy/tests/helpers.ts";
@@ -86,6 +89,9 @@ type LedgerAnswer = {
   inputs: Record<string, unknown>;
   more?: boolean;
   limit?: number;
+  older?: string | null;
+  newer?: string;
+  gap?: boolean;
 };
 
 describe("api/ledger window", () => {
@@ -171,6 +177,38 @@ describe("api/ledger window", () => {
       assert.deepEqual(limited.effects.map((e) => e.row.ref), [refOf(N - 4), refOf(N - 2)]);
       assert.equal(limited.more, true);
 
+      // By place: the newest page, the one above it, and nothing new since.
+      bytesRead = 0;
+      const page = await ask("before=end&limit=5");
+      assert.deepEqual(page.decisions, limited.decisions);
+      assert.deepEqual(page.effects, limited.effects);
+      assert.deepEqual(Object.keys(page.inputs).sort(), Object.keys(limited.inputs).sort());
+      assert.deepEqual([page.limit, "more" in page, "gap" in page], [5, false, false]);
+      const above = await ask(`before=${encodeURIComponent(page.older!)}&limit=5`);
+      assert.deepEqual(above.decisions.map((d) => d.claims.ref), Array.from({ length: 5 }, (_, k) => refOf(N - 10 + k)));
+      assert.deepEqual([typeof above.older, "newer" in above], ["string", false]);
+      const since = await ask(`after=${encodeURIComponent(page.newer!)}&limit=5`);
+      assert.deepEqual([since.decisions, since.effects, since.inputs, since.newer, "gap" in since], [[], [], {}, page.newer, false]);
+      const elsewhere = await ask("after=another:1:1&limit=5");
+      assert.deepEqual([elsewhere.decisions, elsewhere.gap], [page.decisions, true]);
+      assert.ok(bytesRead <= 20 * 64 * 1024, `read ${bytesRead} bytes for four pages of five out of ${fileBytes}`);
+      assert.deepEqual(wholeReads, []);
+      for (const [query, error] of [
+        ["before=another:1", "bad-place"],
+        [`before=legacy:3`, "bad-place"],
+        ["before=", "bad-place"],
+        ["before=end&after=legacy:0:0", "bad-window"],
+        ["before=end&from=0", "bad-window"],
+        ["after=legacy:0:0&to=9", "bad-window"],
+        ["before=end&limit=-1", "bad-window"],
+      ]) {
+        const res = await fetch(`http://127.0.0.1:${bodyPort}/api/ledger?${query}`, { headers: { authorization: `Bearer ${audit}` } });
+        assert.deepEqual([res.status, await res.json()], [400, { error }], query);
+      }
+      const brain = await issuer.sign({ scope: "verax:read" });
+      const refused = await fetch(`http://127.0.0.1:${bodyPort}/api/ledger?before=end`, { headers: { authorization: `Bearer ${brain}` } });
+      assert.equal(refused.status, 403);
+
       // Unbounded from=0 used to mean every row; the default cap is the next test.
     } finally {
       builtLedgerFs.open = origOpen;
@@ -179,6 +217,85 @@ describe("api/ledger window", () => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
       await issuer.close();
+    }
+  });
+
+  it("gives the effects of the rows a limit left, when the first of them is stamped after the next", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "verax-ledger-window-order-"));
+    const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER });
+    try {
+      for (const [i, at] of [0, 105, 100, 200].entries()) {
+        await appendTestRecord(ledger, { ...record(i), timestampMs: BASE_MS + at }, inputsOf(i));
+        await ledger.appendEffect({ ref: refOf(i), effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: BASE_MS + at });
+      }
+      const said: unknown[] = [];
+      const res = { writeHead: () => undefined, end: (bytes: string) => said.push(JSON.parse(bytes)) };
+      const url = new URL("http://body.test/api/ledger?from=0&limit=3");
+      const services = { ledger, policyHash: "00".repeat(32), policyDocument: {} };
+      await handleLedger({ res, url, services, stateDir } as unknown as Parameters<typeof handleLedger>[0]);
+      const answer = said[0] as LedgerAnswer;
+      assert.deepEqual([answer.effects.map((e) => e.row.ref), answer.more], [[refOf(1), refOf(2), refOf(3)], true]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("gives the effect of each row it returns, whenever the call ended and whatever the clock said then", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "verax-ledger-window-late-"));
+    const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
+    try {
+      const end = (i: number, at: number) => ledger.appendEffect({ ref: refOf(i), effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: BASE_MS + at });
+      for (const [i, at] of [0, 10_000].entries()) await appendTestRecord(ledger, { ...record(i), timestampMs: BASE_MS + at }, inputsOf(i));
+      // The clock went back while the second call ran, and the first ended two pieces later.
+      await end(1, 6_000);
+      for (const [i, at] of [[2, 20_000], [3, 30_000], [4, 40_000]] as const) await appendTestRecord(ledger, { ...record(i), timestampMs: BASE_MS + at }, inputsOf(i));
+      await end(0, 45_000);
+      const ask = async (query: string): Promise<LedgerAnswer> => {
+        const said: LedgerAnswer[] = [];
+        const res = { writeHead: () => undefined, end: (bytes: string) => said.push(JSON.parse(bytes) as LedgerAnswer) };
+        const services = { ledger, policyHash: "00".repeat(32), policyDocument: {} };
+        await handleLedger({ res, url: new URL(`http://body.test/api/ledger?${query}`), services, stateDir } as unknown as Parameters<typeof handleLedger>[0]);
+        return said[0]!;
+      };
+      const both = `from=${BASE_MS}&to=${BASE_MS + 10_001}`;
+      assert.deepEqual((await ask(both)).effects.map((e) => e.row.ref).sort(), [refOf(0), refOf(1)]);
+      const cut = await ask(`${both}&limit=1`);
+      assert.deepEqual([cut.decisions.map((d) => d.claims.ref), cut.effects.map((e) => e.row.ref), cut.more], [[refOf(1)], [refOf(1)], true]);
+
+      // The newest row's effect stands outside the window. It is looked for from that row's piece on, not from the first.
+      const open_ = ledgerFs.open;
+      const read: string[] = [];
+      ledgerFs.open = (async (path: string, flags: string) => (read.push(String(path)), open_(path, flags))) as typeof open_;
+      try {
+        await end(4, 60_000);
+        read.length = 0;
+        const last = await ask(`from=${BASE_MS}&to=${BASE_MS + 50_000}&limit=1`);
+        assert.deepEqual([last.decisions.map((d) => d.claims.ref), last.effects.map((e) => e.row.ref).sort()], [[refOf(4)], [refOf(0), refOf(4)]]);
+        const pieces = readLedgerManifest(stateDir)!.pieces.map((piece) => join(stateDir, piece.effects));
+        assert.deepEqual([pieces.length, read.includes(pieces[1]!), read.includes(pieces[2]!)], [3, false, true]);
+      } finally {
+        ledgerFs.open = open_;
+      }
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("counts a line it leaves out once, though two reads meet it", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "verax-ledger-window-once-"));
+    const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER });
+    try {
+      for (const i of [0, 1]) await appendTestRecord(ledger, { ...record(i), timestampMs: BASE_MS + i }, inputsOf(i));
+      const end = (i: number, at: number) => ledger.appendEffect({ ref: refOf(i), effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: BASE_MS + at });
+      await end(0, 2);
+      appendFileSync(join(stateDir, "effects.jsonl"), '{"row":{"ref":"x"},"row":{"ref":"y"}}\n');
+      await end(1, 900);
+      const window = await ledger.decisionsWindowUnread(BASE_MS, BASE_MS + 10);
+      const effects = await ledger.effectsWindowUnread(BASE_MS, BASE_MS + 10, window);
+      assert.deepEqual([effects.rows.map((e) => e.row.ref), effects.unread], [[refOf(0), refOf(1)], 1]);
+      assert.equal((await ledger.effectsWindowUnread(BASE_MS, BASE_MS + 10)).unread, 1);
+    } finally {
+      ledger.close();
     }
   });
 

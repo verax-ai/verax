@@ -331,6 +331,7 @@ describe("historical policy snapshots", () => {
         approvals: Array<{
           ref: string;
           bound?: boolean;
+          principalBound?: boolean;
           amount?: unknown;
           currency?: unknown;
           payee?: unknown;
@@ -340,6 +341,8 @@ describe("historical policy snapshots", () => {
       const bound = body.approvals.find((r) => r.ref === "d-bound");
       const edited = body.approvals.find((r) => r.ref === "d-edited");
       assert.equal(bound?.bound, true);
+      // The decision names no inputs, so nothing signed says who asked, and the answer says that.
+      assert.equal(bound?.principalBound, false);
       assert.equal(bound?.amount, 1_000);
       assert.equal(bound?.currency, "TRY");
       assert.equal(bound?.payee, "ads-platform");

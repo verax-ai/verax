@@ -14,6 +14,7 @@ import { inputsLogFor } from "../src/inputs.ts";
 import { FileLedger, ledgerFs, lookupDecisionByRef } from "../src/ledger.ts";
 import { LEGACY_PIECE_ID, listPieceFiles, readLedgerManifest } from "../src/ledger-manifest.ts";
 import { loadPolicy } from "../src/policy.ts";
+import { loadEffectsFromDir, loadReconcileLedgerFromDir, loadSignedForwardedHashesFromDir, reconcile } from "../src/reconcile.ts";
 import { createProxy } from "../src/proxy.ts";
 import { tenantKey } from "../src/tenant.ts";
 import type { DecisionClaims } from "../src/signing-profile.ts";
@@ -140,6 +141,42 @@ describe("ledger rotation", () => {
       assert.equal(allowRec.claims.decision, "allow");
     } finally {
       again.close();
+    }
+  });
+
+  it("reconcile finds the effect of every piece, and stops on half a row in a closed one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-rot-reconcile-"));
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 2 });
+    try {
+      for (const i of [0, 1, 2, 3, 4]) {
+        await appendTestRecord(ledger, record(i));
+        await ledger.appendEffect({ ref: `r-${i}`, effectHash: "11".repeat(32), effectClass: "memory.get", timestampMs: record(i).timestampMs });
+      }
+    } finally {
+      ledger.close();
+    }
+    const refs = ["r-0", "r-1", "r-2", "r-3", "r-4"];
+    assert.equal(readLedgerManifest(dir)!.pieces.length, 3);
+    assert.deepEqual(loadEffectsFromDir(dir).map(({ row }) => row.ref), refs);
+    const read = loadReconcileLedgerFromDir(dir);
+    assert.deepEqual(read.effects.map(({ row }) => row.ref), refs);
+    const rows = refs.map((ref, i) => ({ channel: "sent", externalId: ref, occurredAtMs: record(i).timestampMs, subject: "memory.get", ref }));
+    const said = reconcile(rows, read.effects, { decisionRefs: read.decisionRefs });
+    assert.deepEqual([said.matched.length, said.ghost.length, said.unsent.length], [5, 0, 0]);
+
+    // The open piece can end in a row that is being written. A closed one is finished, so there it is damage.
+    const [first, , open] = readLedgerManifest(dir)!.pieces;
+    for (const log of ["decisions", "effects", "inputs"] as const) {
+      const last = join(dir, open![log]);
+      const text = existsSync(last) ? readFileSync(last, "utf8") : "";
+      writeFileSync(last, `${text}{"ref":"next`);
+      assert.deepEqual(loadReconcileLedgerFromDir(dir).effects.map(({ row }) => row.ref), refs, log);
+      const closed = join(dir, first![log]);
+      const whole = existsSync(closed) ? readFileSync(closed, "utf8") : "";
+      writeFileSync(closed, `${whole}{"ref":"next`);
+      assert.throws(() => loadReconcileLedgerFromDir(dir), SyntaxError, log);
+      if (log !== "effects") await assert.rejects(loadSignedForwardedHashesFromDir(dir), SyntaxError, log);
+      writeFileSync(closed, whole);
     }
   });
 
@@ -292,6 +329,59 @@ describe("ledger rotation", () => {
     }
   });
 
+  for (const closed of [false, true]) {
+    it(`a piece whose clock was set back after its first row is in the window of its later rows (${closed ? "closed" : "open"})`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-rot-back-"));
+      const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: closed ? 2 : 30 });
+      const at = (minutes: number): number => 1_700_000_000_000 + minutes * 60_000;
+      const refs = async (l: FileLedger, from: number, to: number): Promise<(string | null)[]> =>
+        (await l.decisionsWindow(from, to)).rows.map((r) => r.claims.ref);
+      const look = async (l: FileLedger): Promise<void> => {
+        assert.deepEqual(await refs(l, at(-60), at(2)), ["r-1"]);
+        assert.deepEqual(await refs(l, at(-60), at(11)), ["r-0", "r-1"]);
+        assert.deepEqual(await refs(l, at(5), at(11)), ["r-0"]);
+        assert.deepEqual(await refs(l, at(-60), at(0)), []);
+        assert.deepEqual(await refs(l, at(11), at(60)), []);
+      };
+      try {
+        await appendTestRecord(ledger, { ...record(0), timestampMs: at(10) });
+        await appendTestRecord(ledger, { ...record(1), timestampMs: at(1) });
+        assert.equal(readLedgerManifest(dir)?.pieces.length ?? 1, closed ? 2 : 1);
+        await look(ledger);
+      } finally {
+        ledger.close();
+      }
+      const again = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: closed ? 2 : 30 });
+      try {
+        await again.load();
+        await look(again);
+      } finally {
+        again.close();
+      }
+    });
+  }
+
+  for (const [where, pieceMaxRows] of [["in the middle of a piece", 30], ["at the end of a piece", 3], ["at the start of a piece", 2]] as const) {
+    it(`a row written while the clock was far behind hides no row before it (${where})`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-rot-behind-"));
+      const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows });
+      const base = 1_700_000_000_000;
+      const day = 86_400_000;
+      try {
+        for (const [i, timestampMs] of [base, base + 1000, base - 9 * day, base + 2000, base + 3000].entries()) {
+          const row = { ...record(i), timestampMs };
+          await appendTestRecord(ledger, row);
+          await ledger.appendEffect({ ref: `r-${i}`, effectHash: "11".repeat(32), effectClass: "memory.get", timestampMs });
+        }
+        const seen = ["r-0", "r-1", "r-3", "r-4"];
+        assert.deepEqual((await ledger.decisionsWindow(base - 5000, base + 5000)).rows.map((r) => r.claims.ref), seen);
+        assert.deepEqual((await ledger.effectsWindow(base - 5000, base + 5000)).map((e) => e.row.ref), seen);
+      } finally {
+        ledger.close();
+      }
+    });
+  }
+
   it("a window inside a piece seeks by timestamp and still reads the tail", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-rot-seek-"));
     const realOpen = ledgerFs.open;
@@ -334,6 +424,7 @@ describe("ledger rotation", () => {
       assert.equal(mid.more, false);
       assert.ok(bytesRead < fileBytes * 0.1, `read ${bytesRead} of ${fileBytes}`);
 
+      bytesRead = 0;
       const tailFrom = 1_700_000_000_000 + 4900 * 1000;
       const tail = await ledger.decisionsWindow(tailFrom, 9_999_999_999_999);
       assert.deepEqual(
@@ -341,6 +432,7 @@ describe("ledger rotation", () => {
         Array.from({ length: 100 }, (_, k) => `r-${4900 + k}`),
       );
       assert.equal(tail.more, false);
+      assert.ok(bytesRead < fileBytes * 0.1, `read ${bytesRead} of ${fileBytes}`);
     } finally {
       ledgerFs.open = origOpen;
       ledger.close();

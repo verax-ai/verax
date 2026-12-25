@@ -27,6 +27,7 @@ export const REVIEWED_POLICY: Readonly<Record<string, string>> = {
   "init-local-agent-jwt": "init-local-issuer",
   "demo-agent-jwt": "demo-issuer",
   "pq-mldsa-self-test": "crypto-runtime-probe",
+  "panel-identity": "panel-identity",
 };
 
 export const NA_VERIFIER_REASONS: Readonly<Record<string, string>> = {

@@ -73,9 +73,10 @@ jobs:
             echo "$GITHUB_SHA has not passed on every platform on main; wait for those runs or re-run what failed, then start this again"
             exit 1
           fi
-  # SBOM installs the packed tarballs. That must not share the job that
-  # holds id-token: write for trusted publishing.
+  # SBOM installs the tarballs the build job packed, the ones that are sent.
+  # That must not share the job that holds id-token: write for trusted publishing.
   sbom:
+    needs: [build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -89,20 +90,21 @@ jobs:
           node-version: "24"
           registry-url: "https://registry.npmjs.org"
       - run: npm ci --ignore-scripts
-      - name: package version for the artifact name
-        id: version
+      - name: the tarballs to describe
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-tarballs-${{ needs.build.outputs.version }}
+          path: release-tarballs
+      - name: CycloneDX SBOM for the three packages
         run: |
           set -euo pipefail
-          v="$(node -p "require('./packages/body/package.json').version")"
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "version $v"
-      - name: CycloneDX SBOM for the three packages
-        run: npm run sbom
+          (cd release-tarballs && sha256sum -c SHA256SUMS)
+          npm run sbom -- release-tarballs
       - name: keep the SBOM as an artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sbom-${{ steps.version.outputs.version }}
-          path: sbom/verax-${{ steps.version.outputs.version }}.cdx.json
+          name: sbom-${{ needs.build.outputs.version }}
+          path: sbom/verax-${{ needs.build.outputs.version }}.cdx.json
           if-no-files-found: error
   # Everything that runs code: install, build, pack, test. No id-token here.
   build:
@@ -181,7 +183,8 @@ jobs:
       # The same proof the suite gives on main, on the exact tree that is about
       # to be sent, plus what the tarballs themselves install to.
       - run: npm test
-      - run: npm run pack:smoke
+      # On the tarballs kept above, not on fresh ones.
+      - run: npm run pack:smoke -- release-tarballs
       # Trusted publishing is configured on a package's own settings page,
       # which exists only after a first publish. A package that has never been
       # published fails here, not halfway through the loop.
@@ -264,11 +267,27 @@ jobs:
         run: |
           set -e
           v="${{ needs.build.outputs.version }}"
+          # All three are asked about before the first is sent. The SBOM and the
+          # tests are of this run's tarballs, so what npm already has must be
+          # the same bytes, and only E404 means that npm does not have it.
+          missing=""
           for p in inventory proxy body; do
-            if npm view "@verax-ai/$p@$v" version >/dev/null 2>&1; then
+            if there="$(npm view "@verax-ai/$p@$v" dist.integrity 2>view.err)"; then
+              here="sha512-$(openssl dgst -sha512 -binary "release-tarballs/verax-ai-$p-$v.tgz" | openssl base64 -A)"
+              if [ "$there" != "$here" ]; then
+                echo "@verax-ai/$p@$v is on npm with other contents than this run packed; re-run the failed jobs of the run that sent it, or bump the version"
+                exit 1
+              fi
               echo "=== @verax-ai/$p@$v already on npm, not sent again ==="
-              continue
+            elif grep -q "code E404" view.err; then
+              missing="$missing $p"
+            else
+              cat view.err
+              echo "npm did not say whether it has @verax-ai/$p@$v; run this again"
+              exit 1
             fi
+          done
+          for p in $missing; do
             echo "=== @verax-ai/$p ==="
             npm publish "./release-tarballs/verax-ai-$p-$v.tgz" --provenance --access public --ignore-scripts
           done

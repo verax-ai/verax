@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import {
   elevatedPreloadRefusal,
   moduleSearchDirs,
-  runInstall,
   veraxCodeDirectories,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -35,7 +35,7 @@ function freePort(): Promise<number> {
   });
 }
 
-async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string) => string }) {
+async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string) => string; layout?: typeof winLayout }) {
   const asked: string[] = [];
   const err: string[] = [];
   const code = await runInstall(["install", "--port", String(await freePort())], {
@@ -49,7 +49,7 @@ async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string)
     windowsMachineRoots: { programData: "C:\\ProgramData", programFiles: "C:\\Program Files" },
     elevated: () => true,
     codeProbe: () => false,
-    layout: winLayout,
+    layout: opts.layout ?? winLayout,
     moduleDirExists: (dir) => opts.moduleDirs.some((d) => d.toLowerCase() === dir.toLowerCase()),
     exec: (_argv, stdin) => {
       if (stdin && stdin.startsWith("[")) {
@@ -109,6 +109,27 @@ describe("module search directories are trust-checked", () => {
     // The remedy is that directory, not another Node.
     assert.match(planted.err, /Module directory C:\\node_modules .*Remove it/);
     assert.doesNotMatch(planted.err, /install Node for all users/);
+  });
+
+  it("does not judge what a stopped install left in its own code directory, and still judges the one above it", async () => {
+    const own = "C:\\Program Files\\Verax\\node_modules";
+    const above = "C:\\Program Files\\node_modules";
+    // ProgramData is made untrusted so the install stops at the trust check either way.
+    const left = await installWith({
+      moduleDirs: [own],
+      sddlFor: (file) => ([own.toLowerCase(), "c:\\programdata"].includes(file.toLowerCase()) ? plantedSddl : adminSddl),
+    });
+    assert.notEqual(left.code, 0, left.err);
+    assert.equal(left.asked.includes(own.toLowerCase()), false, left.asked.join("\n"));
+    assert.doesNotMatch(left.err, /node_modules/);
+    const planted = await installWith({
+      moduleDirs: [own, above],
+      sddlFor: (file) => (file.toLowerCase() === above.toLowerCase() ? plantedSddl : adminSddl),
+      // Node and npm on another drive: this directory is above the code directory only.
+      layout: { ...winLayout, execPath: "D:\\nodejs\\node.exe", npmCli: "D:\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" },
+    });
+    assert.notEqual(planted.code, 0, planted.err);
+    assert.ok(planted.err.includes(`Module directory ${above} can be changed`), planted.err);
   });
 
   it("does not ask about a node_modules that is not on disk", async () => {

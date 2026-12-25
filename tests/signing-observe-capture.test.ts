@@ -303,7 +303,7 @@ describe("signing observe capture", () => {
       assert.ok(signed, "init-local jwt was not observed");
       assert.equal(signed.product, true);
       assert.equal(signed.owner?.path, "packages/body/src/init-local.ts");
-      assert.equal(signed.owner?.line, 276);
+      assert.equal(signed.owner?.line, 237);
       assert.equal(signed.owner?.column, 6);
       assert.ok(signed.frames.some((frame) => frame.path === "packages/body/src/init-local.ts"));
     } finally {

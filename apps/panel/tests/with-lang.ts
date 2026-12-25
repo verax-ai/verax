@@ -16,3 +16,14 @@ export function setLang(lang: Lang): void {
   url.searchParams.set("lang", lang);
   window.history.replaceState({}, "", url);
 }
+
+/**
+ * Open the page on one tab, as an address that names it does. The panel opens
+ * on the overview; a test about the records says that the records are what it
+ * looks at.
+ */
+export function openAt(tab: "overview" | "records" | "box" | "status"): void {
+  const url = new URL(window.location.href);
+  url.searchParams.set("tab", tab);
+  window.history.replaceState({}, "", url);
+}

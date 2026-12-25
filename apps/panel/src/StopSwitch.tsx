@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { NO_ANSWER, NOT_SENT } from "./approve-ceremony.ts";
 import { panelCopy, readLang } from "./copy.ts";
 import { fillCopy } from "./fill.ts";
 
@@ -41,9 +42,14 @@ export function StopSwitch({
   const copy = panelCopy();
   const [asking, setAsking] = useState(false);
   const [sending, setSending] = useState(false);
-  const [said, setSaid] = useState<string | null>(null);
+  // What was said of a press holds for the state it was made in. The next state speaks for itself.
+  const [heard, setHeard] = useState<{ text: string; halted: boolean } | null>(null);
+
+  if (heard !== null && state !== null && heard.halted !== state.halted) setHeard(null);
 
   if (state === null) return null;
+  const said = heard?.text ?? null;
+  const setSaid = (text: string | null) => setHeard(text === null ? null : { text, halted: state.halted });
 
   const press = (action: () => Promise<SwitchOutcome>) => {
     setSending(true);
@@ -52,7 +58,10 @@ export function StopSwitch({
       (out) => {
         setSending(false);
         setAsking(false);
-        if (!out.ok) setSaid(fillCopy(copy["stop.failed"], { reason: out.error }));
+        if (out.ok) return;
+        if (out.error === NOT_SENT) setSaid(copy["stop.notSent"]);
+        else if (out.error === NO_ANSWER) setSaid(copy["stop.noAnswer"]);
+        else setSaid(fillCopy(copy["stop.failed"], { reason: out.error }));
       },
       (err: unknown) => {
         setSending(false);

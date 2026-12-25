@@ -505,6 +505,9 @@ function classifyCanonicalJson(obj: Record<string, unknown>, context: ClassifyCo
     return classifyExtractBody(obj, context);
   }
   if (obj.action === "start" && obj.v === 2) return { recordType: "start-row", how: "bytes", reason: null };
+  if (obj.type === "verax.panel-identity.v1" && typeof obj.nonce === "string" && typeof obj.origin === "string") {
+    return { recordType: "panel-identity", how: "bytes", reason: null };
+  }
   return { recordType: null, how: "unclassified", reason: "canonical-json-unknown" };
 }
 

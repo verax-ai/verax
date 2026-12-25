@@ -10,9 +10,15 @@ function byRef(actions: readonly RailAction[], ref: string | null | undefined): 
   return actions.find((a) => a.record.claims.ref === ref) ?? null;
 }
 
+const isHeld = (action: RailAction): boolean => action.record.claims.decision === "defer";
+
+/** A refused retry names the held call too. What answers it is a yes, or its time running out. */
+const isAnswer = ({ record: { claims } }: RailAction): boolean => claims.decision === "allow" || claims.reasonCode === "expired";
+
 /**
- * Pair a defer with its operator resolution from the ledger itself:
- * approval.allowRef, inputs.approver.resolves, or a shared requestHash.
+ * Pair a defer with its operator resolution from what the ledger itself says:
+ * approval.allowRef or inputs.approver.resolves. The arguments' hash is the
+ * same for every call that asks for the same thing, so it pairs nothing.
  * Contest can refine this; it is not required to see both records.
  */
 export function pairFromLedger(
@@ -22,33 +28,16 @@ export function pairFromLedger(
 ): DecisionPair {
   if (!selected) return { defer: null, resolution: null };
   const ref = selected.record.claims.ref;
-  const requestHash = selected.record.claims.requestHash;
-  const ownResolves = selected.inputs?.approver?.resolves;
-
-  if (selected.record.claims.decision === "defer" && ref) {
-    const snap = [...approvals].reverse().find((p) => p.ref === ref);
-    const resolution =
-      byRef(actions, snap?.allowRef) ??
-      actions.find((a) => a.inputs?.approver?.resolves === ref) ??
-      (typeof requestHash === "string"
-        ? actions.find((a) => a.record.claims.ref !== ref && a.record.claims.requestHash === requestHash)
-        : null) ??
-      null;
-    return { defer: selected, resolution };
-  }
-
-  const fromApprover = byRef(actions, ownResolves);
-  if (fromApprover) return { defer: fromApprover, resolution: selected };
-
-  const snap = approvals.find((p) => p.allowRef && p.allowRef === ref);
-  if (snap) return { defer: byRef(actions, snap.ref), resolution: selected };
-
-  if (typeof requestHash === "string") {
-    const defer = actions.find(
-      (a) => a.record.claims.decision === "defer" && a.record.claims.requestHash === requestHash,
-    );
-    if (defer) return { defer, resolution: selected };
-  }
-
-  return { defer: null, resolution: null };
+  const defer = isHeld(selected)
+    ? selected
+    : (byRef(actions, selected.inputs?.approver?.resolves) ?? byRef(actions, approvals.find((p) => p.allowRef && p.allowRef === ref)?.ref));
+  // A refusal can name a call that a rule let through. That one was never held.
+  if (!defer || !isHeld(defer)) return { defer: null, resolution: null };
+  if (defer !== selected && isAnswer(selected)) return { defer, resolution: selected };
+  const held = defer.record.claims.ref;
+  const answer =
+    byRef(actions, [...approvals].reverse().find((p) => p.ref === held)?.allowRef) ??
+    actions.find((a) => a.inputs?.approver?.resolves === held && isAnswer(a)) ??
+    null;
+  return { defer, resolution: answer };
 }

@@ -1,11 +1,12 @@
 import type { Copy } from "../copy.ts";
 import { readLang, type Lang } from "../lang.ts";
 import { formatMinor } from "./money.ts";
+import { shownText } from "./shown-text.ts";
 import type { ReconcileCardReport } from "../ReconcileCard.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 
 export type SpendFields = {
-  amount: string;
+  money: string;
   payee: string;
   approver: string;
   statement: string;
@@ -57,23 +58,25 @@ export function spendFields(
   // even when the unsigned copies still carry a number. Rows from before
   // that check keep the copies on the snapshot.
   const shown = snap ? shownSpend(snap) : null;
-  const money = shown ? formatMinor(shown.amount, shown.currency, lang) : null;
-  const amount =
-    money !== null ? copy["spend.amount"].replace("{amount}", money) : copy["spend.amount.unmeasured"];
+  const sum = shown ? formatMinor(shown.amount, shown.currency, lang) : null;
+  const money = sum !== null ? copy["spend.amount"].replace("{amount}", sum) : copy["spend.amount.unmeasured"];
   const payee =
     shown && shown.payee !== undefined
-      ? copy["spend.payee"].replace("{payee}", String(shown.payee))
+      ? copy["spend.payee"].replace("{payee}", () => shownText(shown.payee))
       : copy["spend.payee.unmeasured"];
   const approverId = action.inputs?.approver?.id;
   const via = action.inputs?.approver?.via;
+  // A refusal names what closed the held call where an approval names who said yes.
   const approver =
-    typeof approverId === "string" && approverId !== ""
+    action.record.claims.decision === "deny"
+      ? copy["spend.approver.none"]
+      : typeof approverId === "string" && approverId !== ""
       ? copy["spend.approver"]
           .replace("{id}", approverId)
           .replace("{via}", typeof via === "string" && via !== "" ? via : copy["unmeasured"])
       : copy["spend.approver.unmeasured"];
   return {
-    amount,
+    money,
     payee,
     approver,
     statement: statementLine(copy, action, reconcile),
