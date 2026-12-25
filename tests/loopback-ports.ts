@@ -49,3 +49,10 @@ export async function freePort(...besides: number[]): Promise<number> {
   }
   throw new Error("no port is free on both loopbacks");
 }
+
+/** That many of them, all different. */
+export async function freePorts(count: number): Promise<number[]> {
+  const ports: number[] = [];
+  while (ports.length < count) ports.push(await freePort(...ports));
+  return ports;
+}

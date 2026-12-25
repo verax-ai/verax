@@ -11,7 +11,7 @@ import { listen } from "../packages/body/src/server.ts";
 import { elevatedRunner, refusedAsElevated } from "./elevated-refusal.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 import { privateTempDir } from "./private-temp.ts";
-import { freePort } from "./loopback-ports.ts";
+import { freePorts } from "./loopback-ports.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "packages", "body", "src", "cli.ts");
@@ -106,7 +106,7 @@ describe("verax desktop CLI", () => {
     async () => {
       const stateDir = privateTempDir("verax-desktop-");
       const pidPath = join(stateDir, "fake-browser.pid");
-      const [issuerPort, bodyPort, panelPort] = [await freePort(), await freePort(), await freePort()];
+      const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {
@@ -241,7 +241,7 @@ describe("verax desktop CLI", () => {
         tlsTerminated: false,
       });
       const bodyPort = (server.address() as { port: number }).port;
-      const [issuerPort, panelPort] = [await freePort(), await freePort()];
+      const [issuerPort, panelPort] = (await freePorts(2)) as [number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {
@@ -318,7 +318,7 @@ describe("verax desktop CLI", () => {
         policyFile,
         tlsTerminated: false,
       });
-      const [issuerPort, wrongBodyPort, panelPort] = [await freePort(), await freePort(), await freePort()];
+      const [issuerPort, wrongBodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {
@@ -371,7 +371,7 @@ describe("verax desktop CLI", () => {
     { timeout: 180_000 },
     async () => {
       const stateDir = privateTempDir("verax-desktop-early-");
-      const [issuerPort, bodyPort, panelPort] = [await freePort(), await freePort(), await freePort()];
+      const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {

@@ -24,7 +24,7 @@ import {
   type DesktopHooks,
 } from "../src/desktop.ts";
 import { CREDENTIALS_FILE } from "../src/operator-credentials.ts";
-import { freePort } from "../../../tests/loopback-ports.ts";
+import { freePort, freePorts } from "../../../tests/loopback-ports.ts";
 
 /** What the spawn hook hands back; named through the hook so this file does not import the process module. */
 type SpawnedChild = ReturnType<NonNullable<DesktopHooks["spawn"]>>;
@@ -62,9 +62,7 @@ function deadPid(): number {
  */
 describe("verax desktop and a lock on the state directory", () => {
   it("refuses when the lock names the body port and the listener is that pid", async () => {
-    const port = await freePort();
-    const issuerPort = await freePort();
-    const panelPort = await freePort();
+    const [port, issuerPort, panelPort] = (await freePorts(3)) as [number, number, number];
     const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-desktop-mode-")));
     if (process.platform !== "win32") chmodSync(dir, 0o700);
     writeFileSync(
@@ -467,9 +465,7 @@ describe("verax desktop code paths", () => {
   it("prints a fix line when launched code is writable by someone else", async () => {
     const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-desktop-fix-")));
     if (process.platform !== "win32") chmodSync(dir, 0o700);
-    const issuerPort = await freePort();
-    const bodyPort = await freePort();
-    const panelPort = await freePort();
+    const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
     const sid = "S-1-5-21-1";
     const err: string[] = [];
     let spawned = false;
@@ -597,7 +593,7 @@ describe("verax desktop body launch", () => {
     let bodyEnv: NodeJS.ProcessEnv | undefined;
     const sid = "S-1-5-21-1";
     try {
-      const [issuerPort, bodyPort, panelPort] = [await freePort(), await freePort(), await freePort()];
+      const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const code = await runDesktop(
         { stateDir: dir, issuerPort, bodyPort, panelPort, browser: "fake-browser.mjs" },
         (line) => err.push(line),
