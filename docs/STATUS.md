@@ -1725,10 +1725,12 @@ record of that refusal could not be read again: from then on `verax verify` answ
 `NOT VERIFIED` for that ledger. No tool ran, no other record was changed, and each of the
 others still verifies.
 
-A name of more than 1,024 bytes in UTF-8 is now refused as `tool-name-too-long`. The
-record says that word in place of the name, and its `requestHash` still covers the name.
-The body also reads every record back before it writes it, and does not write one its own
-reader would refuse: such a call does not run and gets an error.
+A name of more than 1,024 bytes in UTF-8 is now refused as `tool-name-too-long`, unless
+something that is looked at earlier, such as the halt switch, has already refused the call
+under its own word. In each of these cases the record says `tool-name-too-long` in place
+of the name, and its `requestHash` still covers the name. Before a signed decision record
+is written, the body also checks that its own reader can decode it, and does not write one
+it cannot: such a call does not run and gets an error.
 
 A ledger that already holds such a record stays `NOT VERIFIED`; no version repairs it,
 because that would mean writing a signed row again. `verax verify` now says beside that
