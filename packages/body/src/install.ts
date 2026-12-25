@@ -4545,6 +4545,8 @@ function tailFile(file: string, n: number): string | null {
 }
 
 const NPM_FAIL_TAIL = 80;
+/** How often `npm audit signatures` is asked before its refusal stands. */
+const AUDIT_TRIES = 3;
 
 /** Last `n` lines. A trailing newline is kept and does not count as an extra line. */
 function cappedTail(text: string, n: number): string {
@@ -5674,7 +5676,13 @@ async function execute(
         io.stderr.write(`${outside}\n`);
         return finish(EX_CONFIG);
       }
-      const ran = call(resolved, step.stdin, step.env, step.cwd);
+      let ran = call(resolved, step.stdin, step.env, step.cwd);
+      // npm says "invalid attestation" of whatever kept it from checking one, a lost connection as well.
+      // A package that was changed fails every time, so asking again lets none of them through.
+      for (let asked = 1; asked < AUDIT_TRIES && ran.status !== 0 && isNpmArgv(resolved) && resolved.includes("signatures"); asked += 1) {
+        io.stderr.write(`npm could not confirm every signature; asking again (${asked + 1} of ${AUDIT_TRIES})\n`);
+        ran = call(resolved, step.stdin, step.env, step.cwd);
+      }
       if (powershellScriptStep(resolved, step.stdin)) {
         const failed = (ran.status ?? 1) !== 0 || stderrHasErrorMark(ran.stderr ?? "");
         if (failed && !step.optional) {

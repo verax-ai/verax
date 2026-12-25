@@ -629,6 +629,38 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     }
   });
 
+  it("asks npm again when it could not check a signature, and never installs without a clean answer", async () => {
+    const on = await windowsInstall();
+    const install = ["install", "--port", String(on.port), "--no-panel"];
+    try {
+      for (const bad of [3, 2, 1]) {
+        const asked: string[] = [];
+        const done = await on.run(install, {
+          fails: (command) => {
+            asked.push(command);
+            return command.includes("signatures") && asked.filter((one) => one.includes("signatures")).length <= bad;
+          },
+        });
+        const audits = asked.filter((one) => one.includes("signatures"));
+        assert.equal(done.code, bad === 3 ? 1 : 0, done.err);
+        // The same question each time, and the packages are not fetched again for it.
+        assert.deepEqual([audits.length, new Set(audits).size], [Math.min(bad + 1, 3), 1], done.err);
+        assert.equal(asked.filter((one) => one.includes("--omit=dev")).length, 1);
+        assert.equal(done.err.match(/npm could not confirm every signature; asking again \(\d of 3\)/g)?.length, Math.min(bad, 2), done.err);
+        if (bad === 3) {
+          assert.match(done.err, /npm exit 1/);
+          assert.deepEqual([existsSync(on.codeDir), existsSync(join(on.data, "Verax")), on.account.exists], [false, false, false]);
+          continue;
+        }
+        on.stop();
+        for (const dir of [join(on.data, "Verax"), on.codeDir]) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        on.account.exists = false;
+      }
+    } finally {
+      await on.close();
+    }
+  });
+
   it("a first install that failed at any step can be typed again", async () => {
     const on = await windowsInstall();
     const install = ["install", "--port", String(on.port), "--no-panel"];
@@ -642,7 +674,9 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         for (const dir of [join(on.data, "Verax"), on.codeDir]) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         on.account.exists = false;
         let n = 0;
-        const failed = await on.run(install, { fails: () => n++ === i, healthTimeoutMs: 1_500 });
+        const audit = step.includes("signatures");
+        const failed = await on.run(install, { fails: (command) => n++ === i || (audit && command.includes("signatures")), healthTimeoutMs: 1_500 });
+        if (audit) assert.equal(failed.code, 1, failed.err);
         if (failed.code === 0) continue;
         on.stop();
         // A scanner's own copy of a file that was just removed can be there at that moment.
@@ -752,9 +786,9 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       held = false;
       const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
         fails: (command) => {
-          if (held || !command.includes("audit")) return false;
+          if (!command.includes("audit")) return false;
+          if (!held) hold(join(on.codeDir, "scanned"), 1_500);
           held = true;
-          hold(join(on.codeDir, "scanned"), 1_500);
           return true;
         },
       });
@@ -920,9 +954,9 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         let put = false;
         const failed = await on.run(install, {
           fails: (command) => {
-            if (put || !command.includes(when)) return false;
+            if (!command.includes(when)) return false;
+            if (!put) writeFileSync(theirs, "theirs");
             put = true;
-            writeFileSync(theirs, "theirs");
             return when === "audit";
           },
         });

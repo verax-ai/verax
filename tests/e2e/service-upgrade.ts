@@ -129,7 +129,15 @@ if (existsSync(cli)) veraxOk("uninstall");
 
 // The service as it was, with something of each kind in it.
 adminCopy(from === "pr" ? packed : [`@verax-ai/body@${from}`]);
-veraxOk("install", ...(from === "pr" ? ["--from-tarballs", tarballs] : []), "--port", String(PORT), "--operator-door", DOOR);
+const first = ["install", ...(from === "pr" ? ["--from-tarballs", tarballs] : []), "--port", String(PORT), "--operator-door", DOOR];
+// 0.13.1 asks npm for the attestations once, and npm calls one invalid whatever kept it from checking it. Later versions ask again themselves.
+let done = verax(...first);
+for (let tries = 1; tries < 3 && from !== "pr" && done.text.includes("invalid attestation"); tries += 1) {
+  console.log(done.text);
+  done = verax(...first);
+}
+console.log(`$ verax ${first.join(" ")}\n${done.text}`);
+assert.equal(done.status, 0, `verax ${first.join(" ")} ended with ${done.status}`);
 await answers();
 await put("before");
 await has("before");
