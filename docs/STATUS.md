@@ -1928,6 +1928,7 @@ write them out of the matrix.
 | model-incident | Ed25519 | classic only | model-pin |
 | scitt-signed-statement | Ed25519 | classic only | scrapi-issuer-chain |
 | anchor-receipt | Ed25519 | classic only | anchor-service-or-scrapi |
+| panel-identity | Ed25519 | classic only | panel-identity |
 | inventory-synthetic-decision | Ed25519 | classic only | inventory-self-test |
 | inventory-synthetic-checkpoint | Ed25519 | classic only | inventory-self-test |
 | inventory-synthetic-effect-extract | Ed25519 | classic only | inventory-self-test |
