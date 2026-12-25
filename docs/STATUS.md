@@ -661,10 +661,12 @@ path on Linux, `sudo stat -f '%u %Su'` on macOS. Do the same for the directories
 - It has the name of another account, or you cannot rule out that another account had
   the number for a time: that account could read the keys and change the records, the
   rules and the settings. Do not use any of these directories again. Keep them as
-  evidence, with the owner and the times they have now: move each into a directory that
-  only root can enter, on the same disk. For the state directory that is
-  `sudo mkdir -m 700 /var/lib/verax-old` and `sudo mv /var/lib/verax /var/lib/verax-old/`
-  on Linux; on macOS the same beside it, in `/Library/Application Support`. Then install
+  evidence. Note their owner, rights and times first (`sudo stat` with the path). Then
+  move each into a new directory that only root can enter, on the same filesystem, and
+  look that it arrived. For the state directory on Linux: `sudo mkdir -m 700
+  /var/lib/verax-old` and `sudo mv /var/lib/verax /var/lib/verax-old/`. On macOS the
+  state directory is `/Library/Application Support/Verax/state`, and the new one can
+  stand in `/Library/Application Support`. Then install
   without them, which makes new keys. Tell whoever verifies your records that the old
   keys are not to be trusted from the time of that uninstall. Replace the passwords and
   tokens that `verax.env` and the files it names held, and do not copy old settings
