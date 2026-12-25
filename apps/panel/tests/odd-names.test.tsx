@@ -13,6 +13,8 @@ import { openAt, setLang } from "./with-lang.ts";
  */
 const odd = (name: string): string => `${name}\u202e\u200bx`;
 const RAW_ANYWHERE = /[\u202e\u200b]/;
+/** What the escape of an escape looks like: a second backslash. */
+const TWICE = "\\\\u202e";
 
 const actions: RailAction[] = loadDemoActions("en").map((a) => ({
   ...a,
@@ -50,6 +52,21 @@ const readings: Readings = {
   sawEmpty: false,
 };
 
+const Page = () => (
+  <Observatory
+    actions={actions}
+    status="ok"
+    demo={false}
+    health={{ ok: true, decisions: actions.length }}
+    readings={readings}
+    nowMs={nowMs}
+    pending={pending}
+    agents={agents}
+    canApprove
+    onApprove={vi.fn()}
+  />
+);
+
 /** The page and the black box, which draws into a shadow root of its own. */
 const roots = (): (HTMLElement | ShadowRoot)[] => [
   document.body,
@@ -68,6 +85,11 @@ function said(): string {
     .join("\n");
 }
 
+const expectWrittenOutOnce = (): void => {
+  expect(said()).not.toMatch(RAW_ANYWHERE);
+  expect(said()).not.toContain(TWICE);
+};
+
 const buttons = (): HTMLButtonElement[] =>
   roots().flatMap((root) => [
     ...root.querySelectorAll<HTMLButtonElement>(root === document.body ? ".obs-main button, .obs-detail button" : "button"),
@@ -83,28 +105,15 @@ describe("names an agent, a tool or an approver chose", () => {
       it(`are written out on ${tab} (${lang}), whichever row is open`, () => {
         setLang(lang);
         openAt(tab);
-        render(
-          <Observatory
-            actions={actions}
-            status="ok"
-            demo={false}
-            health={{ ok: true, decisions: actions.length }}
-            readings={readings}
-            nowMs={nowMs}
-            pending={pending}
-            agents={agents}
-            canApprove
-            onApprove={vi.fn()}
-          />,
-        );
+        render(<Page />);
         expect(said()).toContain("\\u202e\\u200bx");
-        expect(said()).not.toMatch(RAW_ANYWHERE);
+        expectWrittenOutOnce();
         // Opening a row, a mark or a group draws names the closed page does not hold.
         for (let i = 0; i < buttons().length && i < 60; i += 1) {
           const button = buttons()[i]!;
           if (button.disabled) continue;
           fireEvent.click(button);
-          expect(said()).not.toMatch(RAW_ANYWHERE);
+          expectWrittenOutOnce();
         }
       });
     }
@@ -114,6 +123,28 @@ describe("names an agent, a tool or an approver chose", () => {
     setLang("en");
     render(<StopSwitch state={halted} canResume onHalt={vi.fn()} onResume={vi.fn()} />);
     expect(said()).toContain("op\\u202e\\u200bx");
-    expect(said()).not.toMatch(RAW_ANYWHERE);
+    expectWrittenOutOnce();
+  });
+
+  it("stay whole in the record filter: a choice holds the name itself and finds its rows", () => {
+    setLang("en");
+    openAt("records");
+    render(<Page />);
+    const rows = (): number => document.querySelectorAll(".record-row").length;
+    const [agent, tool] = document.querySelectorAll<HTMLSelectElement>('[data-testid="records-filter"] select');
+    for (const [select, nameOf] of [
+      [agent!, (a: RailAction) => a.inputs?.principal.brain],
+      [tool!, (a: RailAction) => a.record.claims.subject],
+    ] as const) {
+      const names = new Set(actions.map(nameOf).filter((name) => name !== undefined && RAW_ANYWHERE.test(name)));
+      expect(names.size).toBeGreaterThan(0);
+      for (const name of names) {
+        fireEvent.change(select, { target: { value: name } });
+        expect(select.value).toBe(name);
+        expect(rows()).toBe(actions.filter((a) => nameOf(a) === name).length);
+      }
+      fireEvent.change(select, { target: { value: "" } });
+      expect(rows()).toBe(actions.length);
+    }
   });
 });
