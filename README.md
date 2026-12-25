@@ -592,8 +592,8 @@ true.
   decide, and warns for an acknowledgement. Doctor does not open `verax.env`
   unless the flag names it. `verax init --local`, and `verax install` in
   your own account, do not write `VERAX_INSTALLED` and only warn; at attach
-  that warning is one line on stderr. The probe shows that the downstream refuses an unauthenticated
-  `initialize` identical to the one Verax sends. It cannot check where else
+  that warning is one line on stderr. The probe shows that the downstream refuses these three
+  requests when they come without a credential. It cannot check where else
   the downstream's own credential is stored.
 
 ### Watch for silence

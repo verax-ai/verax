@@ -278,19 +278,17 @@ type WitnessKeyPair = { privateKeyPem: string; publicKeyPem: string };
 
 /** Both files read, both written, or null when only one of them exists. */
 function loadOrCreatePair(priv: string, pub: string): WitnessKeyPair | null {
+  if (!existsSync(priv) && !existsSync(pub)) {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const created = {
+      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    };
+    if (writeNewKeys([[priv, created.privateKeyPem], [pub, created.publicKeyPem]])) return created;
+  }
   return existsSync(priv) && existsSync(pub)
     ? { privateKeyPem: readFileSync(priv, "utf8"), publicKeyPem: readFileSync(pub, "utf8") }
-    : existsSync(priv) || existsSync(pub)
-      ? null
-      : (() => {
-          const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-          const created = {
-            publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-            privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-          };
-          writeNewKeys([[priv, created.privateKeyPem], [pub, created.publicKeyPem]]);
-          return created;
-        })();
+    : null;
 }
 
 /** The checkpoint key: it signs checkpoints and is the key anchoring registers. */

@@ -930,8 +930,8 @@ guarded `initialize` and no other method was attached. The call has a made-up
 tool name, `verax-credential-probe-no-such-tool`, so that it runs nothing. A
 child that wants a session first and answers 400 or 404 to these two was
 attached up to 0.13.1 and is undecided now: let it, or the proxy before it,
-answer 401 or 403 to every request without the credential. `verax doctor
---env-file` says so before an upgrade is started. `"unauthenticated":
+answer 401 or 403 to every request without the credential. The `verax doctor
+--env-file` of 0.14.0 says so before an upgrade is started. `"unauthenticated":
 "acknowledged"` is the only way to attach it anyway, and that field is part
 of the pin. An administrator's `verax install` writes `VERAX_INSTALLED=1` into
 `verax.env`.
@@ -1323,6 +1323,14 @@ whatever passed that port on to the door: the body does not start while
 something else holds it. To keep a proxy in front of the door, use an HTTPS
 origin, which is read as before.
 
+**With a downstream over HTTP that has headers in its pin,** run
+`verax doctor --env-file <verax.env>` of 0.14.0 while the older body still runs.
+0.13.1 sent such a child one request without its credential, the `initialize`;
+0.14.0 also sends a `tools/list` and a `tools/call`, and an installed body does
+not start unless each is answered with 401 or 403. Where doctor reports
+`downstream-http-credential-undecided` or `downstream-http-credential-required`,
+change the child, or the proxy before it, first.
+
 **With `VERAX_OPERATOR_PANEL_PORT` set,** the first passkey enrolled at the
 panel is the body's first registered operator, as one enrolled at the door is.
 From then on `POST /api/approve` and `POST /api/resume` on the main listener ask
@@ -1600,8 +1608,9 @@ such a start had left half written (the lock, the policy snapshot, the copy of a
 downstream manifest, a key in a directory of its own) kept it from starting until
 a person took the file away, and a start row that was cut short made `verify`
 fail; it goes to `starts.jsonl.torn` at the next start.
-A body that is told to stop while it is still starting finishes the start and
-closes what it opened. Up to 0.13.1 it could end with its lock file in place,
+
+A body under `verax serve` that is told to stop while it is still starting
+finishes the start and closes what it opened. Up to 0.13.1 it could end with its lock file in place,
 and the next start asked for `verax unlock`.
 
 ## Ledger lines with a repeated member name — since 0.14.0

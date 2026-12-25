@@ -40,6 +40,43 @@ function onDiskFor<T>(writes: number, run: () => T): T {
 }
 const full = { code: "ENOSPC" };
 
+/** Runs `other` once, right after the first `call` that `at` picks, and gives what `then` makes of it. */
+function rightAfter<T>(call: "openSync" | "closeSync", at: (arg: unknown) => boolean, other: () => void, run: () => T): T {
+  const real = fs[call] as (...args: unknown[]) => unknown;
+  let done = false;
+  (fs as unknown as Record<string, unknown>)[call] = (...args: unknown[]) => {
+    const out = real(...args);
+    if (!done && at(args[0])) {
+      done = true;
+      other();
+    }
+    return out;
+  };
+  syncBuiltinESMExports();
+  try {
+    return run();
+  } finally {
+    (fs as unknown as Record<string, unknown>)[call] = real;
+    syncBuiltinESMExports();
+    assert.ok(done, `${call} was never asked there`);
+  }
+}
+
+const names = ["record.private.pem", "record.public.pem", "effect.private.pem", "effect.public.pem"] as const;
+
+/** Runs `other` once, just before the first file is written. */
+function onceBefore<T>(other: () => void, run: () => T): T {
+  const real = fs.writeFileSync;
+  fs.writeFileSync = ((...args: Parameters<typeof real>) => {
+    fs.writeFileSync = real;
+    syncBuiltinESMExports();
+    other();
+    return real(...args);
+  }) as typeof fs.writeFileSync;
+  syncBuiltinESMExports();
+  return run();
+}
+
 describe("a file that a full disk cut short", () => {
   it("a set of keys is made whole or not at all, also in a directory of its own", () => {
     for (let writes = 0; writes < 4; writes += 1) {
@@ -56,6 +93,40 @@ describe("a file that a full disk cut short", () => {
       assert.deepEqual(readdirSync(join(state, "keys")), [], `after ${writes} files`);
       assert.deepEqual(loadOrCreateWitnessKeys(state), loadOrCreateWitnessKeys(state));
     }
+  });
+
+  it("a start that stands still for longer than another one waits takes no key of that one away", () => {
+    const inHand = (state: string) => names.map((name) => readFileSync(join(state, "keys", name), "utf8"));
+    // Its first key is there, and the other start finishes the set.
+    const late = join(home, "late");
+    let other: ReturnType<typeof loadOrCreateSigners> | undefined;
+    const own = rightAfter("closeSync", () => true, () => (other = loadOrCreateSigners(late)), () => loadOrCreateSigners(late));
+    assert.deepEqual(own, other);
+    assert.deepEqual(loadOrCreateSigners(late), other);
+    // Its first file is there and empty, the other start makes a set of its own, and then the disk is full.
+    const empty = join(home, "empty");
+    let before: string[] = [];
+    assert.throws(
+      () =>
+        rightAfter(
+          "openSync",
+          (path) => String(path).endsWith(names[0]),
+          () => {
+            loadOrCreateSigners(empty);
+            before = inHand(empty);
+          },
+          () => onDiskFor(3 + 4, () => loadOrCreateSigners(empty)),
+        ),
+      full,
+    );
+    assert.deepEqual(inHand(empty), before);
+    assert.deepEqual(readdirSync(join(empty, "keys")).sort(), [...names].sort());
+    // Two witnesses: the second one has its pair before the first one makes a file.
+    const witness = join(home, "witness-two");
+    let theirs: ReturnType<typeof loadOrCreateWitnessKeys> | undefined;
+    const mine = onceBefore(() => (theirs = loadOrCreateWitnessKeys(witness)), () => loadOrCreateWitnessKeys(witness));
+    assert.deepEqual(mine, theirs);
+    assert.deepEqual(readdirSync(join(witness, "keys")).sort(), ["witness.private.pem", "witness.public.pem"]);
   });
 
   it("the copy of a downstream manifest is finished, and one with other bytes is still refused", () => {

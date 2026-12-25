@@ -1,7 +1,7 @@
-import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
+import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { writeFileAtomic } from "./atomic-write.ts";
+import { onceLetGo, renameWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
 
 export type KeyPair = { privateKeyPem: string; publicKeyPem: string };
@@ -49,21 +49,27 @@ function writePemAtomic(path: string, pem: string): void {
 }
 
 /**
- * Makes the files of a new set of keys, or none of them. A set that is short of a file is refused
- * at every later start, so what a full disk stopped is taken away again, the newest file first.
- * `made` holds the files that are this call's own.
+ * Makes a new set of keys. All but its first file are written under other names before one of the set is
+ * there, so a full disk leaves none. The first file says whose set it is: false when another start made
+ * it, or finished it since. What stands under its own name is never taken away again here: another start
+ * may be using it by then.
  */
-export function writeNewKeys(files: readonly (readonly [path: string, pem: string])[], made: string[] = []): void {
+export function writeNewKeys([first, ...rest]: readonly [KeyFile, ...KeyFile[]]): boolean {
+  const aside = rest.map(([path]) => `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
   try {
-    for (const [path, pem] of files) {
-      writePemAtomic(path, pem);
-      made.push(path);
+    rest.forEach(([, pem], at) => writeFileSync(aside[at]!, pem, { encoding: "utf8", mode: 0o600, flag: "wx" }));
+    if (!writePemFirst(...first)) return false;
+    for (const [at, [path]] of rest.entries()) {
+      if (existsSync(path)) return false;
+      renameWhenLetGo(aside[at]!, path);
     }
-  } catch (err) {
-    for (const path of made.reverse()) rmSync(path, { force: true });
-    throw err;
+    return true;
+  } finally {
+    for (const tmp of aside) onceLetGo(() => rmSync(tmp, { force: true }));
   }
 }
+
+type KeyFile = readonly [path: string, pem: string];
 
 /** False when the file is there already. Of two processes that make it at once, one is told true. */
 function writePemFirst(path: string, pem: string): boolean {
@@ -74,18 +80,18 @@ function writePemFirst(path: string, pem: string): boolean {
     if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
     throw err;
   }
+  let mine = false;
   try {
-    try {
-      writeFileSync(fd, pem, { encoding: "utf8" });
-    } finally {
-      closeSync(fd);
-    }
+    writeFileSync(fd, pem, { encoding: "utf8" });
+    return true;
   } catch (err) {
-    // This call made the file. Half a key on a full disk would have to be taken away by hand.
-    unlinkSync(path);
+    // Half a key on a full disk would have to be taken away by hand. A start that waited for it may have put its own there.
+    mine = fstatSync(fd, { bigint: true }).ino === statSync(path, { bigint: true, throwIfNoEntry: false })?.ino;
     throw err;
+  } finally {
+    closeSync(fd);
+    if (mine) onceLetGo(() => unlinkSync(path));
   }
-  return true;
 }
 
 /** How long a start waits for the keys another start is writing. It writes four small files. */
@@ -196,9 +202,14 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
       ? (() => {
           const record = pair();
           const effect = pair();
-          if (!writePemFirst(recPriv, record.privateKeyPem)) return null;
-          writeNewKeys([[recPub, record.publicKeyPem], [effPriv, effect.privateKeyPem], [effPub, effect.publicKeyPem]], [recPriv]);
-          return { recordSigner: record, effectSigner: effect };
+          return writeNewKeys([
+            [recPriv, record.privateKeyPem],
+            [recPub, record.publicKeyPem],
+            [effPriv, effect.privateKeyPem],
+            [effPub, effect.publicKeyPem],
+          ])
+            ? { recordSigner: record, effectSigner: effect }
+            : null;
         })()
       : null;
   const until = performance.now() + KEYS_WAIT_MS;
