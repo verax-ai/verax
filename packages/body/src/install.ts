@@ -2691,7 +2691,7 @@ const WINDOWS_SERVICE_SID_COMMAND = psPrefixed(
 /** As the one above, but an account that is not there is an answer and not a failure. */
 const WINDOWS_SERVICE_SID_OR_NONE_COMMAND = psPrefixed(
   ["Microsoft.PowerShell.LocalAccounts"],
-  "$sid = 'none'; foreach ($user in Get-LocalUser) { if ($user.Name -eq 'verax-svc') { $sid = $user.SID.Value } }; $sid",
+  "$ErrorActionPreference = 'Stop'; $sid = 'none'; foreach ($user in Get-LocalUser) { if ($user.Name -eq 'verax-svc') { $sid = $user.SID.Value } }; $sid",
 );
 
 function profileImagePathCommand(sid: string): string {

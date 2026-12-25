@@ -48,7 +48,7 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "revoke-control",
-    writers: ["packages/proxy/src/revoke-sync.ts:215"],
+    writers: ["packages/proxy/src/revoke-sync.ts:214"],
     hasResultOf: false,
   },
   {

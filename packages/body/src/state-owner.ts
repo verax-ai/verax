@@ -47,9 +47,10 @@ export function becomeOwner(sys: AccountSys, uid: number, gid: number): string |
   if (!sys.setgroups || !sys.setgid || !sys.setuid || !sys.getuid || !sys.getgid) return "cannot-change-account";
   try {
     try {
-      if (!sys.initgroups) throw new Error("no initgroups");
-      sys.initgroups(uid, gid);
-    } catch {
+      if (sys.initgroups) sys.initgroups(uid, gid);
+      else sys.setgroups([gid]);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ERR_UNKNOWN_CREDENTIAL") throw err;
       sys.setgroups([gid]);
     }
     sys.setgid(gid);

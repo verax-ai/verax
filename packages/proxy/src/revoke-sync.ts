@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 import type { SignedDecisionRecord } from "@cedulon/core";
 
-import { ledgerLineVerdict } from "./ledger-lines.ts";
+import { revokedIdOf } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
 import type { PolicyHashOf } from "./signing-profile.ts";
 import type { DecisionInputs, InputsLog, RevokeInput } from "./types.ts";
@@ -147,8 +147,8 @@ function readListed(stateDir: string, warned: Set<string>): { rows: Listed[]; le
   for (let i = 0; i < lines.length; i += 1) {
     const line = (lines[i] ?? "").replace(/\r$/, "");
     if (line.trim() === "") continue;
-    const row = ledgerLineVerdict(line) === "leave-out" ? null : namedRow(line);
-    if (row === null) {
+    const jti = revokedIdOf(line);
+    if (jti === null) {
       leftOut = true;
       const warnKey = `${i + 1}:${line}`;
       if (!warned.has(warnKey)) {
@@ -157,22 +157,21 @@ function readListed(stateDir: string, warned: Set<string>): { rows: Listed[]; le
       }
       continue;
     }
-    if (row.jti.length > MAX_JTI) continue;
+    if (jti.length > MAX_JTI) {
+      // The body refuses this token all the same. Only its record is missing, and that is said.
+      const warnKey = `${i + 1}:${line}`;
+      if (!warned.has(warnKey)) {
+        warned.add(warnKey);
+        process.stderr.write(`verax-proxy: revoke not recorded ${REVOKED}:${i + 1}: the id is longer than ${MAX_JTI} characters\n`);
+      }
+      continue;
+    }
+    const row = JSON.parse(line) as { by?: unknown; atMs?: unknown };
     const named = typeof row.by === "string" && row.by !== "" && row.by.length <= MAX_BY;
     const atMs = typeof row.atMs === "number" && Number.isFinite(row.atMs) ? row.atMs : null;
-    out.push({ jti: row.jti, by: named ? (row.by as string) : "unknown", via: named ? "http" : "file", atMs });
+    out.push({ jti, by: named ? (row.by as string) : "unknown", via: named ? "http" : "file", atMs });
   }
   return { rows: out, leftOut };
-}
-
-/** The row of a line that names a token, or null. */
-function namedRow(line: string): { jti: string; by?: unknown; atMs?: unknown } | null {
-  try {
-    const row = JSON.parse(line) as { jti?: unknown } | null;
-    return typeof row?.jti === "string" && row.jti !== "" ? (row as { jti: string }) : null;
-  } catch {
-    return null;
-  }
 }
 
 async function replay(opts: {

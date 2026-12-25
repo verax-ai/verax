@@ -543,6 +543,15 @@ describe("state logs leave out a repeated member name", () => {
       const namedJti = jwtJti(named);
       const otherJti = jwtJti(other);
       assert.equal(namedJti !== "" && otherJti !== "" && namedJti !== otherJti, true);
+      for (const line of [`{"jit":"${namedJti}"}`, `["${namedJti}"]`, "null", "{torn"]) {
+        writeFileSync(join(stateDir, "revoked-jti.jsonl"), `${line}\n`);
+        const refused = await fetch(`${origin}/revoke`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${other}` },
+          body: JSON.stringify({ jti: "should-not-write" }),
+        });
+        assert.equal(refused.status, 401, line);
+      }
       writeFileSync(join(stateDir, "revoked-jti.jsonl"), `{"jti":"other","jti":"${namedJti}"}\n`);
       const namedRevoke = await fetch(`${origin}/revoke`, {
         method: "POST",

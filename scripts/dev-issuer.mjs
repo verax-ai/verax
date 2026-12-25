@@ -17,7 +17,7 @@ import {
   updateCounter,
 } from "../packages/body/src/operator-credentials.ts";
 import { readRpConfig } from "../packages/body/src/rp-config.ts";
-import { ledgerLineVerdict } from "../packages/proxy/src/ledger-lines.ts";
+import { revokedIdOf } from "../packages/proxy/src/ledger-lines.ts";
 import { payloadTooLarge, readIssuerBody as readBody } from "./issuer-body.mjs";
 import { collectVendorEsm, readVendorFile } from "./vendor-allow.mjs";
 import { watchDesktopParent } from "../packages/body/src/desktop-parent.ts";
@@ -347,16 +347,11 @@ function bearerJtiRevoked(jti) {
     return true;
   }
   for (const line of text.split("\n")) {
-    if (line === "") continue;
-    // A repeated member name may name any jti. Every bearer is refused, as
-    // the body's switch refuses every token while such a line is in the file.
-    if (ledgerLineVerdict(line) === "leave-out") return true;
-    try {
-      const row = JSON.parse(line);
-      if (row && row.jti === jti) return true;
-    } catch {
-      // A torn line does not grant the role.
-    }
+    if (line.trim() === "") continue;
+    // A line that names no token may have been meant for any. Every bearer is
+    // refused, as the body refuses every token while such a line is in the file.
+    const named = revokedIdOf(line);
+    if (named === null || named === jti) return true;
   }
   return false;
 }
@@ -375,7 +370,7 @@ async function bearerRevokeRole(req) {
     const jti = typeof payload.jti === "string" ? payload.jti : "";
     if (bearerJtiRevoked(jti)) return { role: "none", sub: "" };
     const scope = typeof payload.scope === "string" ? payload.scope : "";
-    const parts = scope.split(/\s+/).filter((part) => part !== "");
+    const parts = scope.split(" ");
     const sub = typeof payload.sub === "string" && payload.sub !== "" ? payload.sub : "unknown";
     return { role: parts.includes("verax:approve") ? "operator" : "agent", sub };
   } catch {

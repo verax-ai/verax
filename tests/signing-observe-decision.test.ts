@@ -409,7 +409,7 @@ describe("signing observe decision writers", () => {
           ["packages/proxy/src/approvals.ts:831", "approval-model-refusal"],
           ["packages/proxy/src/control-sync.ts:502", "halt-resume-control"],
           ["packages/proxy/src/operator-removal-sync.ts:187", "operator-removal-decision"],
-          ["packages/proxy/src/revoke-sync.ts:215", "revoke-control"],
+          ["packages/proxy/src/revoke-sync.ts:214", "revoke-control"],
           ["packages/proxy/src/session-taint.ts:335", "taint-clear-decision"],
         ];
         for (const [writer, recordType] of expected) {

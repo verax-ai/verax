@@ -1798,9 +1798,10 @@ no record.
   half a character becomes U+FFFD and a number past the range `null`. One that cannot be
   repaired, or has no `content`, is withheld as `result-unrecordable:<ref>`. The effect says
   in each case that the tool ran, and its `resultHash` covers the repaired or withheld
-  answer. Where a policy for results then changes that answer, `returnedHash` covers what the
-  agent got, as it does for every other answer.
-- An error a tool throws is repaired for the record alone. The caller gets it as it was.
+  answer. Where a policy for results then changes that answer and its record is written,
+  `returnedHash` covers what the agent got.
+- An error a tool throws is repaired for the record alone. The caller gets it as it was,
+  unless a policy for results changes it.
 
 While a canary is active, one call with a value nested 80,000 levels deep, about 160 KB, also
 kept the body from answering anyone for 41 seconds, because the search for the canary copied
@@ -1809,7 +1810,8 @@ about the largest body the door takes. A canary found past 32 levels is recorded
 `arguments` without the path.
 
 A claim of the token itself with half a character in it still leaves no record; the call does
-not run. A ledger that already holds an allow without its effect stays `NOT VERIFIED`.
+not run. A ledger that already holds such an allow without its effect, more than 300 seconds
+older than its newest record, stays `NOT VERIFIED`.
 
 Guards: `unrecordable`, `canary-depth`.
 
@@ -1818,8 +1820,8 @@ Guards: `unrecordable`, `canary-depth`.
 `verax halt`, `resume`, `unlock`, `approve`, `taint clear`, `canary`, `memory rehead` and
 `memory reattest`, and the halt that `verax watch` makes, write as the account that owns
 the state directory, with the groups that account has. Root becomes that account before the
-command writes, and the record names the account the command was started as, which is `root`
-under `sudo`; a halt by `verax watch` names `verax-watch`. `verax operator` already did.
+command writes. Where a command's record names who typed it, that is the account it was
+started as, which is `root` under `sudo`; a halt by `verax watch` names `verax-watch`. `verax operator` already did.
 Root stays root in a directory of its own. A body that runs as root in a directory of another account, as in a
 container with a directory of the host, needs `VERAX_ROOT_BODY=1` before these commands;
 without it they stop with `EACCES` at the body's files, and `halt` stops the body and says
@@ -2403,6 +2405,10 @@ development issuer's `POST /revoke` answers 401 to every bearer with a
 non-empty string jti. An escaped repeated `jti` is left out the same
 way. After the left-out line is gone, a jti that is no longer in the
 file is recorded as `unrevoke`.
+
+An id of more than 256 characters is refused by the body like any other, but no
+`token-revoked` record is written for it. The sync says so once on stderr:
+`verax-proxy: revoke not recorded revoked-jti.jsonl:<line>`.
 
 A JSON line in `taint-clear.jsonl` that repeats a member name clears
 nothing. The clear sync writes

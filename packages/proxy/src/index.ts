@@ -19,6 +19,7 @@ export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 // repeated member name the same way the proxy's do, and count it.
 export {
   ledgerLineVerdict,
+  revokedIdOf,
   readLedgerLines,
   readLines,
   repeatedMemberDocument,

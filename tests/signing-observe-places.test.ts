@@ -36,7 +36,7 @@ const PINNED_WRITER_SITES = [
   "packages/proxy/src/operator-removal-sync.ts:187",
   "packages/proxy/src/proxy.ts:428",
   "packages/proxy/src/proxy.ts:438",
-  "packages/proxy/src/revoke-sync.ts:215",
+  "packages/proxy/src/revoke-sync.ts:214",
   "packages/proxy/src/session-taint.ts:335",
 ] as const;
 
@@ -63,7 +63,7 @@ const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/proxy/src/proxy.ts", line: 438, enclosing: "writeRecord", kind: "writer" },
   { file: "packages/proxy/src/proxy.ts", line: 911, enclosing: "syncControlRecords", kind: "declaration" },
   { file: "packages/proxy/src/proxy.ts", line: 911, enclosing: "syncControlRecords", kind: "forwarding" },
-  { file: "packages/proxy/src/revoke-sync.ts", line: 215, enclosing: "writeRevoke", kind: "writer" },
+  { file: "packages/proxy/src/revoke-sync.ts", line: 214, enclosing: "writeRevoke", kind: "writer" },
   { file: "packages/proxy/src/session-taint.ts", line: 335, enclosing: "applyTaintClearFile", kind: "writer" },
   { file: "packages/proxy/src/types.ts", line: 197, enclosing: "Ledger", kind: "declaration" },
 ];

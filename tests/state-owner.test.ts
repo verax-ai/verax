@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, describe, it, type TestContext } from "node:test";
@@ -43,7 +43,7 @@ function root(owners: Record<string, Owner>, stuck?: "setgroups" | "setuid" | "s
       ...(named
         ? {
             initgroups: (of: number, extra: number) => {
-              if (!named.includes(of)) throw new Error("ERR_UNKNOWN_CREDENTIAL");
+              if (!named.includes(of)) throw Object.assign(new Error("unknown"), { code: "ERR_UNKNOWN_CREDENTIAL" });
               step("initgroups", `${of} ${extra}`);
             },
           }
@@ -76,6 +76,16 @@ describe("a command in a state directory of another account", () => {
     const nameless = root({ [basename(dir)]: service }, undefined, [1]);
     assert.equal(actAsOwner(dir, nameless.sys), null);
     assert.deepEqual(nameless.calls, ["setgroups 997", "setgid 997", "setuid 998"]);
+  });
+
+  it("goes no further when the groups cannot be set, for whatever reason but a missing name", () => {
+    const dir = temp();
+    const as = root({ [basename(dir)]: service });
+    as.sys.initgroups = () => {
+      throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+    };
+    assert.equal(actAsOwner(dir, as.sys), "cannot-change-account");
+    assert.deepEqual(as.calls, []);
   });
 
   it("keeps no part of root when the directory's group is root's", () => {
@@ -217,6 +227,24 @@ describe("the canary file on Windows", () => {
     for (const silent of [{ list: null }, { service: null }, { service: "" }, { mine: null }]) {
       assert.equal(windows(silent), "unknown", JSON.stringify(silent));
     }
+  });
+
+  it("add and remove change nothing while Windows does not say whose directory it is", async (t: TestContext) => {
+    if (process.platform !== "win32") return t.skip("Windows access lists");
+    const dir = temp();
+    const canary = async (args: string[], whose: "own" | "unknown") => {
+      let said = "";
+      const write = (s: string) => (said += s);
+      return { code: await runCanary(args, { write }, { write }, {}, () => whose), said };
+    };
+    const unread = { code: 1, said: "canary: could not read who may use the state directory; nothing was changed\n" };
+    assert.deepEqual(await canary(["add", "--state", dir], "unknown"), unread);
+    assert.deepEqual(readdirSync(dir), []);
+    const added = await canary(["add", "--state", dir], "own");
+    assert.equal(added.code, 0, added.said);
+    const before = readFileSync(join(dir, "canaries.json"), "utf8");
+    assert.deepEqual(await canary(["remove", "--state", dir, added.said.split("\n")[0]!], "unknown"), unread);
+    assert.equal(readFileSync(join(dir, "canaries.json"), "utf8"), before);
   });
 
   it("a list counts as the service's only when each entry is a plain one for an account that belongs there", () => {

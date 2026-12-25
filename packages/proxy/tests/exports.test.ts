@@ -157,6 +157,7 @@ const ALLOWED = new Set([
   // a line with a repeated member name the same way and count it. The memory
   // store uses the same reader on a line and on one JSON file, and stops.
   "ledgerLineVerdict",
+  "revokedIdOf",
   "readLedgerLines",
   "readLines",
   "repeatedMemberDocument",

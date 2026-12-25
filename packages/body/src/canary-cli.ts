@@ -71,10 +71,10 @@ function resolveState(flags: Flags, env: NodeJS.ProcessEnv): string | { error: s
  * current user, Administrators and SYSTEM, as init --local does. Asked before the file is written;
  * null when Windows did not say whose directory it is.
  */
-function ownerOnlyFor(stateDir: string): (() => void) | null {
+function ownerOnlyFor(stateDir: string, whoseDir: typeof stateDirOfWin32): (() => void) | null {
   const path = join(stateDir, CANARY_FILE);
   if (process.platform !== "win32") return () => chmodSync(path, 0o600);
-  const whose = stateDirOfWin32(stateDir);
+  const whose = whoseDir(stateDir);
   if (whose === "unknown") return null;
   return () => {
     if (whose === "own") restrictToOwnerWin32(path);
@@ -110,6 +110,7 @@ export async function runCanary(
   stdout: { write(s: string): unknown },
   stderr: { write(s: string): unknown },
   env: NodeJS.ProcessEnv,
+  whoseDir = stateDirOfWin32,
 ): Promise<number> {
   const command = argv[0];
   if (command !== "add" && command !== "list" && command !== "remove" && command !== "plant") {
@@ -143,7 +144,7 @@ export async function runCanary(
         stderr.write("canary: shape must be api-key, bearer, password or card\n");
         return 64;
       }
-      const ownerOnly = ownerOnlyFor(state);
+      const ownerOnly = ownerOnlyFor(state, whoseDir);
       if (!ownerOnly) {
         stderr.write(ACCESS_UNREAD);
         return 1;
@@ -182,7 +183,7 @@ export async function runCanary(
         stderr.write(USAGE);
         return 64;
       }
-      const ownerOnly = ownerOnlyFor(state);
+      const ownerOnly = ownerOnlyFor(state, whoseDir);
       if (!ownerOnly) {
         stderr.write(ACCESS_UNREAD);
         return 1;

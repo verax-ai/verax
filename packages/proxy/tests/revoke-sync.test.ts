@@ -197,20 +197,28 @@ describe("token revocations in the ledger", () => {
     assert.equal(verified.control.windows, 1);
   });
 
-  it("R5 lines with no usable jti are not recorded and do not stop the sync", async () => {
+  it("R5 lines with no usable jti are not recorded and do not stop the sync", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "verax-revoke-r5-"));
     appendFileSync(join(dir, "revoked-jti.jsonl"), "{torn\n", "utf8");
     revokeLine(dir, { jti: "" });
     revokeLine(dir, { jti: "x".repeat(257) });
     revokeLine(dir, { jti: "ok-1", by: "y".repeat(300) });
     const { ledger, proxy } = open(dir);
+    const said = t.mock.method(process.stderr, "write", () => true);
     try {
       await proxy.syncControlRecords();
       assert.deepEqual(
         (await revokes(ledger, dir)).map((row) => [row.jti, row.by]),
         [["ok-1", "unknown"]],
       );
+      // An id no record can hold is one the body still refuses, so the missing record is said.
+      assert.deepEqual(said.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.includes("revoke")), [
+        "verax-proxy: revoke skipped revoked-jti.jsonl:1\n",
+        "verax-proxy: revoke skipped revoked-jti.jsonl:2\n",
+        "verax-proxy: revoke not recorded revoked-jti.jsonl:3: the id is longer than 256 characters\n",
+      ]);
     } finally {
+      said.mock.restore();
       ledger.close();
     }
   });
