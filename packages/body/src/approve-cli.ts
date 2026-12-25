@@ -3,7 +3,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-import { verifyDecisionRecord } from "@cedulon/core";
+import { verifyDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
 import {
   approvalDispatchArgs,
   approvePending,
@@ -182,6 +182,20 @@ export type ApproveHooks = {
   /** Machine ProgramData and Program Files. When omitted, approve reads HKLM. */
   windowsMachineRoots?: WindowsMachineRoots;
 };
+
+/** A line written before 0.8.0 has no inputsHash; the approval then reads it from the signed line. */
+function indexNamesHold(ledger: FileLedger, hold: SignedDecisionRecord): boolean {
+  const row = ledger.lookupByRef(hold.claims.ref);
+  return (
+    row !== null &&
+    row.decision === hold.claims.decision &&
+    row.requestHash === hold.claims.requestHash &&
+    row.subject === hold.claims.subject &&
+    row.policyHash === hold.claims.policyHash &&
+    row.timestampMs === hold.claims.timestampMs &&
+    (row.inputsHash === undefined || row.inputsHash === hold.claims.inputsHash)
+  );
+}
 
 export async function runApprove(
   argv: string[],
@@ -373,13 +387,21 @@ export async function runApprove(
   try {
     const approvals = approvalsLogFor(ledger);
     const decisions = await ledger.decisions();
-    const defer = decisions.find((d) => d.claims.ref === ref && d.claims.decision === "defer");
+    const named = decisions.filter((d) => d.claims.ref === ref);
+    const defer = named.find((d) => d.claims.decision === "defer");
     if (!defer) {
       writeErr("approve-unknown-ref\n");
       return 78;
     }
-    if (!verifyDecisionRecord(defer, recordPublicKeyPem)) {
+    // The approval goes by the ref's index row, which is not signed and names
+    // the last line of the ref. So no line of it may be another key's, and the
+    // row has to say what the signed hold says.
+    if (!named.every((record) => verifyDecisionRecord(record, recordPublicKeyPem))) {
       writeErr("approve-record-key-mismatch: the record key here did not sign this hold, so nothing was approved\n");
+      return 1;
+    }
+    if (!indexNamesHold(ledger, defer)) {
+      writeErr("approve-index-mismatch: index.jsonl does not say what the signed hold says, so nothing was approved\n");
       return 1;
     }
     const policy = policyForApprove(stateDir, defer.claims.policyHash, env, isElevated);

@@ -1,13 +1,13 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy, verifyLedger } from "@verax-ai/proxy";
+import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy, sha256Canonical, verifyLedger } from "@verax-ai/proxy";
 import { resolveApproveRef, runApprove } from "../packages/body/src/approve-cli.ts";
 import { defaultElevated } from "../packages/body/src/install.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
@@ -477,10 +477,10 @@ describe("verax approve CLI", () => {
       await ledger.close();
       return { dir, signers };
     };
-    const approve = async (dir: string, env: NodeJS.ProcessEnv = {}) => {
+    const approve = async (dir: string, env: NodeJS.ProcessEnv = {}, flags: string[] = []) => {
       const err: string[] = [];
       const code = await runApprove(
-        ["approve", dir, "d-spend"],
+        ["approve", ...flags, dir, "d-spend"],
         (s) => err.push(s),
         () => undefined,
         { isTTY: true, ask: async () => "100" },
@@ -527,6 +527,42 @@ describe("verax approve CLI", () => {
       const other = await approve(dir);
       assert.equal(other.code, 1);
       assert.match(other.err, /approve-record-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    /** The held call with another amount, as an edit of the unsigned approvals row would leave it. */
+    const raisedRow = (dir: string) => {
+      const row = loadApprovalsFromDir(dir).find((r) => r.ref === "d-spend")!;
+      const args = { ...row.args, amountMinor: 4000 };
+      return { ...row, args, requestHash: sha256Canonical({ name: row.subject, arguments: args }) };
+    };
+    const lastLine = (dir: string, file: string) => {
+      const lines = readFileSync(join(dir, file), "utf8").trim().split("\n");
+      return JSON.parse(lines.at(-1)!) as Record<string, unknown> & { claims: Record<string, unknown> };
+    };
+
+    it("refuses a second line of the ref that the record key did not sign", async () => {
+      const { dir } = await holdSpend();
+      const row = raisedRow(dir);
+      const forged = lastLine(dir, "decisions.jsonl");
+      forged.claims.requestHash = row.requestHash;
+      appendFileSync(join(dir, "decisions.jsonl"), `${JSON.stringify(forged)}\n`);
+      const index = lastLine(dir, "index.jsonl");
+      appendFileSync(join(dir, "index.jsonl"), `${JSON.stringify({ ...index, requestHash: row.requestHash })}\n`);
+      appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(row)}\n`);
+      const out = await approve(dir, {}, ["--from-script"]);
+      assert.equal(out.code, 1, out.err);
+      assert.match(out.err, /approve-record-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    it("refuses when the index row does not say what the signed hold says", async () => {
+      const { dir } = await holdSpend();
+      const index = lastLine(dir, "index.jsonl");
+      appendFileSync(join(dir, "index.jsonl"), `${JSON.stringify({ ...index, policyHash: "ab".repeat(32) })}\n`);
+      const out = await approve(dir, {}, ["--from-script"]);
+      assert.equal(out.code, 1, out.err);
+      assert.match(out.err, /approve-index-mismatch/);
       assert.equal(allows(dir), 0);
     });
 
