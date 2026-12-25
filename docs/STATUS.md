@@ -651,7 +651,10 @@ and the group, and writes the install marker beside the state directory
 before the code directory is removed. Then `verax install --force` installs over
 the kept state. `--force` reads `verax.env`: lines you added stay, and a `--port`
 or `--operator-door` you pass replaces only those settings, and `--panel-port` also
-closes an operator door at `http://localhost`, whose place the panel takes. With a new
+closes an operator door at `http://localhost`, whose place the panel takes. An
+`--operator-door`, also one with the address that is there already, takes a
+`VERAX_OPERATOR_BIND` away: an HTTPS door then listens at `127.0.0.1:8788`, so look at
+the proxy in front of it. With a new
 port the audience changes too, while it is the one that belongs to the old port, and the
 install's own issuer gets the paths its key set and token are written to. Any other
 setting keeps the value already in the file. An upgrade that does not come up and is
@@ -687,7 +690,9 @@ On Windows, `uninstall --keep-state` still removes the invoking account's
 
 `verax install` refuses a code directory that already exists, prints the two
 commands, and changes nothing. A flagless upgrade leaves the panel as the kept
-settings had it: shut stays shut. `--panel-port` opens it. `--no-panel` removes
+settings had it: shut stays shut. `--panel-port` opens it. Where the panel is shut and
+no door is set at `localhost`, the second of the printed commands has that flag in it:
+leave it out to keep the panel shut. `--no-panel` removes
 `panel.json` and `panel-identity.pem`. A first install that failed part of the
 way can be typed again. After one that was stopped, by a closed window or a
 power cut, the same command goes on, or names what comes first: `verax
@@ -1313,7 +1318,10 @@ upgrade slower on a large ledger.
 
 No file is converted and no row is rewritten. The record format is the one
 0.13.1 wrote. Keep a copy of the state directory, with its keys, from before
-the upgrade.
+the upgrade, and of the directories that `VERAX_KEYS_DIR` and
+`VERAX_MEMORY_HEAD_DIR` name, where they are set. Make it while the body is
+stopped: for an installed service that is between the two commands. An older state
+directory beside a newer signed memory head leaves memory closed.
 
 **With an operator door on `http://localhost`,** the port in
 `VERAX_OPERATOR_DOOR` is now the port the door itself listens on, on both
@@ -1344,7 +1352,8 @@ panel is the body's first registered operator, as one enrolled at the door is.
 From then on `POST /api/approve` and `POST /api/resume` on the main listener ask
 for a passkey where they took an unsigned request before, and a panel passkey is
 not one they take. Approve at the panel or with `verax approve`, or enrol a
-passkey without `--panel` for the main listener.
+passkey without `--panel` for the main listener, which needs `VERAX_RP_ID` and
+`VERAX_RP_ORIGINS` for it.
 
 **Without a separate witness** there is no order to follow. Stop the body,
 install 0.14.0, start the body. The repeated-member rules below still apply.
@@ -1365,7 +1374,8 @@ rows and checkpoints with one key. The 0.14.0 witness keeps that key for
 checkpoints and signs effect rows with `keys/witness-extract.private.pem`,
 which it makes on its first start. A `keys` directory the witness can only read has
 to hold that Ed25519 pair, `witness-extract.private.pem` and
-`witness-extract.public.pem`, before the upgrade. Two things follow for `verax verify` and
+`witness-extract.public.pem`, before the upgrade: a pair of its own, not the
+checkpoint key and not a key of the body. Two things follow for `verax verify` and
 `verax report`:
 
 - Rows under both keys. If you pin keys, give both, the old one twice:
