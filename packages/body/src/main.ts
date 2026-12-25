@@ -64,6 +64,17 @@ export async function main(
   // the process on it. The line is lost; the body is not stopped by that.
   process.stderr.on("error", () => {});
   watchDesktopParent({ env });
+  // From the first line on: a signal that arrives during the start would end
+  // the process where it stands, and a lock file it has made would stay. The
+  // start is let finish, and what it made is closed. A second signal does not wait.
+  let server: Server | undefined;
+  let stopAsked = false;
+  const shutdown = () => {
+    stopAsked = true;
+    server?.close(() => process.exit(0));
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
   const started = await startBody(env, argv).catch((err: NodeJS.ErrnoException & { address?: string; port?: number }): BodyStart => {
     // Code 1, as for any other failure that can pass: a service manager starts the body again.
     const again = (reason: string): BodyStart => ({ ok: false, code: 1, reason, drain: true });
@@ -79,7 +90,12 @@ export async function main(
     endProcess(started.code);
     return;
   }
-  const { server, config } = started;
+  const { config } = started;
+  server = started.server;
+  if (stopAsked) {
+    shutdown();
+    return;
+  }
   const addr = server.address();
   if (addr && typeof addr === "object") {
     process.stderr.write(`listening ${(addr as AddressInfo).address}:${(addr as AddressInfo).port}\n`);
@@ -96,11 +112,6 @@ export async function main(
       `operator panel ${panelAddr.address}:${panelAddr.port} for ${config.operatorPanel.origin}\n`,
     );
   }
-  const shutdown = () => {
-    server.close(() => process.exit(0));
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
 }
 
 const invoked = process.argv[1] && process.argv[1].replace(/\\/g, "/").endsWith("/main.ts");

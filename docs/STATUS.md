@@ -1595,6 +1595,9 @@ A body that finds no space on a disk at the start says that in one line too, and
 ends with code 1. It starts again when there is space. Up to 0.14.0 a lock file
 or a policy snapshot that such a start had left half written kept it from
 starting until a person took the file away.
+A body that is told to stop while it is still starting finishes the start and
+closes what it opened. Up to 0.14.0 it could end with its lock file in place,
+and the next start asked for `verax unlock`.
 
 ## Ledger lines with a repeated member name — since 0.14.0
 
