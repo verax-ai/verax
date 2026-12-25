@@ -990,7 +990,9 @@ for (const platform of ["linux", "darwin"] as const) {
         for (const [i, { step }] of kills.entries()) {
           kept();
           let n = 0;
-          on.before(() => (n++ === i ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
+          // npm is asked three times about the signatures; a step that failed is one that went on failing.
+          const audit = step.includes("audit signatures");
+          on.before((one) => (n++ === i || (audit && one.includes("audit signatures")) ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
           const stopped = await on.run("install", "--force");
           on.before();
           assert.ok(n > i, `never came to ${step}`);
@@ -1035,7 +1037,9 @@ for (const platform of ["linux", "darwin"] as const) {
         for (const [i, { step }] of kills.entries()) {
           kept();
           let n = 0;
-          on.before(() => (n++ === i ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
+          // npm is asked three times about the signatures; a step that failed is one that went on failing.
+          const audit = step.includes("audit signatures");
+          on.before((one) => (n++ === i || (audit && one.includes("audit signatures")) ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
           const stopped = await on.run("install", "--force");
           on.before();
           assert.ok(n > i, `never came to ${step}`);
@@ -1234,7 +1238,9 @@ for (const platform of ["linux", "darwin"] as const) {
         for (const [i, step] of steps.entries()) {
           bare();
           let n = 0;
-          on.before(() => (n++ === i ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
+          // npm is asked three times about the signatures; a step that failed is one that went on failing.
+          const audit = step.includes("audit signatures");
+          on.before((one) => (n++ === i || (audit && one.includes("audit signatures")) ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
           const failed = await on.run(...install);
           on.before();
           if (failed.code === 0) continue;
