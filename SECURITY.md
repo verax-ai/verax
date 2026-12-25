@@ -51,7 +51,7 @@ service, or anybody else's system.
 
 ### Thanks
 
-No valid report yet.
+- Levia: the probe of an HTTP downstream stopped at the first request. Fixed in 0.14.0.
 
 ## HTTP downstreams
 
