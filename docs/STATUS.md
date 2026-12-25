@@ -1647,6 +1647,8 @@ in that moment can still lose a `.torn` file that was new. A last line that is
 whole and lacks only its newline gets it. After such a
 crash 0.13.1 did not start when the line was an effect, and
 wrote the next record behind it when it was a decision or an inputs row.
+An unfinished line of `index.jsonl` is cut off without a `.torn` file: a start
+makes an index that falls short again from the records.
 
 The same holds for `memory-commits.jsonl`, when the signed memory head confirms
 every line before the last one. Up to 0.13.1 a line that was cut there closed
