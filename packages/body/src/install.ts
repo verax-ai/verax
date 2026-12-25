@@ -2915,11 +2915,12 @@ function unitText(nodeBin: string, cliBin: string, envFile: string, stateDir: st
   ].join("\n");
 }
 
+const UPGRADE_NOTES = "https://github.com/verax-ai/verax/blob/main/docs/STATUS.md#upgrading-an-installed-service";
 function namelessUidHint(dir: string, owner: string | undefined): string {
   if (owner !== undefined && /^[0-9]+$/.test(owner)) {
-    return `. If this directory is from a previous Verax, run chown -R root ${shQuoted(dir)}, then the same command`;
+    return `. If this directory is from a previous Verax and no other account has had its user number since, run chown -R root ${shQuoted(dir)}, then the same command. If one may have had it, read ${UPGRADE_NOTES} first`;
   }
-  return "";
+  return owner === undefined || owner === "" ? "" : `. If this directory is from a previous Verax, another account got its user number and could read its keys. Read ${UPGRADE_NOTES} first`;
 }
 
 function darwinRefuses(

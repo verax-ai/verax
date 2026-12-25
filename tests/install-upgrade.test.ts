@@ -1638,7 +1638,21 @@ describe("linux keep-state and leftovers", () => {
     });
     if (plan.ok) throw new Error("accepted a nameless owner");
     assert.match(plan.message, /not owned by root or verax/);
-    assert.match(plan.message, /chown -R root/);
+    assert.match(plan.message, /no other account has had its user number since, run chown -R root/);
+    assert.match(plan.message, /#upgrading-an-installed-service/);
+  });
+
+  it("a kept state directory that another account owns is not to be taken back, and the refusal says where to read", () => {
+    const plan = planInstall("linux", linuxEnv, {
+      ...linuxOpts,
+      force: true,
+      stateExists: true,
+      linuxState: { exists: true, symlink: false, owner: "somebody" },
+    });
+    if (plan.ok) throw new Error("accepted the directory of another account");
+    assert.match(plan.message, /another account got its user number and could read its keys/);
+    assert.match(plan.message, /#upgrading-an-installed-service/);
+    assert.doesNotMatch(plan.message, /chown/);
   });
 
   it("an account whose uid no longer matches the marker is not ours", () => {

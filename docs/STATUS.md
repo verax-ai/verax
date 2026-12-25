@@ -653,15 +653,20 @@ path on Linux, `sudo stat -f '%u %Su'` on macOS. Do the same for the directories
 `VERAX_KEYS_DIR` and `VERAX_MEMORY_HEAD_DIR` name, where they are set.
 
 - The number has no name (`UNKNOWN` on Linux, the number again on macOS), and you know
-  that no other account has had it since: give the directory to root, `sudo chown -R root`
-  with its path, and run `verax install --force` from the new copy.
+  that no other account has had it since: give the state directory to root,
+  `sudo chown -R root` with its path, and run `verax install --force` from the new copy.
+  The install gives only the state directory to the new account. With a separate
+  directory for the keys or the memory head, settle first how the new account gets to
+  it: a service that cannot read its keys does not start.
 - It has the name of another account, or you cannot rule out that another account had
   the number for a time: that account could read the keys and change the records, the
-  rules and the settings. Do not use the directory again. Give it to root, move it away
-  and keep it as evidence. Then install without it, which makes new keys. Tell whoever
-  verifies your records that the old keys are not to be trusted from the time of that
-  uninstall, and replace the passwords and tokens that `verax.env` and the files it
-  names held.
+  rules and the settings. Do not use any of these directories again. Move them, as they
+  are, into a directory that only root can enter, and keep them as evidence:
+  `sudo mkdir -m 700 /root/verax-old`, then `sudo mv` with the path. Then install without
+  them, which makes new keys. Tell whoever verifies your records that the old keys are
+  not to be trusted from the time of that uninstall. Replace the passwords and tokens
+  that `verax.env` and the files it names held, and do not copy old settings without
+  reading them.
 
 `verax uninstall --keep-state` stops the service and leaves the state directory.
 On Windows it keeps `verax-svc`. On Linux and macOS it keeps `verax` / `_verax`
