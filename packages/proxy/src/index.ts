@@ -38,6 +38,7 @@ export {
   approvalsLogFor,
   createApprovalBudgetGuard,
   enqueueApprovalCommand,
+  approvalRowsOf,
   loadApprovalsFromDir,
   loadApprovalLinesFromDir,
 } from "./approvals.ts";
@@ -112,8 +113,10 @@ export type {
   WitnessClass,
 } from "./types.ts";
 
-export { ledgerVerifyAcceptsKeyType, verifyLedger } from "./verify-ledger.ts";
+export { withLedgerCut } from "./ledger-cut.ts";
+export { ledgerVerifyAcceptsKeyType, readLedgerAtOneMoment, verifyLedger } from "./verify-ledger.ts";
 export type {
+  LedgerMoment,
   VerifyResult,
   VerifyOptions,
   VerifyTrust,

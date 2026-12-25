@@ -117,8 +117,8 @@
  */
 import { createHash, createPublicKey } from "node:crypto";
 import { samePublicKey, thirdPartyReceiptCoversRow } from "./third-party.ts";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 import {
   checkpointHash,
@@ -142,7 +142,8 @@ import type { SignedDecisionRecord } from "@cedulon/core";
 import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { effectExtractShapeRefusal, verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
 
-import { anchorEntryHash, readAnchors } from "./anchors.ts";
+import { anchorEntryHash, anchorsPath, readAnchors } from "./anchors.ts";
+import { withLedgerCut, type LedgerCut } from "./ledger-cut.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 import { sha256Canonical } from "./hash.ts";
@@ -151,11 +152,13 @@ import { readCheckpointStatement } from "./signed-statement.ts";
 import { verifyCcfReceipt, verifyReceipt } from "./transparency-receipt.ts";
 import {
   ledgerPiecePathProblem,
+  listPieceFiles,
   readLedgerManifest,
   requireLedgerPiecePath,
   indexPath,
   manifestPath,
   parseIndexText,
+  type PieceFiles,
 } from "./ledger-manifest.ts";
 
 export type VerifyTrust = {
@@ -400,6 +403,8 @@ export type VerifyOptions = {
    * non-negative integer accepts nothing.
    */
   legacyEpochsUntilMs?: number;
+  /** The moment to read, from `readLedgerAtOneMoment`. Without it `verifyLedger` finds one itself. */
+  cut?: LedgerMoment;
 };
 
 /**
@@ -445,6 +450,69 @@ function takePieceFile(dir: string, rel: string, problems: string[], read: boole
 }
 
 type LedgerFiles = { decisions: string[]; effects: string[]; inputs: string[] };
+
+/** A ledger as it was at one moment. */
+export type LedgerMoment = LedgerCut<{
+  /** The whole path of the ledger this is a moment of. */
+  directory: string;
+  files: LedgerFiles;
+  /** What was wrong with the list of the files. */
+  problems: readonly string[];
+  /** What `listPieceFiles` returned, or threw. */
+  pieces(): PieceFiles[];
+}>;
+
+/**
+ * Runs `read` on the ledger in `dir` as it was at one moment. What is said of
+ * a ledger by more than one reader is said of the same one only when each of
+ * them reads through the cut. `also` names files next to the ledger that are
+ * read with it; they may be symbolic links, a file of the ledger may not.
+ * `read` can run more than once, so it must not print. The cut does not
+ * outlive it: a ledger verified with one that is over is not verified.
+ */
+export function readLedgerAtOneMoment<R>(
+  dir: string,
+  read: (cut: LedgerMoment) => Promise<R>,
+  also: readonly string[] = [],
+): Promise<R> {
+  return withLedgerCut(() => {
+    const problems: string[] = [];
+    const files = ledgerFiles(dir, problems);
+    let pieces: PieceFiles[] = [];
+    let refused: unknown = null;
+    try {
+      pieces = listPieceFiles(dir);
+    } catch (err) {
+      refused = err;
+    }
+    return {
+      listed: {
+        directory: resolve(dir),
+        files,
+        problems,
+        pieces: () => {
+          if (refused !== null) throw refused;
+          return pieces;
+        },
+      },
+      key: [files, problems, pieces, String(refused)],
+      paths: [
+        // Oldest piece first: only the newest is still written to.
+        ...new Set([
+          ...pieces.flatMap((piece) => [piece.effects, piece.decisions, piece.inputs]),
+          ...files.effects,
+          ...files.decisions,
+          ...files.inputs,
+          ...also,
+          anchorsPath(dir),
+          checkpointsPath(dir),
+          indexPath(dir),
+        ]),
+      ],
+      follow: also,
+    };
+  }, read);
+}
 
 /**
  * Decision, effect and inputs files this directory holds, oldest piece first.
@@ -511,16 +579,15 @@ function pieceFiles(
  * A repeated member name is refused before parse (`json-duplicate-key`):
  * `JSON.parse` would keep the last value and drop the evidence.
  */
-function readJsonlEntries(path: string, problems: string[]): { line: number; value: unknown }[] {
+function readJsonlEntries(cut: LedgerMoment, path: string, problems: string[]): { line: number; value: unknown }[] {
   const out: { line: number; value: unknown }[] = [];
-  const link = symbolicLinkProblem(path);
-  if (link !== null) {
-    problems.push(link);
+  if (cut.link(path)) {
+    problems.push(`symbolic link: ${path}`);
     return out;
   }
   let text: string;
   try {
-    text = readFileSync(path, "utf8");
+    text = cut.text(path);
   } catch {
     problems.push(`unreadable file: ${path}`);
     return out;
@@ -542,8 +609,8 @@ function readJsonlEntries(path: string, problems: string[]): { line: number; val
   return out;
 }
 
-function readJsonl(path: string, problems: string[]): unknown[] {
-  return readJsonlEntries(path, problems).map((entry) => entry.value);
+function readJsonl(cut: LedgerMoment, path: string, problems: string[]): unknown[] {
+  return readJsonlEntries(cut, path, problems).map((entry) => entry.value);
 }
 
 type EffectOnDisk = {
@@ -1031,19 +1098,20 @@ function effectRefsInIndex(text: string): Set<string> {
  */
 function indexStatement(
   dir: string,
+  cut: LedgerMoment,
   decisionRefs: ReadonlySet<string>,
 ): { index: VerifyIndex; problems: string[]; effectRefs: Set<string> | null } {
   const indexFile = indexPath(dir);
-  const indexLink = symbolicLinkProblem(indexFile);
-  if (indexLink !== null) {
+  if (cut.link(indexFile)) {
+    const indexLink = `symbolic link: ${indexFile}`;
     return { index: { present: true, missing: 0, line: indexLink }, problems: [indexLink], effectRefs: null };
   }
-  if (!existsSync(indexFile)) {
+  if (!cut.exists(indexFile)) {
     return { index: { present: false, missing: 0, line: INDEX_NONE }, problems: [], effectRefs: null };
   }
   let text = "";
   try {
-    text = readFileSync(indexFile, "utf8");
+    text = cut.text(indexFile);
   } catch {
     const line = "index could not be read";
     return { index: { present: true, missing: 0, line }, problems: [line], effectRefs: null };
@@ -1100,9 +1168,9 @@ function spkiSha256(pem: string): string | null {
 }
 
 /** Keys the checkpoint rows carry. A checkpoint file that is a symbolic link is not read. */
-function checkpointKeysCarried(dir: string): string[] {
-  if (symbolicLinkProblem(checkpointsPath(dir)) !== null) return [];
-  return readCheckpointFile(dir).rows.map((row) => row.publicKeyPem).filter(isPublicKeyPem);
+function checkpointKeysCarried(dir: string, cut: LedgerMoment): string[] {
+  if (cut.link(checkpointsPath(dir))) return [];
+  return readCheckpointFile(dir, { cut }).rows.map((row) => row.publicKeyPem).filter(isPublicKeyPem);
 }
 
 /**
@@ -1385,13 +1453,14 @@ export function resultRecordIsMismatch(
 
 /** Decisions whose inputs say they are about a result, not a new allow. */
 function resultRecordMetaByRef(
+  cut: LedgerMoment,
   paths: readonly string[],
   records: readonly SignedDecisionRecord[],
   problems: string[],
 ): Map<string, ResultRecordMeta> {
   const rowsByRef = new Map<string, { hash: string; resultOf: string; resultClasses: unknown }[]>();
   for (const path of paths) {
-    for (const row of readJsonl(path, problems)) {
+    for (const row of readJsonl(cut, path, problems)) {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const { ref, inputs } = row as { ref?: unknown; inputs?: unknown };
       if (typeof ref !== "string" || inputs === null || typeof inputs !== "object" || Array.isArray(inputs)) {
@@ -1455,6 +1524,7 @@ function subjectMatchesNamedCall(subject: unknown, effectClass: string | undefin
 
 function tailStatement(
   dir: string,
+  cut: LedgerMoment,
   records: readonly SignedDecisionRecord[],
   checkpointPublicKeyPem: string,
   legacyEpochsUntilMs: number | undefined,
@@ -1468,19 +1538,18 @@ function tailStatement(
   attestedRows: SignedCheckpoint[];
 } {
   const checkpointFile = checkpointsPath(dir);
-  const checkpointLink = symbolicLinkProblem(checkpointFile);
-  if (checkpointLink !== null) {
+  if (cut.link(checkpointFile)) {
     const pinned = checkpointPublicKeyPem.trim();
     return {
       tail: { line: TAIL_NONE, checkpoint: null },
       checkpointTrust: checkpointTrustOf(pinned, null, 0),
-      problems: [checkpointLink],
+      problems: [`symbolic link: ${checkpointFile}`],
       conditions: [],
       verified: [],
       attestedRows: [],
     };
   }
-  const loaded = readCheckpointFile(dir);
+  const loaded = readCheckpointFile(dir, { cut });
   const rows = loaded.rows;
   const pinned = checkpointPublicKeyPem.trim();
   const taken = firstCheckpointKey(rows);
@@ -1691,12 +1760,13 @@ function requireAnchoredProblems(
 
 function anchorStatement(
   dir: string,
+  cut: LedgerMoment,
   checkpoints: readonly VerifiedCheckpoint[],
   keyPem: string,
   problems: string[],
   required: AnchorRequirement = null,
 ): VerifyAnchors {
-  const read = readAnchors(dir, { checkLines: true });
+  const read = readAnchors(dir, { checkLines: true, cut });
   if (!read.present) {
     problems.push(...requireAnchoredProblems(checkpoints, new Set(), required));
     return ANCHORS_NONE;
@@ -1789,13 +1859,14 @@ const INPUTS_UNCHECKED: VerifyInputs = { line: "inputs: not checked", matched: 0
  * any unused row under its ref, not the k-th.
  */
 function inputsStatement(
+  cut: LedgerMoment,
   paths: readonly string[],
   records: readonly SignedDecisionRecord[],
   problems: string[],
 ): VerifyInputs {
   const rowsByRef = new Map<string, string[]>();
   for (const path of paths) {
-    for (const row of readJsonl(path, problems)) {
+    for (const row of readJsonl(cut, path, problems)) {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const { ref, inputs } = row as { ref?: unknown; inputs?: unknown };
       if (typeof ref !== "string" || inputs === undefined) continue;
@@ -1842,12 +1913,13 @@ function inputsStatement(
 
 /** Models on the inputs row each record's `inputsHash` names. Rows are not reused. */
 function modelsFromInputs(
+  cut: LedgerMoment,
   paths: readonly string[],
   records: readonly SignedDecisionRecord[],
 ): NonNullable<VerifyResult["models"]> {
   const rowsByRef = new Map<string, { hash: string; model: NonNullable<VerifyResult["models"]>[number] }[]>();
   for (const path of paths) {
-    for (const row of readJsonl(path, [])) {
+    for (const row of readJsonl(cut, path, [])) {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
       const { ref, inputs } = row as { ref?: unknown; inputs?: unknown };
       if (typeof ref !== "string" || inputs === undefined) continue;
@@ -2118,20 +2190,27 @@ export function haltedBindsToSameAllow(
 
 export async function verifyLedger(dir: string, opts: VerifyOptions = {}): Promise<VerifyResult> {
   try {
-    return await verifyLedgerUnchecked(dir, opts);
+    const { cut } = opts;
+    if (cut) {
+      // What is said here is said of `dir`, so the files named with another ledger do not stand in for its own.
+      if (cut.listed.directory !== resolve(dir)) throw new Error(`the moment is one of another ledger, not of ${dir}`);
+      return await verifyLedgerUnchecked(dir, opts, cut);
+    }
+    return await readLedgerAtOneMoment(dir, (found) => verifyLedgerUnchecked(dir, opts, found));
   } catch (err) {
     const problem = err instanceof Error ? err.message : "ledger could not be read";
     return unreadableResult(dir, problem);
   }
 }
 
-async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Promise<VerifyResult> {
-  const problems: string[] = [];
-  const files = ledgerFiles(dir, problems);
+async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: LedgerMoment): Promise<VerifyResult> {
+  const files = cut.listed.files;
+  const problems: string[] = [...cut.listed.problems];
+  if (!cut.settled) problems.push("ledger-unsettled: the files kept changing while they were read, so no moment of this ledger was checked");
   const kararDosyalari = files.decisions;
   const records: SignedDecisionRecord[] = [];
   for (const path of kararDosyalari) {
-    for (const row of readJsonl(path, problems)) {
+    for (const row of readJsonl(cut, path, problems)) {
       if (!isDecisionRow(row)) {
         problems.push("record is not a decision");
         continue;
@@ -2146,8 +2225,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     problems.push("no decisions found: this directory holds no ledger to verify");
     noteEd25519(opts.publicKeyPem, problems);
     noteEd25519(opts.effectPublicKeyPem, problems);
-    const emptyIndex = indexStatement(dir, new Set());
-    const emptyTail = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs);
+    const emptyIndex = indexStatement(dir, cut, new Set());
+    const emptyTail = tailStatement(dir, cut, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs);
     const effectCompleteness = noteEffectCompleteness(emptyIndex.effectRefs, new Set(), problems);
     problems.push(...emptyIndex.problems, ...emptyTail.problems);
     if (opts.requireUnconditional && emptyTail.conditions.length > 0) {
@@ -2272,7 +2351,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   }
   const locatedEffects: { line: number; effect: EffectOnDisk }[] = [];
   for (const path of files.effects) {
-    for (const entry of readJsonlEntries(path, problems)) {
+    for (const entry of readJsonlEntries(cut, path, problems)) {
       const row = entry.value;
       if (!row || typeof row !== "object" || Array.isArray(row)) {
         problems.push("effect is not an effect row");
@@ -2292,10 +2371,10 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   const effectKeys = [effectKey, ...effectRows.filter(e => e.witnessClass === "self").map(e => e.receipt?.publicKeyPem)];
   // The checkpoint key is pinned or carried by checkpoint rows, the same two
   // places tailStatement takes it from.
-  const checkpointKeys = [opts.checkpointPublicKeyPem?.trim() ?? "", ...checkpointKeysCarried(dir)];
+  const checkpointKeys = [opts.checkpointPublicKeyPem?.trim() ?? "", ...checkpointKeysCarried(dir, cut)];
   // Read before the effect rows: a second witness key is taken from the rows
   // only when a checkpoint verified. Its problems keep their place below.
-  const tailed = tailStatement(dir, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs, attested);
+  const tailed = tailStatement(dir, cut, records, opts.checkpointPublicKeyPem ?? "", opts.legacyEpochsUntilMs, attested);
   const taken =
     pinnedWitness.length > 0
       ? NOTHING_TAKEN
@@ -2493,7 +2572,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     statements,
   );
 
-  const resultMeta = resultRecordMetaByRef(files.inputs, records, problems);
+  const resultMeta = resultRecordMetaByRef(cut, files.inputs, records, problems);
   const unbound = allowsWithoutEffect(
     attested,
     primarySeen,
@@ -2544,9 +2623,9 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
     }
   }
 
-  const indexed = indexStatement(dir, refler);
+  const indexed = indexStatement(dir, cut, refler);
   const effectCompleteness = noteEffectCompleteness(indexed.effectRefs, boundPrimaryRefs, problems);
-  const inputs = inputsStatement(files.inputs, records, problems);
+  const inputs = inputsStatement(cut, files.inputs, records, problems);
   problems.push(...indexed.problems, ...tailed.problems);
   const stated = controlStatement(records);
   problems.push(...stated.violations);
@@ -2556,6 +2635,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
   }
   const anchors = anchorStatement(
     dir,
+    cut,
     tailed.verified,
     anchorKeyPem,
     problems,
@@ -2581,7 +2661,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions = {}): Pro
 
   const ok =
     problems.length === 0 && signaturesInvalid === 0 && chainBreakAt === null && effectsOrphaned === 0;
-  const models = modelsFromInputs(files.inputs, records);
+  const models = modelsFromInputs(cut, files.inputs, records);
 
   return {
     ok,

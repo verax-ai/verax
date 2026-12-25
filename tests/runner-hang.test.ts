@@ -58,6 +58,16 @@ describe("a test file that does not exit", { timeout: 180_000 }, () => {
     assert.match(failure ?? "", /Timeout/);
   });
 
+  it("names the file whose tests passed and whose process did not end well", () => {
+    const ends = join(mkdtempSync(join(tmpdir(), "verax-runner-")), "ends-badly.fixture.ts");
+    writeFileSync(ends, `import { it } from "node:test";\nit("runner-passes-first", () => {});\nprocess.on("exit", () => { process.exitCode = 3; });\n`, "utf8");
+    const ran = run([ends]);
+    const out = `${ran.stdout}${ran.stderr}`;
+    assert.equal(ran.status, 1, out.slice(-1500));
+    assert.match(out, /^ok 1 - runner-passes-first|\u2714 runner-passes-first/m);
+    assert.ok(out.includes(`run-unit-tests: ${ends} ended with code 3`), out.slice(-1500));
+  });
+
   it("does not wipe an observe directory the parent run already owns", () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-observe-keep-"));
     mkdirSync(dir, { recursive: true });

@@ -28,12 +28,14 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { checkpointHash, type SignedCheckpoint } from "@cedulon/checkpoint";
 import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
 import {
+  approvalRowsOf,
   listPieceFiles,
-  loadApprovalsFromDir,
   readAnchors,
   terminalLines,
   terminalText,
   verifyLedger,
+  withLedgerCut,
+  type LedgerMoment,
   type VerifyResult,
 } from "@verax-ai/proxy";
 
@@ -47,7 +49,7 @@ import {
   readKeyFile,
   uniqueSortedSha256,
 } from "./reader-options.ts";
-import { completeVerify, EX_VERIFY_FAILED, verdictLine } from "./verify-cli.ts";
+import { completeVerify, EX_VERIFY_FAILED, readStateAtOneMoment, verdictLine } from "./verify-cli.ts";
 
 export const EX_USAGE = 64;
 /** Same code `verax verify` uses for an unreadable state directory. */
@@ -310,6 +312,7 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "ledger-manifest-invalid",
   "ledger-manifest-unreadable",
   "ledger-unreadable",
+  "ledger-unsettled",
   "manifest piece path leaves the ledger directory",
   "missing piece",
   "newest checkpoint names a record the ledger no longer holds",
@@ -405,10 +408,10 @@ type ApproverInputs = { approver?: { signature?: unknown; resolves?: unknown } }
 /** Inputs rows by ref, each with the hash a signed record's `inputsHash` must equal. */
 type InputsIndex = Map<string, { hash: string; inputs: ApproverInputs }[]>;
 
-function buildInputsIndex(dir: string): InputsIndex {
+function buildInputsIndex(dir: string, cut?: LedgerMoment): InputsIndex {
   const index: InputsIndex = new Map();
-  for (const piece of listPieceFiles(dir)) {
-    for (const line of readLines(piece.inputs)) {
+  for (const piece of cut ? cut.listed.pieces() : listPieceFiles(dir)) {
+    for (const line of readLines(piece.inputs, { cut })) {
       try {
         const doc = JSON.parse(line) as { ref?: unknown; inputs?: unknown };
         if (typeof doc.ref !== "string" || doc.inputs === undefined || doc.inputs === null) continue;
@@ -549,6 +552,7 @@ function ledgerOptsFromPins(pins: ReportVerifyPins) {
 export async function verifyLedgerForReport(
   dir: string,
   pins: ReportVerifyPins = {},
+  cut?: LedgerMoment,
 ): Promise<{
   result: VerifyResult;
   approval: ApprovalSignatureReport;
@@ -556,9 +560,10 @@ export async function verifyLedgerForReport(
   starts: { startKey: "pinned" | "in-ledger" | "none" };
   verdict: string;
 }> {
+  if (!cut) return readStateAtOneMoment(dir, (found) => verifyLedgerForReport(dir, pins, found));
   let result: VerifyResult;
   try {
-    result = await verifyLedger(dir, ledgerOptsFromPins(pins));
+    result = await verifyLedger(dir, { ...ledgerOptsFromPins(pins), cut });
   } catch (err) {
     const shell = failedVerifyShell(dir, classOfThrown(err, "ledger-unreadable"));
     return { ...shell, starts: { startKey: pins.publicKeyPem ? "pinned" : "none" } };
@@ -567,6 +572,7 @@ export async function verifyLedgerForReport(
   const completed = await completeVerify(dir, result, {
     requireSignedStarts: false,
     catchStartErrors: true,
+    cut,
     ...(pins.publicKeyPem ? { pinnedPublicKeyPem: pins.publicKeyPem } : {}),
     problemFromThrown: (err, fallback) => {
       const reportFallback =
@@ -653,8 +659,9 @@ export function countApprovalsFromSigned(
   all: readonly SignedDecisionRecord[],
   fromMs: number,
   toExclusive: number,
+  cut?: LedgerMoment,
 ): ApprovalCounts {
-  const index = buildInputsIndex(dir);
+  const index = buildInputsIndex(dir, cut);
 
   const deferRefCount = new Map<string, number>();
   for (const row of all) {
@@ -894,10 +901,23 @@ export async function buildPeriodReport(
   if (directoryAccess(dir) === "unreadable") {
     return withRecordedOptions(unverifiedReport(from, to, "state-unreadable"), pins, null);
   }
+  return readStateAtOneMoment(dir, (cut) => periodReportAt(cut, dir, from, to, fromMs, toExclusive, pins));
+}
+
+/** Every number of the report is read from the moment the verdict is about. */
+async function periodReportAt(
+  cut: LedgerMoment,
+  dir: string,
+  from: string,
+  to: string,
+  fromMs: number,
+  toExclusive: number,
+  pins: ReportVerifyPins,
+): Promise<PeriodReport> {
 
   let verified: Awaited<ReturnType<typeof verifyLedgerForReport>>;
   try {
-    verified = await verifyLedgerForReport(dir, pins);
+    verified = await verifyLedgerForReport(dir, pins, cut);
   } catch (err) {
     return withRecordedOptions(unverifiedReport(from, to, classOfThrown(err, "ledger-unreadable")), pins, null);
   }
@@ -905,10 +925,14 @@ export async function buildPeriodReport(
   const problemClasses = [...new Set(result.problems.map(problemClass))];
 
   // Candidate file only: a malformed line is noted, never counted, and never
-  // changes the verdict.
+  // changes the verdict. So it has a moment of its own.
   let unsignedApprovalsNote: string | null = null;
+  const candidates = join(dir, "approvals.jsonl");
   try {
-    loadApprovalsFromDir(dir);
+    await withLedgerCut(
+      () => ({ listed: null, key: null, paths: [candidates], follow: [candidates] }),
+      async (own) => (own.exists(candidates) ? approvalRowsOf(own.text(candidates)) : []),
+    );
   } catch {
     unsignedApprovalsNote = UNSIGNED_APPROVALS_NOTE;
   }
@@ -994,7 +1018,7 @@ export async function buildPeriodReport(
     unavailableReason: null,
   };
   try {
-    approvals = { ...countApprovalsFromSigned(dir, attested, fromMs, toExclusive), unavailableReason: null };
+    approvals = { ...countApprovalsFromSigned(dir, attested, fromMs, toExclusive, cut), unavailableReason: null };
   } catch (err) {
     approvals.unavailableReason = classOfThrown(err, "approvals-unreadable");
   }
@@ -1020,7 +1044,7 @@ export async function buildPeriodReport(
     anchorUnavailableReason: null,
   };
   try {
-    const anchorRows = readAnchors(dir, { checkLines: true }).rows;
+    const anchorRows = readAnchors(dir, { checkLines: true, cut }).rows;
     const inWindowRows = anchorRows.filter((r) => windowHashes.has(r.checkpointHash)).length;
     if (result.anchors.checked) {
       // An ok ledger has no failed receipt: every row verified.

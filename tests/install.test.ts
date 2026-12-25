@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -251,7 +251,15 @@ function stageRegistryInstall(argv: readonly string[], version: string): void {
   );
 }
 
-describe("verax install plan", () => {
+/**
+ * The tests here run real PowerShell in this thread, some for minutes on a hosted runner. A result is written only
+ * when the event loop turns, and scripts/run-unit-tests.ts takes six minutes without a word for a hang.
+ * On Node 22 a suite has the time limit of a single test, and with the loop turning it is held to it.
+ */
+afterEach(() => new Promise((resolve) => setTimeout(resolve, 5)));
+const ALL_OF_THEM = { timeout: 15 * 60_000 };
+
+describe("verax install plan", ALL_OF_THEM, () => {
   it("1 state ACL grants only verax-svc, Administrators, and SYSTEM, or verax mode 0700", () => {
     const win = okPlan("win32", winEnv, winOpts);
     const stateAcl = argvs(win.ops).filter((argv) => systemToolName(argv[0] ?? "") === "icacls" && argv[1] === win.stateDir && argv.includes("/grant:r"));
@@ -2954,7 +2962,7 @@ describe("verax install plan", () => {
   );
 });
 
-describe("verax uninstall", () => {
+describe("verax uninstall", ALL_OF_THEM, () => {
   const ioOf = (out: string[], err: string[]) => ({
     stdout: { write: (s: string) => out.push(s) },
     stderr: { write: (s: string) => err.push(s) },

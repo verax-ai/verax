@@ -13,7 +13,7 @@ import { createHash } from "node:crypto";
 
 import { canonical, type SignedDecisionRecord } from "@cedulon/core";
 import { listPieceFiles } from "@verax-ai/proxy";
-import type { ControlSignature } from "@verax-ai/proxy";
+import type { ControlSignature, LedgerMoment } from "@verax-ai/proxy";
 
 import {
   asAssertion,
@@ -168,18 +168,19 @@ function controlSignatureOf(value: unknown): ControlSignature | null {
  */
 export async function verifyControlSignatures(
   stateDir: string,
-  opts: { credentialsFile?: string } = {},
+  opts: { credentialsFile?: string; cut?: LedgerMoment } = {},
 ): Promise<ControlSignatureReport> {
   const pinned = typeof opts.credentialsFile === "string";
-  const credentials = readCredentialsAt(pinned ? opts.credentialsFile! : credentialsPath(stateDir));
+  const { cut } = opts;
+  const credentials = readCredentialsAt(pinned ? opts.credentialsFile! : credentialsPath(stateDir), cut);
   const trust = trustOf(pinned, credentials);
   const decisions: SignedDecisionRecord[] = [];
   const inputsByRef = new Map<string, Map<string, ControlOnDisk | null>>();
   const removalByRef = new Map<string, Map<string, string>>();
   let unreadLines = 0;
-  for (const piece of listPieceFiles(stateDir)) {
-    const decisionLines = readLedgerLines(piece.decisions);
-    const inputLines = readLedgerLines(piece.inputs);
+  for (const piece of cut ? cut.listed.pieces() : listPieceFiles(stateDir)) {
+    const decisionLines = readLedgerLines(piece.decisions, { cut });
+    const inputLines = readLedgerLines(piece.inputs, { cut });
     unreadLines += decisionLines.unread + inputLines.unread;
     for (const line of decisionLines.lines) {
       try {

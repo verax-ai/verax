@@ -1354,3 +1354,8 @@ export async function drainApprovalCommands(
     if (stopped) return;
   }
 }
+
+/** The rows of an approvals file already read, as `loadApprovalsFromDir` gives them. */
+export function approvalRowsOf(text: string): ApprovalRow[] {
+  return [...lastByRef(parseLines(text)).values()];
+}

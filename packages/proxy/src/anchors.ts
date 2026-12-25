@@ -17,6 +17,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { LedgerCut } from "./ledger-cut.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 
 export const ANCHORS_NAME = "checkpoint-anchors.jsonl";
@@ -104,18 +105,20 @@ function asRow(value: unknown): AnchorRow | null {
  * `checkLines` is for a reader that states a result: a line with a repeated
  * member name is then named `json-duplicate-key` and left out, as `verify`
  * names one in the other ledger files. The witness and `verax anchor` stop
- * before they use this read without the check.
+ * before they use this read without the check. With `cut` the file is read as
+ * it stood when the cut was taken.
  */
 export function readAnchors(
   dir: string,
-  opts: { checkLines?: boolean } = {},
+  opts: { checkLines?: boolean; cut?: LedgerCut<unknown> } = {},
 ): { present: boolean; rows: AnchorRow[]; problems: string[] } {
   const path = anchorsPath(dir);
-  if (!existsSync(path)) return { present: false, rows: [], problems: [] };
-  if (lstatSync(path).isSymbolicLink()) return { present: true, rows: [], problems: [`symbolic link: ${path}`] };
+  const { cut } = opts;
+  if (!(cut ? cut.exists(path) : existsSync(path))) return { present: false, rows: [], problems: [] };
+  if (cut ? cut.link(path) : lstatSync(path).isSymbolicLink()) return { present: true, rows: [], problems: [`symbolic link: ${path}`] };
   const rows: AnchorRow[] = [];
   const problems: string[] = [];
-  const lines = readFileSync(path, "utf8").split("\n");
+  const lines = (cut ? cut.text(path) : readFileSync(path, "utf8")).split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!.trim();
     if (line === "") continue;

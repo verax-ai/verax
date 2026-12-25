@@ -3,6 +3,7 @@ import { join, relative, resolve } from "node:path";
 import type { SignedCheckpoint } from "@cedulon/checkpoint";
 import { jsonDuplicateMemberName } from "@cedulon/core";
 
+import type { LedgerCut } from "./ledger-cut.ts";
 import { ledgerLineVerdict, repeatedMemberLine } from "./ledger-lines.ts";
 
 export function checkpointsPath(dir: string): string {
@@ -100,11 +101,14 @@ function isCheckpointRow(row: unknown): row is SignedCheckpoint {
  * Every non-empty line is either a checkpoint row or a named problem.
  * A missing file is an empty result with no problem. A line that does not
  * parse, and a line that parses but is not a checkpoint, are both problems.
+ * With `cut` the file is read as it stood when the cut was taken.
  */
-export function readCheckpointFile(dir: string): { rows: SignedCheckpoint[]; problems: string[] } {
+export function readCheckpointFile(dir: string, opts: { cut?: LedgerCut<unknown> }): { rows: SignedCheckpoint[]; problems: string[] };
+export function readCheckpointFile(dir: string): { rows: SignedCheckpoint[]; problems: string[] };
+export function readCheckpointFile(dir: string, { cut }: { cut?: LedgerCut<unknown> } = {}): { rows: SignedCheckpoint[]; problems: string[] } {
   let text: string;
   try {
-    text = readFileSync(checkpointsPath(dir), "utf8");
+    text = cut ? cut.text(checkpointsPath(dir)) : readFileSync(checkpointsPath(dir), "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { rows: [], problems: [] };
     return { rows: [], problems: ["checkpoint file could not be read"] };
