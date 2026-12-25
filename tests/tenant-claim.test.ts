@@ -83,8 +83,23 @@ describe("the claim that names the customer", () => {
     assert.match((await ask({ tenant: "a", org: "b" }, "memory.get", { id: "of-a" })).text, /kept by of-a/);
   });
 
-  test("a refused token leaves no directory behind", () => {
-    // "42", nobody and "a": three customers wrote.
-    assert.equal(readdirSync(join(stateDir, "tenants")).length, 3);
+  test("a refused token leaves no directory behind", async () => {
+    const kept = (): string[] => readdirSync(join(stateDir, "tenants")).sort();
+    // A subject of its own: left out in silence, its claim would open a directory no other test has opened.
+    const sub = "never-kept";
+    assert.equal((await put({ sub: "kept" }, "of-kept")).status, 200);
+    const before = kept();
+    for (const claims of [{ tenant: 42 }, { tenant: ["a"] }, { org: 7 }, { tenant: "", org: 7 }]) {
+      assert.equal((await put({ sub, ...claims }, "n2")).status, 401, JSON.stringify(claims));
+    }
+    assert.deepEqual(kept(), before);
+    assert.equal((await put({ sub }, "n3")).status, 200);
+    assert.equal(kept().length, before.length + 1);
+  });
+
+  test("null and an empty text name no customer", async () => {
+    for (const claims of [{ tenant: null }, { tenant: "" }, { org: null }, { tenant: null, org: "" }]) {
+      assert.match((await ask({ sub: "kept", ...claims }, "memory.get", { id: "of-kept" })).text, /kept by of-kept/, JSON.stringify(claims));
+    }
   });
 });

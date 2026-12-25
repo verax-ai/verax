@@ -55,8 +55,8 @@ export async function startDevIssuer(bindPort: number, audience: string): Promis
     async sign(over = {}) {
       const nowSec = Math.floor(Date.now() / 1000);
       const claims: Record<string, unknown> = { scope: over.scope ?? "verax:read verax:memory" };
-      if (over.tenant) claims.tenant = over.tenant;
-      if (over.org) claims.org = over.org;
+      if (over.tenant !== undefined) claims.tenant = over.tenant;
+      if (over.org !== undefined) claims.org = over.org;
       const jwt = new SignJWT(claims)
         .setProtectedHeader({ alg: "ES256", kid: "test" })
         .setSubject(over.sub ?? "brain-1")
