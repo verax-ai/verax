@@ -404,9 +404,9 @@ describe("signing observe decision writers", () => {
         const expected: Array<[string, string]> = [
           ["packages/proxy/src/proxy.ts:401", "tool-decision"],
           ["packages/proxy/src/proxy.ts:391", "tool-decision"],
-          ["packages/proxy/src/approvals.ts:886", "approval-allow"],
-          ["packages/proxy/src/approvals.ts:749", "approval-expired-deny"],
-          ["packages/proxy/src/approvals.ts:828", "approval-model-refusal"],
+          ["packages/proxy/src/approvals.ts:889", "approval-allow"],
+          ["packages/proxy/src/approvals.ts:752", "approval-expired-deny"],
+          ["packages/proxy/src/approvals.ts:831", "approval-model-refusal"],
           ["packages/proxy/src/control-sync.ts:502", "halt-resume-control"],
           ["packages/proxy/src/operator-removal-sync.ts:187", "operator-removal-decision"],
           ["packages/proxy/src/revoke-sync.ts:211", "revoke-control"],
@@ -1579,7 +1579,7 @@ describe("signing observe decision writers", () => {
     assert.equal(signs[1]!.recordType, "tool-decision");
     assert.deepEqual(signs[2]!.decisionWriter, {
       kind: "product",
-      writer: "packages/proxy/src/approvals.ts:828",
+      writer: "packages/proxy/src/approvals.ts:831",
       hasResultOf: false,
     });
     assert.equal(signs[2]!.recordType, "approval-model-refusal");
@@ -1688,7 +1688,7 @@ describe("signing observe decision writers", () => {
 
     // Same file (approvals.ts), wrong call (:886 instead of :749)
     const wrongCall = checkObservedCoverage(root, signingCoverageMatrix(), [
-      mk("approval-expired-deny", "packages/proxy/src/approvals.ts:886", false),
+      mk("approval-expired-deny", "packages/proxy/src/approvals.ts:889", false),
     ]);
     assert.ok(
       wrongCall.failures.some((f) => f.reason === "decision-writer-mismatch"),

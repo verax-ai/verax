@@ -23,17 +23,17 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "approval-allow",
-    writers: ["packages/proxy/src/approvals.ts:886"],
+    writers: ["packages/proxy/src/approvals.ts:889"],
     hasResultOf: false,
   },
   {
     recordType: "approval-expired-deny",
-    writers: ["packages/proxy/src/approvals.ts:749"],
+    writers: ["packages/proxy/src/approvals.ts:752"],
     hasResultOf: false,
   },
   {
     recordType: "approval-model-refusal",
-    writers: ["packages/proxy/src/approvals.ts:828"],
+    writers: ["packages/proxy/src/approvals.ts:831"],
     hasResultOf: false,
   },
   {

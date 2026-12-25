@@ -29,9 +29,9 @@ type PinnedMention = {
 };
 
 const PINNED_WRITER_SITES = [
-  "packages/proxy/src/approvals.ts:749",
-  "packages/proxy/src/approvals.ts:828",
-  "packages/proxy/src/approvals.ts:886",
+  "packages/proxy/src/approvals.ts:752",
+  "packages/proxy/src/approvals.ts:831",
+  "packages/proxy/src/approvals.ts:889",
   "packages/proxy/src/control-sync.ts:502",
   "packages/proxy/src/operator-removal-sync.ts:187",
   "packages/proxy/src/proxy.ts:391",
@@ -42,14 +42,14 @@ const PINNED_WRITER_SITES = [
 
 const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/body/src/explain-cli.ts", line: 212, enclosing: "readOnlyLedger", kind: "refusing" },
-  { file: "packages/proxy/src/approvals.ts", line: 482, enclosing: "ApprovalAppend", kind: "declaration" },
-  { file: "packages/proxy/src/approvals.ts", line: 508, enclosing: "withResolutionWrite", kind: "declaration" },
-  { file: "packages/proxy/src/approvals.ts", line: 508, enclosing: "withResolutionWrite", kind: "forwarding" },
-  { file: "packages/proxy/src/approvals.ts", line: 515, enclosing: "withResolutionWrite", kind: "declaration" },
-  { file: "packages/proxy/src/approvals.ts", line: 515, enclosing: "withResolutionWrite", kind: "forwarding" },
-  { file: "packages/proxy/src/approvals.ts", line: 749, enclosing: "writeExpired", kind: "writer" },
-  { file: "packages/proxy/src/approvals.ts", line: 828, enclosing: "approvePendingUnlocked", kind: "writer" },
-  { file: "packages/proxy/src/approvals.ts", line: 886, enclosing: "approvePendingUnlocked", kind: "writer" },
+  { file: "packages/proxy/src/approvals.ts", line: 485, enclosing: "ApprovalAppend", kind: "declaration" },
+  { file: "packages/proxy/src/approvals.ts", line: 511, enclosing: "withResolutionWrite", kind: "declaration" },
+  { file: "packages/proxy/src/approvals.ts", line: 511, enclosing: "withResolutionWrite", kind: "forwarding" },
+  { file: "packages/proxy/src/approvals.ts", line: 518, enclosing: "withResolutionWrite", kind: "declaration" },
+  { file: "packages/proxy/src/approvals.ts", line: 518, enclosing: "withResolutionWrite", kind: "forwarding" },
+  { file: "packages/proxy/src/approvals.ts", line: 752, enclosing: "writeExpired", kind: "writer" },
+  { file: "packages/proxy/src/approvals.ts", line: 831, enclosing: "approvePendingUnlocked", kind: "writer" },
+  { file: "packages/proxy/src/approvals.ts", line: 889, enclosing: "approvePendingUnlocked", kind: "writer" },
   { file: "packages/proxy/src/control-sync.ts", line: 502, enclosing: "writeDecision", kind: "writer" },
   { file: "packages/proxy/src/ledger.ts", line: 127, enclosing: "LedgerWriter", kind: "declaration" },
   { file: "packages/proxy/src/ledger.ts", line: 752, enclosing: "inOneTurn", kind: "declaration" },
@@ -65,7 +65,7 @@ const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/proxy/src/proxy.ts", line: 874, enclosing: "syncControlRecords", kind: "forwarding" },
   { file: "packages/proxy/src/revoke-sync.ts", line: 211, enclosing: "writeRevoke", kind: "writer" },
   { file: "packages/proxy/src/session-taint.ts", line: 335, enclosing: "applyTaintClearFile", kind: "writer" },
-  { file: "packages/proxy/src/types.ts", line: 196, enclosing: "Ledger", kind: "declaration" },
+  { file: "packages/proxy/src/types.ts", line: 197, enclosing: "Ledger", kind: "declaration" },
 ];
 
 function formatMention(m: PinnedMention): string {
