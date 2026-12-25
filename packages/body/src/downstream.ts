@@ -115,44 +115,48 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 /** Set when a child sent a message over the bound. The child is then detached. */
 type Overflow = { hit: boolean; detach: () => void };
 
+/** A request to a child, for as long as its answer is not read to its end. */
+type Connection = { close: () => void };
+
 /**
- * One tool call to a child. The client sends more than the call itself for it: the cancellation
- * when its time is up, and an attempt to take a broken event stream up again. All of them run in
- * the call's context, so they are known without asking the child, which chooses its event ids.
+ * One tool call to a child, or the request for its tool list. The client sends that first and may
+ * send more for it: an attempt to take a broken event stream up again, the cancellation when its
+ * time is up, and answers to what the child asks on the call's stream. All of them run in the
+ * call's context, so they are known without asking the child, which chooses its event ids.
  */
-type ChildCall = { over: boolean; end: AbortController; stop: () => void };
+type ChildCall = { sent: boolean; over: boolean; resumed: number; open: Set<Connection> };
 const childCall = new AsyncLocalStorage<ChildCall>();
 
-function newChildCall(): ChildCall {
-  const end = new AbortController();
-  return { over: false, end, stop: () => end.abort() };
+/**
+ * How many connections to one child may stay open whose call is over. A child may still use one, for
+ * instance to answer another call on it, so none is closed for its age. But a child that never
+ * finishes would gather them, one for every call, so past this many the oldest is closed.
+ */
+const MAX_LEFT_OPEN = 64;
+/** How often the stream of a call that is over is taken up again. A child can break it at once, every time. */
+const MAX_LATE_RESUMES = 16;
+/**
+ * How many messages may wait for one child to take them that no call waits for: a cancellation, or
+ * the answer to a `ping` of the child. Past this many no more are sent. Closing the oldest for the
+ * newest would not do here: a child asks as fast as it likes, and every message is a new connection.
+ */
+const MAX_UNTAKEN = 64;
+
+function leaveOpen(left: Set<Connection>, connection: Connection): void {
+  left.add(connection);
+  if (left.size <= MAX_LEFT_OPEN) return;
+  const [oldest] = left;
+  oldest!.close();
 }
 
-/** What the client still sends when a call is over, its cancellation, gets this long. */
-const CONNECTION_GRACE_MS = 1_000;
-
-/** `child.waiting` counts the calls to one child that have no answer yet. */
-async function asChildCall<T>(child: { waiting: number }, timeoutMs: number, send: () => Promise<T>): Promise<T> {
-  const call = newChildCall();
-  child.waiting += 1;
+async function asChildCall<T>(left: Set<Connection>, send: () => Promise<T>): Promise<T> {
+  const call: ChildCall = { sent: false, over: false, resumed: 0, open: new Set() };
   try {
     return await childCall.run(call, send);
   } finally {
-    child.waiting -= 1;
-    // A child may answer one call on the stream of another, so this call's streams
-    // stay for the calls waiting now, and all of those are over within `timeoutMs`.
-    setTimeout(() => {
-      call.over = true;
-      setTimeout(call.stop, CONNECTION_GRACE_MS).unref();
-    }, child.waiting > 0 ? timeoutMs : 0).unref();
+    call.over = true;
+    for (const connection of call.open) leaveOpen(left, connection);
   }
-}
-
-/** Ends with the call, or with the transport, whichever is first. */
-function callSignal(call: ChildCall, transport: AbortSignal | null | undefined): AbortSignal {
-  transport?.addEventListener("abort", call.stop, { once: true, signal: call.end.signal });
-  if (transport?.aborted) call.stop();
-  return call.end.signal;
 }
 
 function tripOverflow(overflow: Overflow): void {
@@ -790,10 +794,10 @@ async function deleteProbeSession(url: string, sessionId: string, timeoutMs: num
   }
 }
 
-function httpTransport(spec: DownstreamSpec, overflow: Overflow, timeoutMs: number): StreamableHTTPClientTransport {
+function httpTransport(spec: DownstreamSpec, overflow: Overflow, left: Set<Connection>): StreamableHTTPClientTransport {
   if (spec.url === undefined) throw new Error("downstream-url-invalid");
   return new StreamableHTTPClientTransport(new URL(spec.url), {
-    fetch: boundedFetch(overflow, timeoutMs),
+    fetch: boundedFetch(overflow, left),
     requestInit: {
       // The child's address is the operator's document, not a place the
       // child may name. Following a redirect would rewrite that document
@@ -812,22 +816,51 @@ function httpTransport(spec: DownstreamSpec, overflow: Overflow, timeoutMs: numb
  * empty line ends it; a stream that ends its lines with a bare CR is counted
  * as a single message.
  *
- * A call that ran out of time is answered by the client, which leaves its request
- * open and takes a broken event stream up again. A child that never finishes would
- * gather a connection for every such call, so every request of a call is ended after it.
+ * It also bounds the connections no call waits for. A call that ran out of time is answered by the
+ * client, which leaves its request open and takes a broken event stream up again.
  */
-function boundedFetch(overflow: Overflow, timeoutMs: number): (url: string | URL, init?: RequestInit) => Promise<Response> {
+function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string | URL, init?: RequestInit) => Promise<Response> {
+  const untaken = new Set<Connection>();
   return async (url, init) => {
-    let call = childCall.getStore();
-    if (call === undefined && init?.method === "POST") {
-      // Outside a call the client sends what attaches the child, and its answers to what the child asks.
-      call = newChildCall();
-      setTimeout(call.stop, timeoutMs).unref();
-    }
+    const call = childCall.getStore();
+    const posted = init?.method === "POST";
+    // What the client sends first for a call is the call. Whatever it posts else, no call waits for.
+    const message = posted && (call === undefined || call.sent);
+    if (call && posted) call.sent = true;
+    // 202 is how a server takes a message.
+    if (message && untaken.size >= MAX_UNTAKEN) return new Response(null, { status: 202 });
     // 405 is how a server without such a stream answers, and the client then leaves it.
-    if (call?.over && init?.method === "GET") return new Response(null, { status: 405 });
-    const res = await fetch(url, call ? { ...init, signal: callSignal(call, init?.signal) } : init);
-    if (res.body === null) return res;
+    if (call?.over && init?.method === "GET" && (call.resumed += 1) > MAX_LATE_RESUMES) return new Response(null, { status: 405 });
+    const ending = new AbortController();
+    const transport = init?.signal;
+    const done = (): void => {
+      transport?.removeEventListener("abort", close);
+      untaken.delete(connection);
+      call?.open.delete(connection);
+      left.delete(connection);
+    };
+    const close = (): void => {
+      done();
+      ending.abort();
+    };
+    const connection: Connection = { close };
+    transport?.addEventListener("abort", close);
+    if (message) untaken.add(connection);
+    else if (call?.over) leaveOpen(left, connection);
+    // Outside a call this is the stream the body listens on. It stays as long as the child is attached.
+    else call?.open.add(connection);
+    if (transport?.aborted) close();
+    let res: Response;
+    try {
+      res = await fetch(url, { ...init, signal: ending.signal });
+    } catch (err) {
+      done();
+      throw err;
+    }
+    if (res.body === null) {
+      done();
+      return res;
+    }
     // Events only where every version of the client reads events: a success
     // whose media type is exactly this. An error answer is read whole as text,
     // and so is a JSON answer whose parameters merely mention the name; an
@@ -836,36 +869,36 @@ function boundedFetch(overflow: Overflow, timeoutMs: number): (url: string | URL
     const events = res.ok && mediaType === "text/event-stream";
     let count = 0;
     let lineEmpty = true;
-    const counted = res.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          if (!events) {
-            count += chunk.byteLength;
-          } else {
-            let at = 0;
-            while (at < chunk.byteLength && count <= MAX_CHILD_MESSAGE_BYTES) {
-              const newline = chunk.indexOf(0x0a, at);
-              const end = newline === -1 ? chunk.byteLength : newline;
-              const length = end - at;
-              if (length > 1 || (length === 1 && chunk[at] !== 0x0d)) lineEmpty = false;
-              count += length;
-              if (newline === -1) break;
-              count += 1;
-              if (lineEmpty) count = 0;
-              lineEmpty = true;
-              at = newline + 1;
-            }
+    const counted = new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (!events) {
+          count += chunk.byteLength;
+        } else {
+          let at = 0;
+          while (at < chunk.byteLength && count <= MAX_CHILD_MESSAGE_BYTES) {
+            const newline = chunk.indexOf(0x0a, at);
+            const end = newline === -1 ? chunk.byteLength : newline;
+            const length = end - at;
+            if (length > 1 || (length === 1 && chunk[at] !== 0x0d)) lineEmpty = false;
+            count += length;
+            if (newline === -1) break;
+            count += 1;
+            if (lineEmpty) count = 0;
+            lineEmpty = true;
+            at = newline + 1;
           }
-          if (count > MAX_CHILD_MESSAGE_BYTES) {
-            tripOverflow(overflow);
-            controller.error(new Error(MESSAGE_TOO_LARGE));
-            return;
-          }
-          controller.enqueue(chunk);
-        },
-      }),
-    );
-    return new Response(counted, { status: res.status, statusText: res.statusText, headers: res.headers });
+        }
+        if (count > MAX_CHILD_MESSAGE_BYTES) {
+          tripOverflow(overflow);
+          controller.error(new Error(MESSAGE_TOO_LARGE));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    });
+    // Settles when the answer was read to its end, broke, or is not read any further.
+    void res.body.pipeTo(counted.writable).then(done, done);
+    return new Response(counted.readable, { status: res.status, statusText: res.statusText, headers: res.headers });
   };
 }
 
@@ -1116,7 +1149,8 @@ export async function listDownstreamOnce(
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
   const stderrChunks: Buffer[] = [];
-  const transport = spec.url !== undefined ? httpTransport(spec, overflow, timeoutMs) : stdioTransport(spec, stderrChunks);
+  const left = new Set<Connection>();
+  const transport = spec.url !== undefined ? httpTransport(spec, overflow, left) : stdioTransport(spec, stderrChunks);
   const client = new Client({ name: "verax-downstream-pin", version: "0.0.0" });
   overflow.detach = () => void transport.close().catch(() => undefined);
   // On stdio the client's read buffer enforces the bound and closes the child.
@@ -1127,7 +1161,7 @@ export async function listDownstreamOnce(
   const stderrNow = () => Buffer.concat(stderrChunks).toString("utf8");
   try {
     await connectWithDeadline(client, transport, timeoutMs, spec.prefix);
-    const listed = await requestToolList(client, timeoutMs);
+    const listed = await asChildCall(left, () => requestToolList(client, timeoutMs));
     return { tools: snapshotRecord(acceptedTools(spec, listed.tools)), stderr: stderrNow() };
   } catch (err) {
     const stderr = stderrNow();
@@ -1165,7 +1199,8 @@ export async function openDownstream(
   }
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
-  const transport = spec.url !== undefined ? httpTransport(spec, overflow, timeoutMs) : stdioTransport(spec);
+  const left = new Set<Connection>();
+  const transport = spec.url !== undefined ? httpTransport(spec, overflow, left) : stdioTransport(spec);
   const client = httpDownstreamClient();
   // Closing the transport ends every call still waiting on this child at once,
   // an event stream included, instead of at its timeout.
@@ -1179,7 +1214,7 @@ export async function openDownstream(
   let listed: Awaited<ReturnType<Client["listTools"]>>;
   try {
     await connectWithDeadline(client, transport, timeoutMs, spec.prefix);
-    listed = await requestToolList(client, timeoutMs);
+    listed = await asChildCall(left, () => requestToolList(client, timeoutMs));
   } catch (err) {
     await shut(client, transport);
     if (overflow.hit) throw new Error(`${MESSAGE_TOO_LARGE}:${spec.prefix}`);
@@ -1195,7 +1230,6 @@ export async function openDownstream(
     throw err;
   }
   const tools: DownstreamTool[] = [];
-  const child = { waiting: 0 };
   for (const tool of offered) {
     const name = prefixedName(spec.prefix, tool.name);
     const childName = tool.name;
@@ -1219,7 +1253,7 @@ export async function openDownstream(
         try {
           // Mutation check: stub this call and the allow test expecting
           // "pong":true from the child goes red.
-          raw = await asChildCall(child, timeoutMs, () => client.request(
+          raw = await asChildCall(left, () => client.request(
             { method: "tools/call",
               params: { name: childName, arguments: call.arguments,
                 ...(spec.effectKeyPem ? { _meta: { "io.cedulon/decision": { ref, deciderId: "verax-proxy", prefix: spec.prefix } } } : {}),
