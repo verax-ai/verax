@@ -437,7 +437,7 @@ export function downstreamHasCredential(spec: DownstreamSpec): boolean {
   return Object.values(spec.headers).some((value) => value.trim() !== "");
 }
 
-/** What the headerless initialize came back as. Only 401 and 403 are `refused`. */
+/** What the headerless requests came back as. `refused` is a 401 or a 403 to every one of them. */
 export type HttpProbeOutcome = "answered" | "refused" | "undecided";
 
 /**
@@ -455,7 +455,7 @@ export function httpCredentialFinding(
   const prefix = spec.prefix;
   const required = `downstream-http-credential-required:${prefix}`;
   const notSeen =
-    `child ${prefix} was not seen to refuse an initialize sent with no credential. ` +
+    `child ${prefix} was not seen to refuse ${PROBE_REQUESTS} sent with no credential. ` +
     "An agent that can reach it can call it with no decision record.";
   if (!downstreamHasCredential(spec)) {
     return {
@@ -468,7 +468,7 @@ export function httpCredentialFinding(
     return {
       id: `downstream-http-credential-undecided:${prefix}`,
       detail:
-        `child ${prefix}: the probe could not decide whether an initialize sent with no credential was refused. ` +
+        `child ${prefix}: the probe could not decide whether ${PROBE_REQUESTS} sent with no credential were each refused. ` +
         "An agent that can reach it can call it with no decision record.",
     };
   }
@@ -528,6 +528,10 @@ function httpDownstreamInitializeMessage(): {
     id: PROBE_ID,
   };
 }
+
+/** No server has this tool: the probe asks whether a call is let in, and must not run one. */
+const PROBE_TOOL = "verax-credential-probe-no-such-tool";
+const PROBE_REQUESTS = "an initialize, a tools/list and a tools/call for a tool that does not exist";
 
 type ProbeBodyCall = "answered" | "rpc-error" | "no-decision";
 type ProbeClass = "answered" | "rpc-error" | "ignore";
@@ -648,7 +652,9 @@ async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
 
 /**
  * One `initialize`, the same one `httpDownstreamClient` sends, and none of
- * the operator's headers. When the answer carries `Mcp-Session-Id`, one
+ * the operator's headers. A child may guard that one method and no other, so
+ * after a refusal a `tools/list` and a `tools/call` go out the same way, and
+ * each has to be refused too. When an answer carries `Mcp-Session-Id`, one
  * `DELETE` for that session, again with none of those headers. A JSON-RPC
  * result means the child is reachable with no credential. A 2xx the probe
  * cannot read counts the same way. Only 401 and 403 are a refusal. Every
@@ -658,8 +664,24 @@ async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
  */
 export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpProbeOutcome> {
   if (spec.url === undefined) return "refused";
-  const url = spec.url;
-  const timeoutMs = spec.timeoutMs ?? 10_000;
+  const { url, timeoutMs = 10_000 } = spec;
+  const first = await probeRequest(url, timeoutMs, httpDownstreamInitializeMessage());
+  if (first !== "refused") return first;
+  const later = await Promise.all(
+    [
+      { method: "tools/list", params: {}, jsonrpc: "2.0", id: PROBE_ID },
+      { method: "tools/call", params: { name: PROBE_TOOL, arguments: {} }, jsonrpc: "2.0", id: PROBE_ID },
+    ].map((message) => probeRequest(url, timeoutMs, message, { "mcp-protocol-version": LATEST_PROTOCOL_VERSION })),
+  );
+  return later.find((outcome) => outcome === "answered") ?? later.find((outcome) => outcome === "undecided") ?? "refused";
+}
+
+async function probeRequest(
+  url: string,
+  timeoutMs: number,
+  message: object,
+  headers: Record<string, string> = {},
+): Promise<HttpProbeOutcome> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -669,8 +691,9 @@ export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpPro
       headers: {
         accept: HTTP_DOWNSTREAM_ACCEPT,
         "content-type": HTTP_DOWNSTREAM_CONTENT_TYPE,
+        ...headers,
       },
-      body: JSON.stringify(httpDownstreamInitializeMessage()),
+      body: JSON.stringify(message),
     });
   } catch {
     return "undecided";

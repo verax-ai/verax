@@ -57,8 +57,8 @@ No valid report yet.
 
 An HTTP downstream must require a credential that only the Verax service
 holds, set in `headers`. A body without a JWKS file refuses one that has
-no credential in `headers`, that answers one `initialize` sent with none
-of those headers (`downstream-http-credential-required:<prefix>`), or
+no credential in `headers`, that answers an `initialize`, a `tools/list`
+or a `tools/call` sent with none of those headers (`downstream-http-credential-required:<prefix>`), or
 whose probe cannot decide
 (`downstream-http-credential-undecided:<prefix>`). A body with a JWKS
 file refuses in the same cases when `VERAX_INSTALLED=1`. `verax install`
@@ -72,16 +72,19 @@ passes 1 MiB before that message, or does not parse, is refused as
 `downstream-http-credential-required`. Only 401 and 403 count as the
 child refusing the probe. Any other status, a JSON-RPC `error`, a
 connection error, or a timeout before the headers is
-`downstream-http-credential-undecided`. `"unauthenticated":
+`downstream-http-credential-undecided`. The `tools/list` and the
+`tools/call` go out only after a refused `initialize`, and since 0.15.0. The
+call names a tool that does not exist. `"unauthenticated":
 "acknowledged"` is the only way to attach it anyway, and that field is
 part of the pin. `verax doctor --env-file` loads the file the way `verax
 serve --env-file` does, fails when the probe sees a result or cannot
 decide, and warns for an acknowledgement. Doctor does not open
 `verax.env` unless the flag names it. `verax init --local` does not write
 `VERAX_INSTALLED` and only warns; at attach that warning is one line on
-stderr. The probe shows that the downstream refuses an unauthenticated
-`initialize` identical to the one Verax sends. It cannot check where else
-the downstream's own credential is stored.
+stderr. The probe shows that the downstream refuses those three requests.
+It cannot check another method, where else the downstream's own credential
+is stored, or which process listens on the port: over plain `http` a process
+that takes the port while the downstream is down is sent the credential.
 
 ## Supported versions
 

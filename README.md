@@ -570,8 +570,8 @@ true.
   the first call finds out.
 - Downstream HTTP: an HTTP downstream must require a credential that only
   the Verax service holds, set in `headers`. A body without a JWKS file
-  refuses one that has no credential in `headers`, that answers one
-  `initialize` sent with none of those headers
+  refuses one that has no credential in `headers`, that answers an
+  `initialize`, a `tools/list` or a `tools/call` sent with none of those headers
   (`downstream-http-credential-required:<prefix>`), or whose probe cannot
   decide (`downstream-http-credential-undecided:<prefix>`). A body with a
   JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (an
