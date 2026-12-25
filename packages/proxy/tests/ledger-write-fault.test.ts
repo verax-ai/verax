@@ -335,7 +335,7 @@ describe("a disk that fails under the ledger", () => {
   }
 
   /** What the repair does at the end of a file, in order. The file handle's name is its path. */
-  function watchRepair(met: { opened?: () => void; cut?: () => void; torn?: () => void } = {}): string[] {
+  function watchRepair(met: { opened?: () => void; cut?: () => void; torn?: () => void; dir?: string } = {}): string[] {
     const real = { openSync: fs.openSync, fsyncSync: fs.fsyncSync, ftruncateSync: fs.ftruncateSync };
     const names = new Map<number, string>();
     const did: string[] = [];
@@ -347,6 +347,7 @@ describe("a disk that fails under the ledger", () => {
       return fd;
     }) as typeof fs.openSync;
     fs.fsyncSync = (fd) => {
+      if (names.get(fd) === met.dir) did.push("sync the directory");
       if (/^decisions\.jsonl/.test(names.get(fd) ?? "")) did.push(`sync ${names.get(fd)}`);
       real.fsyncSync(fd);
     };
@@ -380,11 +381,11 @@ describe("a disk that fails under the ledger", () => {
 
   it("has the unfinished line safe beside the file before it is cut off", async () => {
     const { dir, path, text } = await halved();
-    const did = watchRepair();
+    const did = watchRepair({ dir: basename(dir) });
     const { ledger } = open(dir);
     restore();
     try {
-      assert.deepEqual(did.slice(0, 3), ["sync decisions.jsonl.torn", "cut decisions.jsonl", "sync decisions.jsonl"]);
+      assert.deepEqual(did.slice(0, 4), ["sync decisions.jsonl.torn", "sync the directory", "cut decisions.jsonl", "sync decisions.jsonl"]);
       assert.equal(readFileSync(path, "utf8") + readFileSync(`${path}.torn`, "utf8"), `${text}\n`);
     } finally {
       ledger.close();

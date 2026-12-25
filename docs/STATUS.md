@@ -1642,9 +1642,16 @@ A start, also the one after a crash or a power cut, looks at the end of these
 files first. A last line that was never finished goes to `<file>.torn` beside
 the file and is cut off, and one line on stderr says so. Nobody was told that
 such a line is safe. The line is on the disk in `<file>.torn` before it is cut
-off. A last line that is whole and lacks only its newline gets it. After such a
+off. Windows and some file systems cannot sync a directory: there a power cut
+in that moment can still lose a `.torn` file that was new. A last line that is
+whole and lacks only its newline gets it. After such a
 crash 0.13.1 did not start when the line was an effect, and
 wrote the next record behind it when it was a decision or an inputs row.
+
+The same holds for `memory-commits.jsonl`, when the signed memory head confirms
+every line before the last one. Up to 0.13.1 a line that was cut there closed
+memory until the file was repaired by hand, and a line that lacked only its
+newline got the next commit behind it, which closed memory at the start after.
 
 A held call has a signed decision and a row in `approvals.jsonl`, and the
 decision is written first. When the disk takes the decision and not the row,

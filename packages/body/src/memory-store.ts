@@ -2,8 +2,11 @@ import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verif
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   fsyncSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readSync,
@@ -11,6 +14,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { chmod, mkdir, open, rename, stat, unlink } from "node:fs/promises";
@@ -614,14 +618,103 @@ async function appendLineDurable(path: string, line: string): Promise<void> {
   }
 }
 
-function* readCommitLines(path: string): Generator<string> {
+/** The bytes behind the last newline. `whole` is false when they are no JSON object: the write of that line was cut. */
+type CommitTail = { at: number; bytes: Buffer; whole: boolean };
+
+/** Read from the end: the chain before the tail may be longer than one buffer can be. */
+function commitTail(path: string): CommitTail | null {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+  const blocks: Buffer[] = [];
+  let at: number;
+  try {
+    at = fstatSync(fd).size;
+    for (let newline = -1; at > 0 && newline === -1; ) {
+      const start = Math.max(0, at - 64 * 1024);
+      const block = Buffer.alloc(at - start);
+      for (let filled = 0; filled < block.length; ) {
+        const got = readSync(fd, block, filled, block.length - filled, start + filled);
+        if (got === 0) throw new Error("memory-commits-short-read");
+        filled += got;
+      }
+      newline = block.lastIndexOf(0x0a);
+      blocks.unshift(block.subarray(newline + 1));
+      at = start + newline + 1;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const bytes = Buffer.concat(blocks);
+  if (bytes.length === 0) return null;
+  try {
+    // The start of an object is never an object, so a line that parses was written to its last brace.
+    const value: unknown = JSON.parse(bytes.toString("utf8"));
+    return { at, bytes, whole: value !== null && typeof value === "object" };
+  } catch {
+    return { at, bytes, whole: false };
+  }
+}
+
+/**
+ * Ends the commits file in a newline, or the next commit would stand behind the tail on the same line. A whole line
+ * gets the newline. A cut one goes to `<file>.torn` and reaches the disk there before it is cut off here: its put was
+ * never answered with a revision. Callers hold the ledger lock and have checked the chain before the tail. False when the
+ * disk did not take it; memory then stays closed.
+ */
+function settleCommitTail(path: string, tail: CommitTail): boolean {
+  const name = basename(path);
+  try {
+    if (!tail.whole) {
+      // The bytes are whatever stood in the file: never into a file that a link of this name points to. Windows has no
+      // such flag, and asks for an administrator before a link is made.
+      const kept = openSync(`${path}.torn`, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
+      try {
+        writeFileSync(kept, Buffer.concat([tail.bytes, Buffer.from("\n")]));
+        fsyncSync(kept);
+      } finally {
+        closeSync(kept);
+      }
+      // Its name as well, or a power cut could keep the cut below and lose the file that holds the bytes.
+      fsyncDirSync(dirname(path));
+    }
+    const fd = openSync(path, "r+");
+    try {
+      const end = tail.at + tail.bytes.length;
+      // The lock keeps other writers out. A file that has another length all the same is not the one that was looked at.
+      if (fstatSync(fd).size !== end) throw Object.assign(new Error("memory-commits-changed"), { code: "its length changed" });
+      if (tail.whole) writeSync(fd, "\n", end);
+      else ftruncateSync(fd, tail.at);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+    process.stderr.write(`verax-memory: the end of ${name} could not be settled (${code}); memory stays closed\n`);
+    return false;
+  }
+  if (!tail.whole) {
+    process.stderr.write(`verax-memory: the last line of ${name} was never finished; it was moved to ${name}.torn\n`);
+  }
+  return true;
+}
+
+/** The lines of the commits file, up to the byte `end` when it is given. */
+function* readCommitLines(path: string, end = Number.POSITIVE_INFINITY): Generator<string> {
   const fd = openSync(path, "r");
   try {
     const buf = Buffer.alloc(64 * 1024);
     let acc = "";
+    let left = end;
     for (;;) {
-      const n = readSync(fd, buf, 0, buf.length, null);
+      const n = readSync(fd, buf, 0, Math.min(buf.length, left), null);
       if (n === 0) break;
+      left -= n;
       acc += buf.toString("utf8", 0, n);
       let idx = acc.indexOf("\n");
       while (idx !== -1) {
@@ -1100,12 +1193,13 @@ function emptyChain(): {
 /**
  * Reads and checks the signed commit chain. `chainLink` is the SHA-256 of the tip payload, the link
  * a schema-2 commit of this writer and its `v: 1` head use, whatever schema the tip was signed with. `headCommit` is the payload at
- * `headSeq`, when the chain reaches it, so the head can be checked under its own schema.
+ * `headSeq`, when the chain reaches it, so the head can be checked under its own schema. The bytes from `end` on are left out.
  */
 function loadCommitChain(
   stateDir: string,
   publicKeyPem: string,
   headSeq = 0,
+  end?: number,
 ): {
   historyUnavailable: boolean;
   index: Map<string, MemoryIndexEntry>;
@@ -1129,7 +1223,7 @@ function loadCommitChain(
     let lastSeq = 0;
     let previous: MemoryCommitPayload | null = null;
     let headCommit: MemoryCommitPayload | null = null;
-    for (const line of readCommitLines(path)) {
+    for (const line of readCommitLines(path, end)) {
       if (line.trim() === "") continue;
       let parsed: unknown;
       try {
@@ -1270,9 +1364,21 @@ export function openMemoryStoreSync(opts: {
     }
     throw err;
   }
-  const loaded = loadCommitChain(opts.stateDir, opts.publicKeyPem, head.kind === "ok" ? head.payload.seq : 0);
+  const commits = join(opts.stateDir, MEMORY_COMMITS_FILE);
+  let tail: CommitTail | null;
+  try {
+    tail = commitTail(commits);
+  } catch {
+    // Not "no tail": the next commit could stand behind one that nobody saw.
+    return unavailableStore(bound);
+  }
+  // Without a signed head nothing says that the lines before a cut one are all that was answered.
+  const cutAt = tail !== null && !tail.whole && head.kind === "ok" ? tail.at : undefined;
+  const loaded = loadCommitChain(opts.stateDir, opts.publicKeyPem, head.kind === "ok" ? head.payload.seq : 0, cutAt);
   if (loaded.historyUnavailable) return unavailableStore(bound);
-  return bindHead(bound, loaded, head);
+  const store = bindHead(bound, loaded, head);
+  if (tail !== null && !store.historyUnavailable && !settleCommitTail(commits, tail)) return unavailableStore(bound);
+  return store;
 }
 
 export function memoryStoreFor(stateDir: string, keys?: { publicKeyPem: string; privateKeyPem: string }): MemoryStore {

@@ -373,7 +373,7 @@ What this does not catch:
 - Cutting the newest lines off memory-commits.jsonl together with the objects
   they name, when the head is not outside state. Those ids then read as never
   written. The hardened profile catches it; see T2h.
-- Availability: one damaged commit line makes every memory read answer memory-integrity-history-unavailable until the chain is repaired. This is deliberate (fail closed).
+- Availability: one damaged commit line makes every memory read answer memory-integrity-history-unavailable until the chain is repaired. This is deliberate (fail closed). The one exception is a last line whose write was cut: when the signed head confirms every line before it, a start moves it to `memory-commits.jsonl.torn` and says so on stderr, because no put was ever answered for it. A stop between the two writes keeps the bytes in both files, and the next start may keep them twice. When the head names that line, or there is no head, memory stays closed. An older copy of the head put back together with a chain that was cut is the case of T9 above and of T2h, not this one.
 
 0.6.1 flat files `<id>.json` have no commit. `memory.get` answers
 `memory-integrity-unattested`. The operator command `verax memory reattest

@@ -3,6 +3,7 @@ import { mkdir, open, readFile } from "node:fs/promises";
 import {
   appendFileSync,
   closeSync,
+  constants,
   existsSync,
   fstatSync,
   fsyncSync,
@@ -356,14 +357,32 @@ function settleTail(path: string, owned: () => void, keep?: "keep"): void {
   }
 }
 
+/** The name of a new file beside `path` reaches the disk, or a power cut could lose the file and keep what follows it. */
+function syncName(path: string): void {
+  try {
+    const fd = openSync(dirname(path), "r");
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (err) {
+    // Windows and some file systems cannot sync a directory. A disk that failed is another matter.
+    if (!["EPERM", "EISDIR", "EINVAL", "ENOTSUP", "ENOSYS"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+  }
+}
+
 function keepTorn(path: string, tail: Buffer): void {
-  const fd = openSync(`${path}.torn`, "a", 0o600);
+  // The bytes are whatever stood in the file: never into a file that a link of this name points to. Windows has no
+  // such flag, and asks for an administrator before a link is made.
+  const fd = openSync(`${path}.torn`, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
     writeFileSync(fd, Buffer.concat([tail, Buffer.from("\n")]));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
+  syncName(path);
   process.stderr.write(`verax-ledger: the last line of ${terminalText(path)} was never finished; it was moved to ${terminalText(basename(path))}.torn\n`);
 }
 
