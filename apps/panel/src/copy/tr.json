@@ -18,7 +18,7 @@
   "status.loading": "defter açılıyor",
   "status.lastRead": "{n} sn önce okundu",
   "status.decisions": "Defterde {n} karar var.",
-  "status.effects": "Bunların {n} tanesi gövde dışında bir şeyi değiştirdi.",
+  "status.effects": "Bunların {n} tanesinin sonucu kayıtlı.",
   "status.lastDecision": "Son karar: {when}",
   "status.lock": "Defter kilidi: {state}",
   "status.pinSource": "Güven kökü: {source}",

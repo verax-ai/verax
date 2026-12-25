@@ -18,7 +18,7 @@
   "status.loading": "opening the ledger",
   "status.lastRead": "last read {n} s ago",
   "status.decisions": "The ledger holds {n} decisions.",
-  "status.effects": "{n} of them changed something outside the body.",
+  "status.effects": "An outcome is recorded for {n} of them.",
   "status.lastDecision": "Last decision: {when}",
   "status.lock": "Ledger lock: {state}",
   "status.pinSource": "Trust root: {source}",
