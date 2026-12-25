@@ -34,18 +34,6 @@ function napSync(ms: number): void {
   Atomics.wait(napper, 0, 0, ms);
 }
 
-/** Half a second for whoever still reads the file. What went wrong before says more than a file that stays. */
-export function removeWhenLetGo(path: string): void {
-  for (let attempt = 0; attempt < 25; attempt += 1) {
-    try {
-      return unlinkSync(path);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-      napSync(20);
-    }
-  }
-}
-
 export function writeFileAtomic(path: string, text: string): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;

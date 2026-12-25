@@ -1600,17 +1600,19 @@ the tail is still computed from the newest checkpoint.
 
 A body that finds its port taken says so in one line and ends with code 1, so
 that a service manager starts it again. Up to 0.13.1 it ended with a stack
-trace and the same code. When a part of `verax desktop` stops, its last lines,
-eight at most, stand under `desktop-child-exited`, without any token.
+trace and the same code.
 
 A body that finds no space on a disk at the start says that in one line too, and
 ends with code 1. It starts again when there is space. Up to 0.13.1 a file that
 such a start had left half written (the lock, the policy snapshot, the copy of a
 downstream manifest, a key in a directory of its own) kept it from starting until
 a person took the file away, and a start row that was cut short made `verify`
-fail; it goes to `starts.jsonl.torn` at the next start. On a file system without
-hard links a full disk can still leave the witness, or a `VERAX_KEYS_DIR`, short of
-a key file: the start is then refused as `keys-partial`, with nothing signed yet.
+fail; it goes to `starts.jsonl.torn` at the next start. The files of
+a new set of keys are written before the first one gets its name. Where a name needs
+space too, or a file system has no hard links, a full disk or a stop at that moment
+can still leave the witness, or a `VERAX_KEYS_DIR`, short of a key file. Such a set is
+refused, as `keys-partial`, `witness-keys-partial` or `witness-extract-keys-partial`,
+with nothing signed yet: take its files away and start again.
 
 A body under `verax serve` that is told to stop while it is still starting
 finishes the start and closes what it opened. Up to 0.13.1 it could end with its lock file in place,

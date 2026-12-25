@@ -48,7 +48,7 @@ export const ledgerFs: {
   },
 };
 import { basename, dirname, join, relative } from "node:path";
-import { removeWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
 
 ledgerFs.writeFileAtomic = writeFileAtomic;
 import { canonical } from "@cedulon/core";
@@ -1836,8 +1836,13 @@ export class FileLedger implements Ledger {
         closeSync(fd);
       }
     } catch (err) {
-      // This call made the file. Without an owner in it, it would keep every later start out.
-      removeWhenLetGo(this.lockPath);
+      // This call made the file a moment ago. Without an owner in it, it would keep every later start out.
+      // One try: later the name can be that of another body's lock.
+      try {
+        unlinkSync(this.lockPath);
+      } catch {
+        // the fault that is thrown says more
+      }
       throw err;
     }
     this.startLockBeat();

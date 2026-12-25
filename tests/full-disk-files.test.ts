@@ -52,7 +52,7 @@ type Fault = { at: number; other?: () => void; full?: "once" | "from-here"; link
  * `run` has fewer operations.
  */
 function stoppedAt({ at, other, full: noSpace, links }: Fault, run: () => void): boolean {
-  const calls = ["writeFileSync", "linkSync", "copyFileSync", "rmSync"] as const;
+  const calls = ["writeFileSync", "linkSync", "copyFileSync", "rmSync", "unlinkSync", "renameSync"] as const;
   const real = Object.fromEntries(calls.map((name) => [name, fs[name]])) as Record<string, (...args: unknown[]) => unknown>;
   const patched = fs as unknown as Record<string, unknown>;
   const now = performance.now;
@@ -71,7 +71,7 @@ function stoppedAt({ at, other, full: noSpace, links }: Fault, run: () => void):
           inOther = false;
         }
       }
-      if (name !== "rmSync" && ((noSpace === "once" && no === at) || (noSpace === "from-here" && no >= at))) {
+      if (!["rmSync", "unlinkSync"].includes(name) && ((noSpace === "once" && no === at) || (noSpace === "from-here" && no >= at))) {
         throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
       }
       if (name === "linkSync" && links === false) throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
@@ -211,13 +211,15 @@ describe("a file that a full disk cut short", () => {
 
   it("a rule snapshot that was cut short is written again, and one that says something else stays", () => {
     const state = join(home, "rules");
-    const document = JSON.parse(readFileSync(new URL("../packages/proxy/policy/default.json", import.meta.url), "utf8")) as unknown;
+    const document = JSON.parse(readFileSync(new URL("../packages/proxy/policy/default.json", import.meta.url), "utf8")) as { rules: { text?: string }[] };
+    document.rules[0]!.text = "Sözlük";
     const { hash } = loadPolicy(document);
     const path = join(state, "policies", `${hash}.json`);
     assert.throws(() => onDiskFor(0, () => persistPolicySnapshot(state, hash, document)), full);
     persistPolicySnapshot(state, hash, document);
     const whole = readFileSync(path, "utf8");
-    for (const cut of ["", whole.slice(0, 40)]) {
+    const inLetter = Buffer.from(whole).indexOf("ö") + 1;
+    for (const cut of ["", whole.slice(0, 40), Buffer.from(whole).subarray(0, inLetter)]) {
       writeFileSync(path, cut);
       persistPolicySnapshot(state, hash, document);
       assert.equal(readFileSync(path, "utf8"), whole);
@@ -233,14 +235,16 @@ describe("a file that a full disk cut short", () => {
     assert.equal(readFileSync(path, "utf8"), JSON.stringify(document, null, 2));
   });
 
-  it("a ledger lock that a full disk cut short is gone, also when somebody reads it at that moment", async () => {
+  it("a ledger lock that a full disk cut short is gone, and the full disk is what is told", async () => {
     const state = join(home, "lock");
-    mkdirSync(state, { recursive: true });
+    mkdirSync(state, { mode: 0o700 });
+    assert.throws(() => onDiskFor(0, () => new FileLedger(state)), full);
+    assert.equal(readdirSync(state).includes("ledger.lock"), false);
     const real = fs.unlinkSync;
-    let held = 1;
-    fs.unlinkSync = (path) => {
-      if (held-- > 0) throw Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
-      real(path);
+    let asked = 0;
+    fs.unlinkSync = () => {
+      asked += 1;
+      throw Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
     };
     try {
       assert.throws(() => onDiskFor(0, () => new FileLedger(state)), full);
@@ -248,8 +252,9 @@ describe("a file that a full disk cut short", () => {
       fs.unlinkSync = real;
       syncBuiltinESMExports();
     }
-    assert.ok(held < 1);
-    assert.equal(readdirSync(state).includes("ledger.lock"), false);
+    // Once: a moment later another body can have taken that lock away and made its own.
+    assert.equal(asked, 1);
+    rmSync(join(state, "ledger.lock"));
     await new FileLedger(state).close();
   });
 

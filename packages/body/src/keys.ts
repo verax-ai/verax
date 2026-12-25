@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
-import { constants, copyFileSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
+import { constants, copyFileSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { onceLetGo, whenLetGo } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
@@ -56,7 +56,9 @@ export function writeNewKeys(files: readonly (readonly [path: string, pem: strin
     files.forEach(([, pem], at) => writeFileSync(aside[at]!, pem, { encoding: "utf8", mode: 0o600, flag: "wx" }));
     return files.every(([path], at) => giveName(aside[at]!, path));
   } finally {
-    for (const tmp of aside) onceLetGo(() => rmSync(tmp, { force: true }));
+    for (const tmp of aside) {
+      if (!onceLetGo(() => rmSync(tmp, { force: true }))) process.stderr.write(`verax: ${tmp} could not be removed; it holds a key, take it away\n`);
+    }
   }
 }
 
@@ -107,12 +109,7 @@ function finishFirstKeys(stateDir: string, [recPriv, recPub, effPriv, effPub]: r
   if (SIGNED.some((name) => existsSync(join(stateDir, name)))) return;
   const there = [recPriv, recPub, effPriv, effPub].map((path) => existsSync(path));
   if (!there[0] || there.some((is, at) => is && !there[at === 0 ? 0 : at - 1])) return;
-  if (!readsAsPrivateKey(recPriv)) {
-    // Up to 0.13.1 the first file was made and then filled. One that was never filled is no key.
-    if (there[1] || statSync(recPriv).size > 0) return;
-    unlinkSync(recPriv);
-    writeNewKeys([[recPriv, pair().privateKeyPem]]);
-  }
+  if (!readsAsPrivateKey(recPriv)) return;
   if (!there[1]) writeNewKeys([[recPub, publicOf(recPriv)]]);
   if (!there[2]) writeNewKeys([[effPriv, pair().privateKeyPem]]);
   if (!readsAsPrivateKey(effPriv)) return;

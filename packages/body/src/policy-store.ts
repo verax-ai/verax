@@ -19,19 +19,19 @@ export function persistPolicySnapshot(stateDir: string, hash: string, document: 
     throw new Error(`policy-hash-invalid:${hash}`);
   }
   const path = snapshotPath(stateDir, hash);
-  const text = `${JSON.stringify(document)}\n`;
+  const bytes = Buffer.from(`${JSON.stringify(document)}\n`);
   if (existsSync(path)) {
-    const existing = readFileSync(path, "utf8");
-    if (existing.trimEnd() === text.trimEnd()) return;
-    if (!text.startsWith(existing)) {
-      if (loadPolicy(JSON.parse(existing) as unknown, { unknownKeys: "ignore" }).hash !== hash) {
+    const existing = readFileSync(path);
+    if (existing.equals(bytes)) return;
+    if (!bytes.subarray(0, existing.length).equals(existing)) {
+      if (loadPolicy(JSON.parse(existing.toString("utf8")) as unknown, { unknownKeys: "ignore" }).hash !== hash) {
         throw new Error(`policy-snapshot-mismatch:${hash}`);
       }
       return;
     }
-    process.stderr.write(`verax: policies/${hash}.json had only the first ${existing.length} of ${text.length} characters; it is written again\n`);
+    process.stderr.write(`verax: policies/${hash}.json had only the first ${existing.length} of ${bytes.length} bytes; it is written again\n`);
   }
-  writeFileAtomic(path, text);
+  writeFileAtomic(path, bytes);
 }
 
 export function readPolicySnapshots(

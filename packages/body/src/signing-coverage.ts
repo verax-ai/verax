@@ -640,7 +640,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2479,
+        "line": 2484,
         "column": 10,
         "function": "signWindow"
       }
