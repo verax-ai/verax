@@ -641,17 +641,27 @@ Update the administrator-owned copy first. On Windows, in an elevated shell:
 `npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.14.0`.
 On Linux: `sudo npm install -g --prefix /opt/verax-cli @verax-ai/body@0.14.0`.
 On macOS the same prefix is `/opt/verax-cli`. Run the rest from that copy, not with
-the `uninstall` of 0.13.1. On Linux and macOS the older one deletes the service
-account also with `--keep-state`. The kept state directory then belongs to a user
-number that no account has, and an account made later can get that number, and with
-it the record keys and the ledger. On Linux it also refuses when the home of the
-account that runs sudo is not `/home/<name>`.
+the `uninstall` of 0.13.1. On Linux and macOS the older one can delete the service
+account also with `--keep-state`. The kept files then belong to a user number that no
+account has, and an account made later can get that number, and with it the record
+keys and the ledger. On Linux it can also refuse to run, when the home of the account
+that runs sudo is not `/home/<name>`.
 
-If the older `uninstall --keep-state` has run already, give the kept state directory
-to root before any account is made: `chown -R root` with its path. The install asks for
-the same. If an account was made in between and got the number, count the keys in that
-directory as known to it: move the directory away, keep it as a record, and install
-without it.
+If the older `uninstall --keep-state` has run already, look at the owner of the kept
+state directory before you make an account or install: `sudo stat -c '%u %U'` with its
+path on Linux, `sudo stat -f '%u %Su'` on macOS. Do the same for the directories that
+`VERAX_KEYS_DIR` and `VERAX_MEMORY_HEAD_DIR` name, where they are set.
+
+- The number has no name (`UNKNOWN` on Linux, the number again on macOS), and you know
+  that no other account has had it since: give the directory to root, `sudo chown -R root`
+  with its path, and run `verax install --force` from the new copy.
+- It has the name of another account, or you cannot rule out that another account had
+  the number for a time: that account could read the keys and change the records, the
+  rules and the settings. Do not use the directory again. Give it to root, move it away
+  and keep it as evidence. Then install without it, which makes new keys. Tell whoever
+  verifies your records that the old keys are not to be trusted from the time of that
+  uninstall, and replace the passwords and tokens that `verax.env` and the files it
+  names held.
 
 `verax uninstall --keep-state` stops the service and leaves the state directory.
 On Windows it keeps `verax-svc`. On Linux and macOS it keeps `verax` / `_verax`
