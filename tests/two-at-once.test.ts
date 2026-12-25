@@ -107,7 +107,7 @@ describe("two commands at once on one state directory", () => {
     const dir = join(home, "keys");
     const disk = (name: string) => readFileSync(join(dir, "keys", `${name}.pem`), "utf8");
     let first: ReturnType<typeof loadOrCreateSigners> | undefined;
-    const second = await meanwhile("openSync", (path) => path.includes("record.private.pem"), () => {
+    const second = await meanwhile("writeFileSync", (path) => path.includes("record.private.pem"), () => {
       first = loadOrCreateSigners(dir);
     }, () => loadOrCreateSigners(dir));
     assert.deepEqual(second, first);

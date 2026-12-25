@@ -48,7 +48,7 @@ export const ledgerFs: {
   },
 };
 import { basename, dirname, join, relative } from "node:path";
-import { writeFileAtomic } from "./atomic-write.ts";
+import { removeWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
 
 ledgerFs.writeFileAtomic = writeFileAtomic;
 import { canonical } from "@cedulon/core";
@@ -1837,7 +1837,7 @@ export class FileLedger implements Ledger {
       }
     } catch (err) {
       // This call made the file. Without an owner in it, it would keep every later start out.
-      unlinkSync(this.lockPath);
+      removeWhenLetGo(this.lockPath);
       throw err;
     }
     this.startLockBeat();

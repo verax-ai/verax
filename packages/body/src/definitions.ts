@@ -38,6 +38,6 @@ export function copyDefinition(stateDir: string, definitionsDir: string, digest:
   if (existing !== undefined && !bytes.subarray(0, existing.length).equals(existing)) {
     throw new Error(`downstream-manifest-conflict:${digest}`);
   }
-  if (existing !== undefined) process.stderr.write(`verax: the copy of downstream manifest ${digest} was cut short; it is written again\n`);
+  if (existing !== undefined) process.stderr.write(`verax: definitions/${digest}.json had only the first ${existing.length} of ${bytes.length} bytes; it is written again\n`);
   writeFileAtomic(dest, bytes);
 }

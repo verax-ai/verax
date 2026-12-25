@@ -1323,11 +1323,12 @@ whatever passed that port on to the door: the body does not start while
 something else holds it. To keep a proxy in front of the door, use an HTTPS
 origin, which is read as before.
 
-**With a downstream over HTTP that has headers in its pin,** run
+**With a downstream over HTTP that has `headers`,** pinned or not, run
 `verax doctor --env-file <verax.env>` of 0.14.0 while the older body still runs.
 0.13.1 sent such a child one request without its credential, the `initialize`;
 0.14.0 also sends a `tools/list` and a `tools/call`, and an installed body does
-not start unless each is answered with 401 or 403. Where doctor reports
+not start unless each is answered with 401 or 403, or the entry says
+`"unauthenticated": "acknowledged"`. Where doctor reports
 `downstream-http-credential-undecided` or `downstream-http-credential-required`,
 change the child, or the proxy before it, first.
 
@@ -1607,7 +1608,9 @@ ends with code 1. It starts again when there is space. Up to 0.13.1 a file that
 such a start had left half written (the lock, the policy snapshot, the copy of a
 downstream manifest, a key in a directory of its own) kept it from starting until
 a person took the file away, and a start row that was cut short made `verify`
-fail; it goes to `starts.jsonl.torn` at the next start.
+fail; it goes to `starts.jsonl.torn` at the next start. On a file system without
+hard links a full disk can still leave the witness, or a `VERAX_KEYS_DIR`, short of
+a key file: the start is then refused as `keys-partial`, with nothing signed yet.
 
 A body under `verax serve` that is told to stop while it is still starting
 finishes the start and closes what it opened. Up to 0.13.1 it could end with its lock file in place,

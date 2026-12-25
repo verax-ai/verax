@@ -3,8 +3,8 @@
  * not keep the next one out, once there is space.
  */
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import fs, { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, createPublicKey } from "node:crypto";
+import fs, { appendFileSync, copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -12,8 +12,10 @@ import { after, describe, it } from "node:test";
 import { copyDefinition } from "../packages/body/src/definitions.ts";
 import { readStartSummary, recordBodyStart } from "../packages/body/src/heartbeat.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
+import { persistPolicySnapshot } from "../packages/body/src/policy-store.ts";
 import { loadOrCreateWitnessKeys } from "../packages/body/src/witness.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
+import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { privateTempDir } from "./private-temp.ts";
 
 const home = privateTempDir("verax-full-disk-files-");
@@ -40,41 +42,51 @@ function onDiskFor<T>(writes: number, run: () => T): T {
 }
 const full = { code: "ENOSPC" };
 
-/** Runs `other` once, right after the first `call` that `at` picks, and gives what `then` makes of it. */
-function rightAfter<T>(call: "openSync" | "closeSync", at: (arg: unknown) => boolean, other: () => void, run: () => T): T {
-  const real = fs[call] as (...args: unknown[]) => unknown;
-  let done = false;
-  (fs as unknown as Record<string, unknown>)[call] = (...args: unknown[]) => {
-    const out = real(...args);
-    if (!done && at(args[0])) {
-      done = true;
-      other();
-    }
-    return out;
-  };
-  syncBuiltinESMExports();
-  try {
-    return run();
-  } finally {
-    (fs as unknown as Record<string, unknown>)[call] = real;
-    syncBuiltinESMExports();
-    assert.ok(done, `${call} was never asked there`);
-  }
-}
-
 const names = ["record.private.pem", "record.public.pem", "effect.private.pem", "effect.public.pem"] as const;
 
-/** Runs `other` once, just before the first file is written. */
-function onceBefore<T>(other: () => void, run: () => T): T {
-  const real = fs.writeFileSync;
-  fs.writeFileSync = ((...args: Parameters<typeof real>) => {
-    fs.writeFileSync = real;
-    syncBuiltinESMExports();
-    other();
-    return real(...args);
-  }) as typeof fs.writeFileSync;
+type Fault = { at: number; other?: () => void; full?: "once" | "from-here"; links?: false };
+
+/**
+ * Runs `run` and stops it just before its file operation number `at`: there `other` runs to its end, as
+ * if this process had stood still for longer than anybody waits, and the disk can be full. False when
+ * `run` has fewer operations.
+ */
+function stoppedAt({ at, other, full: noSpace, links }: Fault, run: () => void): boolean {
+  const calls = ["writeFileSync", "linkSync", "copyFileSync", "rmSync"] as const;
+  const real = Object.fromEntries(calls.map((name) => [name, fs[name]])) as Record<string, (...args: unknown[]) => unknown>;
+  const patched = fs as unknown as Record<string, unknown>;
+  const now = performance.now;
+  let count = 0;
+  let inOther = false;
+  for (const name of calls) {
+    patched[name] = (...args: unknown[]) => {
+      const no = inOther ? -1 : count++;
+      if (no === at && other) {
+        inOther = true;
+        let hours = 0;
+        performance.now = () => (hours += 3_600_000);
+        try {
+          other();
+        } finally {
+          inOther = false;
+        }
+      }
+      if (name !== "rmSync" && ((noSpace === "once" && no === at) || (noSpace === "from-here" && no >= at))) {
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      if (name === "linkSync" && links === false) throw Object.assign(new Error("EPERM: operation not permitted, link"), { code: "EPERM" });
+      return real[name]!(...args);
+    };
+  }
   syncBuiltinESMExports();
-  return run();
+  try {
+    run();
+  } finally {
+    Object.assign(fs, real);
+    performance.now = now;
+    syncBuiltinESMExports();
+  }
+  return count > at;
 }
 
 describe("a file that a full disk cut short", () => {
@@ -95,38 +107,150 @@ describe("a file that a full disk cut short", () => {
     }
   });
 
-  it("a start that stands still for longer than another one waits takes no key of that one away", () => {
-    const inHand = (state: string) => names.map((name) => readFileSync(join(state, "keys", name), "utf8"));
-    // Its first key is there, and the other start finishes the set.
-    const late = join(home, "late");
-    let other: ReturnType<typeof loadOrCreateSigners> | undefined;
-    const own = rightAfter("closeSync", () => true, () => (other = loadOrCreateSigners(late)), () => loadOrCreateSigners(late));
-    assert.deepEqual(own, other);
-    assert.deepEqual(loadOrCreateSigners(late), other);
-    // Its first file is there and empty, the other start makes a set of its own, and then the disk is full.
-    const empty = join(home, "empty");
-    let before: string[] = [];
-    assert.throws(
-      () =>
-        rightAfter(
-          "openSync",
-          (path) => String(path).endsWith(names[0]),
-          () => {
-            loadOrCreateSigners(empty);
-            before = inHand(empty);
-          },
-          () => onDiskFor(3 + 4, () => loadOrCreateSigners(empty)),
-        ),
-      full,
-    );
-    assert.deepEqual(inHand(empty), before);
-    assert.deepEqual(readdirSync(join(empty, "keys")).sort(), [...names].sort());
-    // Two witnesses: the second one has its pair before the first one makes a file.
-    const witness = join(home, "witness-two");
-    let theirs: ReturnType<typeof loadOrCreateWitnessKeys> | undefined;
-    const mine = onceBefore(() => (theirs = loadOrCreateWitnessKeys(witness)), () => loadOrCreateWitnessKeys(witness));
-    assert.deepEqual(mine, theirs);
-    assert.deepEqual(readdirSync(join(witness, "keys")).sort(), ["witness.private.pem", "witness.public.pem"]);
+  it("two first starts end with one whole set of keys, wherever one of them stands still or finds the disk full", () => {
+    const kinds = {
+      body: { files: names, load: (dir: string) => loadOrCreateSigners(dir), keys: (dir: string) => join(dir, "keys") },
+      own: { files: names, load: (dir: string) => loadOrCreateSigners(join(dir, "state"), join(dir, "own")), keys: (dir: string) => join(dir, "own") },
+      witness: { files: ["witness.private.pem", "witness.public.pem"], load: (dir: string) => loadOrCreateWitnessKeys(dir), keys: (dir: string) => join(dir, "keys") },
+    };
+    let places = 0;
+    for (const [kind, { files, load, keys }] of Object.entries(kinds)) {
+      for (const links of [undefined, false] as const) {
+        for (const full of [undefined, "once"] as const) {
+          for (let at = 0, more = true; more; at += 1) {
+            const dir = join(home, `two-${(places += 1)}`);
+            const where = `${kind}, links ${links}, full ${full}, before operation ${at}`;
+            let first: unknown;
+            let second: unknown;
+            more = stoppedAt(
+              {
+                at,
+                links,
+                full,
+                other: () => {
+                  try {
+                    second = load(dir);
+                  } catch (err) {
+                    // Files that are not whole yet, where nobody but their maker finishes them.
+                    assert.match((err as Error).message, /keys-partial/, where);
+                    assert.notEqual(kind, "body", where);
+                  }
+                },
+              },
+              () => {
+                try {
+                  first = load(dir);
+                } catch (err) {
+                  assert.ok(full, `${where}: ${(err as Error).message}`);
+                  assert.equal((err as { code?: string }).code, "ENOSPC", where);
+                }
+              },
+            );
+            const there = readdirSync(keys(dir)).sort();
+            if (kind !== "body" && links === false && full && there.length < files.length) {
+              // Without links the files take space a second time. What is short of a file is refused, never mixed.
+              assert.throws(() => load(dir), /keys-partial/, where);
+              assert.ok(there.every((name) => files.includes(name as (typeof names)[number])), where);
+              continue;
+            }
+            assert.deepEqual(there, [...files].sort(), where);
+            const held = load(dir);
+            for (const got of [first, second]) if (got !== undefined) assert.deepEqual(got, held, where);
+            assert.ok(first ?? second, where);
+            for (let pair = 0; pair < files.length; pair += 2) {
+              const [priv, pub] = [0, 1].map((k) => readFileSync(join(keys(dir), files[pair + k]!), "utf8"));
+              assert.equal(createPublicKey(priv!).export({ type: "spki", format: "pem" }), pub, where);
+            }
+          }
+        }
+      }
+    }
+    assert.ok(places > 100, String(places));
+  });
+
+  it("a start that finds the first files of one that was ended adds none of another set to them", () => {
+    const theirs = join(home, "ended");
+    loadOrCreateSigners(theirs);
+    for (let left = 1; left < names.length; left += 1) {
+      const dir = join(home, `ended-${left}`);
+      // Its own files are written, and none has its name yet.
+      const other = (): void => {
+        for (const name of names.slice(0, left)) copyFileSync(join(theirs, "keys", name), join(dir, "keys", name));
+      };
+      stoppedAt({ at: names.length, other }, () => loadOrCreateSigners(dir));
+      const [record, , effect] = names.map((name) => readFileSync(join(dir, "keys", name), "utf8"));
+      const { recordSigner, effectSigner } = loadOrCreateSigners(dir);
+      assert.equal(record, readFileSync(join(theirs, "keys", names[0]), "utf8"));
+      for (const [priv, signer] of [[record, recordSigner], [effect, effectSigner]] as const) {
+        assert.equal(createPublicKey(priv!).export({ type: "spki", format: "pem" }), signer.publicKeyPem, `${left} files`);
+      }
+    }
+  });
+
+  it("a body starts on what a first start left, wherever its disk was full", () => {
+    for (let at = 0, more = true; more; at += 1) {
+      const dir = join(home, `from-${at}`);
+      more = stoppedAt({ at, full: "from-here" }, () => {
+        try {
+          loadOrCreateSigners(dir);
+        } catch (err) {
+          assert.equal((err as { code?: string }).code, "ENOSPC", String(at));
+        }
+      });
+      const now = performance.now;
+      let hours = 0;
+      performance.now = () => (hours += 3_600_000);
+      try {
+        const made = loadOrCreateSigners(dir);
+        assert.deepEqual(loadOrCreateSigners(dir), made, String(at));
+      } finally {
+        performance.now = now;
+      }
+    }
+  });
+
+  it("a rule snapshot that was cut short is written again, and one that says something else stays", () => {
+    const state = join(home, "rules");
+    const document = JSON.parse(readFileSync(new URL("../packages/proxy/policy/default.json", import.meta.url), "utf8")) as unknown;
+    const { hash } = loadPolicy(document);
+    const path = join(state, "policies", `${hash}.json`);
+    assert.throws(() => onDiskFor(0, () => persistPolicySnapshot(state, hash, document)), full);
+    persistPolicySnapshot(state, hash, document);
+    const whole = readFileSync(path, "utf8");
+    for (const cut of ["", whole.slice(0, 40)]) {
+      writeFileSync(path, cut);
+      persistPolicySnapshot(state, hash, document);
+      assert.equal(readFileSync(path, "utf8"), whole);
+    }
+    for (const other of ["not json", `{"x":${whole.slice(0, 40)}`]) {
+      writeFileSync(path, other);
+      assert.throws(() => persistPolicySnapshot(state, hash, document));
+      assert.equal(readFileSync(path, "utf8"), other);
+    }
+    // The same rules in another spelling.
+    writeFileSync(path, JSON.stringify(document, null, 2));
+    persistPolicySnapshot(state, hash, document);
+    assert.equal(readFileSync(path, "utf8"), JSON.stringify(document, null, 2));
+  });
+
+  it("a ledger lock that a full disk cut short is gone, also when somebody reads it at that moment", async () => {
+    const state = join(home, "lock");
+    mkdirSync(state, { recursive: true });
+    const real = fs.unlinkSync;
+    let held = 1;
+    fs.unlinkSync = (path) => {
+      if (held-- > 0) throw Object.assign(new Error("EBUSY: resource busy or locked, unlink"), { code: "EBUSY" });
+      real(path);
+    };
+    try {
+      assert.throws(() => onDiskFor(0, () => new FileLedger(state)), full);
+    } finally {
+      fs.unlinkSync = real;
+      syncBuiltinESMExports();
+    }
+    assert.ok(held < 1);
+    assert.equal(readdirSync(state).includes("ledger.lock"), false);
+    await new FileLedger(state).close();
   });
 
   it("the copy of a downstream manifest is finished, and one with other bytes is still refused", () => {

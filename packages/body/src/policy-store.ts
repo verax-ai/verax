@@ -11,30 +11,27 @@ function snapshotPath(stateDir: string, hash: string): string {
 }
 
 /**
- * Write <stateDir>/policies/<policyHash>.json once; existing bytes are hash-checked. A file that is
- * no JSON was cut short by a stop or a full disk, up to 0.13.1: `document` is what its name says it held.
+ * Write <stateDir>/policies/<policyHash>.json once; existing bytes are hash-checked. The beginning of the
+ * right bytes and no more was cut short by a stop or a full disk, up to 0.13.1, and is written again.
  */
 export function persistPolicySnapshot(stateDir: string, hash: string, document: unknown): void {
   if (!HASH_RE.test(hash)) {
     throw new Error(`policy-hash-invalid:${hash}`);
   }
   const path = snapshotPath(stateDir, hash);
-  const existing = existsSync(path) ? jsonOrNull(readFileSync(path, "utf8")) : null;
-  if (existing !== null) {
-    if (loadPolicy(existing.value, { unknownKeys: "ignore" }).hash !== hash) {
-      throw new Error(`policy-snapshot-mismatch:${hash}`);
+  const text = `${JSON.stringify(document)}\n`;
+  if (existsSync(path)) {
+    const existing = readFileSync(path, "utf8");
+    if (existing.trimEnd() === text.trimEnd()) return;
+    if (!text.startsWith(existing)) {
+      if (loadPolicy(JSON.parse(existing) as unknown, { unknownKeys: "ignore" }).hash !== hash) {
+        throw new Error(`policy-snapshot-mismatch:${hash}`);
+      }
+      return;
     }
-    return;
+    process.stderr.write(`verax: policies/${hash}.json had only the first ${existing.length} of ${text.length} characters; it is written again\n`);
   }
-  writeFileAtomic(path, `${JSON.stringify(document)}\n`);
-}
-
-function jsonOrNull(text: string): { value: unknown } | null {
-  try {
-    return { value: JSON.parse(text) as unknown };
-  } catch {
-    return null;
-  }
+  writeFileAtomic(path, text);
 }
 
 export function readPolicySnapshots(

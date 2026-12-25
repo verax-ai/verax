@@ -19,7 +19,8 @@ describe("a part that stops says why", () => {
     const other = await bind(0, V4);
     const { port } = other.address() as AddressInfo;
     try {
-      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("VERAX_")));
+      // The runner's signing observer needs its own names.
+      const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^VERAX_(?!SIGNING_OBSERVE)/.test(name)));
       const child = spawn(process.execPath, ["--experimental-strip-types", join(root, "packages", "body", "src", "main.ts")], {
         cwd: root,
         env: {

@@ -1,7 +1,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
-import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
+import { constants, copyFileSync, linkSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { onceLetGo, renameWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
+import { onceLetGo, whenLetGo } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
 
 export type KeyPair = { privateKeyPem: string; publicKeyPem: string };
@@ -44,53 +44,39 @@ function pair(): KeyPair {
   };
 }
 
-function writePemAtomic(path: string, pem: string): void {
-  writeFileAtomic(path, pem);
-}
-
 /**
- * Makes a new set of keys. All but its first file are written under other names before one of the set is
- * there, so a full disk leaves none. The first file says whose set it is: false when another start made
- * it, or finished it since. What stands under its own name is never taken away again here: another start
- * may be using it by then.
+ * Makes the files of a new set of keys. All of them are written under other names before the first one gets
+ * its own, so a full disk leaves none. A name that is taken stays as it is: false then, and the set is that
+ * of the start that was faster. A file that has its name is never taken away or written over here, since
+ * another start may be using it by then.
  */
-export function writeNewKeys([first, ...rest]: readonly [KeyFile, ...KeyFile[]]): boolean {
-  const aside = rest.map(([path]) => `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+export function writeNewKeys(files: readonly (readonly [path: string, pem: string])[]): boolean {
+  const aside = files.map(([path]) => `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
   try {
-    rest.forEach(([, pem], at) => writeFileSync(aside[at]!, pem, { encoding: "utf8", mode: 0o600, flag: "wx" }));
-    if (!writePemFirst(...first)) return false;
-    for (const [at, [path]] of rest.entries()) {
-      if (existsSync(path)) return false;
-      renameWhenLetGo(aside[at]!, path);
-    }
-    return true;
+    files.forEach(([, pem], at) => writeFileSync(aside[at]!, pem, { encoding: "utf8", mode: 0o600, flag: "wx" }));
+    return files.every(([path], at) => giveName(aside[at]!, path));
   } finally {
     for (const tmp of aside) onceLetGo(() => rmSync(tmp, { force: true }));
   }
 }
 
-type KeyFile = readonly [path: string, pem: string];
-
-/** False when the file is there already. Of two processes that make it at once, one is told true. */
-function writePemFirst(path: string, pem: string): boolean {
-  let fd: number;
+/** Puts a finished file at `path` in one step. False when something is there already. */
+function giveName(from: string, path: string): boolean {
+  const taken = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === "EEXIST";
   try {
-    fd = openSync(path, "wx", 0o600);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw err;
-  }
-  let mine = false;
-  try {
-    writeFileSync(fd, pem, { encoding: "utf8" });
+    whenLetGo(() => {
+      try {
+        linkSync(from, path);
+      } catch (err) {
+        if (taken(err)) throw err;
+        // Some file systems have no links.
+        copyFileSync(from, path, constants.COPYFILE_EXCL);
+      }
+    });
     return true;
   } catch (err) {
-    // Half a key on a full disk would have to be taken away by hand. A start that waited for it may have put its own there.
-    mine = fstatSync(fd, { bigint: true }).ino === statSync(path, { bigint: true, throwIfNoEntry: false })?.ino;
+    if (taken(err)) return false;
     throw err;
-  } finally {
-    closeSync(fd);
-    if (mine) onceLetGo(() => unlinkSync(path));
   }
 }
 
@@ -122,15 +108,15 @@ function finishFirstKeys(stateDir: string, [recPriv, recPub, effPriv, effPub]: r
   const there = [recPriv, recPub, effPriv, effPub].map((path) => existsSync(path));
   if (!there[0] || there.some((is, at) => is && !there[at === 0 ? 0 : at - 1])) return;
   if (!readsAsPrivateKey(recPriv)) {
-    // The first file is made and then filled. One that was never filled is no key.
+    // Up to 0.13.1 the first file was made and then filled. One that was never filled is no key.
     if (there[1] || statSync(recPriv).size > 0) return;
     unlinkSync(recPriv);
-    writePemFirst(recPriv, pair().privateKeyPem);
+    writeNewKeys([[recPriv, pair().privateKeyPem]]);
   }
-  if (!there[1]) writePemAtomic(recPub, publicOf(recPriv));
-  if (!there[2]) writePemFirst(effPriv, pair().privateKeyPem);
+  if (!there[1]) writeNewKeys([[recPub, publicOf(recPriv)]]);
+  if (!there[2]) writeNewKeys([[effPriv, pair().privateKeyPem]]);
   if (!readsAsPrivateKey(effPriv)) return;
-  writePemAtomic(effPub, publicOf(effPriv));
+  writeNewKeys([[effPub, publicOf(effPriv)]]);
 }
 
 /** Keys live here. Default is `<stateDir>/keys`; `listen` / `createBodyServices` may pass `keysDir`. */
