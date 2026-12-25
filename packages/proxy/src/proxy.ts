@@ -97,9 +97,11 @@ function sameTenant(
  * not run any more, and has done nothing.
  */
 export class NotRun extends Error {
-  constructor(readonly reasonCode: string) {
+  readonly reasonCode: string;
+  constructor(reasonCode: string) {
     super(reasonCode);
     this.name = "NotRun";
+    this.reasonCode = reasonCode;
   }
 }
 
@@ -406,7 +408,8 @@ export function createProxy(deps: ProxyDeps) {
     try {
       return await writeRecord(opts);
     } catch (err) {
-      if (opts.reasonCode === "ledger-disk-low") {
+      const { code } = err as NodeJS.ErrnoException;
+      if (opts.reasonCode === "ledger-disk-low" || code === "ENOSPC" || code === "EDQUOT") {
         throw new LedgerDenyUnrecorded("ledger-disk-low", err);
       }
       throw err;
@@ -448,6 +451,9 @@ export function createProxy(deps: ProxyDeps) {
     return denied("spend-reauth-required", ref);
   }
 
+  // The answers of calls that were allowed and did not run, for a retry that waits for one of them.
+  const unrun = new WeakSet<ToolResult>();
+
   // The allow is already on the chain. A halt that lands now must not leave
   // that ref without a primary effect (retry would answer outcome-unknown)
   // and must not leave a start mark for a run that never started.
@@ -474,7 +480,9 @@ export function createProxy(deps: ProxyDeps) {
       // Still refuse the run. A missing effect keeps the start mark, so a
       // retry cannot start the tool.
     }
-    return denied(reasonCode, allowRef);
+    const answer = denied(reasonCode, allowRef);
+    unrun.add(answer);
+    return answer;
   }
 
   function sessionTool(name: string): boolean {
@@ -1902,6 +1910,7 @@ export function createProxy(deps: ProxyDeps) {
         try {
           const result = await plan.work;
           if (isEffectUnrecorded(result)) return result;
+          if (unrun.has(result)) return denied("not-run-halted", plan.replayRef);
           return allowedReplay(plan.replayRef);
         } catch {
           // The first call recorded the throw on its effect row. The
