@@ -139,7 +139,7 @@ import {
 import { decisionModelFrom } from "./model-record.ts";
 import type { DecisionModel } from "./types.ts";
 import type { SignedDecisionRecord } from "@cedulon/core";
-import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
+import { coseDecodeRefusalHex, coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { effectExtractShapeRefusal, verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
 
 import { anchorEntryHash, anchorsPath, readAnchors } from "./anchors.ts";
@@ -2188,6 +2188,14 @@ export function haltedBindsToSameAllow(
   return false;
 }
 
+/** Said beside the signature that fails, so that the reader does not take it for a changed row alone. */
+const TOO_LARGE_NOTE =
+  ": it is too large to be read back, as a record of a body before 0.14.0 is for a tool name of about 8,000 bytes or more";
+
+function tooLargeToRead(rec: SignedDecisionRecord): boolean {
+  return typeof rec.coseHex === "string" && coseDecodeRefusalHex(rec.coseHex) === "cbor-too-large";
+}
+
 export async function verifyLedger(dir: string, opts: VerifyOptions = {}): Promise<VerifyResult> {
   try {
     const { cut } = opts;
@@ -2301,7 +2309,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
     } else {
       signaturesInvalid += 1;
       const ref = typeof rec.claims?.ref === "string" ? rec.claims.ref : "?";
-      problems.push(`signature does not verify: record ${i} (ref ${ref})`);
+      problems.push(`signature does not verify: record ${i} (ref ${ref})${tooLargeToRead(rec) ? TOO_LARGE_NOTE : ""}`);
     }
   }
 

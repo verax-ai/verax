@@ -1,4 +1,4 @@
-export { createProxy, LedgerDenyUnrecorded, NotRun } from "./proxy.ts";
+export { createProxy, LedgerDenyUnrecorded, MAX_TOOL_NAME_BYTES, NotRun, TOOL_NAME_TOO_LONG } from "./proxy.ts";
 export { clearProcessHalted, isProcessHalted, markProcessHalted, persistHaltedSwitch } from "./process-halt.ts";
 export { CANONICAL_HASH, effectDescriptor, sha256Canonical } from "./hash.ts";
 export { CLASSIC_PROFILE, fitsProfile, policyHashUnder } from "./signing-profile.ts";

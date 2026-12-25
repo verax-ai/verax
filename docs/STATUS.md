@@ -1716,6 +1716,27 @@ too, is not interrupted.
 
 Guard: `queued-calls`.
 
+## The length of a tool name — since 0.14.0
+
+A signed record holds the name of the tool twice, and whoever reads the record takes at
+most 16,384 bytes of it. Up to 0.13.1 the body put no limit on the name. A caller with a
+valid token who called a tool by a name of about 8,000 bytes or more was refused, and the
+record of that refusal could not be read again: from then on `verax verify` answered
+`NOT VERIFIED` for that ledger. No tool ran, no other record was changed, and each of the
+others still verifies.
+
+A name of more than 1,024 bytes in UTF-8 is now refused as `tool-name-too-long`. The
+record says that word in place of the name, and its `requestHash` still covers the name.
+The body also reads every record back before it writes it, and does not write one its own
+reader would refuse: such a call does not run and gets an error.
+
+A ledger that already holds such a record stays `NOT VERIFIED`; no version repairs it,
+because that would mean writing a signed row again. `verax verify` now says beside that
+record that it is too large to be read back. Keep that directory as it is, and start a new
+state directory if you need a ledger that verifies.
+
+Guard: `tool-name-length`.
+
 ## Closing the ledger and stopping the body — since 0.14.0
 
 `FileLedger.close()` in `@verax-ai/proxy` used to remove its lock at once,

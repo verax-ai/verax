@@ -1,5 +1,6 @@
 import { decisionRecordHash, signDecisionRecord } from "@cedulon/core";
 import type { DecisionRecordClaims, SignedDecisionRecord } from "@cedulon/core";
+import { coseDecodeRefusalHex } from "@cedulon/cose";
 
 import { sha256Canonical } from "./hash.ts";
 import type { DecisionInputs, InputsLog, RecordSigner } from "./types.ts";
@@ -88,6 +89,7 @@ export type AppendedDecision = {
 export const PROFILE_CHANGED = "profile-changed";
 export const DIGEST_PROFILE_MISMATCH = "digest-profile-mismatch";
 export const INPUTS_REF_MISMATCH = "inputs-ref-mismatch";
+export const DECISION_RECORD_UNREADABLE = "decision-record-unreadable";
 /** A ledger opened without a record key cannot sign a decision. */
 export const RECORD_SIGNER_MISSING = "record-signer-missing";
 /** A ledger is given its record key once: either the key or the loader that reads it. */
@@ -101,7 +103,8 @@ const HASH_CLAIMS = ["requestHash", "policyHash", "inputsHash", "effectHash"] as
  * ledger's record key. The key is the ledger's, given when it was opened; no
  * writer hands one. The caller has already refused a snapshot that is not the
  * ledger's profile, and writes the inputs row and the line only after this
- * returns.
+ * returns. A record its own reader would refuse is refused here: once written,
+ * it breaks the chain for good.
  */
 export function sealDecision(
   profile: SigningProfile,
@@ -122,5 +125,8 @@ export function sealDecision(
     throw new Error(`${DIGEST_PROFILE_MISMATCH}:inputsHash`);
   }
   if (claims.ref !== entry.ref) throw new Error(INPUTS_REF_MISMATCH);
-  return signDecisionRecord({ ...claims, prevRecordHash }, signer.privateKeyPem, signer.publicKeyPem);
+  const signed = signDecisionRecord({ ...claims, prevRecordHash }, signer.privateKeyPem, signer.publicKeyPem);
+  const unreadable = coseDecodeRefusalHex(signed.coseHex);
+  if (unreadable !== null) throw new Error(`${DECISION_RECORD_UNREADABLE}:${unreadable}`);
+  return signed;
 }

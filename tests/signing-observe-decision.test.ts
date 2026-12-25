@@ -270,7 +270,7 @@ describe("signing observe decision writers", () => {
           inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
         });
 
-        // 1. proxy.ts:394 (tool-decision: defer)
+        // 1. proxy.ts:401 (tool-decision: defer)
         await proxy.call(
           { name: "memory.put", arguments: { id: "a", body: { x: 1 }, _ref: "hold-allow" } },
           { brain: "b1", scopes: new Set(["verax:memory"]) },
@@ -323,7 +323,7 @@ describe("signing observe decision writers", () => {
         });
         assert.equal(expiredByOp.ok, false);
 
-        // 5. proxy.ts:384 (expired hold written by proxy)
+        // 5. proxy.ts:391 (expired hold written by proxy)
         await proxy.call(
           { name: "memory.put", arguments: { id: "d", body: { x: 4 }, _ref: "hold-exp-proxy" } },
           { brain: "b1", scopes: new Set(["verax:memory"]) },
@@ -402,8 +402,8 @@ describe("signing observe decision writers", () => {
         }
 
         const expected: Array<[string, string]> = [
-          ["packages/proxy/src/proxy.ts:394", "tool-decision"],
-          ["packages/proxy/src/proxy.ts:384", "tool-decision"],
+          ["packages/proxy/src/proxy.ts:401", "tool-decision"],
+          ["packages/proxy/src/proxy.ts:391", "tool-decision"],
           ["packages/proxy/src/approvals.ts:886", "approval-allow"],
           ["packages/proxy/src/approvals.ts:749", "approval-expired-deny"],
           ["packages/proxy/src/approvals.ts:828", "approval-model-refusal"],
@@ -530,7 +530,7 @@ describe("signing observe decision writers", () => {
         assert.equal(prod.product, true, item.name);
         assert.deepEqual(prod.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:394",
+          writer: "packages/proxy/src/proxy.ts:401",
           hasResultOf: false,
         });
       });
@@ -600,7 +600,7 @@ describe("signing observe decision writers", () => {
         decider: "verax-proxy", subject: "memory.get", requestHash: h, policyHash: h, inputsHash: inputsHash4,
         decision: "deny", reasonCode: "no-rule", ref: "rem1", effectHash: null, effectClass: "memory.get",
         timestampMs: 1, nonce: "rem1", removableExtra: 42,
-      }), "packages/proxy/src/proxy.ts:394");
+      }), "packages/proxy/src/proxy.ts:401");
       await ledger4.appendDecisionChained(p4, { ref: "rem1", inputs: inputs4, inputsHash: inputsHash4 }, (ctx) => {
         const obj = productBuild(ctx);
         delete obj.removableExtra;
@@ -672,7 +672,7 @@ describe("signing observe decision writers", () => {
             nonce: "rem-h",
             removableExtra: 42,
           }) as DecisionClaims & { removableExtra?: number },
-        "packages/proxy/src/proxy.ts:394",
+        "packages/proxy/src/proxy.ts:401",
       );
       await asDecisionFixture(() =>
         ledger4.appendDecisionChained(p4, { ref: "rem-h", inputs: inputs4, inputsHash: inputsHash4 }, (ctx) => {
@@ -818,7 +818,7 @@ describe("signing observe decision writers", () => {
     assert.equal(signs.length, 1);
     assert.deepEqual(signs[0]!.decisionWriter, {
       kind: "product",
-      writer: "packages/proxy/src/proxy.ts:394",
+      writer: "packages/proxy/src/proxy.ts:401",
       hasResultOf: false,
     });
   });
@@ -938,7 +938,7 @@ describe("signing observe decision writers", () => {
   });
 
   it("refuses a decision answer on a signature that another place owns, and load rows of another thread", () => {
-    const sealSite = { path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" };
+    const sealSite = { path: SEAL_OWNER_PATH, line: 128, column: 18, function: "sealDecision" };
     const testSite = { path: "packages/proxy/tests/helpers.ts", line: 10, column: 5, function: "append" };
     const mk = (owner: typeof sealSite, ownerKind: "product" | "fixture"): Observation => ({
       kind: "sign",
@@ -958,7 +958,7 @@ describe("signing observe decision writers", () => {
       classifyHow: "bytes",
       classifyReason: null,
       distUnmapped: null,
-      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:394", hasResultOf: false },
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:401", hasResultOf: false },
       pid: 4242,
       threadId: 1,
       node: process.version,
@@ -1133,12 +1133,12 @@ describe("signing observe decision writers", () => {
       assert.equal(signs.length, 4);
       assert.deepEqual(signs[0]!.decisionWriter, {
         kind: "product",
-        writer: "packages/proxy/src/proxy.ts:394",
+        writer: "packages/proxy/src/proxy.ts:401",
         hasResultOf: false,
       });
       assert.deepEqual(signs[1]!.decisionWriter, {
         kind: "product",
-        writer: "packages/proxy/src/proxy.ts:394",
+        writer: "packages/proxy/src/proxy.ts:401",
         hasResultOf: true,
       });
       assert.deepEqual(signs[2]!.decisionWriter, { kind: "fixture" });
@@ -1268,18 +1268,18 @@ describe("signing observe decision writers", () => {
       messageDigest: "m1",
       signatureDigest: "s1",
       ok: true,
-      site: { path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" },
-      owner: { path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" },
+      site: { path: SEAL_OWNER_PATH, line: 128, column: 18, function: "sealDecision" },
+      owner: { path: SEAL_OWNER_PATH, line: 128, column: 18, function: "sealDecision" },
       ownerKind: "product",
       callers: [],
-      frames: [{ path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" }],
+      frames: [{ path: SEAL_OWNER_PATH, line: 128, column: 18, function: "sealDecision" }],
       product: true,
       recordType: "tool-decision",
       bytesRecordType: "tool-decision",
       classifyHow: "bytes",
       classifyReason: null,
       distUnmapped: null,
-      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:394", hasResultOf: false },
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:401", hasResultOf: false },
       pid: 999999,
       node: process.version,
     };
@@ -1363,12 +1363,12 @@ describe("signing observe decision writers", () => {
       assert.equal(signs.length, 4, JSON.stringify(signs));
       for (const s of signs) {
         assert.equal(s.owner?.path, SEAL_OWNER_PATH);
-        assert.equal(s.owner?.line, 125);
-        assert.equal(s.owner?.column, 10);
+        assert.equal(s.owner?.line, 128);
+        assert.equal(s.owner?.column, 18);
         assert.equal(s.owner?.function, "sealDecision");
         assert.equal(s.product, true);
         assert.equal(s.decisionWriter?.kind, "product");
-        assert.equal(s.decisionWriter.writer, "packages/proxy/src/proxy.ts:394");
+        assert.equal(s.decisionWriter.writer, "packages/proxy/src/proxy.ts:401");
       }
       assert.equal(signs.filter((s) => s.recordType === "tool-decision" && s.decisionWriter?.kind === "product" && !s.decisionWriter.hasResultOf).length, 2);
       assert.equal(signs.filter((s) => s.recordType === "result-decision" && s.decisionWriter?.kind === "product" && s.decisionWriter.hasResultOf).length, 2);
@@ -1378,7 +1378,7 @@ describe("signing observe decision writers", () => {
         const row = matrix.find((r) => r.recordType === rt);
         assert.ok(row, `missing matrix row for ${rt}`);
         assert.ok(
-          row.sites.some((s) => s.path === SEAL_OWNER_PATH && s.line === 125 && s.column === 10 && s.function === "sealDecision"),
+          row.sites.some((s) => s.path === SEAL_OWNER_PATH && s.line === 128 && s.column === 18 && s.function === "sealDecision"),
           JSON.stringify(row),
         );
       }
@@ -1388,7 +1388,7 @@ describe("signing observe decision writers", () => {
   });
 
   it("keeps verification pairing when a product signature and fixture share a digestKey, and skips fixture-only verifications", () => {
-    const sealSite = { path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" };
+    const sealSite = { path: SEAL_OWNER_PATH, line: 128, column: 18, function: "sealDecision" };
     const verifySite = { path: "packages/proxy/src/verify-ledger.ts", line: 2198, column: 10, function: "verifyLedgerUnchecked" };
     const sharedProd: Observation = {
       kind: "sign",
@@ -1408,7 +1408,7 @@ describe("signing observe decision writers", () => {
       classifyHow: "bytes",
       classifyReason: null,
       distUnmapped: null,
-      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:394", hasResultOf: false },
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:401", hasResultOf: false },
       node: process.version,
     };
     const sharedFixture: Observation = {
@@ -1512,7 +1512,7 @@ describe("signing observe decision writers", () => {
         assert.equal(r.product, true);
         assert.deepEqual(r.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:394",
+          writer: "packages/proxy/src/proxy.ts:401",
           hasResultOf: true,
         });
       }
@@ -1573,7 +1573,7 @@ describe("signing observe decision writers", () => {
     assert.equal(signs[0]!.product, false);
     assert.deepEqual(signs[1]!.decisionWriter, {
       kind: "product",
-      writer: "packages/proxy/src/proxy.ts:394",
+      writer: "packages/proxy/src/proxy.ts:401",
       hasResultOf: false,
     });
     assert.equal(signs[1]!.recordType, "tool-decision");
@@ -1643,7 +1643,7 @@ describe("signing observe decision writers", () => {
         ["repeated", (places: { kind: string }[]) => places.map(() => places[0]!), "place-repeated"],
         [
           "one site twice",
-          (places: { kind: string }[]) => places.map((place) => ({ ...place, writerSite: "packages/proxy/src/proxy.ts:384" })),
+          (places: { kind: string }[]) => places.map((place) => ({ ...place, writerSite: "packages/proxy/src/proxy.ts:391" })),
           "place-repeated",
         ],
         [
@@ -1663,7 +1663,7 @@ describe("signing observe decision writers", () => {
   });
 
   it("refuses same-file wrong-call and wrong-resultOf decision writers with decision-writer-mismatch", () => {
-    const sealSite = { path: SEAL_OWNER_PATH, line: 125, column: 10, function: "sealDecision" };
+    const sealSite = { path: SEAL_OWNER_PATH, line: 128, column: 18, function: "sealDecision" };
     const mk = (recordType: string, writer: string, hasResultOf: boolean): Observation => ({
       kind: "sign",
       primitive: "crypto.sign",
@@ -1695,16 +1695,16 @@ describe("signing observe decision writers", () => {
       JSON.stringify(wrongCall.failures),
     );
 
-    // Same call (proxy.ts:394), wrong hasResultOf (false for result-decision, true for tool-decision)
+    // Same call (proxy.ts:401), wrong hasResultOf (false for result-decision, true for tool-decision)
     const wrongResultOf1 = checkObservedCoverage(root, signingCoverageMatrix(), [
-      mk("result-decision", "packages/proxy/src/proxy.ts:394", false),
+      mk("result-decision", "packages/proxy/src/proxy.ts:401", false),
     ]);
     assert.ok(
       wrongResultOf1.failures.some((f) => f.reason === "decision-writer-mismatch"),
       JSON.stringify(wrongResultOf1.failures),
     );
     const wrongResultOf2 = checkObservedCoverage(root, signingCoverageMatrix(), [
-      mk("tool-decision", "packages/proxy/src/proxy.ts:394", true),
+      mk("tool-decision", "packages/proxy/src/proxy.ts:401", true),
     ]);
     assert.ok(
       wrongResultOf2.failures.some((f) => f.reason === "decision-writer-mismatch"),

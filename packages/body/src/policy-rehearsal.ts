@@ -137,6 +137,7 @@ function outsidePolicy(reason: string): string {
   if (reason === "ref-reuse" || reason === "ref-invalid") {
     return "the decision depends on the ref, which a policy rehearsal does not re-check";
   }
+  if (reason === "tool-name-too-long") return "the name of the tool was too long to be kept in the record";
   if (reason === "expired") return "an expiry is the approval clock, not a policy re-evaluation of the call";
   if (reason === "spend-reauth-required") {
     return "a spend re-authorisation depends on an earlier allow, not a new policy verdict";

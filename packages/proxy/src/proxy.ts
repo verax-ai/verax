@@ -231,6 +231,13 @@ function declaredInputs(
   return out;
 }
 
+/**
+ * A record holds the name twice, as `subject` and as `effectClass`, and its reader takes at most
+ * 16,384 bytes. Without a limit here one call with a long name wrote a record nobody could read.
+ */
+export const MAX_TOOL_NAME_BYTES = 1024;
+export const TOOL_NAME_TOO_LONG = "tool-name-too-long";
+
 function readRef(args: Record<string, unknown>): string | "invalid" | null {
   if (!Object.prototype.hasOwnProperty.call(args, "_ref")) return null;
   const raw = args._ref;
@@ -953,6 +960,9 @@ export function createProxy(deps: ProxyDeps) {
         await syncControlRecords();
       }
       const dispatched = toolCallOf(call);
+      // What a refusal names. Past the limit the name itself is only in `requestHash`.
+      const nameTooLong = Buffer.byteLength(call.name, "utf8") > MAX_TOOL_NAME_BYTES;
+      const subject = nameTooLong ? TOOL_NAME_TOO_LONG : call.name;
       const tooDeep =
         deps.policy.dataClasses !== undefined && argumentDepth(call.arguments) > MAX_ARGUMENT_DEPTH;
       // The call's one snapshot, taken before its first signed digest. Every
@@ -986,7 +996,7 @@ export function createProxy(deps: ProxyDeps) {
           requestHash,
           inputs: preMetaInputs,
           effectHash: null,
-          subject: call.name,
+          subject,
           timestampMs,
         });
         return denied(reasonCode, ref);
@@ -1011,7 +1021,7 @@ export function createProxy(deps: ProxyDeps) {
           requestHash,
           inputs,
           effectHash: null,
-          subject: call.name,
+          subject,
           timestampMs,
           modelView: view,
         });
@@ -1031,7 +1041,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: { principal: resolved.inputs.principal, inputs: [] },
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return denied(loaded.reason, ref);
@@ -1049,7 +1059,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: { principal: resolved.inputs.principal, inputs: [] },
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return denied("canary-unscanned", ref);
@@ -1097,7 +1107,7 @@ export function createProxy(deps: ProxyDeps) {
               canary: { finding: CANARY_FINDING, id: matched.id, where: matched.where },
             },
             effectHash: null,
-            subject: matched.subject,
+            subject: matched.subject === call.name ? subject : matched.subject,
             timestampMs,
           });
         } catch (err) {
@@ -1149,7 +1159,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: { principal: principalInputs(principal), inputs: [] },
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return { kind: "done", result: denied(reasonCode, ref) };
@@ -1166,11 +1176,26 @@ export function createProxy(deps: ProxyDeps) {
               requestHash,
               inputs: { principal: principalInputs(principal), inputs: [] },
               effectHash: null,
-              subject: call.name,
+              subject,
               timestampMs,
             });
             return { kind: "done", result: denied(metaReason, ref) };
           }
+        }
+        if (nameTooLong) {
+          const ref = deps.nonce();
+          await writeRecord({
+            profile,
+            decision: "deny",
+            reasonCode: TOOL_NAME_TOO_LONG,
+            ref,
+            requestHash,
+            inputs: resolved.inputs,
+            effectHash: null,
+            subject,
+            timestampMs,
+          });
+          return { kind: "done", result: denied(TOOL_NAME_TOO_LONG, ref) };
         }
         if (given === "invalid") {
           const ref = deps.nonce();
@@ -1182,7 +1207,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: resolved.inputs,
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return { kind: "done", result: denied("ref-invalid", ref) };
