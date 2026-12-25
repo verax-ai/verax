@@ -451,6 +451,7 @@ describe("verax approve CLI", () => {
           text: "A payment is held for an operator.",
           spend: { maxAmountMinor: 5000, currency: "USD", payees: ["sample-merchant"], dailyMaxMinor: 10_000 },
         },
+        { id: "note", tool: "memory.put", requires: ["verax:memory"], text: "A note is kept." },
       ],
     };
     /** A held spend, written the way the body writes it, with its keys in `keysDir` or in the state directory. */
@@ -563,6 +564,17 @@ describe("verax approve CLI", () => {
       const out = await approve(dir, {}, ["--from-script"]);
       assert.equal(out.code, 1, out.err);
       assert.match(out.err, /approve-index-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    it("holds a spend to the daily cap of its own rule, whatever rule the unsigned row names", async () => {
+      const { dir } = await holdSpend();
+      const row = loadApprovalsFromDir(dir).find((r) => r.ref === "d-spend")!;
+      const spent = { ...row, ref: "d-earlier", status: "approved", approvedAtMs: Date.now(), args: { ...row.args, amountMinor: 9_950 } };
+      appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(spent)}\n`);
+      assert.deepEqual(await approve(dir, {}, ["--from-script"]), { code: 1, err: "approve-budget-exceeded\n" });
+      appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify({ ...row, ruleId: "note" })}\n`);
+      assert.deepEqual(await approve(dir, {}, ["--from-script"]), { code: 1, err: "approve-rule-missing\n" });
       assert.equal(allows(dir), 0);
     });
 

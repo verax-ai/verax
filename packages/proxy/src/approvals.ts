@@ -392,6 +392,9 @@ export function createApprovalBudgetGuard(opts: {
   return async (snap, approvedAtMs) => {
     if (snap.subject !== "spend") return { ok: true };
     const rule = opts.policy.rule(snap.ruleId);
+    // The row's ruleId is not signed. A tool has one rule at most, so the rule
+    // of another tool did not hold this call, and its cap is not this spend's.
+    if (rule?.tool !== undefined && rule.tool !== snap.subject) return { ok: false, reason: "rule-missing" };
     // A missing rule is not an uncapped rule. A rule that exists and names no
     // dailyMaxMinor is the policy's choice to leave that spend uncapped.
     if (rule === null) return { ok: false, reason: "rule-missing" };

@@ -184,8 +184,8 @@ export type ApproveHooks = {
 };
 
 /** A line written before 0.8.0 has no inputsHash; the approval then reads it from the signed line. */
-function indexNamesHold(ledger: FileLedger, hold: SignedDecisionRecord): boolean {
-  const row = ledger.lookupByRef(hold.claims.ref);
+function indexNamesHold(ledger: FileLedger, ref: string, hold: SignedDecisionRecord): boolean {
+  const row = ledger.lookupByRef(ref);
   return (
     row !== null &&
     row.decision === hold.claims.decision &&
@@ -400,7 +400,7 @@ export async function runApprove(
       writeErr("approve-record-key-mismatch: the record key here did not sign this hold, so nothing was approved\n");
       return 1;
     }
-    if (!indexNamesHold(ledger, defer)) {
+    if (!indexNamesHold(ledger, ref, defer)) {
       writeErr("approve-index-mismatch: index.jsonl does not say what the signed hold says, so nothing was approved\n");
       return 1;
     }
