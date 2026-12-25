@@ -129,9 +129,9 @@ function sameStamp(a: Stamp, b: Stamp): boolean {
 }
 
 /**
- * Lines that name no usable jti are skipped here. The body's own check reads
- * the same file and decides what such a line does to a token; this list only
- * records jtis it can name.
+ * Lines that name no usable jti are skipped here, and counted as left out. The
+ * body's own check reads the same file and refuses every token while there is
+ * one; this list only records jtis it can name.
  */
 function readListed(stateDir: string, warned: Set<string>): { rows: Listed[]; leftOut: boolean } {
   let text: string;
@@ -147,7 +147,8 @@ function readListed(stateDir: string, warned: Set<string>): { rows: Listed[]; le
   for (let i = 0; i < lines.length; i += 1) {
     const line = (lines[i] ?? "").replace(/\r$/, "");
     if (line.trim() === "") continue;
-    if (ledgerLineVerdict(line) === "leave-out") {
+    const row = ledgerLineVerdict(line) === "leave-out" ? null : namedRow(line);
+    if (row === null) {
       leftOut = true;
       const warnKey = `${i + 1}:${line}`;
       if (!warned.has(warnKey)) {
@@ -156,19 +157,22 @@ function readListed(stateDir: string, warned: Set<string>): { rows: Listed[]; le
       }
       continue;
     }
-    let row: { jti?: unknown; by?: unknown; atMs?: unknown };
-    try {
-      row = JSON.parse(line) as typeof row;
-    } catch {
-      continue;
-    }
-    if (!row || typeof row !== "object") continue;
-    if (typeof row.jti !== "string" || row.jti === "" || row.jti.length > MAX_JTI) continue;
+    if (row.jti.length > MAX_JTI) continue;
     const named = typeof row.by === "string" && row.by !== "" && row.by.length <= MAX_BY;
     const atMs = typeof row.atMs === "number" && Number.isFinite(row.atMs) ? row.atMs : null;
     out.push({ jti: row.jti, by: named ? (row.by as string) : "unknown", via: named ? "http" : "file", atMs });
   }
   return { rows: out, leftOut };
+}
+
+/** The row of a line that names a token, or null. */
+function namedRow(line: string): { jti: string; by?: unknown; atMs?: unknown } | null {
+  try {
+    const row = JSON.parse(line) as { jti?: unknown } | null;
+    return typeof row?.jti === "string" && row.jti !== "" ? (row as { jti: string }) : null;
+  } catch {
+    return null;
+  }
 }
 
 async function replay(opts: {

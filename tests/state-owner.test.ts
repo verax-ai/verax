@@ -7,7 +7,7 @@ import { after, describe, it, type TestContext } from "node:test";
 
 import { runCanary } from "../packages/body/src/canary-cli.ts";
 import { runHalt } from "../packages/body/src/halt.ts";
-import { allowsOnlyWin32 } from "../packages/body/src/install.ts";
+import { allowsOnlyWin32, stateDirOfWin32 } from "../packages/body/src/install.ts";
 import { actAsOwner, invokedBy, type AccountSys } from "../packages/body/src/state-owner.ts";
 import { runWatch } from "../packages/body/src/watch.ts";
 
@@ -24,7 +24,7 @@ after(() => {
 type Owner = { uid: number; gid: number; isDirectory?: boolean };
 
 /** Root on Linux, over a disk whose owners are the ones named here. */
-function root(owners: Record<string, Owner>, stuck?: "setgroups" | "setuid" | "silent"): { sys: AccountSys; calls: string[] } {
+function root(owners: Record<string, Owner>, stuck?: "setgroups" | "setuid" | "silent", named?: number[]): { sys: AccountSys; calls: string[] } {
   const calls: string[] = [];
   let uid = 0;
   let gid = 0;
@@ -39,6 +39,15 @@ function root(owners: Record<string, Owner>, stuck?: "setgroups" | "setuid" | "s
       getuid: () => uid,
       getgid: () => gid,
       setgroups: (groups) => step("setgroups", groups.join()),
+      // The system looks the account up by its number, and fails for one it has no name for.
+      ...(named
+        ? {
+            initgroups: (of: number, extra: number) => {
+              if (!named.includes(of)) throw new Error("ERR_UNKNOWN_CREDENTIAL");
+              step("initgroups", `${of} ${extra}`);
+            },
+          }
+        : {}),
       setgid: (next) => (step("setgid", String(next)), (gid = next), undefined),
       setuid: (next) => (step("setuid", String(next)), stuck === "silent" ? undefined : (uid = next), undefined),
       look: (path) => {
@@ -57,6 +66,16 @@ describe("a command in a state directory of another account", () => {
     const as = root({ [basename(dir)]: service, "decisions.jsonl": { uid: 998, gid: 997 } });
     assert.equal(actAsOwner(dir, as.sys), null);
     assert.deepEqual(as.calls, ["setgroups 997", "setgid 997", "setuid 998"]);
+  });
+
+  it("takes every group of the account, and the one group where the system has no name for it", () => {
+    const dir = temp();
+    const known = root({ [basename(dir)]: service }, undefined, [998]);
+    assert.equal(actAsOwner(dir, known.sys), null);
+    assert.deepEqual(known.calls, ["initgroups 998 997", "setgid 997", "setuid 998"]);
+    const nameless = root({ [basename(dir)]: service }, undefined, [1]);
+    assert.equal(actAsOwner(dir, nameless.sys), null);
+    assert.deepEqual(nameless.calls, ["setgroups 997", "setgid 997", "setuid 998"]);
   });
 
   it("keeps no part of root when the directory's group is root's", () => {
@@ -176,6 +195,27 @@ describe("the canary file on Windows", () => {
       const list = await listAfterAdd(args);
       assert.match(list, /D:P/);
       assert.doesNotMatch(list, /;;;(LS|WD|AU|BU|IU)\)/);
+    }
+  });
+
+  it("an unanswered question about the directory is not an answer", () => {
+    const service = "S-1-5-21-1-2-3-1001";
+    const mine = "S-1-5-21-1-2-3-1002";
+    const dir = "C:\\state";
+    const list = `O:BAG:SYD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;${service})(A;OICI;FA;;;${mine})`;
+    const windows = (over: Partial<Record<"list" | "service" | "mine", string | null>>) => {
+      const said = { list, service, mine, ...over };
+      return stateDirOfWin32(dir, (argv) => {
+        const line = argv.join(" ");
+        const answer = /Get-LocalUser/.test(line) ? said.service : /whoami/i.test(line) ? said.mine : said.list && JSON.stringify({ [dir]: said.list });
+        return answer === null ? { status: 1, stdout: "", stderr: "no answer" } : { status: 0, stdout: `${answer}\r\n`, stderr: "" };
+      });
+    };
+    assert.equal(windows({}), "service");
+    assert.equal(windows({ service: "none" }), "own");
+    assert.equal(windows({ list: list.replace("PAI", "AI") }), "own");
+    for (const silent of [{ list: null }, { service: null }, { service: "" }, { mine: null }]) {
+      assert.equal(windows(silent), "unknown", JSON.stringify(silent));
     }
   });
 

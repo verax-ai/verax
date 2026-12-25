@@ -1437,7 +1437,9 @@ another program or damaged:
   `approvals.jsonl` or the memory log: the body does not start, and the error
   names the file, with the line for a line file;
 - `revoked-jti.jsonl`: a protected request with an otherwise valid bearer
-  token is refused with `401 revocation-unreadable` until the line is repaired;
+  token is refused with `401 revocation-unreadable` until the line is repaired.
+  Since 0.14.0 a line that is JSON and names no token, such as `{"jit":"…"}`,
+  is one of these. It used to be passed over, and the token stayed valid;
 - a queued approval command: it is moved to `approval-commands.poison.jsonl`
   and not applied.
 
@@ -1775,15 +1777,18 @@ that keeps its keys elsewhere and has notes, it planted nothing.
 A record covers what a call asked, and what it returned, by a digest over its canonical
 JSON. Some values have none: a string cut in the middle of a character, a number past the
 range of a double such as `1e400`, and a value nested so deep that going down into it ends
-in an error. Up to 0.13.1 the body put no limit on the nesting. With arguments nested
-about 1,500 to 2,000 levels deep, any agent with a valid token got a signed allow for a
-call that then threw: the tool did not run, no effect was written, and from 300 seconds
-later `verax verify` answered `NOT VERIFIED` for that ledger. The same happened after a
-tool had run, when its answer or its error held such a value. A call with a value of the
-other kinds was refused with an error and left no record.
+in an error. Up to 0.13.1 the body put no limit on the nesting. In a range of depths that
+differs between systems, somewhere from 1,500 to 2,600 levels in our runs, any agent with a valid
+token got a signed allow for a call that then threw: the tool did not run and no effect was
+written. Once the ledger held a record more than 300 seconds newer, `verax verify` answered
+`NOT VERIFIED` for it. The same happened after a tool had run, when its answer or its error
+held such a value. A call with a value of the other kinds was refused with an error and left
+no record.
 
 - Arguments nested more than 256 levels deep are refused as `arguments-too-deep`. Under a
   policy with `dataClasses` the limit is 64 and the word `data-class-unscanned`, as before.
+  This holds for a call that waited for an approval across the upgrade too: nested deeper
+  than that, it is refused when it is sent again and does not run.
 - Arguments or a tool name with no canonical form are refused as `call-unrecordable`.
 - Both refusals are signed. In place of the call's own digest their `requestHash` is that of
   `{"name":<tool>,"tooDeep":true}` or `{"name":<tool>,"unrecordable":true}`, so the record
@@ -1792,12 +1797,16 @@ other kinds was refused with an error and left no record.
 - An answer with no canonical form is repaired before it is signed and given to the agent:
   half a character becomes U+FFFD and a number past the range `null`. One that cannot be
   repaired, or has no `content`, is withheld as `result-unrecordable:<ref>`. The effect says
-  in each case that the tool ran, and its `resultHash` covers the answer the agent got.
+  in each case that the tool ran, and its `resultHash` covers the repaired or withheld
+  answer. Where a policy for results then changes that answer, `returnedHash` covers what the
+  agent got, as it does for every other answer.
+- An error a tool throws is repaired for the record alone. The caller gets it as it was.
 
 While a canary is active, one call with a value nested 80,000 levels deep, about 160 KB, also
 kept the body from answering anyone for 41 seconds, because the search for the canary copied
-the path at each level. It now takes well under a second at the largest body the door
-takes, and a canary found past 32 levels is recorded as `arguments` without the path.
+the path at each level. On the same machine it now takes 0.08 seconds at 500,000 levels,
+about the largest body the door takes. A canary found past 32 levels is recorded as
+`arguments` without the path.
 
 A claim of the token itself with half a character in it still leaves no record; the call does
 not run. A ledger that already holds an allow without its effect stays `NOT VERIFIED`.
@@ -1808,9 +1817,10 @@ Guards: `unrecordable`, `canary-depth`.
 
 `verax halt`, `resume`, `unlock`, `approve`, `taint clear`, `canary`, `memory rehead` and
 `memory reattest`, and the halt that `verax watch` makes, write as the account that owns
-the state directory. Root becomes that account before the command writes, and the record
-still names the account that typed it. `verax operator` already did. Root stays root in a
-directory of its own. A body that runs as root in a directory of another account, as in a
+the state directory, with the groups that account has. Root becomes that account before the
+command writes, and the record names the account the command was started as, which is `root`
+under `sudo`; a halt by `verax watch` names `verax-watch`. `verax operator` already did.
+Root stays root in a directory of its own. A body that runs as root in a directory of another account, as in a
 container with a directory of the host, needs `VERAX_ROOT_BODY=1` before these commands;
 without it they stop with `EACCES` at the body's files, and `halt` stops the body and says
 that its line could not be written. Set it only where the body itself runs as root: with it
@@ -1820,7 +1830,8 @@ stop. On
 Windows the file `verax canary add` writes in the state directory of an installed service
 keeps the access of the service's account; in any other directory it is for you,
 Administrators and SYSTEM alone, and a body that runs as another account refuses every
-call until you give it access.
+call until you give it access. When Windows does not say which of the two it is, `canary add`
+and `canary remove` change nothing and end with 1.
 
 Up to 0.13.1 these files were root's and the service could not read them. After
 `sudo verax canary add` or `memory rehead` it refused every call; after `taint clear`,
@@ -2380,8 +2391,9 @@ to the end of the history, it still writes
 `verax-proxy: halt-history skipped halt-history.jsonl:<line>` once for
 each left-out line (`control-sync.ts:159-169`).
 
-A JSON line in `revoked-jti.jsonl` that repeats a member name is left
-out of the revoke sync. The sync writes
+A JSON line in `revoked-jti.jsonl` that repeats a member name, or since
+0.14.0 one that has no `jti` with a text in it, is left out of the revoke
+sync. The sync writes
 `verax-proxy: revoke skipped revoked-jti.jsonl:<line>` on stderr once
 for that line. A jti named only on a clean line is still recorded as
 `token-revoked`. While any line is left out, the sync writes no

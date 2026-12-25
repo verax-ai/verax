@@ -20,6 +20,7 @@ describe("the canary check on a deeply nested value", () => {
     const found = (args: Record<string, unknown>) => matchCanary(args, canaries, "memory.put");
     assert.deepEqual(found({ x: nested(100_000, `"${value}"`) }), { id: "c1", where: "arguments", subject: "memory.put" });
     assert.deepEqual(found({ x: nested(31, `"${value}"`) }), { id: "c1", where: `arguments.x${".0".repeat(31)}`, subject: "memory.put" });
+    assert.deepEqual(found({ x: nested(32, `"${value}"`) }), { id: "c1", where: "arguments", subject: "memory.put" }, "one step more");
     assert.deepEqual(found({ a: [{ b: "no" }, { b: value }], c: 1 }), { id: "c1", where: "arguments.a.1.b", subject: "memory.put" });
   });
 });

@@ -37,7 +37,8 @@ const textOf = (result: ToolResult): string => result.content.map((part) => (isT
 
 /** A command in a process of its own, with only the `VERAX_` settings given here. */
 function run(args: string[], settings: Record<string, string> = {}): { status: number | null; stdout: string; stderr: string } {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("VERAX_")));
+  // The runner's own settings stay: without them its import stops the command.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^VERAX_(?!SIGNING_OBSERVE_)/.test(name)));
   return spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", cli, ...args], {
     encoding: "utf8",
     env: { ...env, ...settings },

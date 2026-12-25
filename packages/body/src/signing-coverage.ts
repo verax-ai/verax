@@ -657,7 +657,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/witness.ts",
-        "line": 626,
+        "line": 625,
         "column": 33,
         "function": "signWindowCheckpoint"
       }

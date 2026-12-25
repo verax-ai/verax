@@ -15,7 +15,7 @@ import {
   type Principal,
 } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "./config.ts";
-import { isServiceStateWin32, restrictToOwnerWin32 } from "./install.ts";
+import { restrictToOwnerWin32, stateDirOfWin32 } from "./install.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
 import { memoryStoreFor, type MemoryStore } from "./memory-store.ts";
 import { actAsOwner } from "./state-owner.ts";
@@ -68,16 +68,20 @@ function resolveState(flags: Flags, env: NodeJS.ProcessEnv): string | { error: s
 /**
  * POSIX mode 0600. Windows: in the state directory of an installed service the file keeps what the
  * directory gives the ledger, so the service can read it. In any other directory it is for the
- * current user, Administrators and SYSTEM, as init --local does.
+ * current user, Administrators and SYSTEM, as init --local does. Asked before the file is written;
+ * null when Windows did not say whose directory it is.
  */
-function ownerOnly(stateDir: string): void {
+function ownerOnlyFor(stateDir: string): (() => void) | null {
   const path = join(stateDir, CANARY_FILE);
-  if (process.platform === "win32") {
-    if (!isServiceStateWin32(stateDir)) restrictToOwnerWin32(path);
-    return;
-  }
-  chmodSync(path, 0o600);
+  if (process.platform !== "win32") return () => chmodSync(path, 0o600);
+  const whose = stateDirOfWin32(stateDir);
+  if (whose === "unknown") return null;
+  return () => {
+    if (whose === "own") restrictToOwnerWin32(path);
+  };
 }
+
+const ACCESS_UNREAD = "canary: could not read who may use the state directory; nothing was changed\n";
 
 function asShape(raw: string | null): CanaryShape | undefined | "bad" {
   if (raw === null) return undefined;
@@ -139,12 +143,17 @@ export async function runCanary(
         stderr.write("canary: shape must be api-key, bearer, password or card\n");
         return 64;
       }
+      const ownerOnly = ownerOnlyFor(state);
+      if (!ownerOnly) {
+        stderr.write(ACCESS_UNREAD);
+        return 1;
+      }
       const created = addCanary(state, {
         ...(parsed.label !== null ? { label: parsed.label } : {}),
         ...(shape !== undefined ? { shape } : {}),
       });
       try {
-        ownerOnly(state);
+        ownerOnly();
       } catch {
         try {
           retireCanary(state, created.id);
@@ -173,13 +182,18 @@ export async function runCanary(
         stderr.write(USAGE);
         return 64;
       }
+      const ownerOnly = ownerOnlyFor(state);
+      if (!ownerOnly) {
+        stderr.write(ACCESS_UNREAD);
+        return 1;
+      }
       const result = retireCanary(state, parsed.rest[0]!);
       if (result === "missing") {
         stderr.write("canary-not-found\n");
         return 1;
       }
       try {
-        ownerOnly(state);
+        ownerOnly();
       } catch {
         stderr.write("canary: owner-only failed\n");
         return 1;

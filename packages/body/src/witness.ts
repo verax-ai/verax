@@ -296,9 +296,8 @@ export function loadOrCreateWitnessKeys(stateDir: string): WitnessKeyPair {
   const dir = join(stateDir, "keys");
   const files = [join(dir, "witness.private.pem"), join(dir, "witness.public.pem")] as const;
   // A new key beside the old one's checkpoints: they are read with one key, so one part would never verify.
-  // The second look is for another witness that made its key and signed with it since the first.
-  const none = (): boolean => !files.some((path) => existsSync(path));
-  if (none() && existsSync(checkpointsPath(stateDir)) && none()) {
+  // Asked in this order: another witness makes its key before it signs, so a key behind a checkpoint is seen.
+  if (existsSync(checkpointsPath(stateDir)) && !files.some((path) => existsSync(path))) {
     throw new Error("witness-key-missing: this state directory holds signed checkpoints and no witness key; put the key back from a copy");
   }
   mkdirSync(dir, { recursive: true, mode: 0o700 });

@@ -2688,6 +2688,12 @@ const WINDOWS_SERVICE_SID_COMMAND = psPrefixed(
   "(Get-LocalUser -Name 'verax-svc').SID.Value",
 );
 
+/** As the one above, but an account that is not there is an answer and not a failure. */
+const WINDOWS_SERVICE_SID_OR_NONE_COMMAND = psPrefixed(
+  ["Microsoft.PowerShell.LocalAccounts"],
+  "$sid = 'none'; foreach ($user in Get-LocalUser) { if ($user.Name -eq 'verax-svc') { $sid = $user.SID.Value } }; $sid",
+);
+
 function profileImagePathCommand(sid: string): string {
   return psPrefixed(
     ["Microsoft.PowerShell.Management"],
@@ -2713,6 +2719,7 @@ export function windowsPowerShellScripts(): WindowsPowerShellScript[] {
     { id: "directory-owner-sid", script: directoryOwnerSidCommand("C:\\ProgramData\\Verax") },
     { id: "file-owner", script: fileOwnerSidCommand("C:\\ProgramData\\Verax\\state\\keys\\record.private.pem") },
     { id: "service-sid", script: WINDOWS_SERVICE_SID_COMMAND },
+    { id: "service-sid-or-none", script: WINDOWS_SERVICE_SID_OR_NONE_COMMAND },
     { id: "task-lookup", script: WINDOWS_TASK_LOOKUP_COMMAND },
     { id: "profile-image-path", script: profileImagePathCommand("S-1-5-21-1001") },
     { id: "account-create", script: powerShellScript(windowsAccountBody(true, temp)) },
@@ -6616,14 +6623,21 @@ export function allowsOnlyWin32(sddl: string, allowed: ReadonlySet<string>): boo
   });
 }
 
-/** The state directory of an installed service allows its account, Administrators, SYSTEM and the person at the keyboard. */
-export function isServiceStateWin32(dir: string, exec: ToolExec = defaultExec): boolean {
+/**
+ * Whose state directory this is. An installed service's allows its account, Administrators, SYSTEM
+ * and the person at the keyboard. Every other one is "own". "unknown" when Windows did not answer:
+ * to take that for "own" would shut the service out of what is written next.
+ */
+export function stateDirOfWin32(dir: string, exec: ToolExec = defaultExec): "service" | "own" | "unknown" {
   const read = sddlOrMiss(readSddlBatch(exec, [dir]), dir);
-  if (read.status !== 0) return false;
-  const service = windowsServiceSid(exec);
+  if (read.status !== 0) return "unknown";
+  const ran = exec(toolArgv("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SERVICE_SID_OR_NONE_COMMAND], "win32"));
+  const service = (ran.status ?? 1) === 0 ? /^(none|S-1-[0-9-]+)$/im.exec((ran.stdout ?? "").trim())?.[0] : undefined;
+  if (service === undefined) return "unknown";
+  if (service.toLowerCase() === "none") return "own";
   const mine = windowsInvokingSid(exec);
-  if (service === null || !mine) return false;
-  return allowsOnlyWin32(read.text, new Set(["S-1-5-18", "S-1-5-32-544", service, mine.toUpperCase()]));
+  if (!mine) return "unknown";
+  return allowsOnlyWin32(read.text, new Set(["S-1-5-18", "S-1-5-32-544", service.toUpperCase(), mine.toUpperCase()])) ? "service" : "own";
 }
 
 function tarballTrustMessage(target: string): string {

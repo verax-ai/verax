@@ -17,9 +17,11 @@ export function revocationRefusal(stateDir: string, jti: string): RevocationRefu
   let revoked = false;
   try {
     for (const line of readFileSync(path, "utf8").split("\n")) {
-      if (line === "") continue;
+      if (line.trim() === "") continue;
       if (ledgerLineVerdict(line) === "leave-out") return "revocation-unreadable";
       const row = JSON.parse(line) as { jti?: unknown };
+      // A row that names no token was meant to name one, by a member of another name or a value of another kind.
+      if (typeof row.jti !== "string" || row.jti === "") return "revocation-unreadable";
       if (row.jti === jti) revoked = true;
     }
   } catch {

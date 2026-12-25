@@ -9,6 +9,7 @@ export type AccountSys = {
   getuid?: () => number;
   getgid?: () => number;
   setgroups?: (groups: number[]) => void;
+  initgroups?: (uid: number, gid: number) => void;
   setgid?: (gid: number) => void;
   setuid?: (uid: number) => void;
   /** lstat: a link is seen as a link, not as what it points at. Null when there is nothing there. */
@@ -30,16 +31,27 @@ export const realAccountSys: AccountSys = {
   getuid: process.getuid?.bind(process),
   getgid: process.getgid?.bind(process),
   setgroups: process.setgroups?.bind(process),
+  // Node has it on every POSIX system; its type is missing.
+  initgroups: (process as { initgroups?: (uid: number, gid: number) => void }).initgroups?.bind(process),
   setgid: process.setgid?.bind(process),
   setuid: process.setuid?.bind(process),
   look: lookWithoutFollowing,
 };
 
-/** Groups first, then the group, then the user: after the last one there is no way back. Null when it held. */
+/**
+ * Groups first, then the group, then the user: after the last one there is no way back. Null when it
+ * held. The groups are the account's own, since its keys can lie in a directory only one of them
+ * opens; an account the system has no name for gets the one group.
+ */
 export function becomeOwner(sys: AccountSys, uid: number, gid: number): string | null {
   if (!sys.setgroups || !sys.setgid || !sys.setuid || !sys.getuid || !sys.getgid) return "cannot-change-account";
   try {
-    sys.setgroups([gid]);
+    try {
+      if (!sys.initgroups) throw new Error("no initgroups");
+      sys.initgroups(uid, gid);
+    } catch {
+      sys.setgroups([gid]);
+    }
     sys.setgid(gid);
     sys.setuid(uid);
   } catch {

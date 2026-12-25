@@ -82,6 +82,7 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "directory-owner-sid": "Get-Acl",
   "file-owner": "Get-Acl",
   "service-sid": "Get-LocalUser",
+  "service-sid-or-none": "Get-LocalUser",
   "task-lookup": null,
   "profile-image-path": "Get-ItemProperty",
   "account-create": "New-LocalUser",
@@ -256,10 +257,10 @@ describe("PowerShell module imports", () => {
     const install = readFileSync(join(root, "install.ts"), "utf8");
     const desktop = readFileSync(join(root, "desktop.ts"), "utf8");
     // windowsSddlArgv, windowsSddlBatchArgv, windowsPowerShellArgv,
-    // ownerModeLine, execute service SID, directoryOwnerSid, ProfileImagePath, windowsServiceSid,
+    // ownerModeLine, execute service SID, directoryOwnerSid, ProfileImagePath, windowsServiceSid, stateDirOfWin32,
     // windowsTaskLookup, windowsFileOwner, and desktop localAccountSids.
     // A new call site has to join windowsPowerShellScripts.
-    assert.equal(powershellToolCalls(install), 10, install);
+    assert.equal(powershellToolCalls(install), 11, install);
     assert.equal(powershellToolCalls(desktop), 1, desktop);
   });
 });

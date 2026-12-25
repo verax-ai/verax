@@ -272,7 +272,7 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
   // VERAX_DEV_SCOPE cannot put verax:audit on the agent file or on a session
   // that has not passed a passkey. The panel reads the ledger with that session.
   if (tokenScope !== null) {
-    const parts = tokenScope.split(/\s+/).filter((s) => s !== "");
+    const parts = tokenScope.split(" ");
     if (parts.includes("verax:audit")) {
       checks.push({
         id: "dev-token-audit",

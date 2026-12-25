@@ -208,8 +208,8 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
   const effPub = join(dir, "effect.public.pem");
   const paths = [recPriv, recPub, effPriv, effPub];
   const present = () => paths.filter((p) => existsSync(p)).length;
-  // Asked in this order: another first start may have made its keys and signed with them since the first look.
-  if (present() === 0 && signedBefore(stateDir) && present() === 0) throw new KeysMissingError(dir);
+  // Asked in this order: another first start makes its keys before it signs, so keys behind what is signed are seen.
+  if (signedBefore(stateDir) && present() === 0) throw new KeysMissingError(dir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   // The keys are made before the ledger is locked, so two bodies can be here at once. One of them
   // makes the first file, and the keys are that one's: the other waits for the rest of them.

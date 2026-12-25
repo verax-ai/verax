@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 
-import { ARGUMENTS_TOO_DEEP, CALL_UNRECORDABLE, createProxy, FileLedger, loadPolicy, MAX_NESTING, sha256Canonical, verifyLedger } from "@verax-ai/proxy";
+import { addCanary, ARGUMENTS_TOO_DEEP, CALL_UNRECORDABLE, createProxy, FileLedger, loadPolicy, MAX_NESTING, sha256Canonical, verifyLedger } from "@verax-ai/proxy";
 
 import { haltBody } from "../packages/body/src/halt.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
@@ -142,11 +142,15 @@ describe("a call or an answer that no signed record can cover", () => {
   });
 
   it("keeps the word of a refusal that comes before it", async () => {
-    const { stateDir, services } = open();
+    const { stateDir, services } = open({ canary: "deny" });
     try {
       const calls = [{ more: lists(3_000) }, { more: LONE }, { _inputs: [{ id: "n1", versionHash: "h", source: { more: LONE } }] }];
       for (const args of calls) {
         assert.match(said(await services.proxy.call({ name: "memory.get", arguments: args }, agent, () => "token-revoked")), /^denied:token-revoked:/);
+      }
+      const { value } = addCanary(stateDir, {});
+      for (const args of calls) {
+        assert.match(said(await services.proxy.call({ name: "memory.get", arguments: { ...args, value } }, agent)), /^denied:canary-exfiltration:/);
       }
       haltBody(stateDir, "operator-1", "cli", Date.now());
       for (const args of calls) {
@@ -155,6 +159,9 @@ describe("a call or an answer that no signed record can cover", () => {
     } finally {
       await services.ledger.close();
     }
+    const recorded = claimsOf(stateDir).filter((row) => row.decision === "deny").map((row) => row.reasonCode);
+    for (const word of ["token-revoked", "canary-exfiltration", "halted"]) assert.equal(recorded.filter((code) => code === word).length, 3, word);
+    assert.equal(recorded.length, 9);
     await assertWhole(stateDir, "an earlier refusal");
   });
 

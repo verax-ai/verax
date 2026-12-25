@@ -102,7 +102,7 @@ export function createVerifier(
     }
     const scopes = new Set<string>();
     if (typeof payload.scope === "string") {
-      for (const part of payload.scope.split(/\s+/)) {
+      for (const part of payload.scope.split(" ")) {
         if (part !== "") scopes.add(part);
       }
     }
