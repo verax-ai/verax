@@ -1361,7 +1361,8 @@ body first. Measured with both versions on one machine:
 **Verifying a ledger that spans the upgrade.** The 0.13.1 witness signed effect
 rows and checkpoints with one key. The 0.14.0 witness keeps that key for
 checkpoints and signs effect rows with `keys/witness-extract.private.pem`,
-which it makes on its first start. Two things follow for `verax verify` and
+which it makes on its first start. A `keys` directory the witness can only read has
+to hold that Ed25519 pair before the upgrade. Two things follow for `verax verify` and
 `verax report`:
 
 - Rows under both keys. If you pin keys, give both, the old one twice:
@@ -1615,8 +1616,10 @@ a person took the file away, and a start row that was cut short made `verify`
 fail; it goes to `starts.jsonl.torn` at the next start. The files of
 a new set of keys are written before the first one gets its name. Where a name needs
 space too, or a file system has no hard links, a full disk or a stop at that moment
-can still leave the witness, or a `VERAX_KEYS_DIR`, with a key file that is missing or
-cut short. The start is then refused: as `keys-partial`, `witness-keys-partial` or
+can still leave a key file that is missing or cut short. The next start finishes the
+body's own `keys` directory while its state directory holds no ledger yet and the
+files that are there are whole. Any other such set is refused, a witness's and one in
+`VERAX_KEYS_DIR` included: as `keys-partial`, `witness-keys-partial` or
 `witness-extract-keys-partial`, as a public key that `is not ed25519`, or as
 `effect-public-key-mismatch` and its two witness forms. If nothing was ever signed
 with these keys, take their files away and start again; otherwise put them back from
