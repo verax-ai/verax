@@ -640,9 +640,18 @@ it into JSON text, so the agent saw the base64 bytes as text.
 Update the administrator-owned copy first. On Windows, in an elevated shell:
 `npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body@0.14.0`.
 On Linux: `sudo npm install -g --prefix /opt/verax-cli @verax-ai/body@0.14.0`.
-On macOS the same prefix is `/opt/verax-cli`. Run the rest from that copy: the
-`uninstall` of 0.13.1 also refuses on Linux when the home of the account that runs
-sudo is not `/home/<name>`.
+On macOS the same prefix is `/opt/verax-cli`. Run the rest from that copy, not with
+the `uninstall` of 0.13.1. On Linux and macOS the older one deletes the service
+account also with `--keep-state`. The kept state directory then belongs to a user
+number that no account has, and an account made later can get that number, and with
+it the record keys and the ledger. On Linux it also refuses when the home of the
+account that runs sudo is not `/home/<name>`.
+
+If the older `uninstall --keep-state` has run already, give the kept state directory
+to root before any account is made: `chown -R root` with its path. The install asks for
+the same. If an account was made in between and got the number, count the keys in that
+directory as known to it: move the directory away, keep it as a record, and install
+without it.
 
 `verax uninstall --keep-state` stops the service and leaves the state directory.
 On Windows it keeps `verax-svc`. On Linux and macOS it keeps `verax` / `_verax`
