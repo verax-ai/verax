@@ -1722,16 +1722,18 @@ Guard: `queued-calls`.
 ## Approving while the body is stopped — since 0.14.0
 
 `verax approve` also works while the body is not running. Up to 0.13.1 it then
-opened the ledger with the record key alone. When the held call was a `spend`, the
-allow was signed but its effect row was not, and from then on `verax verify` answered
+signed the allow with the record key, but did not give the ledger the key for effect
+rows. The effect row of an approved `spend` had no signature, and from then on
+`verax verify` answered
 `NOT VERIFIED` for that ledger. The effect row is now signed too. A ledger that already
 holds such a row stays `NOT VERIFIED`; no version repairs it, because that would mean
 writing a signed row again. The allow of that spend is signed, and still verifies.
 
 With the body stopped, `verax approve` now also stops, and approves nothing, when:
 
-- there is no record key where it looks (`record-key-missing`). It used to make a new
-  key there and sign with it. If the body keeps its keys in another directory, set
+- there is no record key where it looks (`record-key-missing`). When none of the four
+  key files was there, it used to make new ones and sign with them. If the body keeps
+  its keys in another directory, set
   `VERAX_KEYS_DIR` for the command too, as `verax.env` does;
 - the two record key files are of different keys (`record-public-key-mismatch`);
 - the record key did not sign the hold, or another line under its ref

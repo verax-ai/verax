@@ -489,6 +489,26 @@ describe("verax approve CLI", () => {
       );
       return { code, err: err.join("") };
     };
+    /** One effect row, bound to the allow by its signature: an effect row that is missing is only a deferred one. */
+    const verifiesWithOneEffect = async (dir: string, signers: ReturnType<typeof loadOrCreateSigners>) => {
+      const result = await verifyLedger(dir, {
+        publicKeyPem: signers.recordSigner.publicKeyPem,
+        effectPublicKeyPem: signers.effectSigner.publicKeyPem,
+      });
+      assert.deepEqual(result.problems, []);
+      assert.equal(result.ok, true);
+      assert.deepEqual(
+        [result.effects, result.effectsBound, result.effectsOrphaned, result.effectsDeferred],
+        [1, 1, 0, []],
+      );
+      const allow = readFileSync(join(dir, "decisions.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => (JSON.parse(line) as { claims: { decision: string; ref: string } }).claims)
+        .find((claims) => claims.decision === "allow");
+      const effect = JSON.parse(readFileSync(join(dir, "effects.jsonl"), "utf8").trim()) as { row: { ref: string } };
+      assert.equal(effect.row.ref, allow?.ref);
+    };
     const allows = (dir: string) =>
       readFileSync(join(dir, "decisions.jsonl"), "utf8")
         .split("\n")
@@ -497,12 +517,41 @@ describe("verax approve CLI", () => {
     it("an approved spend leaves a ledger that verifies", async () => {
       const { dir, signers } = await holdSpend();
       assert.deepEqual(await approve(dir), { code: 0, err: "" });
+      await verifiesWithOneEffect(dir, signers);
+    });
+
+    it("approves a hold whose index line predates the inputs hash", async () => {
+      const { dir, signers } = await holdSpend();
+      const path = join(dir, "index.jsonl");
+      const older = JSON.parse(readFileSync(path, "utf8").trim()) as { inputsHash?: string };
+      assert.equal(typeof older.inputsHash, "string");
+      delete older.inputsHash;
+      writeFileSync(path, `${JSON.stringify(older)}\n`);
+      assert.deepEqual(await approve(dir), { code: 0, err: "" });
+      await verifiesWithOneEffect(dir, signers);
+    });
+
+    it("approves a hold that stands in a closed piece of the ledger", async () => {
+      const { dir, signers } = await holdSpend();
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner, pieceMaxRows: 1 });
+      const refusing = createProxy({
+        policy: loadPolicy(spendPolicy),
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => Date.now(),
+        nonce: () => "d-other",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await refusing.call({ name: "nothing", arguments: {} }, { brain: "brain-1", scopes: new Set() });
+      await ledger.close();
+      const manifest = readdirSync(dir).filter((name) => name.includes("decisions"));
+      assert.ok(manifest.length > 1 || existsSync(join(dir, "pieces")), manifest.join());
+      assert.deepEqual(await approve(dir), { code: 0, err: "" });
       const result = await verifyLedger(dir, {
         publicKeyPem: signers.recordSigner.publicKeyPem,
         effectPublicKeyPem: signers.effectSigner.publicKeyPem,
       });
-      assert.deepEqual(result.problems, []);
-      assert.equal(result.ok, true);
+      assert.deepEqual([result.problems, result.effects, result.effectsBound], [[], 1, 1]);
     });
 
     it("keys in a directory of their own: used when it is named, refused and not made anew when it is not", async () => {
@@ -514,11 +563,7 @@ describe("verax approve CLI", () => {
       assert.equal(existsSync(join(dir, "keys")), false);
       assert.equal(allows(dir), 0);
       assert.deepEqual(await approve(dir, { VERAX_KEYS_DIR: keysDir }), { code: 0, err: "" });
-      const result = await verifyLedger(dir, {
-        publicKeyPem: signers.recordSigner.publicKeyPem,
-        effectPublicKeyPem: signers.effectSigner.publicKeyPem,
-      });
-      assert.deepEqual(result.problems, []);
+      await verifiesWithOneEffect(dir, signers);
     });
 
     it("refuses with a record key that did not sign the hold", async () => {
@@ -570,8 +615,11 @@ describe("verax approve CLI", () => {
     it("holds a spend to the daily cap of its own rule, whatever rule the unsigned row names", async () => {
       const { dir } = await holdSpend();
       const row = loadApprovalsFromDir(dir).find((r) => r.ref === "d-spend")!;
-      const spent = { ...row, ref: "d-earlier", status: "approved", approvedAtMs: Date.now(), args: { ...row.args, amountMinor: 9_950 } };
-      appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(spent)}\n`);
+      // One on this UTC day and one on the next: midnight may fall between here and the approval.
+      for (const [ref, approvedAtMs] of [["d-today", Date.now()], ["d-next", Date.now() + 86_400_000]] as const) {
+        const spent = { ...row, ref, status: "approved", approvedAtMs, args: { ...row.args, amountMinor: 9_950 } };
+        appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(spent)}\n`);
+      }
       assert.deepEqual(await approve(dir, {}, ["--from-script"]), { code: 1, err: "approve-budget-exceeded\n" });
       appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify({ ...row, ruleId: "note" })}\n`);
       assert.deepEqual(await approve(dir, {}, ["--from-script"]), { code: 1, err: "approve-rule-missing\n" });
