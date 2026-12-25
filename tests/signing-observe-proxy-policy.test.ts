@@ -120,7 +120,7 @@ describe("signing observe programmatic policy", () => {
         assert.equal(classified.recordType, item.expect, JSON.stringify({ item, classified, observed: row.recordType }));
         assert.deepEqual(row.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:401",
+          writer: "packages/proxy/src/proxy.ts:438",
           hasResultOf: false,
         });
       }

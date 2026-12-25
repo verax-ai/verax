@@ -75,22 +75,27 @@ describe("a command in a state directory of another account", () => {
     assert.equal(as.calls.at(-1), "setuid 998");
   });
 
-  it("one file of root's does not keep root: the owner of the directory can rename it", () => {
+  it("nothing in the directory keeps root, whose owner decides what is there; only the person who types does", (t: TestContext) => {
     const dir = temp();
-    for (const name of ["decisions.jsonl", "starts.jsonl", "halted"]) writeFileSync(join(dir, name), "");
+    for (const name of ["decisions.jsonl", "starts.jsonl"]) writeFileSync(join(dir, name), "");
     const roots = { uid: 0, gid: 0 };
-    const as = root({ [basename(dir)]: service, "decisions.jsonl": roots, "starts.jsonl": roots, halted: { uid: 998, gid: 997 } });
+    const owners = { [basename(dir)]: service, "decisions.jsonl": roots, "starts.jsonl": roots };
+    const as = root(owners);
     assert.equal(actAsOwner(dir, as.sys), null);
     assert.equal(as.calls.at(-1), "setuid 998");
+
+    t.after(() => delete process.env.VERAX_ROOT_BODY);
+    process.env.VERAX_ROOT_BODY = "1";
+    const told = root(owners);
+    assert.equal(actAsOwner(dir, told.sys), null);
+    assert.deepEqual(told.calls, []);
   });
 
-  it("changes nothing where every file is root's, for anyone else, on Windows and where nothing is", () => {
+  it("changes nothing in a directory of root's, for anyone else, on Windows and where nothing is", () => {
     const dir = temp();
-    writeFileSync(join(dir, "decisions.jsonl"), "");
     const name = basename(dir);
     for (const owners of [
       { [name]: { ...service, uid: 0 } },
-      { [name]: service, "decisions.jsonl": { uid: 0, gid: 0 } },
       { [name]: { ...service, isDirectory: false } },
     ]) {
       const as = root(owners);

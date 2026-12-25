@@ -1770,15 +1770,48 @@ gone, made new keys in the place it looked and wrote on. Such a ledger stays
 body does. It used to look in `<stateDir>/keys` alone and made keys there. Beside a body
 that keeps its keys elsewhere and has notes, it planted nothing.
 
+## Calls and answers that no signed record can cover — since 0.14.0
+
+A record covers what a call asked, and what it returned, by a digest over its canonical
+JSON. Some values have none: a string cut in the middle of a character, a number past the
+range of a double such as `1e400`, and a value nested so deep that going down into it ends
+in an error. Up to 0.13.1 the body put no limit on the nesting. With arguments nested
+about 1,500 to 2,000 levels deep, any agent with a valid token got a signed allow for a
+call that then threw: the tool did not run, no effect was written, and from 300 seconds
+later `verax verify` answered `NOT VERIFIED` for that ledger. The same happened after a
+tool had run, when its answer or its error held such a value. A call with a value of the
+other kinds was refused with an error and left no record.
+
+- Arguments nested more than 256 levels deep are refused as `arguments-too-deep`. Under a
+  policy with `dataClasses` the limit is 64 and the word `data-class-unscanned`, as before.
+- Arguments or a tool name with no canonical form are refused as `call-unrecordable`.
+- Both refusals are signed. In place of the call's own digest their `requestHash` is that of
+  `{"name":<tool>,"tooDeep":true}` or `{"name":<tool>,"unrecordable":true}`, so the record
+  does not say what the arguments were. A name with no canonical form is `call-unrecordable`
+  there too.
+- An answer with no canonical form is repaired before it is signed and given to the agent:
+  half a character becomes U+FFFD and a number past the range `null`. One that cannot be
+  repaired, or has no `content`, is withheld as `result-unrecordable:<ref>`. The effect says
+  in each case that the tool ran, and its `resultHash` covers the answer the agent got.
+
+A claim of the token itself with half a character in it still leaves no record; the call does
+not run. A ledger that already holds an allow without its effect stays `NOT VERIFIED`.
+
+Guard: `unrecordable`.
+
 ## Commands typed as root beside a service — since 0.14.0
 
 `verax halt`, `resume`, `unlock`, `approve`, `taint clear`, `canary`, `memory rehead` and
 `memory reattest`, and the halt that `verax watch` makes, write as the account that owns
 the state directory. Root becomes that account before the command writes, and the record
 still names the account that typed it. `verax operator` already did. Root stays root in a
-directory of its own, and in one that holds a ledger and nothing but files of root's: that
-body runs as root, as in a container with a directory of the host. Where root may not change
-its account, `halt` and `watch` write as root and say so, and the other commands stop. On
+directory of its own. A body that runs as root in a directory of another account, as in a
+container with a directory of the host, needs `VERAX_ROOT_BODY=1` before these commands;
+without it they stop with `EACCES` at the body's files, and `halt` stops the body and says
+that its line could not be written. Set it only where the body itself runs as root: with it
+a link in that directory takes root's write to the file it leads to. Where root may not
+change its account, `halt` and `watch` write as root and say so, and the other commands
+stop. On
 Windows the file `verax canary add` writes in the state directory of an installed service
 keeps the access of the service's account; in any other directory it is for you,
 Administrators and SYSTEM alone, and a body that runs as another account refuses every

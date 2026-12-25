@@ -22,9 +22,12 @@ const ALLOWED = new Set([
   "samePublicKey",
   "LedgerDenyUnrecorded",
   // A tool of the body throws it when it waited and its call may not run any more.
+  "MAX_NESTING",
   "MAX_TOOL_NAME_BYTES",
   "NotRun",
   "TOOL_NAME_TOO_LONG",
+  "ARGUMENTS_TOO_DEEP",
+  "CALL_UNRECORDABLE",
   "loadPolicy",
   // The spend gate refuses this class. The display class adds the characters
   // that draw nothing; approve-cli, the operator door and the pin command

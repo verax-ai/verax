@@ -238,6 +238,43 @@ function declaredInputs(
 export const MAX_TOOL_NAME_BYTES = 1024;
 export const TOOL_NAME_TOO_LONG = "tool-name-too-long";
 
+/**
+ * A digest is taken by going down into a value, and so are the copy a tool gets and the checks of
+ * others who read the record. Without a limit the depth at which one of them stops is the caller's
+ * to choose, and between a signed allow and its effect that leaves a ledger that never verifies.
+ */
+export const MAX_NESTING = 256;
+export const ARGUMENTS_TOO_DEEP = "arguments-too-deep";
+/** Arguments or a tool name that have no canonical form: half a character, a number past the range, no object. */
+export const CALL_UNRECORDABLE = "call-unrecordable";
+const RESULT_UNRECORDABLE = "result-unrecordable";
+
+/** `value` as JSON would carry it, with U+FFFD for half a character. Throws where even that has no form. */
+function repaired(value: unknown): unknown {
+  const whole = (text: string): string => Buffer.from(text, "utf8").toString("utf8");
+  const walk = (at: unknown): unknown => {
+    if (typeof at === "string") return whole(at);
+    if (Array.isArray(at)) return at.map(walk);
+    if (at === null || typeof at !== "object") return at;
+    return Object.fromEntries(Object.entries(at).map(([key, item]) => [whole(key), walk(item)]));
+  };
+  return walk(JSON.parse(JSON.stringify(value)));
+}
+
+/** What a tool returned and its digest. The tool has run by now, so this gives both for every value. */
+function recordableResult(profile: SigningProfile, returned: unknown, ref: string): { result: ToolResult; resultHash: string } {
+  for (const form of [(value: unknown) => value, repaired]) {
+    try {
+      const result = form(returned) as ToolResult;
+      if (Array.isArray(result?.content)) return { result, resultHash: profile.digest(result) };
+    } catch {
+      // The next form, and after the last one the answer below.
+    }
+  }
+  const result: ToolResult = { content: [{ type: "text", text: `${RESULT_UNRECORDABLE}:${ref}` }], isError: true };
+  return { result, resultHash: profile.digest(result) };
+}
+
 function readRef(args: Record<string, unknown>): string | "invalid" | null {
   if (!Object.prototype.hasOwnProperty.call(args, "_ref")) return null;
   const raw = args._ref;
@@ -588,7 +625,7 @@ export function createProxy(deps: ProxyDeps) {
       if (err instanceof NotRun) {
         return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded, err.reasonCode);
       }
-      const resultHash = profile.digest(thrownPayload(err));
+      const resultHash = profile.digest(repaired(thrownPayload(err)));
       const row = {
         ref,
         effectHash: thrownHash,
@@ -623,8 +660,8 @@ export function createProxy(deps: ProxyDeps) {
       actor: principal.brain,
       ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
     } as EffectRow;
-    const { effectReceipt, ...normalResult } = result;
-    const resultHash = profile.digest(normalResult);
+    const { effectReceipt, ...returned } = result ?? {};
+    const { result: normalResult, resultHash } = recordableResult(profile, returned, ref);
     const signedRow = effectReceipt?.body?.effects?.[0];
     const external = effectReceipt?.body?.effects?.length === 1 && signedRow?.ref === ref &&
       signedRow.effectHash === dispatchedHash && signedRow.effectClass === dispatchedName;
@@ -959,20 +996,36 @@ export function createProxy(deps: ProxyDeps) {
         }
         await syncControlRecords();
       }
+      const args: unknown = call.arguments;
+      if (args === null || typeof args !== "object") call = { name: call.name, arguments: {} };
       const dispatched = toolCallOf(call);
       // What a refusal names. Past the limit the name itself is only in `requestHash`.
       const nameTooLong = Buffer.byteLength(call.name, "utf8") > MAX_TOOL_NAME_BYTES;
-      const subject = nameTooLong ? TOOL_NAME_TOO_LONG : call.name;
-      const tooDeep =
-        deps.policy.dataClasses !== undefined && argumentDepth(call.arguments) > MAX_ARGUMENT_DEPTH;
+      const nameless = /\p{Surrogate}/u.test(call.name);
+      const subject = nameTooLong ? TOOL_NAME_TOO_LONG : nameless ? CALL_UNRECORDABLE : call.name;
+      const depthLimit = deps.policy.dataClasses !== undefined ? MAX_ARGUMENT_DEPTH : MAX_NESTING;
+      const tooDeep = argumentDepth(call.arguments, depthLimit) > depthLimit;
       // The call's one snapshot, taken before its first signed digest. Every
       // record this call writes, and its effect and result rows, use it.
       const profile = deps.ledger.signingProfile();
-      const requestHash = tooDeep
-        ? profile.digest({ name: dispatched.name, tooDeep: true })
-        : profile.digest(dispatched);
+      let requestHash: string;
+      /** Why no digest covers this call, or null. The record of its refusal then holds a mark in place of the arguments. */
+      let uncovered: string | null = null;
+      try {
+        if (tooDeep) uncovered = deps.policy.dataClasses ? "data-class-unscanned" : ARGUMENTS_TOO_DEEP;
+        else if (args !== call.arguments) uncovered = CALL_UNRECORDABLE;
+        // `_inputs` is not in the request's digest, and what it says of a source is in the inputs'.
+        else if (Object.hasOwn(call.arguments, "_inputs")) profile.digest(call.arguments._inputs);
+        requestHash = uncovered ? "" : profile.digest(dispatched);
+      } catch {
+        uncovered = CALL_UNRECORDABLE;
+        requestHash = "";
+      }
+      if (uncovered) requestHash = profile.digest({ name: nameless ? subject : call.name, [tooDeep ? "tooDeep" : "unrecordable"]: true });
       const timestampMs = deps.now();
-      const resolved = await resolveInputs(call, principal, timestampMs);
+      const resolved = uncovered
+        ? { inputs: { principal: principalInputs(principal), inputs: [] }, reasonCode: null }
+        : await resolveInputs(call, principal, timestampMs);
       // A class in `_inputs` must not reach disk on the halt or disk-low
       // record. Scan here only to scrub; the deny reason stays 0.7.0's.
       const metaReason = deps.policy.dataClasses
@@ -1148,8 +1201,8 @@ export function createProxy(deps: ProxyDeps) {
           const refused = await denyIfModelChanged(preMetaInputs);
           if (refused) return { kind: "done", result: refused };
         }
-        if (tooDeep) {
-          const reasonCode = "data-class-unscanned";
+        if (uncovered) {
+          const reasonCode = uncovered;
           const ref = deps.nonce();
           await writeRecord({
             profile,

@@ -34,8 +34,8 @@ const PINNED_WRITER_SITES = [
   "packages/proxy/src/approvals.ts:889",
   "packages/proxy/src/control-sync.ts:502",
   "packages/proxy/src/operator-removal-sync.ts:187",
-  "packages/proxy/src/proxy.ts:391",
-  "packages/proxy/src/proxy.ts:401",
+  "packages/proxy/src/proxy.ts:428",
+  "packages/proxy/src/proxy.ts:438",
   "packages/proxy/src/revoke-sync.ts:211",
   "packages/proxy/src/session-taint.ts:335",
 ] as const;
@@ -59,10 +59,10 @@ const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/proxy/src/ledger.ts", line: 1971, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
   { file: "packages/proxy/src/ledger.ts", line: 2032, enclosing: "FileLedger.exclusive", kind: "ledger" },
   { file: "packages/proxy/src/operator-removal-sync.ts", line: 187, enclosing: "writeRemoval", kind: "writer" },
-  { file: "packages/proxy/src/proxy.ts", line: 391, enclosing: "writeRecord", kind: "writer" },
-  { file: "packages/proxy/src/proxy.ts", line: 401, enclosing: "writeRecord", kind: "writer" },
-  { file: "packages/proxy/src/proxy.ts", line: 874, enclosing: "syncControlRecords", kind: "declaration" },
-  { file: "packages/proxy/src/proxy.ts", line: 874, enclosing: "syncControlRecords", kind: "forwarding" },
+  { file: "packages/proxy/src/proxy.ts", line: 428, enclosing: "writeRecord", kind: "writer" },
+  { file: "packages/proxy/src/proxy.ts", line: 438, enclosing: "writeRecord", kind: "writer" },
+  { file: "packages/proxy/src/proxy.ts", line: 911, enclosing: "syncControlRecords", kind: "declaration" },
+  { file: "packages/proxy/src/proxy.ts", line: 911, enclosing: "syncControlRecords", kind: "forwarding" },
   { file: "packages/proxy/src/revoke-sync.ts", line: 211, enclosing: "writeRevoke", kind: "writer" },
   { file: "packages/proxy/src/session-taint.ts", line: 335, enclosing: "applyTaintClearFile", kind: "writer" },
   { file: "packages/proxy/src/types.ts", line: 197, enclosing: "Ledger", kind: "declaration" },
@@ -305,7 +305,7 @@ describe("signing observe decision places and pinned mentions", () => {
         assert.equal(signs.length, 2, `${layer}: expected 2 signs, got ${signs.length}`);
         assert.deepEqual(signs[0]?.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:401",
+          writer: "packages/proxy/src/proxy.ts:438",
           hasResultOf: false,
         });
         assert.deepEqual(signs[1]?.decisionWriter, { kind: "fixture" });

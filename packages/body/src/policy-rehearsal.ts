@@ -138,6 +138,8 @@ function outsidePolicy(reason: string): string {
     return "the decision depends on the ref, which a policy rehearsal does not re-check";
   }
   if (reason === "tool-name-too-long") return "the name of the tool was too long to be kept in the record";
+  if (reason === "arguments-too-deep") return "the arguments were nested too deep to be covered by the record";
+  if (reason === "call-unrecordable") return "the call held a value that no signed record can cover";
   if (reason === "expired") return "an expiry is the approval clock, not a policy re-evaluation of the call";
   if (reason === "spend-reauth-required") {
     return "a spend re-authorisation depends on an earlier allow, not a new policy verdict";
