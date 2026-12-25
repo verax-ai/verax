@@ -1443,7 +1443,7 @@ upgrade loses every record written since.
 
 0.13.1 does not read the `for` mark on a panel pairing code or a panel passkey,
 and takes both as its own. Before going back, end a pairing code that is still
-good (`verax operator enroll` without `--panel` replaces it), and if anything on
+good (`verax operator enroll --state <dir>` without `--panel` replaces it), and if anything on
 0.13.1 will sign in at `localhost` with this state directory (a door, a main
 listener with `VERAX_RP_ID=localhost`, the development issuer), take the panel
 passkeys out of use with `verax operator remove --state <dir> --id <id>`.
