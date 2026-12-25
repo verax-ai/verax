@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
+import { NotRun, tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "../config.ts";
 import { loadOrCreateSigners } from "../keys.ts";
 import { memoryStoreFor, type IntegrityReason, type MemoryStore } from "../memory-store.ts";
@@ -59,6 +59,12 @@ export function memoryExistsForTenant(
 
 export type IntegritySink = (reason: IntegrityReason) => void;
 
+/** The items of one tenant are read and written one at a time. What was let in can end while it waits. */
+function stillRuns(refusal: (() => string | null) | undefined): void {
+  const reasonCode = refusal?.() ?? null;
+  if (reasonCode !== null) throw new NotRun(reasonCode);
+}
+
 export async function readMemoryMeta(
   stateDir: string,
   id: string,
@@ -92,6 +98,7 @@ export async function memoryGet(
   store?: MemoryStore,
   bound: ReadonlyArray<{ id: string; versionHash: string }> = [],
   onIntegrity?: IntegritySink,
+  refusal?: () => string | null,
 ): Promise<ToolResult> {
   const id = call.arguments.id;
   if (typeof id !== "string" || id === "") {
@@ -102,7 +109,10 @@ export async function memoryGet(
   }
   const mem = storeFor(stateDir, store);
   const tk = tenantKey(principal);
-  const got = await mem.withTenantLock(tk, async () => mem.verifiedRead(tk, id));
+  const got = await mem.withTenantLock(tk, async () => {
+    stillRuns(refusal);
+    return mem.verifiedRead(tk, id);
+  });
   if (got.kind === "integrity") {
     onIntegrity?.(got.reason);
     return integrityResult(got.reason, id);
@@ -128,6 +138,7 @@ export async function memoryPut(
   principal: Principal,
   putRef = "",
   store?: MemoryStore,
+  refusal?: () => string | null,
 ): Promise<ToolResult> {
   const id = call.arguments.id;
   const body = call.arguments.body;
@@ -157,6 +168,7 @@ export async function memoryPut(
     validUntilMs,
     putRef,
     quotaBytes: memoryQuotaBytes(),
+    turn: () => stillRuns(refusal),
   });
   if (!written.ok) {
     if (written.error === "memory-integrity-history-unavailable") {

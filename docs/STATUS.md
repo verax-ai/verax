@@ -1667,15 +1667,22 @@ written. The refusal is named `revocation-unreadable`.
 ## Calls that wait while a token or the disk goes — since 0.14.0
 
 The body decides one call at a time, so the calls of a batch, or of many requests sent
-at once, wait for each other. Up to 0.13.1 the token was looked at once for each HTTP
-request and the free space once for each call before it waited. After a revocation, or
+at once, wait for each other. Up to 0.13.1 the token was looked at for the HTTP
+request as a whole and the free space once for each call before it waited. After a revocation, or
 after the token ran out, calls that were already waiting still ran, for as long as the
 queue took; and calls that had passed the look at the disk went on while it was full.
 
 Both are now looked at again when a call's turn comes, where the halt switch already
 was. A call that is refused there does not run and leaves a signed deny: `bearer-revoked`,
 `bearer-expired`, `revocation-unreadable` when the revocation list cannot be read, or
-`ledger-disk-low`. A call whose turn had come before that is not interrupted.
+`ledger-disk-low`. When that deny cannot be written because the disk is full, the answer is
+HTTP 507 as before, and for a batch it is the one answer to all of its calls.
+
+The items of one tenant are read and written one at a time, so an allowed `memory.put` or
+`memory.get` can wait once more. The token and the halt switch are looked at again there: the
+call does not run, its answer names the reason, and its allow is closed with a
+`memory.put:halted` or `memory.get:halted` row. A tool that is already at work, a downstream
+server's too, is not interrupted.
 
 Guard: `queued-calls`.
 

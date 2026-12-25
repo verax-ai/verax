@@ -56,6 +56,7 @@ export type ToolFn = (
   principal: Principal,
   ref?: string,
   bound?: ReadonlyArray<BoundInput>,
+  refusal?: () => string | null,
 ) => Promise<ToolResult>;
 
 export const TOOL_NAMES = [
@@ -261,10 +262,12 @@ export function createBodyServices(opts: {
   };
 
   const registry = new Map<string, ToolFn>();
-  registry.set("memory.get", (call, principal, _ref, bound) =>
-    memoryGet(call, opts.stateDir, now, principal, store, bound, onIntegrity),
+  registry.set("memory.get", (call, principal, _ref, bound, refusal) =>
+    memoryGet(call, opts.stateDir, now, principal, store, bound, onIntegrity, refusal),
   );
-  registry.set("memory.put", (call, principal, ref) => memoryPut(call, opts.stateDir, principal, ref ?? "", store));
+  registry.set("memory.put", (call, principal, ref, _bound, refusal) =>
+    memoryPut(call, opts.stateDir, principal, ref ?? "", store, refusal),
+  );
   const explainOpts = async (): Promise<ExplainOpts> => {
     const env = process.env.VERAX_RECORD_PUBKEY_PIN?.trim() ?? "";
     const pem = env !== "" && isLegacyExplainPin(env) ? env : opts.recordSigner.publicKeyPem;
@@ -292,7 +295,7 @@ export function createBodyServices(opts: {
     registry.set(tool.name, tool.fn);
   }
 
-  const inner: ToolFn = async (call, principal, ref, bound) => {
+  const inner: ToolFn = async (call, principal, ref, bound, refusal) => {
     const fn = registry.get(call.name);
     if (!fn) {
       return {
@@ -300,7 +303,7 @@ export function createBodyServices(opts: {
         isError: true,
       };
     }
-    return fn(call, principal, ref, bound);
+    return fn(call, principal, ref, bound, refusal);
   };
 
   // Halt and resume lines are copied into the ledger when the body opens

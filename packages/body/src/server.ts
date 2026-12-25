@@ -710,7 +710,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
         );
       } catch (err) {
         if (err instanceof LedgerDenyUnrecorded) {
-          await bumpMetric(config.stateDir, "disk_deny_unrecorded");
+          await bumpMetric(config.stateDir, "disk_deny_unrecorded").catch(() => 0);
           const res = responseSlot.getStore();
           if (res && !res.headersSent) {
             send(res, 507, { error: "insufficient-storage" });
@@ -1099,7 +1099,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
       } catch (err) {
         if (err instanceof LedgerDenyUnrecorded) {
           if (!res.headersSent) {
-            await bumpMetric(config.stateDir, "disk_deny_unrecorded");
+            await bumpMetric(config.stateDir, "disk_deny_unrecorded").catch(() => 0);
             send(res, 507, { error: "insufficient-storage" });
           }
           return;

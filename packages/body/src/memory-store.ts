@@ -920,6 +920,8 @@ export class MemoryStore {
     validUntilMs: number;
     putRef: string;
     quotaBytes: number;
+    /** Runs when the turn of this write comes, before anything is written. What it throws ends the write. */
+    turn?: () => void;
   }): Promise<
     | { ok: true; id: string; revision: number; versionHash: string }
     | { ok: false; error: "memory-quota" | "memory-integrity-history-unavailable" }
@@ -930,6 +932,7 @@ export class MemoryStore {
     }
     const commitLock = `memory-commits:${storeKey(this.stateDir)}`;
     return this.withTenantLock(opts.tenantKey, async () => {
+      opts.turn?.();
       const current = this.lookup(opts.tenantKey, opts.id);
       const revision = current ? current.revision + 1 : 1;
       const versionHash = memoryVersionHash({

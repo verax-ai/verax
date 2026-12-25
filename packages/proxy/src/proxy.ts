@@ -92,6 +92,17 @@ function sameTenant(
   );
 }
 
+/**
+ * Thrown by a tool that had to wait for a turn of its own, was told by `refusal` that its call may
+ * not run any more, and has done nothing.
+ */
+export class NotRun extends Error {
+  constructor(readonly reasonCode: string) {
+    super(reasonCode);
+    this.name = "NotRun";
+  }
+}
+
 export class LedgerDenyUnrecorded extends Error {
   readonly reasonCode: string;
   constructor(reasonCode: string, cause?: unknown) {
@@ -446,6 +457,7 @@ export function createProxy(deps: ProxyDeps) {
     dispatchedCall: ToolCall,
     principal: Principal,
     effectRecorded?: { ok: boolean },
+    reasonCode = "halted",
   ): Promise<ToolResult> {
     const dispatchedHash = profile.digest(effectDescriptor(dispatchedCall.name, dispatchedCall.arguments));
     const row: EffectRow = {
@@ -462,7 +474,7 @@ export function createProxy(deps: ProxyDeps) {
       // Still refuse the run. A missing effect keeps the start mark, so a
       // retry cannot start the tool.
     }
-    return denied("halted", allowRef);
+    return denied(reasonCode, allowRef);
   }
 
   function sessionTool(name: string): boolean {
@@ -537,6 +549,7 @@ export function createProxy(deps: ProxyDeps) {
     effectRecorded: { ok: boolean },
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
+    credentialRefusal?: () => string | null,
   ): Promise<ToolResult> {
     const dispatchedName = call.name;
     const dispatchedArgs = deepFreeze(structuredClone(call.arguments));
@@ -548,12 +561,18 @@ export function createProxy(deps: ProxyDeps) {
       arguments: dispatchedArgs,
     });
     let result: ToolResult;
-    if (stateDir && isProxyHalted(stateDir)) {
-      return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded);
+    const refusal = (): string | null =>
+      stateDir && isProxyHalted(stateDir) ? "halted" : (credentialRefusal?.() ?? null);
+    const refused = refusal();
+    if (refused !== null) {
+      return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded, refused);
     }
     try {
-      result = await deps.inner(frozenCall, principal, ref, bound);
+      result = await deps.inner(frozenCall, principal, ref, bound, refusal);
     } catch (err) {
+      if (err instanceof NotRun) {
+        return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded, err.reasonCode);
+      }
       const resultHash = profile.digest(thrownPayload(err));
       const row = {
         ref,
@@ -736,6 +755,7 @@ export function createProxy(deps: ProxyDeps) {
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
+    credentialRefusal: (() => string | null) | undefined,
     requireMark = false,
   ): AdmissionPlan | null {
     // An approved call writes no new decision, so nothing else would stop it here.
@@ -753,7 +773,7 @@ export function createProxy(deps: ProxyDeps) {
       unrecordedRelease.add(flightKey);
     }
     const effectRecorded = { ok: false };
-    const work = runInner(profile, dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
+    const work = runInner(profile, dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark, credentialRefusal);
     inFlight.set(flightKey, work);
     return { kind: "run", work, key: flightKey, replayRef: allowRef, effectRecorded };
   }
@@ -1610,7 +1630,7 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                const started = launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
+                const started = launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, credentialRefusal, true);
                 if (!started) {
                   return {
                     kind: "done",
@@ -1870,7 +1890,7 @@ export function createProxy(deps: ProxyDeps) {
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        const started = launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        const started = launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark, credentialRefusal);
         if (!started) {
           return { kind: "done", result: denied("in-flight-unwritable", ref) };
         }

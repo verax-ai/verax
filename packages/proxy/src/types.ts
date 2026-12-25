@@ -404,6 +404,8 @@ export type ProxyDeps = {
     principal: Principal,
     ref?: string,
     bound?: ReadonlyArray<{ id: string; versionHash: string }>,
+    /** For a tool that waits for a turn of its own: asked when it comes. A word means throw `NotRun` with it. */
+    refusal?: () => string | null,
   ) => Promise<ToolResult>;
   inputsLog?: InputsLog;
   resolveInput?: (id: string, principal?: Principal) => Promise<ResolvedInput | null>;
