@@ -16,6 +16,7 @@ import {
 } from "../packages/proxy/src/transparency-receipt.ts";
 
 import { registerCheckpoint, runAnchor } from "../packages/body/src/anchor-cli.ts";
+import { runVerify } from "../packages/body/src/verify-cli.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ledger = join(root, "test-vectors", "v1", "valid-full", "ledger");
@@ -100,6 +101,28 @@ describe("anchors in verify", () => {
       assert.equal(result.ok, true, JSON.stringify(result.problems));
       assert.equal(result.anchors.verified, 1);
       assert.match(result.anchors.line, /verify under the key you supplied; the newest anchored checkpoint covers 8 record/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a ledger that ends at an anchored checkpoint does not read as one that was never cut", async () => {
+    // The same files are what is left when a longer ledger is set back to this checkpoint.
+    const dir = copyLedger();
+    try {
+      const pin = (name: string) => join(pins, name);
+      const last = async (...anchorKey: string[]): Promise<string> => {
+        const lines: string[] = [];
+        const code = await runVerify(
+          [dir, "--key", pin("record-key.pem"), "--witness-key", pin("witness-key.pem"), "--checkpoint-key", pin("witness-key.pem"),
+            "--operator-credentials", pin("operator-credentials.json"), ...anchorKey],
+          (s) => lines.push(s),
+        );
+        assert.equal(code, 0, lines.join("\n"));
+        return lines.join("\n").split("\n").at(-1) ?? "";
+      };
+      assert.match(await last("--anchor-key", join(fixture, "service-key.pem")), /^VERIFIED \(rollback not checked: the anchor service was not asked/);
+      assert.match(await last(), /^VERIFIED \(rollback not checked: anchor receipts not checked/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

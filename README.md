@@ -273,8 +273,11 @@ same thing: the files agree with each other, not that the key was ever yours.
 The last line says it too: `VERIFIED (internal consistency only)` while any key,
 operator credentials included, came from the files; `VERIFIED (tail not covered: ...)`
 while newest records have no checkpoint over them; `VERIFIED (rollback not checked:
-no anchored checkpoint)` without a receipt that verifies under `--anchor-key`; and
-`VERIFIED` with all of those in place.
+no anchored checkpoint)` without a receipt, and `anchor receipts not checked` there
+when the files hold receipts and no `--anchor-key` was given; and
+`VERIFIED (rollback not checked: the anchor service was not asked for a newer
+checkpoint)` with all of those in place. There is no bare `VERIFIED`: a receipt
+shows that its checkpoint was registered, not that it was the last one.
 Checkpoints are signed by the witness key. Every checkpoint row is checked under one key: `--checkpoint-key <public.pem>` when you pin it, otherwise one key taken from the checkpoint file, with the same note that agreement is not trust. The tail counts only checkpoints whose signatures verified. Someone who can rewrite the files can still roll that file back to an older valid prefix together with the records after it; only a checkpoint held elsewhere detects that. `--json` prints
 the same result for a
 pipeline; the exit code is 0 when it verifies and 1 when it does not, and a

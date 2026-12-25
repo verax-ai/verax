@@ -1378,8 +1378,8 @@ A body that opens does not show that every closed piece passes: run
 `verax verify`.
 
 **Scripts that read the output.** `verify` adds lines for extract roots, the
-guarantee and the index cross-check, and the last line can read
-`VERIFIED (conditional: …)`. `--json` adds `extractRoots`, `conditions`,
+guarantee and the index cross-check, and the last line can end in
+`conditional: …)`. `--json` adds `extractRoots`, `conditions`,
 `guarantee` and `completeness`. A condition changes the exit code only with
 `--require-unconditional`. `explain`, `reconcile` and `policy rehearse` exit 1
 and print how many lines they left out when a ledger line names a member twice.
@@ -1466,9 +1466,13 @@ shares its key; it does not ask for independence. The conditions:
   not a condition.
 
 A condition never changes `ok`, `problems` or the exit code. Every `VERIFIED`
-line names it, after what the run did not check where there is something:
-`VERIFIED (conditional: extract-root-same-operator and 4 more)`,
-`VERIFIED (internal consistency only; conditional: ...)`. `verax report`
+line names it, after what the run did not check:
+`VERIFIED (internal consistency only; conditional: extract-root-same-operator and 4 more)`.
+Every `VERIFIED` line names something that was not checked. When every key was
+pinned, the newest checkpoint covers the newest record and its receipt
+verifies, that is the rollback: `verify` does not ask the anchor service for a
+newer checkpoint. Up to 0.13.1 such a run ended in a bare `VERIFIED`, also for
+files set back to an older anchored checkpoint. `verax report`
 carries the same verdict. `--require-unconditional` turns a conditional
 guarantee into the problem `guarantee-conditional: <codes>`, so the run fails.
 Three refusals are new: `third-party key equals checkpoint key; not accepted
