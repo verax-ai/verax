@@ -18,6 +18,7 @@ import { listen } from "../packages/body/src/server.ts";
 // be the built module: patching the source copy would count nothing.
 import { ledgerFs } from "../packages/proxy/dist/ledger.js";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policyFile = join(root, "packages", "proxy", "policy", "default.json");
@@ -147,6 +148,7 @@ describe("healthz counts from memory", () => {
     } finally {
       writer.close();
     }
+    giveKeys(stateDir);
     const audience = "http://127.0.0.1/verax-test";
     const issuer = await startDevIssuer(0, audience);
     const server = await listen({

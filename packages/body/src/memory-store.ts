@@ -1384,15 +1384,16 @@ export function openMemoryStoreSync(opts: {
   return store;
 }
 
-export function memoryStoreFor(stateDir: string, keys?: { publicKeyPem: string; privateKeyPem: string }): MemoryStore {
+export function memoryStoreFor(
+  stateDir: string,
+  keys?: { publicKeyPem: string; privateKeyPem: string; headDir?: string },
+): MemoryStore {
   const existing = stores.get(storeKey(stateDir));
   if (existing) return existing;
   if (!keys) {
     throw new Error("memory-store-unopened");
   }
-  return publishMemoryStore(
-    openMemoryStoreSync({ stateDir, publicKeyPem: keys.publicKeyPem, privateKeyPem: keys.privateKeyPem }),
-  );
+  return publishMemoryStore(openMemoryStoreSync({ stateDir, ...keys }));
 }
 
 export function listLegacyMemoryFiles(stateDir: string): Array<{ tenantKey: string; id: string; path: string }> {

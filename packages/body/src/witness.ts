@@ -294,8 +294,13 @@ function loadOrCreatePair(priv: string, pub: string): WitnessKeyPair | null {
 /** The checkpoint key: it signs checkpoints and is the key anchoring registers. */
 export function loadOrCreateWitnessKeys(stateDir: string): WitnessKeyPair {
   const dir = join(stateDir, "keys");
+  const files = [join(dir, "witness.private.pem"), join(dir, "witness.public.pem")] as const;
+  // A new key beside the old one's checkpoints: they are read with one key, so one part would never verify.
+  if (!files.some((path) => existsSync(path)) && existsSync(checkpointsPath(stateDir))) {
+    throw new Error("witness-key-missing: this state directory holds signed checkpoints and no witness key; put the key back from a copy");
+  }
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const pair = loadOrCreatePair(join(dir, "witness.private.pem"), join(dir, "witness.public.pem"));
+  const pair = loadOrCreatePair(...files);
   if (!pair) throw new Error("witness-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness");
   assertKeyPair(pair, "witness");

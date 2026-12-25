@@ -5,7 +5,7 @@ import { terminalText } from "@verax-ai/proxy";
 import { JwksFileError } from "./auth.ts";
 import { EX_CONFIG, POLICY_FILE_ERROR_PREFIX, loadConfig, overlayInventoryArg, type BodyConfig } from "./config.ts";
 import { watchDesktopParent } from "./desktop-parent.ts";
-import { KeyAlgorithmError, KeyPairError, KeysPartialError } from "./keys.ts";
+import { KeyAlgorithmError, KeyPairError, KeysMissingError, KeysPartialError } from "./keys.ts";
 import { PanelFilesError } from "./panel-files.ts";
 import { PanelIdentityError } from "./panel-identity.ts";
 import { listen, operatorDoorOf, operatorPanelOf } from "./server.ts";
@@ -42,8 +42,8 @@ export async function startBody(env: NodeJS.ProcessEnv, argv: readonly string[])
   try {
     return { ok: true, server: await listen(loaded.value), config: loaded.value };
   } catch (err) {
-    if (err instanceof KeysPartialError || err instanceof KeyAlgorithmError || err instanceof KeyPairError || err instanceof JwksFileError) {
-      return refused(err.code, err.message);
+    if ([KeysMissingError, KeysPartialError, KeyAlgorithmError, KeyPairError, JwksFileError].some((kind) => err instanceof kind)) {
+      return refused(EX_CONFIG, (err as Error).message);
     }
     const known =
       err instanceof PanelFilesError ||

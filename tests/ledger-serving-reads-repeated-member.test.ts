@@ -44,6 +44,7 @@ import { FileLedger as DistFileLedger } from "@verax-ai/proxy";
 import { ledgerFs as distLedgerFs } from "../packages/proxy/dist/ledger.js";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policyFile = join(root, "packages", "proxy", "policy", "default.json");
@@ -241,6 +242,7 @@ async function withBody(
   file: string,
   fn: (port: number, issuer: Awaited<ReturnType<typeof startDevIssuer>>) => Promise<void>,
 ): Promise<void> {
+  giveKeys(stateDir);
   await withHeartbeat(async () => {
     const audience = "http://127.0.0.1/verax-b3b1";
     const issuer = await startDevIssuer(0, audience);
@@ -1078,6 +1080,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
     );
     const probe = new FileLedger(dir);
     probe.close();
+    giveKeys(dir);
     const line = appendPoison(join(dir, "pieces", "a", "decisions.jsonl"), "plain");
     const expected = nameOf("pieces/a/decisions.jsonl", line);
     let out = "";

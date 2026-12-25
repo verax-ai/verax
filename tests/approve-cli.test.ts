@@ -12,6 +12,7 @@ import { resolveApproveRef, runApprove } from "../packages/body/src/approve-cli.
 import { defaultElevated } from "../packages/body/src/install.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { persistPolicySnapshot } from "../packages/body/src/policy-store.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "body", "src", "cli.ts");
 // An elevated test process (the Windows CI runner) runs this checkout's CLI elevated, and an
@@ -141,7 +142,7 @@ describe("verax approve CLI", () => {
     const { dir, lock } = await lockedByBodyWithOwnKeys("d-whole");
     try {
       const keysDir = join(dir, "keys");
-      loadOrCreateSigners(dir, keysDir);
+      giveKeys(dir);
       const before = keyDirState(keysDir);
       assert.ok(before && Object.keys(before).length >= 4);
       await assertQueuedOnly(dir, "d-whole");
@@ -569,7 +570,7 @@ describe("verax approve CLI", () => {
     it("refuses with a record key that did not sign the hold", async () => {
       const { dir } = await holdSpend();
       rmSync(join(dir, "keys"), { recursive: true });
-      loadOrCreateSigners(dir);
+      giveKeys(dir);
       const other = await approve(dir);
       assert.equal(other.code, 1);
       assert.match(other.err, /approve-record-key-mismatch/);

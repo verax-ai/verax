@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { desktopChildLastLines, runDesktop, type DesktopSpawnName } from "../packages/body/src/desktop.ts";
 import { bind, freePorts, release, V4 } from "./loopback-ports.ts";
 import { privateTempDir } from "./private-temp.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -117,6 +118,7 @@ describe("a part that stops says why", () => {
     const half = '{"claims":{"decision":"al';
     try {
       writeFileSync(join(dir, "decisions.jsonl"), half, { mode: 0o600 });
+      giveKeys(dir);
       // The copy of a half line is the first thing such a start writes to the ledger's files.
       const full = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
         const open = fs.openSync;

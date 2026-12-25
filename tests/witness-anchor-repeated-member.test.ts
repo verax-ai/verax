@@ -266,6 +266,7 @@ describe("the witness and verax anchor stop before a repeated member name takes 
   it("POST /checkpoint checks each file it will read, then does nothing", async (t) => {
     if (skipIfElevated(t)) return;
     const dir = tempDir();
+    writeKeys(dir);
     writeFileSync(join(dir, "decisions.jsonl"), decisionLines());
     writeFileSync(join(dir, "checkpoints.jsonl"), checkpointLines());
     writeFileSync(join(dir, "witness-status.jsonl"), statusLines());

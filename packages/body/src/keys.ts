@@ -14,6 +14,17 @@ export class KeysPartialError extends Error {
   }
 }
 
+/** Records are there and the key that signed them is not: a new key would sign a ledger nobody can verify. */
+export class KeysMissingError extends Error {
+  readonly code = EX_CONFIG;
+  constructor(dir: string) {
+    super(
+      `record-key-missing: ${dir} holds no record key, and the state directory holds signed records. If the keys are in another directory, set VERAX_KEYS_DIR to it; otherwise put them back from a copy.`,
+    );
+    this.name = "KeysMissingError";
+  }
+}
+
 export class KeyAlgorithmError extends Error {
   readonly code = EX_CONFIG;
   constructor(which: string) {
@@ -106,6 +117,8 @@ const KEYS_WAIT_MS = 3_000;
 /** What a body writes only after it has its keys. */
 const SIGNED = ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces"];
 
+const signedBefore = (stateDir: string): boolean => SIGNED.some((name) => existsSync(join(stateDir, name)));
+
 function readsAsPrivateKey(path: string): boolean {
   try {
     return createPrivateKey(readFileSync(path, "utf8")).asymmetricKeyType === RECORD_KEY_TYPE;
@@ -124,7 +137,7 @@ const publicOf = (path: string): string =>
  * person has to see, and stays refused.
  */
 function finishFirstKeys(stateDir: string, [recPriv, recPub, effPriv, effPub]: readonly [string, string, string, string]): void {
-  if (SIGNED.some((name) => existsSync(join(stateDir, name)))) return;
+  if (signedBefore(stateDir)) return;
   const there = [recPriv, recPub, effPriv, effPub].map((path) => existsSync(path));
   if (!there[0] || there.some((is, at) => is && !there[at === 0 ? 0 : at - 1])) return;
   if (!readsAsPrivateKey(recPriv)) return;
@@ -189,13 +202,15 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
   effectSigner: KeyPair;
 } {
   const dir = resolveKeysDir(stateDir, keysDir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const recPriv = join(dir, "record.private.pem");
   const recPub = join(dir, "record.public.pem");
   const effPriv = join(dir, "effect.private.pem");
   const effPub = join(dir, "effect.public.pem");
   const paths = [recPriv, recPub, effPriv, effPub];
   const present = () => paths.filter((p) => existsSync(p)).length;
+  // Asked in this order: another first start may have made its keys and signed with them since the first look.
+  if (present() === 0 && signedBefore(stateDir) && present() === 0) throw new KeysMissingError(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   // The keys are made before the ledger is locked, so two bodies can be here at once. One of them
   // makes the first file, and the keys are that one's: the other waits for the rest of them.
   const made =

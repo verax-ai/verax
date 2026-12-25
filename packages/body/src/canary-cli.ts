@@ -10,12 +10,13 @@ import {
   listCanaries,
   retireCanary,
   tenantKey,
+  terminalText,
   type CanaryShape,
   type Principal,
 } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "./config.ts";
 import { restrictToOwnerWin32 } from "./install.ts";
-import { loadOrCreateSigners } from "./keys.ts";
+import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
 import { memoryStoreFor, type MemoryStore } from "./memory-store.ts";
 
 const USAGE = `verax canary add [--state <dir>] [--label <text>] [--shape api-key|bearer|password|card]
@@ -78,15 +79,18 @@ function asShape(raw: string | null): CanaryShape | undefined | "bad" {
   return "bad";
 }
 
-function storeForPlant(stateDir: string): MemoryStore {
+/** Opened with the keys and the memory head the body uses, so the note is one the body can verify. */
+function storeForPlant(stateDir: string, env: NodeJS.ProcessEnv): MemoryStore {
   try {
     return memoryStoreFor(stateDir);
   } catch (err) {
     if (!(err instanceof Error) || err.message !== "memory-store-unopened") throw err;
-    const keys = loadOrCreateSigners(stateDir);
+    const keysDir = env.VERAX_KEYS_DIR;
+    const { recordSigner } = loadOrCreateSigners(stateDir, keysDir);
     return memoryStoreFor(stateDir, {
-      publicKeyPem: keys.recordSigner.publicKeyPem,
-      privateKeyPem: keys.recordSigner.privateKeyPem,
+      publicKeyPem: assertRecordKeyTrust({ stateDir, ...(keysDir !== undefined ? { keysDir } : {}), recordSigner }),
+      privateKeyPem: recordSigner.privateKeyPem,
+      headDir: resolveHeadDir(stateDir, keysDir, env.VERAX_MEMORY_HEAD_DIR),
     });
   }
 }
@@ -200,7 +204,13 @@ export async function runCanary(
         iss: parsed.iss ?? "verax-local",
         scopes: new Set(["verax:read", "verax:memory", "verax:act"]),
       };
-      const store = storeForPlant(state);
+      let store: MemoryStore;
+      try {
+        store = storeForPlant(state, env);
+      } catch (err) {
+        stderr.write(`canary-plant-failed: ${terminalText(err instanceof Error ? err.message : "unknown")}\n`);
+        return 1;
+      }
       const written = await store.put({
         tenantKey: tenantKey(principal),
         id: memoryId,
