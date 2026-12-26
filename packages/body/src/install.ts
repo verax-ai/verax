@@ -33,7 +33,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { terminalLines, terminalText, whenLetGo } from "@verax-ai/proxy";
-import { renameWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
+import { asBefore, renameWhenLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
 import { connectText, psQuoted, shQuoted } from "./connect-text.ts";
 import { DEFAULT_PANEL_PORT, doorListener, keptSettingsRefusal, type Listener, mainListener, prepareSettings, readEnvFile, settingsThere } from "./env-upgrade.ts";
@@ -5212,7 +5212,8 @@ type CreatedThisRun = {
   stateDir: boolean;
   /** The Windows root over the state and the token, when this run made it. Left behind, it stops the next install. */
   winRoot: string;
-  serviceFile: string;
+  /** The marker and the service file, as they were before this run wrote there. */
+  before: Map<string, Before>;
   /** Parent `node_modules` directories this run's create script printed. */
   parentModules: string[];
   /** Identity files this run wrote. */
@@ -5332,8 +5333,6 @@ function removeRollbackPath(target: string, io: InstallIo): void {
  * macOS `_verax` and Windows `verax-svc` follow the same rule: only an account
  * this run created is removed.
  */
-type MarkerPrior = { path: string; prior: string | null };
-
 function isInstallMarker(file: string): boolean {
   return /[/\\]install\.json$/i.test(file);
 }
@@ -5421,18 +5420,16 @@ function stampLinuxAccountIds(contents: string, created: CreatedThisRun): string
   }
 }
 
-function restoreInstallMarker(saved: MarkerPrior | null, io: InstallIo): void {
-  if (!saved) return;
-  if (saved.prior === null) {
-    removeRollbackPath(saved.path, io);
-    return;
-  }
+/** The way it was written: a service file can be a link to one that is kept elsewhere. */
+function putBack(file: string, was: Before, io: InstallIo): void {
+  if (was === null) return removeRollbackPath(file, io);
   try {
-    mkdirSync(path.dirname(saved.path), { recursive: true });
-    writeFileAtomic(saved.path, saved.prior, undefined, 0o644);
+    mkdirSync(path.dirname(file), { recursive: true });
+    if (isInstallMarker(file)) return writeFileAtomic(file, was.bytes, undefined, was.mode);
+    writeFileSync(file, was.bytes);
+    chmodSync(file, was.mode);
   } catch (err) {
-    const message = err instanceof Error ? err.message : "restore failed";
-    io.stderr.write(`rm exit 1: ${message}\n`);
+    io.stderr.write(`${file} is not as it was before: ${err instanceof Error ? err.message : String(err)}\n`);
   }
 }
 
@@ -5516,7 +5513,6 @@ function rollbackCreatedThisRun(
   plan: { codeDir: string; stateDir: string },
   call: ToolExec,
   io: InstallIo,
-  markerPrior: MarkerPrior | null,
 ): void {
   const ignore = (argv: string[]): void => {
     call(argv);
@@ -5550,8 +5546,10 @@ function rollbackCreatedThisRun(
   if (created.darwinGroup) best(toolArgv("dscl", [".", "-delete", `/Groups/${DARWIN_USER}`], "darwin"));
   if (created.winAccount) best(toolArgv("net", ["user", VERAX_SVC, "/delete"], "win32"));
   for (const dir of created.parentModules) discardCreatedParentModule(dir);
-  restoreInstallMarker(markerPrior, io);
-  if (created.serviceFile !== "") removeRollbackPath(created.serviceFile, io);
+  for (const [file, was] of created.before) {
+    putBack(file, was, io);
+    if (file.endsWith("/verax.service")) ignore(toolArgv("systemctl", ["daemon-reload"], "linux"));
+  }
   for (const file of created.panelFiles) {
     try {
       unlinkSync(file);
@@ -5585,7 +5583,6 @@ async function execute(
   };
   let svcSid = "";
   let winSid = "";
-  let markerPrior: MarkerPrior | null = null;
   const serviceArgv = (argv: string[]): string[] | { error: string } => {
     if (!argv.some((arg) => arg.startsWith(`${VERAX_SVC}:`))) return argv;
     if (svcSid === "") {
@@ -5613,7 +5610,7 @@ async function execute(
     codeDir: false,
     stateDir: false,
     winRoot: "",
-    serviceFile: "",
+    before: new Map(),
     parentModules: [],
     panelFiles: [],
     settings: null,
@@ -5808,20 +5805,11 @@ async function execute(
     }
     if (step.op === "write") {
       const service = step.path.endsWith("/verax.service") || step.path.endsWith("/com.verax-ai.body.plist");
-      const priorService = service && lstatSync(step.path, { throwIfNoEntry: false }) !== undefined;
       let contents = step.contents;
+      if ((service || isInstallMarker(step.path)) && !created.before.has(step.path)) created.before.set(step.path, asBefore(step.path));
       if (isInstallMarker(step.path)) {
-        if (markerPrior === null) {
-          let prior: string | null = null;
-          try {
-            prior = readFileSync(step.path, "utf8");
-          } catch {
-            prior = null;
-          }
-          markerPrior = { path: step.path, prior };
-        }
         if (winSid !== "") contents = stampAccountSid(contents, winSid);
-        const priorRecord = markerRecord(markerPrior.prior);
+        const priorRecord = markerRecord(created.before.get(step.path)?.bytes.toString("utf8") ?? null);
         const carriedModules = mergeParentModuleDirs([parentModuleDirsIn(priorRecord), created.parentModules]);
         if (carriedModules.length > 0) contents = stampParentModuleDirs(contents, carriedModules);
         if (platform === "linux") contents = stampLinuxAccountIds(contents, created);
@@ -5834,7 +5822,6 @@ async function execute(
       } else {
         writeFileSync(step.path, contents, { encoding: "utf8", mode: step.mode ?? 0o644, flag: step.exclusive ? "wx" : "w" });
       }
-      if (service && !priorService) created.serviceFile = step.path;
       // One of an earlier install goes too: no service has it, and the next install makes its own.
       if (identity) created.panelFiles.push(step.path);
       continue;
@@ -5962,7 +5949,7 @@ async function execute(
     if (status === 0) status = 1;
     throw err;
   } finally {
-    if (status !== 0) rollbackCreatedThisRun(created, plan, call, io, markerPrior);
+    if (status !== 0) rollbackCreatedThisRun(created, plan, call, io);
     // One that stays is said, and does not undo an install that holds.
     for (const dir of createdTemps) removeRollbackPath(dir, io);
     if (status !== 0 && created.winRoot !== "") takeBackRoot(created.winRoot, io);

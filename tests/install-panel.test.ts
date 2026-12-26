@@ -1026,7 +1026,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       const upgrade = await on.run(["install", "--force"], {
         fails: (command) => {
           fetched ||= command.includes("--prefix");
-          return command.includes("/Run");
+          return command.includes("Start-ScheduledTask");
         },
       });
       Object.assign(fs, { existsSync: look });
@@ -1037,6 +1037,44 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       assert.deepEqual(readdirSync(on.state).sort(), before);
     } finally {
       Object.assign(fs, { existsSync: look });
+      syncBuiltinESMExports();
+      await on.close();
+    }
+  });
+
+  it("an upgrade that is taken back leaves install.json as it was, and does not write over one that it cannot read", async () => {
+    const on = await windowsInstall();
+    const { readFileSync: read } = fs;
+    try {
+      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      assert.equal(first.code, 0, first.err);
+      const kept = await on.run(["uninstall", "--keep-state"]);
+      assert.equal(kept.code, 0, kept.err);
+      const marker = join(on.data, "Verax", "install.json");
+      const before = readFileSync(marker, "utf8");
+      for (const unread of [false, true]) {
+        // The plan has read it. From the packages on it cannot be read, or the task does not start.
+        let fetched = false;
+        Object.assign(fs, {
+          readFileSync: (path: string, how?: BufferEncoding) => {
+            if (unread && fetched && path === marker) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+            return read(path, how);
+          },
+        });
+        syncBuiltinESMExports();
+        const upgrade = await on.run(["install", "--force"], {
+          fails: (command) => {
+            fetched ||= command.includes("--prefix");
+            return command.includes("Start-ScheduledTask");
+          },
+        });
+        Object.assign(fs, { readFileSync: read });
+        syncBuiltinESMExports();
+        assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
+        assert.equal(existsSync(marker) && readFileSync(marker, "utf8"), before, unread ? "unread" : "read");
+      }
+    } finally {
+      Object.assign(fs, { readFileSync: read });
       syncBuiltinESMExports();
       await on.close();
     }

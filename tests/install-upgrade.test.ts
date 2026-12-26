@@ -634,8 +634,8 @@ async function machine(platform: "linux" | "darwin", node: string, panel = false
   const at = (path: string) => `${posixRoot}${path}`;
   const parent = at("/Library/Application Support/Verax");
   const paths = mac
-    ? { state: `${parent}/state`, code: at("/Library/Verax/code"), marker: at("/Library/Verax/install.json"), kept: `${parent}/install-kept.json` }
-    : { state: at("/var/lib/verax"), code: at("/opt/verax"), marker: at("/opt/verax/install.json"), kept: at("/var/lib/verax-install.json") };
+    ? { state: `${parent}/state`, code: at("/Library/Verax/code"), marker: at("/Library/Verax/install.json"), kept: `${parent}/install-kept.json`, service: at("/Library/LaunchDaemons/com.verax-ai.body.plist") }
+    : { state: at("/var/lib/verax"), code: at("/opt/verax"), marker: at("/opt/verax/install.json"), kept: at("/var/lib/verax-install.json"), service: at("/etc/systemd/system/verax.service") };
   mkdirSync(home, { recursive: true });
   if (mac) mkdirSync(at("/Library/Application Support"), { recursive: true });
   const port = await freePort();
@@ -958,6 +958,48 @@ for (const platform of ["linux", "darwin"] as const) {
       }
     });
 
+    needsNode("a service file from before stands there again when an install fails, and is not written over unread", async (node) => {
+      const on = await machine(platform, node);
+      const { readFileSync: read } = fs;
+      const install = async (): Promise<Run & { wrote: boolean }> => {
+        // A failed install leaves it empty, and it is root's on a real Mac.
+        rmSync(on.parent, { recursive: true, force: true });
+        const steps: string[] = [];
+        on.before((step) => (steps.push(step), step === "ask for health" ? { status: 1, stdout: "", stderr: "" } : null));
+        const done = await on.run("install", "--port", String(on.port), "--no-panel");
+        on.before();
+        return { ...done, wrote: steps.some((step) => step.startsWith("writeFileSync ") && on.service.endsWith(step.slice("writeFileSync /fsroot".length))) };
+      };
+      try {
+        on.wait(200);
+        const first = await install();
+        assert.deepEqual([first.code, first.wrote, existsSync(on.service)], [1, true, false], first.err);
+        mkdirSync(dirname(on.service), { recursive: true });
+        writeFileSync(on.service, "theirs\n", { mode: 0o640 });
+        const { mode } = lstatSync(on.service);
+        const second = await install();
+        assert.deepEqual([second.code, second.wrote], [1, true], second.err);
+        assert.deepEqual([readFileSync(on.service, "utf8"), lstatSync(on.service).mode], ["theirs\n", mode]);
+        Object.assign(fs, {
+          readFileSync: (path: string, how?: BufferEncoding) => {
+            if (String(path).replaceAll("\\", "/") === on.service) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+            return read(path, how);
+          },
+        });
+        syncBuiltinESMExports();
+        const third = await install();
+        Object.assign(fs, { readFileSync: read });
+        syncBuiltinESMExports();
+        assert.deepEqual([third.code === 0, third.wrote], [false, false], third.err);
+        assert.match(third.err, /EIO/);
+        assert.equal(readFileSync(on.service, "utf8"), "theirs\n");
+      } finally {
+        Object.assign(fs, { readFileSync: read });
+        syncBuiltinESMExports();
+        on.close();
+      }
+    });
+
     needsNode("the two commands finish an upgrade that was killed or that failed at any step", async (node) => {
       const on = await installed(platform, node);
       const again = async (after: string): Promise<void> => {
@@ -1189,8 +1231,8 @@ for (const platform of ["linux", "darwin"] as const) {
           assert.notEqual(put.code, 0);
           assert.match(put.err, /verax\.env was changed while this install ran/);
           assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), text);
-          // Seen before anything was written, the keys are the ones that were there.
-          assert.equal(readFileSync(`${on.state}/local-issuer/key.pem`, "utf8") === key, text === LARGE);
+          // The keys are the ones that were there, before the new ones were written and after.
+          assert.equal(readFileSync(`${on.state}/local-issuer/key.pem`, "utf8"), key);
           // Typed again at once, it goes through with settings that can be read, and names those that cannot.
           const again = await on.run("install", "--force");
           assert.equal(again.code === 0, text === EDITED, again.err);

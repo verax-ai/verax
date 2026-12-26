@@ -1,12 +1,16 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import fs, { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { createLocalJWKSet, exportJWK, importPKCS8, jwtVerify, type JSONWebKeySet } from "jose";
+
 import { readOperatorDoor } from "../packages/body/src/config.ts";
+import { runInitLocal } from "../packages/body/src/init-local.ts";
 import { refusedAsElevated } from "./elevated-refusal.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -190,6 +194,110 @@ describe("verax init --local", () => {
       assert.equal(pathInsideQuotes(envLine ?? "", envPath), true);
     } finally {
       rmSync(parent, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("a setup that the disk stops", () => {
+  const files = (dir: string): Record<string, string> =>
+    Object.fromEntries(
+      readdirSync(dir, { recursive: true, encoding: "utf8" })
+        // A scanner puts its own copy of a removed file there for a moment, under its name in capitals.
+        .filter((name) => !/^[^a-z]+\.tmp$/.test(basename(name)) && lstatSync(join(dir, name)).isFile())
+        .map((name) => [name, readFileSync(join(dir, name), "utf8")]),
+    );
+  /** Runs a setup while the disk refuses the steps in `dir` that `refused` names by their number and what they are. */
+  const setup = async (dir: string, argv: string[], refused: (n: number, step: string) => boolean, tokenPath?: string): Promise<{ code: number; steps: string[]; said: string }> => {
+    const names = ["chmodSync", "lstatSync", "mkdirSync", "readFileSync", "renameSync", "statSync", "unlinkSync", "writeFileSync"] as const;
+    const open = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const real = Object.fromEntries(names.map((name) => [name, open[name]!]));
+    const steps: string[] = [];
+    for (const name of names) {
+      open[name] = (...args: unknown[]) => {
+        const at = String(args[name === "renameSync" ? 1 : 0]);
+        if (at.startsWith(dir)) {
+          const step = `${name} ${basename(at)}`;
+          if (refused(steps.push(step), step)) throw Object.assign(new Error(`EIO: i/o error, ${step}`), { code: "EIO" });
+        }
+        return real[name]!(...args);
+      };
+    }
+    syncBuiltinESMExports();
+    const said: string[] = [];
+    const io = { stdout: { write: () => true }, stderr: { write: (text: string) => said.push(text) > 0 } };
+    try {
+      const code = await runInitLocal(["--local", dir, ...argv], io, { noOwnerGrant: true, ...(tokenPath === undefined ? {} : { tokenPath }) });
+      return { code, steps, said: said.join("") };
+    } catch (err) {
+      // What it cannot look at before it writes anything ends it with the error of the disk.
+      return { code: 1, steps, said: String(err) };
+    } finally {
+      Object.assign(open, real);
+      syncBuiltinESMExports();
+    }
+  };
+  /** The key that signs, the one that is asked, and the token go together. */
+  const oneIssuer = async (dir: string, token = join(dir, "local-issuer", "agent.token")): Promise<void> => {
+    const jwks = JSON.parse(readFileSync(join(dir, "local-issuer", "jwks.json"), "utf8")) as JSONWebKeySet;
+    const { alg = "", x } = jwks.keys[0] ?? {};
+    assert.equal((await exportJWK(await importPKCS8(readFileSync(join(dir, "local-issuer", "key.pem"), "utf8"), alg, { extractable: true }))).x, x);
+    await jwtVerify(readFileSync(token, "utf8"), createLocalJWKSet(jwks));
+  };
+
+  it("leaves what was there before, whichever step fails, or an issuer that is whole", async () => {
+    const parent = mkdtempSync(join(tmpdir(), "verax-init-stops-"));
+    const never = (): boolean => false;
+    try {
+      const before = join(parent, "before");
+      mkdirSync(before);
+      assert.equal((await setup(before, [], never)).code, 0);
+      let refusals = 0;
+      // A first setup, one that takes the place of another, and one that puts the token somewhere else.
+      for (const kind of ["first", "again", "outside"]) {
+        const dir = join(parent, kind);
+        const anew = (): void => {
+          rmSync(dir, { recursive: true, force: true });
+          if (kind === "first") mkdirSync(dir);
+          else cpSync(before, dir, { recursive: true });
+        };
+        anew();
+        const was = files(dir);
+        for (let n = 1; ; n += 1) {
+          // A directory that is not there yet: who owns one that is there is asked of the system, and that takes long.
+          const token = kind === "outside" ? join(dir, `outside-${n}`, "agent.token") : undefined;
+          const { code, steps, said } = await setup(dir, kind === "first" ? [] : ["--force"], (at) => at === n, token);
+          if (code === 0) {
+            await oneIssuer(dir, token);
+            anew();
+          } else {
+            // As it was, so the next setup can start from it.
+            assert.deepEqual(files(dir), was, `${kind}: ${steps[n - 1]}: ${said}`);
+            refusals += 1;
+          }
+          if (steps.length < n) break;
+        }
+      }
+      assert.ok(refusals > 30, `${refusals} refusals`);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("names what it could not put back", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-init-stays-"));
+    try {
+      assert.equal((await setup(dir, [], () => false)).code, 0);
+      const was = files(dir);
+      let gone = false;
+      // The key is in its place when the disk goes, and does not come back.
+      const { code, said } = await setup(dir, ["--force"], (_, step) => (gone ||= step === "renameSync jwks.json"));
+      assert.equal(code, 1);
+      const key = join("local-issuer", "key.pem");
+      const other = Object.entries(files(dir)).filter(([name, text]) => !name.endsWith(".tmp") && was[name] !== text).map(([name]) => name);
+      assert.deepEqual(other, [key]);
+      assert.ok(said.includes(`${join(dir, key)} is not as it was before`), said);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { rename } from "node:fs/promises";
 import { dirname } from "node:path";
 
@@ -52,6 +52,15 @@ export function onceLetGo(remove: () => void): boolean {
       napSync(20);
     }
   }
+}
+
+/** What a file held before it was written over; null where there was none. */
+export type Before = { bytes: Buffer; mode: number } | null;
+
+/** Throws when the disk cannot say what is there: nothing is written over that could not be put back. */
+export function asBefore(path: string): Before {
+  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return null;
+  return whenLetGo(`read ${path}`, () => ({ bytes: readFileSync(path), mode: statSync(path).mode & 0o777 }));
 }
 
 /** `before` is asked ahead of every try, and what it throws ends them unless it says that the file is held. */

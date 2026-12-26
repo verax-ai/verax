@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { whenLetGo } from "@verax-ai/proxy";
-import { onceLetGo, writeFileAtomic } from "./atomic-write.ts";
+import { terminalText, whenLetGo } from "@verax-ai/proxy";
+import { asBefore, onceLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
 import { parseEnvLines } from "./env-upgrade.ts";
 import { beginWinOwnerRun, endWinOwnerRun, ensureTokenParent, mkdirLeaf, restrictToOwnerWin32, SystemToolError } from "./install.ts";
 import {
@@ -296,22 +296,27 @@ async function runInitLocalBody(
   const token = await signLocalAgentToken(key, kid, opts.audience ?? origin, now, parsed.days * 24 * 60 * 60);
 
   const wrote: string[] = [];
-  const createdFiles = new Set<string>();
+  /** What this run wrote or took away, as it was before. */
+  const before = new Map<string, Before>();
   const createdDirs: string[] = [];
   /**
-   * What this run made and nothing else. Another setup of the same directory
+   * What this run made goes, and what was there before comes back. Another setup of the same directory
    * can run beside it, so a directory goes only when it is empty.
    */
   const rollback = (): void => {
-    for (const p of [...createdFiles].reverse()) onceLetGo(() => rmSync(p, { force: true }));
+    for (const [p, was] of [...before].reverse()) {
+      const prepare = process.platform === "win32" ? (tmp: string) => ownerOnly(tmp, grantOwner) : undefined;
+      const back = onceLetGo(() => (was === null ? rmSync(p, { force: true }) : writeFileAtomic(p, was.bytes, prepare, was.mode)));
+      if (!back) io.stderr.write(`${terminalText(p)} is not as it was before\n`);
+    }
     for (const dir of [...createdDirs].reverse()) onceLetGo(() => rmdirSync(dir));
   };
   const makeDir = (dir: string, existingOk: boolean): void => {
     if (mkdirLeaf(dir, 0o700, { existingOk })) createdDirs.push(dir);
   };
   const grantOwner = opts.noOwnerGrant !== true;
-  const writeNew = (target: string, contents: string, mode = 0o600, before?: () => void): void => {
-    const fresh = !pathExists(target);
+  const writeNew = (target: string, contents: string, mode = 0o600, ask?: () => void): void => {
+    const was = asBefore(target);
     writeFileAtomic(
       target,
       contents,
@@ -319,10 +324,10 @@ async function runInitLocalBody(
         ownerOnly(tmp, grantOwner);
       },
       mode,
-      before,
+      ask,
     );
     // Not before it is written: a file that somebody else put there meanwhile is not this run's to take back.
-    if (fresh) createdFiles.add(target);
+    if (!before.has(target)) before.set(target, was);
     wrote.push(target);
   };
   try {
@@ -342,7 +347,11 @@ async function runInitLocalBody(
   writeNew(keyPath, pem, 0o600);
   writeNew(jwksPath, `${JSON.stringify({ keys: [publicJwk] })}\n`, 0o600);
   writeNew(tokenPath, token, 0o600);
-  if (external && existsSync(insideToken)) unlinkSync(insideToken);
+  const inside = external ? asBefore(insideToken) : null;
+  if (inside) {
+    unlinkSync(insideToken);
+    before.set(insideToken, inside);
+  }
 
   if (!pathExists(policyDest) && policySrc) {
     writeNew(policyDest, readFileSync(policySrc, "utf8"));
