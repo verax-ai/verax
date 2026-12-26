@@ -130,7 +130,7 @@ function outsidePolicy(reason: string): string {
   }
   if (reason === "tenant-mismatch") return "a tenant refusal depends on stored rows the record does not keep";
   if (reason === "approved-by-operator") return "an operator approval is not a policy decision";
-  if (reason === "input-invalid") {
+  if (reason === "input-invalid" || reason === "input-unreadable") {
     return "the call's declared inputs were refused, and the record does not keep the declaration";
   }
   if (reason === "outcome-unknown") return "an outcome-unknown decision depends on a run mark the record does not keep";

@@ -56,7 +56,7 @@ import { spokenReason } from "./spoken-reason.ts";
 import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
 import { recordTakeUp, takenUp } from "./take-up.ts";
-import { isTextContent, type DecisionInputRow, type DecisionInputs, type Ledger, type ModelIdentity, type Principal, type ProxyDeps, type TakeUpInput, type ToolCall, type ToolResult } from "./types.ts";
+import { isTextContent, type DecisionInputRow, type DecisionInputs, type Ledger, type ModelIdentity, type Principal, type ProxyDeps, type ResolvedInput, type TakeUpInput, type ToolCall, type ToolResult } from "./types.ts";
 
 type SessionMark = { session: string; jti: string; readsUntrusted: true };
 
@@ -285,7 +285,8 @@ function readRef(args: Record<string, unknown>): string | "invalid" | null {
 
 /**
  * The input-validity fold a new decision uses. A cited input that is missing,
- * mismatched, or outside validFromMs..validUntilMs is a deny for that reason.
+ * mismatched, outside validFromMs..validUntilMs, or that cannot be looked up is
+ * a deny for that reason.
  * An approved retry calls this same function before inner; it does not grow a second copy.
  */
 function applyInputValidity(
@@ -686,6 +687,20 @@ export function createProxy(deps: ProxyDeps) {
     });
   }
 
+  /** The cited version of an input, while it holds, or why the call cannot rest on it. */
+  async function citedInput(item: { id: string; versionHash: string }, atMs: number, principal: Principal): Promise<ResolvedInput | string> {
+    let got: ResolvedInput | null | undefined;
+    try {
+      got = await deps.resolveInput?.(item.id, principal);
+    } catch (err) {
+      // It may be as it was. The call is refused, and nothing is said of the input.
+      process.stderr.write(`verax-proxy: a cited input could not be looked up: ${terminalText(err instanceof Error ? err.message : String(err))}\n`);
+      return "input-unreadable";
+    }
+    if (!got || got.versionHash !== item.versionHash || got.validFromMs > atMs || got.validUntilMs < atMs) return "input-invalid";
+    return got;
+  }
+
   async function resolveInputs(
     call: ToolCall,
     principal: Principal,
@@ -710,16 +725,11 @@ export function createProxy(deps: ProxyDeps) {
     const rows: DecisionInputRow[] = [];
     if (declared) {
       for (const item of declared) {
-        const got = deps.resolveInput ? await deps.resolveInput(item.id, principal) : null;
-        if (
-          !got ||
-          got.versionHash !== item.versionHash ||
-          got.validFromMs > timestampMs ||
-          got.validUntilMs < timestampMs
-        ) {
+        const got = await citedInput(item, timestampMs, principal);
+        if (typeof got === "string") {
           return {
             inputs: { principal: principalInputs(principal), inputs: [] },
-            reasonCode: "input-invalid",
+            reasonCode: got,
           };
         }
         const row: DecisionInputRow = {
@@ -745,15 +755,8 @@ export function createProxy(deps: ProxyDeps) {
   ): Promise<string | null> {
     for (const item of rows) {
       if (deps.resolveInput) {
-        const got = await deps.resolveInput(item.id, principal);
-        if (
-          !got ||
-          got.versionHash !== item.versionHash ||
-          got.validFromMs > timestampMs ||
-          got.validUntilMs < timestampMs
-        ) {
-          return "input-invalid";
-        }
+        const got = await citedInput(item, timestampMs, principal);
+        if (typeof got === "string") return got;
         continue;
       }
       if (item.validFromMs > timestampMs || item.validUntilMs < timestampMs) return "input-invalid";

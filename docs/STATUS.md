@@ -495,7 +495,8 @@ on `_inputs`) that sees the same failure also opens the halt, but that
 call is answered `denied:halted:<ref>` — the integrity code is not
 returned on the `_inputs` path. An object that cannot be read, because the
 disk fails or another program holds it for longer than a call waits, says nothing of
-the item: the call fails with `storage-fault:<code>`, and nothing is halted. Up to
+the item, and nothing is halted. `memory.get` fails with `storage-fault:<code>`, and a
+call that names the item in `_inputs` is refused with a signed `input-unreadable`. Up to
 0.13.1 it was taken for `memory-integrity-mismatch`. When a webhook is configured, one signed
 incident is written. A body that is already halted does not open a
 second incident. Later gateway calls are `denied:halted:<ref>`.
@@ -2095,7 +2096,9 @@ well. When the first piece of a ledger closes, a file of it that cannot be looke
 at keeps its rows; it was emptied. The start mark of a call counts, and the call is
 `outcome-unknown`. A memory head that is there and cannot be read leaves memory
 closed; with the commits gone too, a head for an empty memory was signed in its
-place. A pairing code is spent before the passkey that it lets in is saved, and
+place. Commits that cannot be looked at leave it closed as well, and `verax memory
+rehead` ends with `memory-rehead-invalid`; it signed a head for an empty memory. A
+pairing code is spent before the passkey that it lets in is saved, and
 when it cannot be spent, nothing is enrolled; it stayed good until it expired.
 `verax init --local` and `verax install` end with an error when they cannot look at
 `policy.json`, and leave a link there that leads nowhere at the moment; they put

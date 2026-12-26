@@ -17,7 +17,6 @@ import {
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   rmdirSync,
   rmSync,
   statSync,

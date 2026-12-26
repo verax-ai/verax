@@ -4,7 +4,7 @@
  * run again, because the disk could not say that there was one before.
  */
 import { strict as assert } from "node:assert";
-import fs, { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,7 +25,7 @@ import { haltBody, haltShown, resumeBody, runResume } from "../packages/body/src
 import { runInitLocal } from "../packages/body/src/init-local.ts";
 import { foreignFileRefusal, secondNameRefusal } from "../packages/body/src/install.ts";
 import { resolveHeadDir } from "../packages/body/src/keys.ts";
-import { memoryHeadPath, openMemoryStoreSync } from "../packages/body/src/memory-store.ts";
+import { memoryHeadPath, openMemoryStoreSync, reheadMemoryFromChain } from "../packages/body/src/memory-store.ts";
 import { beginPairing, checkPairing, consumePairing, pairingPath } from "../packages/body/src/operator-pairing.ts";
 import { revocationRefusal } from "../packages/body/src/revoke.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "../packages/proxy/src/in-flight-log.ts";
@@ -303,6 +303,23 @@ describe("a file that is there and cannot be looked at", () => {
     assert.equal((await unseen(head, open)).historyUnavailable, true);
     assert.equal(readFileSync(head, "utf8"), before);
     assert.equal(open().historyUnavailable, true);
+  });
+
+  it("is no memory without commits, to an open or to the command that signs a new head", async () => {
+    const dir = newDir();
+    const open = () => openMemoryStoreSync({ stateDir: dir, ...RECORD_SIGNER });
+    const rehead = () => reheadMemoryFromChain({ stateDir: dir, ...RECORD_SIGNER });
+    await open().put({ tenantKey: "t", id: "a", body: 1, source: 1, validFromMs: 1, validUntilMs: 2, putRef: "r-1", quotaBytes: 1_000 });
+    const commits = join(dir, "memory-commits.jsonl");
+    const head = memoryHeadPath(dir, resolveHeadDir(dir));
+    const before = readFileSync(head, "utf8");
+    assert.deepEqual(await unseen(commits, rehead), { ok: false });
+    assert.equal(readFileSync(head, "utf8"), before);
+    rmSync(head);
+    assert.equal((await unseen(commits, open)).historyUnavailable, true);
+    assert.equal(existsSync(head), false);
+    const signed = rehead();
+    assert.equal(signed.ok && signed.seq, 1);
   });
 
   it("is an enrolment code that is spent like any other", async () => {

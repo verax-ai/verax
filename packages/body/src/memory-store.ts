@@ -1238,9 +1238,10 @@ function loadCommitChain(
     chainLink: null as string | null,
     headCommit: null,
   };
-  if (!existsSync(path)) return emptyChain();
   try {
-    if (!statSync(path).isFile()) return unavailable;
+    const found = statSync(path, { throwIfNoEntry: false });
+    if (found === undefined) return emptyChain();
+    if (!found.isFile()) return unavailable;
     const index = new Map<string, MemoryIndexEntry>();
     let lastSeq = 0;
     let previous: MemoryCommitPayload | null = null;

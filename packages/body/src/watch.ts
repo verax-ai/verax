@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { terminalText } from "@verax-ai/proxy";
-import { haltBody, notStateDir, readHalt } from "./halt.ts";
+import { haltBody, notStateDir } from "./halt.ts";
 import { actAsOwner } from "./state-owner.ts";
 import { readHeartbeat } from "./health-extras.ts";
 import { isLoopbackHost } from "./config.ts";
