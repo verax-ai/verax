@@ -3,7 +3,7 @@
  * passkeys. When the disk cannot say whether one is there, it is taken to be.
  */
 import { strict as assert } from "node:assert";
-import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,9 +20,11 @@ import {
   updateCounter,
   type StoredCredential,
 } from "../packages/body/src/operator-credentials.ts";
+import { haltShown, resumeBody, runResume } from "../packages/body/src/halt.ts";
 import { revocationRefusal } from "../packages/body/src/revoke.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
+import { clearProcessHalted, markProcessHalted } from "../packages/proxy/src/process-halt.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
@@ -56,6 +58,32 @@ async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", 
     syncBuiltinESMExports();
   }
 }
+
+describe("whoever asks whether the body is halted", () => {
+  it("is told what the gate does, and why when no switch is seen", async () => {
+    const dir = newDir();
+    const file = join(dir, "halted");
+    assert.deepEqual(haltShown(dir), { halted: false });
+    assert.deepEqual(await unseen(file, () => haltShown(dir)), { halted: true, switch: "unreadable" });
+    // Nothing is resumed that is not seen, and nobody is told that it was, or that there was nothing to resume.
+    assert.deepEqual(await unseen(file, () => resumeBody(dir, "op", "http")), { halted: true, switch: "unreadable" });
+    writeFileSync(join(dir, "decisions.jsonl"), "");
+    const said: string[] = [];
+    assert.equal(await unseen(file, () => runResume(dir, (text) => said.push(text))), 1);
+    assert.match(said.join(""), /^resume-failed: switch-unreadable/);
+    // A folder in the place of the switch: the halt is in this process alone.
+    mkdirSync(file);
+    markProcessHalted(dir);
+    try {
+      assert.deepEqual(haltShown(dir), { halted: true, switch: "unwritten" });
+    } finally {
+      clearProcessHalted(dir);
+      rmSync(file, { recursive: true });
+    }
+    writeFileSync(file, "");
+    assert.deepEqual(haltShown(dir), { halted: true });
+  });
+});
 
 describe("a file that closes something and cannot be looked at", () => {
   it("is a halt: no tool runs, and it runs again once the disk can say that there is none", async () => {

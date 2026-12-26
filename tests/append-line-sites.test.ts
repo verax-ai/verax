@@ -34,16 +34,16 @@ function stateDir(): string {
 
 const who: Principal = { brain: "brain-1", scopes: new Set() };
 const anchor = { v: 1, checkpointHash: "ab", service: "s", route: "register", entryHash: "cd", leafIndex: 0, treeSize: 1, receiptB64: "", atMs: 1 } as const;
-const SITES: [what: string, file: string, add: (dir: string) => unknown][] = [
-  ["a halt", "halt-history.jsonl", (dir) => haltBody(dir, "op", "cli")],
-  ["a halt for a canary", "halt-history.jsonl", (dir) => haltForCanary(dir, 1)],
-  ["an approval", "approval-commands.jsonl", (dir) => enqueueApprovalCommand(dir, { ref: "r-1", approverId: "op", atMs: 1 })],
-  ["a taint clear", "taint-clear.jsonl", (dir) => appendTaintClearLine(dir, { session: "s-1", by: "op", atMs: 1 })],
-  ["an anchor", "checkpoint-anchors.jsonl", (dir) => appendAnchor(dir, anchor)],
-  ["a start", "starts.jsonl", (dir) => recordBodyStart(dir, 1)],
-  ["a delivered alarm", "alarm-history.jsonl", (dir) => markAlarmDelivered(dir, { payload: { eventId: "e1" }, sig: "s" })],
-  ["a message", join("tenants", tenantKey(who), "outbox.jsonl"), (dir) => messageSend({ name: "message.send", arguments: { to: "a@b.example", text: "hi" } }, dir, "r-1", who)],
-  ["an unlock", "unlocks.jsonl", (dir) => {
+const SITES: [what: string, file: string, mode: number, add: (dir: string) => unknown][] = [
+  ["a halt", "halt-history.jsonl", 0o600, (dir) => haltBody(dir, "op", "cli")],
+  ["a halt for a canary", "halt-history.jsonl", 0o600, (dir) => haltForCanary(dir, 1)],
+  ["an approval", "approval-commands.jsonl", 0o600, (dir) => enqueueApprovalCommand(dir, { ref: "r-1", approverId: "op", atMs: 1 })],
+  ["a taint clear", "taint-clear.jsonl", 0o600, (dir) => appendTaintClearLine(dir, { session: "s-1", by: "op", atMs: 1 })],
+  ["an anchor", "checkpoint-anchors.jsonl", 0o666, (dir) => appendAnchor(dir, anchor)],
+  ["a start", "starts.jsonl", 0o600, (dir) => recordBodyStart(dir, 1)],
+  ["a delivered alarm", "alarm-history.jsonl", 0o600, (dir) => markAlarmDelivered(dir, { payload: { eventId: "e1" }, sig: "s" })],
+  ["a message", join("tenants", tenantKey(who), "outbox.jsonl"), 0o600, (dir) => messageSend({ name: "message.send", arguments: { to: "a@b.example", text: "hi" } }, dir, "r-1", who)],
+  ["an unlock", "unlocks.jsonl", 0o666, (dir) => {
     writeFileSync(join(dir, "ledger.lock"), JSON.stringify({ pid: 999_999_999, startedAt: 1 }));
     assert.equal(runUnlock(dir, () => undefined), 0);
   }],
@@ -84,8 +84,20 @@ const inUse = <T>(file: string, run: () => T | Promise<T>): Promise<T> => {
   return withFs({ openSync: guard("openSync"), appendFileSync: guard("appendFileSync") }, run);
 };
 
+/** The mode that each file was opened with first while `run` ran. */
+async function modesOf(run: () => unknown): Promise<Map<string, number>> {
+  const modes = new Map<string, number>();
+  const real = fs.openSync;
+  const openSync = (path: string, flags: string, mode = 0o666) => {
+    if (!modes.has(path)) modes.set(path, mode);
+    return real(path, flags, mode);
+  };
+  await withFs({ openSync }, run);
+  return modes;
+}
+
 const HALF = '{"half":';
-for (const [what, name, add] of SITES) {
+for (const [what, name, mode, add] of SITES) {
   describe(`the line of ${what}`, () => {
     const place = (before?: string): [dir: string, file: string] => {
       const dir = stateDir();
@@ -114,6 +126,11 @@ for (const [what, name, add] of SITES) {
       const [dir, file] = place();
       await inPieces(() => add(dir));
       whole(lines(file));
+    });
+
+    it("goes into a new file that the same accounts can read as up to 0.13.1", async () => {
+      const [dir, file] = place();
+      assert.equal((await modesOf(() => add(dir))).get(file), mode);
     });
 
     it("waits for a program that has the file open", async () => {
@@ -167,6 +184,16 @@ describe("a witness whose last line was cut short", () => {
     }
   };
 
+  it("makes files that the same accounts can read as up to 0.13.1", async () => {
+    const dir = stateDir();
+    await epochs(dir, [1], async (sign) => {
+      let signed!: Awaited<ReturnType<typeof sign>>;
+      const modes = await modesOf(async () => (signed = await sign()));
+      assert.deepEqual(["checkpoints.jsonl", "witness-status.jsonl"].map((name) => modes.get(join(dir, name))), [0o666, 0o666]);
+      return signed;
+    });
+  });
+
   it("signs on after a start, and keeps what was cut", async () => {
     for (const name of ["checkpoints.jsonl", "checkpoint-anchors.jsonl"]) {
       const dir = stateDir();
@@ -178,16 +205,56 @@ describe("a witness whose last line was cut short", () => {
     }
   });
 
+  it("signs its first one after a start, when that was the line that was cut", async () => {
+    const dir = stateDir();
+    await epochs(dir, []);
+    writeFileSync(join(dir, "checkpoints.jsonl"), HALF);
+    assert.deepEqual(await epochs(dir, [1, 2]), [0, 1]);
+    assert.equal(readFileSync(join(dir, "checkpoints.jsonl.torn"), "utf8"), `${HALF}\n`);
+  });
+
   it("signs on at once when a full disk had cut it", async () => {
     const real = fs.writeSync as (...args: unknown[]) => number;
-    let taken = 0;
-    const writeSync = (fd: number, what: Buffer, ...rest: unknown[]) => {
-      if (!Buffer.isBuffer(what) || !what.includes("coseHex")) return real(fd, what, ...rest);
-      if ((taken += 1) > 1) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
-      return real(fd, what, 0, 5);
+    for (const [full, wanted] of [[1, [0, null, 1]], [0, [null, 0, 1]]] as const) {
+      let taken = 0;
+      const writeSync = (fd: number, what: Buffer, ...rest: unknown[]) => {
+        if (!Buffer.isBuffer(what) || !what.includes("coseHex")) return real(fd, what, ...rest);
+        if ((taken += 1) > 1) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+        return real(fd, what, 0, 5);
+      };
+      const signed = await epochs(stateDir(), [1, 2, 2], (sign, at) => (at === full ? withFs({ writeSync }, sign) : sign()));
+      assert.deepEqual([signed, taken], [wanted, 2]);
+    }
+  });
+
+  it("signs none when the file is empty and one was signed before, or when it cannot be known whether one was", async () => {
+    const dir = stateDir();
+    const file = join(dir, "checkpoints.jsonl");
+    assert.deepEqual(await epochs(dir, [1]), [0]);
+    for (const nothing of ["", "\n\n"]) {
+      writeFileSync(file, nothing);
+      assert.deepEqual(await epochs(dir, [2]), [null], JSON.stringify(nothing));
+      assert.equal(readFileSync(file, "utf8"), nothing);
+    }
+    const other = stateDir();
+    await epochs(other, []);
+    writeFileSync(join(other, "checkpoints.jsonl"), "");
+    mkdirSync(join(other, "witness-status.jsonl"));
+    assert.deepEqual(await epochs(other, [1]), [null]);
+  });
+
+  it("has a checkpoint on the disk before it answers with it", async () => {
+    const dir = stateDir();
+    const file = join(dir, "checkpoints.jsonl");
+    const real = fs.fsyncSync;
+    const safe: string[] = [];
+    const fsyncSync = (fd: number) => {
+      real(fd);
+      if (fs.existsSync(file)) safe.push(readFileSync(file, "utf8"));
     };
-    const signed = await epochs(stateDir(), [1, 2, 2], (sign, at) => (at === 1 ? withFs({ writeSync }, sign) : sign()));
-    assert.deepEqual([signed, taken], [[0, null, 1], 2]);
+    assert.deepEqual(await epochs(dir, [1, 2], (sign) => withFs({ fsyncSync }, sign)), [0, 1]);
+    const [first, second] = readFileSync(file, "utf8").trimEnd().split("\n");
+    assert.ok(safe.includes(`${first}\n`) && safe.includes(`${first}\n${second}\n`));
   });
 });
 
@@ -203,6 +270,16 @@ describe("an outbox", () => {
     try {
       await send();
       const one = size();
+      // Behind half a line a message needs a byte more, for the line it begins.
+      writeFileSync(join(dir, "tenants", tenantKey(who), "outbox.jsonl"), HALF);
+      process.env.VERAX_MESSAGE_QUOTA_BYTES = String(HALF.length + one);
+      assert.deepEqual(await send(), { error: "message-quota" });
+      assert.equal(size(), HALF.length);
+      process.env.VERAX_MESSAGE_QUOTA_BYTES = String(HALF.length + 1 + one);
+      assert.deepEqual(await send(), { queued: true, ref: "r-1" });
+      writeFileSync(join(dir, "tenants", tenantKey(who), "outbox.jsonl"), "");
+      delete process.env.VERAX_MESSAGE_QUOTA_BYTES;
+      await send();
       for (const [room, fit] of [[2 * one - 1, 1], [2 * one, 2], [4 * one, 4]] as const) {
         process.env.VERAX_MESSAGE_QUOTA_BYTES = String(room);
         const answers = await Promise.all([send(), send(), send()]);
@@ -256,6 +333,6 @@ describe("a line that is added by hand", () => {
         if (name.endsWith(".ts") && /\bappendFile(Sync)?\(|\bwriteSync\(/.test(readFileSync(join(root, dir, name), "utf8"))) found.push(name);
       }
     }
-    assert.deepEqual(found.sort(), ["body-log.ts", "ledger.ts", "memory-store.ts"]);
+    assert.deepEqual(found.sort(), ["append-line.ts", "body-log.ts", "ledger.ts", "memory-store.ts"]);
   });
 });

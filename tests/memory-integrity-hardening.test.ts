@@ -613,6 +613,7 @@ describe("memory integrity hardening (H1-H22)", () => {
       const v2 = await putFact(first, "n1", "fact-h17-v2");
       assert.equal(v2.isError, false, JSON.stringify(v2.data));
       await assert.rejects(() => putFact(first, "n1", "fact-h17-v3"), /^Error: storage-fault:[A-Z]+$/);
+      assert.equal(readFileSync(join(stateDir, "memory-commits.jsonl"), "utf8").trimEnd().split("\n").length, 2);
       const got = await getFact(first, "n1");
       assert.equal(got.isError, false, JSON.stringify(got.data));
       assert.equal((got.data.body as { fact?: string }).fact, "fact-h17-v2");

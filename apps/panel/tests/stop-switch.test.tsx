@@ -56,6 +56,18 @@ describe("stop switch", () => {
     expect(screen.getByRole("button", { name: copy["stop.resume"] })).toBeTruthy();
   });
 
+  it("says why nothing runs when no switch is seen", () => {
+    const copy = panelCopy();
+    for (const [why, text] of [["unwritten", copy["stop.halted.unwritten"]], ["unreadable", copy["stop.halted.unreadable"]]] as const) {
+      const { unmount } = render(<StopSwitch state={{ halted: true, switch: why }} canResume onHalt={vi.fn()} onResume={vi.fn()} />);
+      const bar = screen.getByTestId("stop-halted");
+      expect(text).toBeTruthy();
+      expect(bar.textContent).toContain(copy["stop.halted"]);
+      expect(bar.textContent).toContain(text);
+      unmount();
+    }
+  });
+
   it("does not call a stop undone when no answer came back", async () => {
     const copy = panelCopy();
     render(<StopSwitch state={{ halted: false }} canResume onHalt={async () => ({ ok: false, error: "no-answer" })} onResume={vi.fn()} />);

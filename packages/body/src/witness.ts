@@ -401,7 +401,7 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
  */
 function appendStatus(stateDir: string, row: Record<string, unknown>): void {
   try {
-    appendLine(statusPath(stateDir), JSON.stringify(row), { tries: 25 });
+    appendLine(statusPath(stateDir), JSON.stringify(row), { tries: 25, mode: 0o666 });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code ?? "unknown";
     process.stderr.write(`verax-witness: a note was not written to witness-status.jsonl: ${code}\n`);
@@ -476,12 +476,12 @@ function refuseRepeatedLine(dir: string, path: string, text: string, kind: strin
   throw new WitnessRepeatedMemberError(`${kind}:${memberFileName(dir, path)}:${line}`);
 }
 
-/** A missing file, or one this read cannot open, is not a repeated member. */
-function readOptionalText(path: string): string | null {
+/** Null for a missing file, undefined for one this read cannot open. Neither is a repeated member. */
+function readOptionalText(path: string): string | null | undefined {
   try {
     return witnessFileRead.readFileSync(path, "utf8");
-  } catch {
-    return null;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
   }
 }
 
@@ -502,21 +502,21 @@ function recordedFromStatus(text: string | null): string | null {
 
 /**
  * The last row of checkpoint text already read: its hash, which the next row
- * links to, and its epoch, which the next row counts on from. Null when the
- * file is missing. A last row whose epoch is not a safe non-negative integer
+ * links to, and its epoch, which the next row counts on from. Null when there
+ * was none yet. A last row whose epoch is not a safe non-negative integer
  * is `checkpoint-unreadable`, like a row that does not parse.
  */
 function lastFromCheckpointText(
   text: string | null,
-  statusText: string | null,
+  statusText: string | null | undefined,
 ): { hash: string; epoch: number } | null {
   if (text === null) return null;
   const trimmed = text.trim();
   if (trimmed === "") {
-    // A missing file starts a chain. Zero bytes or whitespace are not that file.
-    // They also are not the hash recorded when the last checkpoint was written.
-    const recorded = recordedFromStatus(statusText);
-    if (recorded === null || !trimmed.includes(recorded)) throw new Error("checkpoint-unreadable");
+    // A first checkpoint that a crash or a full disk cut short leaves an empty file. So does somebody who
+    // empties it. The hash of every checkpoint that was signed is in the status file.
+    if (statusText === undefined || recordedFromStatus(statusText) !== null) throw new Error("checkpoint-unreadable");
+    return null;
   }
   const lines = trimmed.split("\n").filter((line) => line !== "");
   try {
@@ -583,12 +583,12 @@ function readCheckpointWindow(stateDir: string): {
   }
   const statusFile = statusPath(stateDir);
   const statusText = readOptionalText(statusFile);
-  if (statusText !== null) {
+  if (typeof statusText === "string") {
     refuseRepeatedLine(stateDir, statusFile, statusText, "witness-status-line-repeated-member");
   }
   const anchorFile = anchorsPath(stateDir);
   const anchorText = readOptionalText(anchorFile);
-  if (anchorText !== null) {
+  if (typeof anchorText === "string") {
     refuseRepeatedLine(stateDir, anchorFile, anchorText, "anchor-line-repeated-member");
   }
   if (ioError) throw ioError;
@@ -632,7 +632,7 @@ function signWindowCheckpoint(
     (row) => decisionRecordHash(row),
   );
   const signed = witnessSigners.signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
-  appendLine(checkpointsPath(stateDir), JSON.stringify(signed));
+  appendLine(checkpointsPath(stateDir), JSON.stringify(signed), { sync: true, mode: 0o666 });
   appendStatus(stateDir, {
     atMs: Date.now(),
     result: "checkpoint",

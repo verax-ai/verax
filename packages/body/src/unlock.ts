@@ -49,7 +49,7 @@ function errnoCode(err: unknown): string {
 }
 
 function appendUnlockRow(stateDir: string, row: Record<string, unknown>): void {
-  appendLine(join(stateDir, "unlocks.jsonl"), JSON.stringify(row));
+  appendLine(join(stateDir, "unlocks.jsonl"), JSON.stringify(row), { mode: 0o666 });
 }
 
 function lockText(path: string): string | null {

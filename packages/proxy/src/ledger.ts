@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile } from "node:fs/promises";
 import {
-  appendFileSync,
   closeSync,
   constants,
   existsSync,
@@ -48,6 +47,7 @@ export const ledgerFs: {
   },
 };
 import { basename, dirname, join, relative } from "node:path";
+import { appendBytes, appendLine, syncName } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { laterWhenLetGo, whenLetGo } from "./file-in-use.ts";
 
@@ -374,24 +374,9 @@ function mendCopy(path: string, copy: string, owned: () => void): void {
   const lacked = whole.subarray(had);
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
-  whenLetGo(`append ${copy}`, () => appendFileSync(copy, lacked));
+  appendBytes(copy, lacked);
   const lines = lacked.reduce((n, byte) => n + Number(byte === 0x0a), 0);
   process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
-}
-
-/** The name of a new file beside `path` reaches the disk, or a power cut could lose the file and keep what follows it. */
-function syncName(path: string): void {
-  try {
-    const fd = openSync(dirname(path), "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    // Windows and some file systems cannot sync a directory. A disk that failed is another matter.
-    if (!["EPERM", "EISDIR", "EINVAL", "ENOTSUP", "ENOSYS"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
-  }
 }
 
 function keepTorn(path: string, tail: Buffer): void {
@@ -1275,8 +1260,7 @@ export class FileLedger implements Ledger {
     this.applyActivePaths();
     const owned = () => this.assertLockHeld();
     // The body's start rows stand beside the ledger, and only the holder of its lock writes them.
-    for (const path of [...this.logs(), join(this.dir, "starts.jsonl")]) settleTail(path, owned, "keep");
-    for (const path of [this.copyDecisionsPath, this.copyEffectsPath]) settleTail(path, owned);
+    for (const path of [...this.logs(), join(this.dir, "starts.jsonl"), this.copyDecisionsPath, this.copyEffectsPath]) settleTail(path, owned, "keep");
     let activeDecisions: SignedDecisionRecord[] = [];
     try {
       activeDecisions = readJsonlSync<SignedDecisionRecord>(this.dir, this.decisionsPath);
@@ -1456,8 +1440,7 @@ export class FileLedger implements Ledger {
     if (this.effectRefs.has(ref)) return;
     const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
-    const path = indexPath(this.dir);
-    whenLetGo(`append ${path}`, () => appendFileSync(path, lineOf(line), { encoding: "utf8" }));
+    appendLine(indexPath(this.dir), canonical(line));
     this.effectRefs.add(ref);
   }
 
@@ -1670,7 +1653,7 @@ export class FileLedger implements Ledger {
   async assertWritable(): Promise<void> {
     this.assertOwned();
     this.assertSettled();
-    if (this.owed.length > 0) await this.q.enqueue(() => this.payOwed());
+    if (this.owes()) await this.q.enqueue(() => this.payOwed());
   }
 
   /** Writes the effect row of this call if it is owed. Fails while it cannot. */
@@ -1683,16 +1666,24 @@ export class FileLedger implements Ledger {
    * heartbeat, its index line, the close of a full piece. A row on the chain is recorded whatever
    * becomes of these, so its append does not fail for them. An effect row that could not be written
    * is owed too: what it tells has happened. They are written in order, each once, and before the
-   * next decision or the start of a tool.
+   * next decision or the start of a tool. What goes with safe rows comes first, or the copy would
+   * have the rows in another order: the row of another call can land while one is owed.
    */
   private readonly owed: Step[] = [];
+  private readonly owedRows: Step[] = [];
   /** The calls whose effect row is owed. */
   private readonly owedEffects = new Set<string>();
 
+  private owes(): boolean {
+    return this.owed.length > 0 || this.owedRows.length > 0;
+  }
+
   private async payOwed(): Promise<void> {
-    for (let next = this.owed[0]; next !== undefined; next = this.owed[0]) {
-      const then = await next();
-      this.owed.splice(0, 1, ...(then ?? []));
+    while (this.owes()) {
+      const steps = this.owed.length > 0 ? this.owed : this.owedRows;
+      const then = await steps[0]!();
+      steps.shift();
+      this.owed.push(...(then ?? []));
     }
   }
 
@@ -1805,17 +1796,13 @@ export class FileLedger implements Ledger {
     return existing?.token === this.token;
   }
 
-  private knownToOwnLock(): boolean {
+  /** Lock file on disk, not a process counter. "unknown" while it cannot be read. */
+  lockStatus(): "held" | "free" | "unknown" {
     try {
-      return this.ownsLock();
+      return this.ownsLock() ? "held" : "free";
     } catch {
-      return false;
+      return "unknown";
     }
-  }
-
-  /** Lock file on disk, not a process counter. */
-  lockStatus(): "held" | "free" {
-    return this.knownToOwnLock() ? "held" : "free";
   }
 
   /**
@@ -2006,7 +1993,7 @@ export class FileLedger implements Ledger {
   }
 
   private writersIdle(): boolean {
-    if (this.q.pending !== 0 || this.owed.length > 0) return false;
+    if (this.q.pending !== 0 || this.owes()) return false;
     const approvals = this.approvalQueue();
     if (approvals && approvals.pending !== 0) return false;
     const inputs = this.inputsWriter();
@@ -2051,7 +2038,7 @@ export class FileLedger implements Ledger {
     this.released = true;
     this.closed = true;
     this.stopLockBeat();
-    if (!this.knownToOwnLock()) {
+    if (this.lockStatus() !== "held") {
       this.lost = true;
       return;
     }
@@ -2360,7 +2347,7 @@ export class FileLedger implements Ledger {
     } catch (err) {
       // A line that could not be taken out again may be the whole row: the next start goes by what the file holds.
       if (!unsettledFiles.has(this.effectsPath)) {
-        this.owed.push(land);
+        this.owedRows.push(land);
         if (ref !== null) this.owedEffects.add(ref);
       }
       throw err;

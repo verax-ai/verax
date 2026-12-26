@@ -11,16 +11,19 @@ const NAP_MS = 20;
 
 const napper = new Int32Array(new SharedArrayBuffer(4));
 
-/** Steps that were still held up at the end of a whole wait. */
+/** Steps that were still held up at the end of their wait. */
 const stuck = new Set<string>();
+/** Waits that were for nothing since others last had a turn. */
+let lost = 0;
 
 const inUse = (err: unknown): boolean => ["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "");
 
 /**
  * `step` once it is let through, for a caller that cannot go on without it. Nothing else in this process runs
- * meanwhile. So a step that a whole wait did not free gets one try each time until one works: a directory in the
- * place of the file, or an access list, would otherwise hold everybody up at every retry. `name` says which step it
- * is: what is done, and to which path.
+ * meanwhile. So a step that its wait did not free gets one try each time until one works: a directory in the place of
+ * the file, or an access list, would otherwise hold everybody up at every retry. And until others had their turn, each
+ * wait that was for nothing halves the next: many files that are held together cost two waits, and one that is held for
+ * a moment still gets its second try. `name` says which step it is: what is done, and to which path.
  */
 export function whenLetGo<T>(name: string, step: () => T, tries = TRIES): T {
   for (let attempt = 0; ; attempt += 1) {
@@ -29,9 +32,10 @@ export function whenLetGo<T>(name: string, step: () => T, tries = TRIES): T {
       stuck.delete(name);
       return done;
     } catch (err) {
-      if (!inUse(err)) throw err;
-      if (attempt >= tries || stuck.has(name)) {
+      if (!inUse(err) || stuck.has(name)) throw err;
+      if (attempt >= tries / 2 ** lost) {
         stuck.add(name);
+        if ((lost += 1) === 1) setImmediate(() => (lost = 0)).unref();
         throw err;
       }
       // A nap and no loop that spins: under load a spin starves the very reader it waits for.

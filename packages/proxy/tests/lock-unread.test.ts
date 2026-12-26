@@ -116,10 +116,10 @@ describe("a lock file that cannot be read", () => {
     assert.ok(existsSync(join(dir, "ledger.lock")));
   });
 
-  it("is not known to be held", async () => {
+  it("is not said to be held, nor to be free", async () => {
     const dir = newDir();
     const { ledger } = body(dir);
-    await whileUnread(dir, () => "EIO", () => assert.equal(ledger.lockStatus(), "free"));
+    await whileUnread(dir, () => "EIO", () => assert.equal(ledger.lockStatus(), "unknown"));
     assert.equal(ledger.lockStatus(), "held");
     await ledger.close();
   });

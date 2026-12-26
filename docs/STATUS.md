@@ -554,6 +554,11 @@ directory holding no ledger files, and create nothing there; before that,
 running body kept allowing calls. An empty directory is still accepted,
 with a note, because a body started on it reads the switch.
 
+`GET /api/halt`, the panel and the operator page say what the gate does. In this
+state that is `{"halted":true,"switch":"unwritten"}`. Up to 0.13.1 they said that
+the body was running. Such a halt has no line in `halt-history.jsonl`; the resume
+that ends it has one.
+
 ### A halt between the allow and the run
 
 A call can be allowed and then meet a halt before the tool starts. The
@@ -2021,9 +2026,11 @@ only that the body is alive.
 An effect row tells of a call that ran, or of one that was allowed and did not,
 and that cannot be called back. When its line does not reach the disk, the
 ledger keeps it and writes it before the next decision and before a tool
-starts. While that fails, no new call is recorded and no tool runs. The call is
-answered `effect-unrecorded:<ref>`, without its result. Made again with the same
-`_ref` it does not run a second time, and is answered once the row is there: a
+starts. While that fails, no new call is recorded and no tool runs. A call whose
+tool returned is answered `effect-unrecorded:<ref>`, without its result. One whose
+tool threw fails with the fault of the disk in place of the tool's error, and one
+that was stopped before its tool began keeps its refusal. Made again with the same
+`_ref` the call does not run a second time, and is answered once the row is there: a
 payment that was approved is then allowed and is not to be authorized again. A
 body that ends before the row is written loses it, and `verax verify` names the
 allow. A body that is stopped names these calls on stderr. Up to 0.13.1 one such
@@ -2040,24 +2047,30 @@ file that is held like this, and only then does it fail. For a file that nobody
 else may read, a read of the memory, the inbox, the revoked tokens, the passkeys
 or the ledger's lock waits the same way. Some of these waits hold up every
 other call. Those are not repeated for a file that stays blocked: each later try
-fails at once, until one goes through. In 0.13.1 a write failed at once, so
+fails at once, until one goes through. Where several files are blocked at the same
+time, each wait that was for nothing halves the next one, until other calls had
+their turn. In 0.13.1 a write failed at once, so
 copying the state directory of a running body could leave a call that ran
 without its effect row. `witness-status.jsonl` is a note for whoever watches the
 witness. When it cannot be written, a line on stderr says so and the call goes
 on; up to 0.13.1 that too cost the effect row.
 
 The ledger reads its lock before each write. When the lock cannot be read, that
-write fails and the lock is still held. A lock that is gone or names another
-ends the ledger with `ledger-lost-lock` until the body is started again; up to
-0.13.1 one that could not be read did so too.
+write fails and the lock is still held; `/healthz` answers `"lock":"unknown"`
+meanwhile. A lock that is gone or names another ends the ledger with
+`ledger-lost-lock` until the body is started again; up to 0.13.1 one that could
+not be read did so too.
 
 Three files close something by being there: the halt switch `halted`, the
 revoked tokens in `revoked-jti.jsonl` and the passkeys in
 `operator-credentials.json`. When the disk cannot say whether one of them is
 there, the body now takes it to be: no tool runs, no token is accepted
 (`revocation-unreadable`), and nothing is approved or resumed over HTTP without a
-passkey.
-Up to 0.13.1 it took the file to be absent. An enrolment that cannot read the
+passkey. For the switch, stderr names the file, and `GET /api/halt` answers
+`{"halted":true,"switch":"unreadable"}`. A resume that cannot see the switch
+resumes nothing: `verax resume` says `resume-failed: switch-unreadable` and exits
+with 1, and `POST /api/resume` answers 500 with that reason.
+Up to 0.13.1 the body took the file to be absent. An enrolment that cannot read the
 passkeys of before fails and leaves the file as it was. Up to 0.13.1 it wrote the
 file with the new passkey alone, and with the others went the keys that approvals
 in the ledger were signed by.
@@ -2065,12 +2078,18 @@ in the ledger were signed by.
 The other files in the state directory that grow by a line (the checkpoints, the
 anchors, the halt history, the unlocks, the approval commands, the inbox) are
 written in one way. A line begins on a line of its own, also behind one that was
-cut short, and what the disk took of a line that it then refused is taken off
-again. Up to 0.13.1 the next line went right behind such a part, and neither
-could be read. A witness that starts moves a last line of `checkpoints.jsonl` or
-`checkpoint-anchors.jsonl` that was never finished to `<file>.torn`. Up to 0.13.1
-it signed no checkpoint, or anchored none, after such a line until the file was
-repaired by hand.
+cut short, and what the disk took of a line that it then refused is overwritten
+with line ends: empty lines, which every reader passes over. It is not cut off,
+since another process may have added its own line behind it by then. Up to 0.13.1
+the next line went right behind such a part, and neither could be read. A witness
+that starts moves a last line of `checkpoints.jsonl` or `checkpoint-anchors.jsonl`
+that was never finished to `<file>.torn`. Up to 0.13.1 it signed no checkpoint, or
+anchored none, after such a line until the file was repaired by hand. When that
+line was the first checkpoint, nothing is left in `checkpoints.jsonl`, and the
+witness begins its chain there. It does not when `witness-status.jsonl` names a
+checkpoint that was signed before, or cannot be read: a file that somebody emptied
+is still `checkpoint-unreadable`. A checkpoint is on the disk before the witness
+answers with it.
 `message.read` answers a line of the inbox that is not JSON with
 `{"error":"unreadable-line","line":<n>}` in its place and reads the others; up to
 0.13.1 one such line failed the call.
@@ -2109,9 +2128,10 @@ newline got the next commit behind it, which closed memory at the start after.
 
 An item is in memory once its signed commit is on the disk. Its object is
 written before that, as `<revision>.json.tmp`, a name that memory does not take
-for an object, and gets its own name after it; it is read under either. A body
-that ends in between leaves nothing that looks planted. Up to 0.13.1 it left an
-object without a commit there, and the next `memory.get` of that id halted the
+for an object, and gets its own name after it; it is read under either, and only
+the object that its commit names is taken. A body that ends in between leaves
+nothing that looks planted. Up to 0.13.1 it left an object without a commit there,
+and the next `memory.get` of that id halted the
 body with `memory-integrity-unattested`. A put that fails before its commit is
 safe changes nothing, and memory stays open. When only the signed head cannot be
 written, the put is done, stderr says so, and no further item is put before the
@@ -2124,8 +2144,9 @@ read.
 
 Both rows of a halt and of a resume are written by the gate itself. When a body
 ends between the two, the next start writes the second one, as it would have
-been, before it serves a call. Up to 0.13.1 that allow stayed without an effect
-row. No other allow is closed like this. A body that ends while a tool runs
+been, before it serves a call. When it cannot be written then, stderr says
+`control sync failed`, and each later call tries again. Up to 0.13.1 that allow
+stayed without an effect row. No other allow is closed like this. A body that ends while a tool runs
 leaves the allow of that call without its row: whether the tool did its work is
 not known. One that ends between the approval of a payment and its row leaves
 the payment unauthorized, and one that ends between the two rows of a cleared
@@ -3303,7 +3324,8 @@ heartbeat is `heartbeat` / silent; a short or corrupt copy is
 `evidence-copy`. The panel is a session UI and is not watching this.
 A body that ended between a row and its copy leaves the copy short. Since
 0.14.0 the lines that the copy of the open piece lacks are added when the
-ledger is opened again, and stderr says so. That is done only when the copy is
+ledger is opened again, and stderr says so. A last line of the copy that was never
+finished goes to `<file>.torn` beside it first. That is done only when the copy is
 the beginning of the piece's file. Any other copy is left as it is, for
 `verax doctor` to name. One with a gap, which a failed write could leave up to
 0.13.1, holds nothing that its source lacks: with the body stopped and

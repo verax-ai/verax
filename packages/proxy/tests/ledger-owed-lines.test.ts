@@ -70,7 +70,7 @@ const POLICY = loadPolicy({
 });
 const PAYMENT = { amountMinor: 1_000, currency: "TRY", payee: "shop", reference: "r", _ref: "pay" };
 
-function world(pieceMaxRows = 100, inner?: () => never, pieceMaxBytes?: number) {
+function world(pieceMaxRows = 100, inner?: () => unknown, pieceMaxBytes?: number) {
   const dir = mkdtempSync(join(tmpdir(), "verax-owed-"));
   const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows, ...(pieceMaxBytes === undefined ? {} : { pieceMaxBytes }) });
   let at = 1_700_000_000_000;
@@ -85,7 +85,7 @@ function world(pieceMaxRows = 100, inner?: () => never, pieceMaxBytes?: number) 
     nonce: () => `n-${(nonce += 1)}`,
     inner: async (call) => {
       ran.push(call.arguments.id);
-      inner?.();
+      await inner?.();
       return { content: [{ type: "text", text: "done" }], isError: false };
     },
   });
@@ -451,6 +451,21 @@ describe("a disk that refuses the row of a call that ran", () => {
     await assert.rejects(w.ledger.appendEffect(effect("a")), /^Error: duplicate-effect:a$/);
     assert.deepEqual((await w.effectOf("a")).sort(), ["duplicate-effect", "duplicate-effect", "memory.get"]);
     await w.ledger.close();
+  });
+
+  it("stands in the copy where it stands in the ledger, also when the row of another call overtakes it", async () => {
+    for (const pieceMaxRows of [100, 2]) {
+      let running = 0;
+      let both!: () => void;
+      const all = new Promise<void>((resolve) => (both = resolve));
+      const w = world(pieceMaxRows, () => ((running += 1) === 2 ? both() : all));
+      // Of the open piece, whichever that is by then.
+      const fault = failing(/\/verax-owed-[^/]+\/(pieces\/[^/]+\/)?effects\.jsonl$/, 1);
+      const answers = await Promise.all([w.get("first"), w.get("second")]);
+      assert.equal(fault.met, 1);
+      assert.equal(answers.filter((answer) => answer === "done").length, 1);
+      await w.sound();
+    }
   });
 
   it("has the row of a halt", async () => {

@@ -596,10 +596,27 @@ function readVerifiedHead(
 /**
  * Until its commit is safe an object has a name that nobody takes for an object. A put that ends before that, with the
  * body or by itself, then leaves nothing that looks planted. The object gets its own name behind the commit. It is read
- * under either: a commit is only made for an object that is safe.
+ * under either: a commit is only made for an object that is safe, and says which one it is. Up to 0.13.1 a body that
+ * ended before the commit left an object under its own name.
  */
 const waitingName = (path: string): string => `${path}.tmp`;
-const objectFile = (path: string): string => (!existsSync(path) && existsSync(waitingName(path)) ? waitingName(path) : path);
+const namesOf = (path: string): string[] => [path, waitingName(path)];
+
+/** Whether this is the object that the commit was made for. */
+function isCommitted(object: MemoryObject, tenantKey: string, id: string, committed: MemoryIndexEntry): boolean {
+  try {
+    const versionHash = memoryVersionHash(object, committed.hashSchema);
+    return (
+      object.id === id &&
+      object.tenantKey === tenantKey &&
+      object.revision === committed.revision &&
+      object.versionHash === versionHash &&
+      versionHash === committed.versionHash
+    );
+  } catch {
+    return false;
+  }
+}
 
 async function writeWaiting(path: string, payload: string): Promise<void> {
   await mkdirDurable(dirname(path));
@@ -873,34 +890,24 @@ export class MemoryStore {
     if (committed) {
       const path = resolveObjectPath(this.stateDir, committed.objectPath);
       if (path === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      let raw: string;
-      try {
-        raw = whenLetGo(`read ${path}`, () => readFileSync(objectFile(path), "utf8"));
-      } catch (err) {
-        const { code } = err as NodeJS.ErrnoException;
-        if (code === "ENOENT") return { kind: "integrity", reason: "memory-integrity-missing" };
-        // A process that can open no more files has seen nothing of the item.
-        if (code === "EMFILE" || code === "ENFILE") throw err;
-        return { kind: "integrity", reason: "memory-integrity-mismatch" };
+      let seen = false;
+      // Its own name twice: it may get it between the first two looks.
+      for (const name of [...namesOf(path), path]) {
+        let raw: string;
+        try {
+          raw = whenLetGo(`read ${name}`, () => readFileSync(name, "utf8"));
+        } catch (err) {
+          const { code } = err as NodeJS.ErrnoException;
+          // A process that can open no more files has seen nothing of the item.
+          if (code === "EMFILE" || code === "ENFILE") throw err;
+          seen ||= code !== "ENOENT";
+          continue;
+        }
+        seen = true;
+        const object = parseMemoryObject(raw);
+        if (object !== null && isCommitted(object, tenantKey, id, committed)) return { kind: "ok", object, versionHash: committed.versionHash };
       }
-      const object = parseMemoryObject(raw);
-      if (object === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      let versionHash: string;
-      try {
-        versionHash = memoryVersionHash(object, committed.hashSchema);
-      } catch {
-        return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      }
-      if (
-        object.id !== id ||
-        object.tenantKey !== tenantKey ||
-        object.revision !== committed.revision ||
-        object.versionHash !== versionHash ||
-        versionHash !== committed.versionHash
-      ) {
-        return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      }
-      return { kind: "ok", object, versionHash };
+      return { kind: "integrity", reason: seen ? "memory-integrity-mismatch" : "memory-integrity-missing" };
     }
     if (this.objectPresent(tenantKey, id)) {
       return { kind: "integrity", reason: "memory-integrity-unattested" };
@@ -1016,8 +1023,7 @@ export class MemoryStore {
       await renameLaterWhenLetGo(waiting, abs).catch(() => undefined);
       if (current) {
         const last = resolveObjectPath(this.stateDir, current.objectPath);
-        const old = last === null ? null : objectFile(last);
-        if (old !== null && old !== abs) {
+        for (const old of last === null || last === abs ? [] : namesOf(last)) {
           // The new revision is safe by now: what cannot be removed does not make the call a failure.
           await laterWhenLetGo(() => rm(old, { force: true }), 25).catch(() => {
             process.stderr.write(`verax: ${terminalText(old)} holds an older revision of a memory item and could not be removed\n`);
@@ -1067,12 +1073,13 @@ export class MemoryStore {
       const id = key.slice(sepAt + 1);
       if (tk !== tenantKey || id === excludeId) continue;
       const path = resolveObjectPath(this.stateDir, entry.objectPath);
-      if (path === null) continue;
-      try {
-        const info = await stat(objectFile(path));
-        if (info.isFile()) used += info.size;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      for (const name of path === null ? [] : namesOf(path)) {
+        try {
+          const info = await stat(name);
+          if (info.isFile()) used += info.size;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
       }
     }
     return used;

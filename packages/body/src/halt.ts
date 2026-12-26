@@ -7,6 +7,7 @@ import {
   appendLine,
   clearProcessHalted,
   isProcessHalted,
+  isProxyHalted,
   ledgerLineVerdict,
   markProcessHalted,
   persistHaltedSwitch,
@@ -52,7 +53,8 @@ export type HaltEvent = {
   memoryHead?: { seq: number; lastHash: string };
 };
 
-export type HaltState = { halted: boolean; since?: HaltEvent };
+/** `switch` says why no tool runs although no switch is seen: it could not be written, or cannot be looked at. */
+export type HaltState = { halted: boolean; since?: HaltEvent; switch?: "unwritten" | "unreadable" };
 
 const SWITCH = "halted";
 const HISTORY = "halt-history.jsonl";
@@ -199,6 +201,13 @@ export function readHalt(stateDir: string): HaltState {
   return since ? { halted: true, since } : { halted: true };
 }
 
+/** What the gate does, for whoever asks whether tools run. `readHalt` says whether the switch is there. */
+export function haltShown(stateDir: string): HaltState {
+  const state = readHalt(stateDir);
+  if (state.halted || !isProxyHalted(stateDir)) return state;
+  return { halted: true, switch: isProcessHalted(stateDir) ? "unwritten" : "unreadable" };
+}
+
 /** Halting twice is one halt: the first line keeps saying who stopped it. */
 export function haltBody(
   stateDir: string,
@@ -271,7 +280,7 @@ export function resumeBody(
     if (isHaltSwitchFile(stateDir)) rmSync(join(stateDir, SWITCH), { force: true });
     clearProcessHalted(stateDir);
   }
-  return readHalt(stateDir);
+  return haltShown(stateDir);
 }
 
 export function runHalt(
@@ -325,7 +334,12 @@ export function runResume(
     );
     return 1;
   }
-  if (!isHaltSwitchFile(stateDir) && !isProcessHalted(stateDir)) {
+  const shown = haltShown(stateDir);
+  if (shown.switch === "unreadable") {
+    writeErr("resume-failed: switch-unreadable; the disk cannot say whether the body is halted\n");
+    return 1;
+  }
+  if (!shown.halted) {
     writeErr("not halted\n");
     return 0;
   }

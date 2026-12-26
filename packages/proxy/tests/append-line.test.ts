@@ -11,6 +11,7 @@ import { after, describe, it } from "node:test";
 
 import { appendLine } from "../src/append-line.ts";
 
+const realWrite = fs.writeSync;
 const home = mkdtempSync(join(tmpdir(), "verax-append-line-"));
 after(() => rmSync(home, { recursive: true, force: true }));
 let made = 0;
@@ -20,7 +21,10 @@ function file(text?: string): string {
   return path;
 }
 
-type Write = (fd: number, bytes: Buffer, offset: number, length: number) => number;
+type Write = (fd: number, bytes: Buffer, offset: number, length: number, position?: number | null) => number;
+
+/** What a half that was taken back leaves: a line that every reader passes over. */
+const BLANK = "\n".repeat(5);
 
 /** While `run` runs, the disk takes what is written the way `write` says. */
 function disk(write: (real: Write) => Write, run: () => void): void {
@@ -37,10 +41,11 @@ function disk(write: (real: Write) => Write, run: () => void): void {
 
 const full = (): Error => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
 
-/** Five bytes, then `then`, and nothing more. */
+/** Five bytes, then `then`, and nothing more. What stands in the file already can be written over. */
 const fiveBytes = (then: () => void) => (real: Write): Write => {
   let first = true;
-  return (fd, bytes, offset) => {
+  return (fd, bytes, offset, length, position) => {
+    if (typeof position === "number") return real(fd, bytes, offset, length, position);
     if (!first) throw full();
     first = false;
     const n = real(fd, bytes, offset, 5);
@@ -94,28 +99,96 @@ describe("a line that is added to a file", () => {
     for (const before of ["old\n", "", '{"half":']) {
       const path = file(before);
       assert.throws(() => disk(fiveBytes(() => undefined), () => appendLine(path, "a longer line")), { code: "ENOSPC" });
-      assert.equal(readFileSync(path, "utf8"), before);
+      assert.equal(readFileSync(path, "utf8"), before + BLANK);
+      appendLine(path, "new");
+      assert.equal(readFileSync(path, "utf8"), `${before}${BLANK}new\n`);
     }
   });
 
-  it("takes nothing back that somebody else has written by then", () => {
+  it("takes back its own half and no line of anybody else, whenever that one is written", () => {
+    for (const when of ["behind the half", "while the half is looked at", "while it is taken back"]) {
+      const path = file("old\n");
+      const other = () => fs.appendFileSync(path, "\nother\n");
+      const real = { readSync: fs.readSync, openSync: fs.openSync };
+      let done = when === "behind the half";
+      const once = (now: boolean) => {
+        if (!now || done) return;
+        done = true;
+        other();
+      };
+      fs.readSync = ((fd: number, into: Buffer, ...rest: [number, number, number]) => {
+        const n = real.readSync(fd, into, ...rest);
+        once(when === "while the half is looked at" && into.toString().startsWith("a lon"));
+        return n;
+      }) as typeof fs.readSync;
+      fs.openSync = ((at: string, flags: string, mode?: number) => {
+        const fd = real.openSync(at, flags, mode);
+        once(when === "while it is taken back" && at === path && flags === "r+");
+        return fd;
+      }) as typeof fs.openSync;
+      try {
+        assert.throws(() => disk(fiveBytes(when === "behind the half" ? other : () => undefined), () => appendLine(path, "a longer line")), { code: "ENOSPC" });
+      } finally {
+        Object.assign(fs, real);
+        syncBuiltinESMExports();
+      }
+      assert.ok(done, when);
+      assert.equal(readFileSync(path, "utf8"), `old\n${BLANK}\nother\n`, when);
+    }
+  });
+
+  it("leaves everything as it is when it does not find its half where it wrote it", () => {
     const path = file("old\n");
-    const other = () => fs.appendFileSync(path, "\nother\n");
-    assert.throws(() => disk(fiveBytes(other), () => appendLine(path, "a longer line")), { code: "ENOSPC" });
-    assert.equal(readFileSync(path, "utf8"), "old\na lon\nother\n");
+    // Somebody was faster: the half stands behind a line that was not there a moment ago.
+    const late = (real: Write): Write => {
+      let first = true;
+      return (fd, bytes, offset, length, position) => {
+        if (typeof position === "number") return real(fd, bytes, offset, length, position);
+        if (!first) throw full();
+        first = false;
+        fs.appendFileSync(path, "faster\n");
+        return real(fd, bytes, offset, 5);
+      };
+    };
+    const appendFileSync = fs.appendFileSync;
+    const bytes = Buffer.from("faster\n");
+    // Written past the fake disk.
+    fs.appendFileSync = (() => {
+      const fd = fs.openSync(path, "r+");
+      fs.ftruncateSync(fd, 4 + bytes.length);
+      realWrite(fd, bytes, 0, bytes.length, 4);
+      fs.closeSync(fd);
+    }) as typeof fs.appendFileSync;
+    try {
+      assert.throws(() => disk(late, () => appendLine(path, "a longer line")), { code: "ENOSPC" });
+    } finally {
+      fs.appendFileSync = appendFileSync;
+    }
+    assert.equal(readFileSync(path, "utf8"), "old\nfaster\na lon");
+  });
+
+  it("goes into another file no more than into its own, when a file takes the place of this one", () => {
+    const path = file("old\n");
+    const swapped = () => {
+      fs.renameSync(path, `${path}.moved`);
+      writeFileSync(path, "old\na lonely line\n");
+    };
+    assert.throws(() => disk(fiveBytes(swapped), () => appendLine(path, "a longer line")), { code: "ENOSPC" });
+    assert.equal(readFileSync(path, "utf8"), "old\na lonely line\n");
   });
 
   it("says what stopped it, also when its half cannot be taken back", () => {
     const path = file("old\n");
-    const real = fs.ftruncateSync;
-    fs.ftruncateSync = () => {
-      throw Object.assign(new Error("EIO: i/o error, ftruncate"), { code: "EIO" });
-    };
+    const real = fs.openSync;
+    fs.openSync = ((at: string, flags: string, mode?: number) => {
+      if (flags === "r+") throw Object.assign(new Error("EIO: i/o error, open"), { code: "EIO" });
+      return real(at, flags, mode);
+    }) as typeof fs.openSync;
     syncBuiltinESMExports();
     try {
       assert.throws(() => disk(fiveBytes(() => undefined), () => appendLine(path, "a longer line")), { code: "ENOSPC" });
     } finally {
-      fs.ftruncateSync = real;
+      fs.openSync = real;
       syncBuiltinESMExports();
     }
     appendLine(path, "new");

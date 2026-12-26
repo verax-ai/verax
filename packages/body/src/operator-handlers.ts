@@ -11,7 +11,7 @@ import { approvalsLogFor, approvePending, assertApprovalBindingLines, createAppr
 import { boundOnDisk } from "./approval-bound.ts";
 import { approvalChallenge, gateApprovalSignature } from "./approval-signature.ts";
 import { gateControlSignature, nextControlChallenge } from "./control-signature.ts";
-import { haltBody, readHalt, resumeBody } from "./halt.ts";
+import { haltBody, haltShown, readHalt, resumeBody } from "./halt.ts";
 import { MAX_BODY_BYTES, readJsonBody, send } from "./http-io.ts";
 import type { Audience } from "./operator-audience.ts";
 import { readCredentials } from "./operator-credentials.ts";
@@ -75,7 +75,7 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     return;
   }
   if (req.method === "GET") {
-    send(res, 200, readHalt(stateDir));
+    send(res, 200, haltShown(stateDir));
     return;
   }
   const parsed = await readJsonBody(req, MAX_BODY_BYTES);
@@ -137,6 +137,10 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     // The switch is already on disk. A sync miss must not turn this into a 500.
     const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
     process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
+  }
+  if (state.switch === "unreadable") {
+    send(res, 500, { error: "resume-failed", reason: "switch-unreadable" });
+    return;
   }
   send(res, 200, state);
 }

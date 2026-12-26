@@ -3,7 +3,7 @@
 // File.ReadAllText. Such a program lets go again. A call that ran in that
 // moment had no effect row then, and `verify` named its allow for good.
 import assert from "node:assert/strict";
-import fs, { appendFileSync, mkdtempSync, readFileSync, truncateSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync, rmSync, truncateSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,13 +15,13 @@ import { createProxy } from "../src/proxy.ts";
 import { verifyLedger } from "../src/verify-ledger.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "./helpers.ts";
 
-const real = { open: ledgerFs.open, openSync: fs.openSync, appendFileSync: fs.appendFileSync };
+const real = { open: ledgerFs.open, openSync: fs.openSync };
 type Handle = Awaited<ReturnType<typeof real.open>>;
 const CODES = ["EBUSY", "EPERM", "EACCES"];
 
 afterEach(() => {
   ledgerFs.open = real.open;
-  Object.assign(fs, { openSync: real.openSync, appendFileSync: real.appendFileSync });
+  fs.openSync = real.openSync;
   syncBuiltinESMExports();
 });
 
@@ -41,23 +41,17 @@ function held(path: string, flags: string, times: number, opened?: (fh: Handle) 
   return seen;
 }
 
-/** The same for a file that a start opens, or adds to. */
-function heldAtStart(path: string, step: "openSync" | "appendFileSync", times: number): { met: number } {
+/** The same for a file that a start mends, or adds to. */
+function heldAtStart(path: string, flags: "r+" | "a", times: number): { met: number } {
   const seen = { met: 0 };
-  const refuse = (file: unknown, by: string): void => {
-    if (file !== path || by !== step || seen.met >= times) return;
-    const code = CODES[seen.met % CODES.length]!;
-    seen.met += 1;
-    throw Object.assign(new Error(`${code}: open`), { code });
-  };
   fs.openSync = ((file: string, how: string, mode?: number) => {
-    if (how !== "r") refuse(file, "openSync");
+    if (file === path && how === flags && seen.met < times) {
+      const code = CODES[seen.met % CODES.length]!;
+      seen.met += 1;
+      throw Object.assign(new Error(`${code}: open`), { code });
+    }
     return real.openSync(file, how, mode);
   }) as typeof fs.openSync;
-  fs.appendFileSync = ((file: string, data: Buffer, how?: object) => {
-    refuse(file, "appendFileSync");
-    real.appendFileSync(file, data, how);
-  }) as typeof fs.appendFileSync;
   syncBuiltinESMExports();
   return seen;
 }
@@ -142,17 +136,73 @@ describe("a file of the ledger that another program has open for a moment", () =
     await w.ledger.close();
     const copy = join(w.dir, "evidence-copy", "decisions.jsonl");
     const whole = readFileSync(copy, "utf8");
-    for (const [path, step] of [
-      [join(w.dir, "decisions.jsonl"), "openSync"],
-      [copy, "openSync"],
-      [copy, "appendFileSync"],
+    for (const [path, flags] of [
+      [join(w.dir, "decisions.jsonl"), "r+"],
+      [copy, "r+"],
+      [copy, "a"],
     ] as const) {
       truncateSync(copy, 0);
-      const seen = heldAtStart(path, step, 3);
+      const seen = heldAtStart(path, flags, 3);
       const again = world(w.dir);
-      assert.deepEqual([seen.met, readFileSync(copy, "utf8")], [3, whole], `${step} ${path}`);
+      assert.deepEqual([seen.met, readFileSync(copy, "utf8")], [3, whole], `${flags} ${path}`);
       await again.sound();
     }
+  });
+});
+
+describe("a copy that was lost and is made again", () => {
+  it("can be read by the same accounts as the ledger", async () => {
+    const w = world();
+    assert.equal(await w.get("first"), "done");
+    await w.ledger.close();
+    const lost = ["decisions.jsonl", "effects.jsonl"].map((name) => join(w.dir, "evidence-copy", name));
+    for (const file of lost) rmSync(file);
+    const modes = new Map<unknown, number>();
+    fs.openSync = ((path: string, flags: string, mode?: number) => {
+      if (flags.startsWith("a")) modes.set(path, mode ?? 0o666);
+      return real.openSync(path, flags, mode);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    let again: ReturnType<typeof world>;
+    try {
+      again = world(w.dir);
+    } finally {
+      fs.openSync = real.openSync;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(lost.map((file) => modes.get(file)), lost.map(() => 0o666));
+    await again.sound();
+  });
+});
+
+describe("a copy that another program closes to writers while its lines are added", () => {
+  it("has each line once", async () => {
+    const w = world();
+    for (const ref of ["first", "second"]) assert.equal(await w.get(ref), "done");
+    await w.ledger.close();
+    const copy = join(w.dir, "evidence-copy", "decisions.jsonl");
+    const whole = readFileSync(copy);
+    truncateSync(copy, 0);
+    const one = whole.indexOf("\n") + 1;
+    const writeSync = fs.writeSync as (...args: unknown[]) => number;
+    let met = 0;
+    fs.writeSync = ((fd: number, what: Buffer, at: number, ...rest: unknown[]) => {
+      const left = Buffer.isBuffer(what) ? what.subarray(at) : Buffer.alloc(0);
+      if (left.equals(whole)) return writeSync(fd, what, at, one);
+      if (left.equals(whole.subarray(one)) && (met += 1) <= 3) throw Object.assign(new Error("EBUSY: write"), { code: "EBUSY" });
+      return writeSync(fd, what, at, ...rest);
+    }) as typeof fs.writeSync;
+    syncBuiltinESMExports();
+    let again: ReturnType<typeof world>;
+    try {
+      again = world(w.dir);
+    } finally {
+      fs.writeSync = writeSync as typeof fs.writeSync;
+      syncBuiltinESMExports();
+    }
+    assert.ok(met > 0);
+    assert.equal(readFileSync(copy, "utf8"), whole.toString());
+    await again.sound();
   });
 });
 

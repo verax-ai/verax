@@ -133,6 +133,7 @@ function lockLabel(copy: ReturnType<typeof panelCopy>, health: Healthz): string 
   if (typeof health.lock === "string") {
     if (health.lock === "held") return copy["lock.held"];
     if (health.lock === "free") return copy["lock.open"];
+    if (health.lock === "unknown") return copy["lock.unknown"];
     return health.lock;
   }
   return health.lock.held ? copy["lock.held"] : copy["lock.open"];
@@ -629,7 +630,7 @@ function lockToneOf(copy: ReturnType<typeof panelCopy>, health: Healthz, lock: s
 }
 
 function lockNoteKey(copy: ReturnType<typeof panelCopy>, health: Healthz, lock: string): string {
-  if (!health || health.lock == null) return "status.note.lock.unknown";
+  if (!health || health.lock == null || health.lock === "unknown") return "status.note.lock.unknown";
   if (lock === copy["lock.held"]) return "status.note.lock.held";
   return "status.note.lock.open";
 }

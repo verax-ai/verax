@@ -137,6 +137,7 @@ const ALLOWED = new Set([
   // to read the same flag.
   "clearProcessHalted",
   "isProcessHalted",
+  "isProxyHalted",
   "markProcessHalted",
   "persistHaltedSwitch",
   // The body creates, lists and plants canaries. The proxy compares them

@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -117,6 +118,25 @@ describe("halt and resume over HTTP", () => {
       // A second press does not rewrite who stopped it.
       const again = (await (await call("/api/halt", operator)).json()) as HaltState;
       assert.equal(again.since?.by, "reader-3");
+
+      // While the disk cannot say whether the switch is there, nothing is resumed, and nobody is told that it was.
+      const { statSync } = fs;
+      Object.assign(fs, {
+        statSync: (path: string, how?: fs.StatSyncOptions) => {
+          if (path === join(stateDir, "halted")) throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+          return statSync(path, how);
+        },
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.deepEqual(await (await call("/api/halt", reader, "GET")).json(), { halted: true, switch: "unreadable" });
+        const unseen = await call("/api/resume", operator);
+        assert.deepEqual([unseen.status, await unseen.json()], [500, { error: "resume-failed", reason: "switch-unreadable" }]);
+        assert.match(await put(base, agent, "unseen"), /halted/);
+      } finally {
+        Object.assign(fs, { statSync });
+        syncBuiltinESMExports();
+      }
 
       const resumed = await call("/api/resume", operator);
       assert.equal(resumed.status, 200);

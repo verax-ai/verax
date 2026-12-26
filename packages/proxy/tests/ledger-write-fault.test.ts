@@ -88,6 +88,7 @@ describe("a disk that fails under the ledger", () => {
       const bytes = (file: string) => statSync(join(dir, file)).size;
       await appendTestRecord(ledger, record("r-0", 0));
       await ledger.appendEffect(effect("r-0", 1));
+      await appendTestRecord(ledger, record("r-9", 2));
       const before = { counts: ledger.counts(), decisions: bytes("decisions.jsonl"), effects: bytes("effects.jsonl") };
       const place = (await ledger.page({ limit: 5 }))!.newer!;
 
@@ -108,7 +109,7 @@ describe("a disk that fails under the ledger", () => {
       ledger.close();
       const again = open(dir).ledger;
       try {
-        assert.deepEqual(again.counts(), { ...before.counts, decisions: 2, effects: 3, activeDecisions: 2, lastDecisionMs: BASE + 20 });
+        assert.deepEqual(again.counts(), { ...before.counts, decisions: 3, effects: 3, activeDecisions: 3, lastDecisionMs: BASE + 20 });
         const [first, second] = await again.decisions();
         assert.ok(second!.claims.prevRecordHash && second!.claims.prevRecordHash !== first!.claims.prevRecordHash);
         assert.equal((await again.effects()).length, 3);
@@ -501,6 +502,7 @@ describe("a disk that fails under the ledger", () => {
         assert.deepEqual(files.map((file) => readFileSync(join(dir, file), "utf8")), good);
         assert.deepEqual(files.map((file) => readFileSync(join(dir, `${file}.torn`), "utf8")), tails.map((tail) => `${tail}\n`));
         assert.deepEqual(copies.map((path) => readFileSync(path, "utf8")), good.slice(0, 2));
+        assert.deepEqual(copies.map((path) => readFileSync(`${path}.torn`, "utf8")), tails.slice(0, 2).map((tail) => `${tail}\n`));
         assert.deepEqual([again.counts()!.decisions, again.counts()!.effects], [1, 1]);
         await appendTestRecord(again, record("r-1", 2));
         const [first, second] = await again.decisions();

@@ -181,16 +181,17 @@ describe("evidence copy and heartbeat", () => {
 
     // A process that ends between a line and its copy leaves this.
     it("gets the lines it lacks, and the operator is told", async () => {
-      for (const [change, lines] of [
-        [(copy: string) => copy.slice(0, copy.lastIndexOf("\n", copy.length - 2) + 1), 1],
-        [(copy: string) => copy.slice(0, copy.length - 40), 1],
-        [() => "", 3],
-        [() => null, 3],
+      for (const [change, lines, half] of [
+        [(copy: string) => copy.slice(0, copy.lastIndexOf("\n", copy.length - 2) + 1), 1, false],
+        [(copy: string) => copy.slice(0, copy.length - 40), 1, true],
+        [() => "", 3, false],
+        [() => null, 3, false],
       ] as const) {
         const { level, whole, said } = await reopened(change);
         assert.deepEqual([level, whole], ["ok", [true, true]], String(change));
-        assert.equal(said.length, 2, said.join(""));
-        assert.match(said[0]!, new RegExp(`evidence-copy.* lacked ${lines} line\\(s\\) of decisions\\.jsonl;`));
+        const told = said.map((line) => /evidence-copy.(\w+)\.jsonl (was never finished|lacked \d+ line)/.exec(line)?.slice(1).join(" "));
+        const ends = half ? ["decisions was never finished", "effects was never finished"] : [];
+        assert.deepEqual(told, [...ends, `decisions lacked ${lines} line`, `effects lacked ${lines} line`], said.join(""));
       }
     });
 

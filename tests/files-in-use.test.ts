@@ -11,7 +11,7 @@ import { after, describe, it } from "node:test";
 
 import { listAlarmOutbox, writeAlarmOutbox } from "../packages/body/src/alarm-outbox.ts";
 import { raiseMemoryIntegrityIncident } from "../packages/body/src/incidents.ts";
-import { memoryHeadPath, openMemoryStoreSync } from "../packages/body/src/memory-store.ts";
+import { memoryHeadPath, openMemoryStoreSync, relativeObjectPath } from "../packages/body/src/memory-store.ts";
 import { raiseModelIncident, readModelIncidents } from "../packages/body/src/model-incident.ts";
 import { createModelGate, runModelPin } from "../packages/body/src/model-pin.ts";
 import { RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
@@ -177,6 +177,58 @@ describe("a file that is never let go", () => {
     for (const reader of [store, memory(dir)]) assert.equal(reader.verifiedRead(tenantKey, "n1").kind, "ok");
     assert.equal((await store.put(item("n1"))).ok, true);
     assert.deepEqual(waiting(), []);
+  });
+
+  it("does not hide an item behind an object that an older body left without a commit", async () => {
+    const dir = stateDir();
+    const store = memory(dir);
+    const { tenantKey } = item("n1");
+    await store.put(item("n1"));
+    const [first, second] = [1, 2].map((revision) => join(dir, relativeObjectPath(tenantKey, "n1", revision)));
+    // 0.13.1 wrote the object under its own name first, and the commit after it.
+    copyFileSync(first!, second!);
+    assert.equal((await whileHeld(Infinity, () => store.put(item("n1")))).ok, true);
+    for (const reader of [store, memory(dir)]) assert.equal(reader.verifiedRead(tenantKey, "n1").kind, "ok");
+    assert.equal((await store.put(item("n1"))).ok, true);
+    const objects = readdirSync(dir, { recursive: true }).map(String).filter((name) => /\.json(\.tmp)?$/.test(name) && name.includes("n1"));
+    assert.deepEqual(objects, [join(relativeObjectPath(tenantKey, "n1", 3))]);
+  });
+
+  it("is found when it gets its own name while it is read", async () => {
+    const { tenantKey } = item("n1");
+    for (const looked of ["", ".tmp"]) {
+      const dir = stateDir();
+      const store = memory(dir);
+      await whileHeld(Infinity, () => store.put(item("n1")));
+      const path = join(dir, relativeObjectPath(tenantKey, "n1", 1));
+      const real = { existsSync: fs.existsSync, readFileSync: fs.readFileSync };
+      let moved = false;
+      const lands = (at: unknown): void => {
+        if (at !== path + looked || moved) return;
+        moved = true;
+        fs.renameSync(`${path}.tmp`, path);
+      };
+      fs.existsSync = (at) => {
+        const there = real.existsSync(at);
+        lands(at);
+        return there;
+      };
+      fs.readFileSync = ((at: string, how?: null) => {
+        if (looked === ".tmp") return real.readFileSync(at, how);
+        try {
+          return real.readFileSync(at, how);
+        } finally {
+          lands(at);
+        }
+      }) as typeof fs.readFileSync;
+      syncBuiltinESMExports();
+      try {
+        assert.equal(store.verifiedRead(tenantKey, "n1").kind, "ok", `after a look at ${looked || "its own name"}`);
+      } finally {
+        Object.assign(fs, real);
+        syncBuiltinESMExports();
+      }
+    }
   });
 
   it("holds an older revision, and the call that put the new one still answers that it is safe", async () => {

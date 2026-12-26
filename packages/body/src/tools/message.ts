@@ -1,4 +1,4 @@
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { appendLine, laterWhenLetGo, tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
@@ -62,20 +62,13 @@ export async function messageSend(
   const file = join(dir, "outbox.jsonl");
   const line = JSON.stringify(row);
   return withMessageQuotaLock(dir, async () => {
-    let used = 0;
-    try {
-      used = statSync(file).size;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-    }
-    if (used + Buffer.byteLength(line) + 1 > messageQuotaBytes()) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!appendLine(file, line, { most: messageQuotaBytes() })) {
       return {
         content: [{ type: "text", text: JSON.stringify({ error: "message-quota" }) }],
         isError: true,
       };
     }
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    appendLine(file, line);
     return {
       content: [{ type: "text", text: JSON.stringify({ queued: true, ref }) }],
       isError: false,

@@ -610,6 +610,9 @@ const SCRIPT: string = String.raw`(function () {
     if (halted && state.since && typeof state.since === "object") {
       fill(since, ["Stopped by ", { value: shown(state.since.by) }, ", " + clock(state.since.atMs)]);
       since.hidden = false;
+    } else if (halted && state.switch) {
+      since.textContent = state.switch === "unwritten" ? "The halt could not be written to the disk" : "The disk cannot say whether the body is halted";
+      since.hidden = false;
     } else {
       since.textContent = "";
       since.hidden = true;
