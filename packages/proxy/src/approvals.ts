@@ -1003,32 +1003,20 @@ export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void 
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new Error(`refusing: ${dir} is a link`);
   }
-  let existing: ReturnType<typeof lstatSync> | undefined;
-  try {
-    existing = lstatSync(file);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  if (existing?.isSymbolicLink()) {
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error(`refusing: ${file} is a link`);
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   const chownToDir = process.platform !== "win32" && uid !== undefined && uid !== dirStat.uid;
-  if (process.platform === "win32") {
-    appendLine(file, line);
-    return;
-  }
-  const nofollow = constants.O_NOFOLLOW ?? 0;
-  const flags =
-    (existing
-      ? constants.O_RDWR | constants.O_APPEND
-      : constants.O_RDWR | constants.O_CREAT | constants.O_EXCL) | nofollow;
+  const taken = `${file} was taken each time the command was written; it may have been applied`;
   const open = (): number => {
-    const fd = openSync(file, flags, 0o600);
+    // To append also when the file is new: another command can stand in it before this one is written.
+    const fd = openSync(file, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
     try {
-      // A hard link would carry the chown to another file; only a single-link regular file is written.
-      const opened = fstatSync(fd);
-      if (!opened.isFile() || opened.nlink !== 1) throw new Error(`refusing: ${file} is not a single-link file`);
+      // A hard link would carry the line and the chown to another file: this name has to be the only one that it has.
+      const named = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (named?.ino !== fstatSync(fd, { bigint: true }).ino) throw Object.assign(new Error(taken), { code: "EBUSY" });
+      if (!named.isFile() || named.nlink !== 1n) throw new Error(`refusing: ${file} is not a single-link file`);
       if (chownToDir) fchownSync(fd, dirStat.uid, dirStat.gid);
       return fd;
     } catch (err) {
@@ -1036,7 +1024,12 @@ export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void 
       throw err;
     }
   };
-  appendLine(file, line, { open });
+  // The body takes the queue by giving it another name, and may have read it before this line came. The command that
+  // comes twice has one effect: the body knows it by its id.
+  for (let tries = 0; tries < 20; tries += 1) {
+    if (appendLine(file, line, { named: true, ...(process.platform === "win32" ? {} : { open }) })) return;
+  }
+  throw new Error(taken);
 }
 
 function pidAlive(pid: number): boolean {
@@ -1302,13 +1295,8 @@ export async function drainApprovalCommands(
               ? ({ ok: false, reason: "command-id-invalid" } as const)
               : await apply(cmd);
           requireDrainLock(ledger, dir);
-          const refused =
-            outcome !== undefined &&
-            outcome.ok === false &&
-            (outcome.reason === "hash-mismatch" ||
-              outcome.reason === "unknown-ref" ||
-              outcome.reason === "command-id-invalid" ||
-              outcome.reason === "command-ref-conflict");
+          // Whoever gave it was told that it is queued. For most reasons nothing else says that it was not approved.
+          const refused = outcome !== undefined && !outcome.ok;
           const recorded = refused ? JSON.stringify({ ...cmd, result: outcome.reason }) : line;
           try {
             appendLine(donePath, recorded);

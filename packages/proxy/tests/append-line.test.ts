@@ -348,6 +348,25 @@ describe("a line that is added to a file", () => {
     assert.equal(readFileSync(path, "utf8"), "old\na lonely line\n");
   });
 
+  it("is not answered for with `named` when the file has lost its name by then", () => {
+    for (const [after, stands] of [
+      [(): void => undefined, true],
+      [(path: string): void => fs.renameSync(path, `${path}.taken`), false],
+      [(path: string): void => (fs.renameSync(path, `${path}.taken`), writeFileSync(path, "new\n")), false],
+      [(path: string): void => fs.rmSync(path), false],
+    ] as const) {
+      const path = file("old\n");
+      let told: boolean | undefined;
+      disk((real) => (fd, ...rest) => {
+        const took = real(fd, ...rest);
+        after(path);
+        return took;
+      }, () => (told = appendLine(path, "line", { named: true })));
+      assert.equal(told, stands, String(after));
+      if (!stands && fs.existsSync(`${path}.taken`)) assert.equal(readFileSync(`${path}.taken`, "utf8"), "old\nline\n");
+    }
+  });
+
   it("says what stopped it, also when its half cannot be taken back", () => {
     const path = file("old\n");
     const real = fs.openSync;

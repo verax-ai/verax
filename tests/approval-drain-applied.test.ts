@@ -132,6 +132,25 @@ describe("drain applied results", { concurrency: 1 }, () => {
     }
   });
 
+  it("a queued command that is not approved is recorded with its result and named on stderr, whatever the reason", async () => {
+    const dir = tempDir("refused");
+    const ledger = new FileLedger(dir);
+    const cap = captureStderr();
+    try {
+      const reasons = ["budget-exceeded", "rule-missing", "snapshot-missing", "halted", "expired", "already-resolved", "model-roster-invalid:line 1\u001b[2J"];
+      for (const ref of ["given", ...reasons]) enqueueApprovalCommand(dir, { ref, approverId: "op", atMs: 1 });
+      await drainApprovalCommands(dir, async ({ ref }) => (ref === "given" ? { ok: true, allowRef: "a" } : { ok: false, reason: ref }), ledger);
+      const applied = jsonl(join(dir, "approval-commands.applied.jsonl")) as Array<{ ref?: string; result?: string }>;
+      assert.deepEqual(applied.map(({ ref, result }) => [ref, result]), [["given", undefined], ...reasons.map((reason) => [reason, reason])]);
+      const said = cap.text().split("\n");
+      assert.deepEqual(said.slice(0, -2), reasons.slice(0, -1).map((reason) => `verax-drain: ${reason} ${reason}`));
+      assert.match(said.at(-2)!, /^verax-drain: model-roster-invalid:line 1[^\u001b]+ model-roster-invalid:line 1[^\u001b]+$/);
+    } finally {
+      cap.restore();
+      await ledger.close();
+    }
+  });
+
   it("a command that fails is named on stderr with where it is kept, and the next one is applied", async () => {
     const dir = tempDir("failed");
     const ledger = new FileLedger(dir);

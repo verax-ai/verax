@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, fsyncSync, openSync, readSync, writeSync } from "node:fs";
+import { closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 import { whenLetGo } from "./file-in-use.ts";
@@ -13,6 +13,11 @@ export type AppendLine = {
    * that somebody found whole there, or signed, stays.
    */
   exact?: boolean;
+  /**
+   * For a file that its reader takes by giving it another name. The answer is false when the line does not stand in the
+   * file that has this name now: whoever took the other may have read it before the line came.
+   */
+  named?: boolean;
   /** How often a file in use is tried, when it is not worth the usual wait. */
   tries?: number;
   /** Of a file that is not there yet. With 0o666 the umask says who can read it, as with the ledger. */
@@ -26,11 +31,12 @@ export type AppendLine = {
 /**
  * Adds one line to a file of lines, whole and on a line of its own. A crash or a full disk leaves half a line at the
  * end of such a file: what is written right behind that is lost with it. When this throws, the line may stand there.
+ * Of two processes that add the very same line at the same moment, one line can stand for both.
  */
 export function appendLine(
   path: string,
   line: string,
-  { sync, exact, tries, mode = 0o600, most = Infinity, open = (at) => openSync(at, "a+", mode) }: AppendLine = {},
+  { sync, exact, named, tries, mode = 0o600, most = Infinity, open = (at) => openSync(at, "a+", mode) }: AppendLine = {},
 ): boolean {
   const fd = whenLetGo(`append ${path}`, () => open(path), tries);
   let size = 0;
@@ -60,7 +66,7 @@ export function appendLine(
       syncName(path);
       known = true;
     }
-    return true;
+    return !named || hasName(fd, path);
   } catch (err) {
     known = true;
     if (exact && own > 0) blank(path, fd, size, own);
@@ -96,6 +102,15 @@ export function syncName(path: string): void {
     if (!["EPERM", "EISDIR", "EINVAL", "ENOTSUP", "ENOSYS"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
   } finally {
     letGo(fd);
+  }
+}
+
+/** Whether the file behind `fd` is the one of this name. What cannot be looked at is not known to be. */
+function hasName(fd: number, path: string): boolean {
+  try {
+    return lstatSync(path, { bigint: true }).ino === fstatSync(fd, { bigint: true }).ino;
+  } catch {
+    return false;
   }
 }
 

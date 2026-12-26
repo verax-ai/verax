@@ -152,6 +152,23 @@ describe("verax approve CLI", () => {
     }
   });
 
+  it("says that it failed when the command cannot be queued", async () => {
+    const { dir, lock } = await lockedByBodyWithOwnKeys("d-shut");
+    try {
+      mkdirSync(join(dir, "approval-commands.jsonl"));
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runApprove(["approve", "--from-script", dir, "d-shut"], (s) => err.push(s), (s) => out.push(s), undefined, {
+        elevated: () => false,
+        env: {},
+      });
+      assert.deepEqual([code, out], [1, []]);
+      assert.match(err.join(""), /^approve-failed:E[A-Z]+: .*\n$/);
+    } finally {
+      lock.close();
+    }
+  });
+
   it("writes a chained allow for a pending defer", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-approve-cli-"));
     const signers = loadOrCreateSigners(dir);

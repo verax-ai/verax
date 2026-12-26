@@ -371,14 +371,19 @@ export async function runApprove(
     });
     ledger.effectSigner = effectSigner;
   } catch (err) {
+    const failed = (msg: string): number => {
+      writeErr(`approve-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
+      return 1;
+    };
     const msg = err instanceof Error ? err.message : "";
-    if (msg.startsWith("ledger-locked")) {
+    if (!msg.startsWith("ledger-locked")) return failed(msg);
+    try {
       enqueueApprovalCommand(stateDir, { ref, approverId: invokedBy(), atMs: Date.now(), via });
-      writeOut("approve-queued\n");
-      return 0;
+    } catch (queueErr) {
+      return failed(terminalText((queueErr as Error).message));
     }
-    writeErr(`approve-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
-    return 1;
+    writeOut("approve-queued\n");
+    return 0;
   }
   try {
     const approvals = approvalsLogFor(ledger);

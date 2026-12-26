@@ -2151,9 +2151,10 @@ Half a line does harm among the checkpoints, the anchors, the starts and the mes
 an outbox. There, what the disk took of a line that was not written, or not made safe, is
 overwritten with line ends: empty lines, which every reader passes over. It is not cut
 off, since another process may have added its own line behind it by then. That is done only
-when the file grew by these bytes and by no others. When another process wrote at the same
-moment, the call fails and nothing in the file is changed. A disk that refuses the
-line ends too keeps what it took.
+when the file grew by these bytes and by no others. When it grew by more, another process
+wrote at the same moment: the call fails, nothing is overwritten, and what the disk took of
+the line stays, which can be all of it. A disk that refuses the line ends too keeps what
+it took.
 
 In the histories of halts and of alarms, the unlocks, the approval commands, the cleared
 taints, the findings on a model and the status of the witness, nothing is changed again
@@ -2161,7 +2162,8 @@ once it stands there. A line that could not be made safe can stand whole althoug
 call failed, and it counts for its readers. On Linux and macOS the library below Node
 sends the rest of a line that the disk took a part of, and does not say so; the line of
 another process can stand between the two. When another process wrote at the same moment,
-the call fails unless its line is found whole.
+the call fails unless its line is found whole. Two processes that add the very same line at
+the same moment can leave one for both; these lines have a time or an id of their own.
 
 A witness that starts moves a last line of `checkpoints.jsonl` or `checkpoint-anchors.jsonl`
 that was never finished to `<file>.torn`. Up to 0.13.1 it signed no checkpoint, or
@@ -2553,6 +2555,14 @@ The bad line and the commands after it stay in the work file; those
 commands are not applied and are not written to the poison file
 (`drainApprovalCommands`).
 
+Two commands that are the first in a new queue both stand in it. When the body takes the
+queue while `verax approve` writes, it may have read the queue before the command came, so
+the command is written once more. The body knows a command by its id, and one that comes
+twice has one effect. A queue that is taken each time ends the command as
+`approve-failed`, and the answer says that it may have been applied. Any other fault that
+keeps a command from being queued ends it as `approve-failed` too. Up to 0.13.1 a command
+could be lost in either way after `approve-queued`.
+
 A command that fails in any other way goes to that file too, and stderr says
 `verax-drain: <ref> was not applied and is kept in
 approval-commands.poison.jsonl: <error>`. One that was applied, and whose line in
@@ -2869,9 +2879,11 @@ is skipped only when the record's signed inputs resolve the same
 pending ref for the same subject and request. Otherwise
 `command-ref-conflict` stops it without a second record.
 
-A `hash-mismatch`, `unknown-ref`, `command-id-invalid` or
-`command-ref-conflict` result is recorded in
-`approval-commands.applied.jsonl` with its result and named on stderr.
+A queued command that the body does not approve is recorded in
+`approval-commands.applied.jsonl` with its result, and stderr says
+`verax-drain: <ref> <result>`: `hash-mismatch`, `unknown-ref`, `expired`,
+`already-resolved`, `budget-exceeded`, `rule-missing`, `halted` or any other.
+Up to 0.13.1 neither said that the approval was not given.
 
 The single read per file covers the disk binding. A command for an
 already resolved ref can return before that check. A queued command whose derived ref already

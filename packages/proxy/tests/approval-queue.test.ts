@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -381,6 +382,92 @@ describe("approval queue", () => {
     assert.deepEqual(seen, ["a"]);
     assert.equal(existsSync(join(dir, "approval-commands.jsonl")), true);
     assert.match(readFileSync(join(dir, "approval-commands.jsonl"), "utf8"), /"ref":"b"/);
+  });
+
+  /** While `run` queues a command as on `platform`, `then` follows each time the queue is opened, or something is written, up to `times`. */
+  function whileQueued(platform: string, step: "openSync" | "writeSync", times: number, then: () => void, run: () => void): void {
+    const real = { openSync: fs.openSync, writeSync: fs.writeSync };
+    const own = process.platform;
+    const meets = (at: string): void => {
+      if (at !== step || times <= 0) return;
+      times -= 1;
+      then();
+    };
+    fs.openSync = ((path: string, ...rest: [string, number]) => {
+      const fd = real.openSync(path, ...rest);
+      if (String(path).endsWith("approval-commands.jsonl")) meets("openSync");
+      return fd;
+    }) as typeof fs.openSync;
+    fs.writeSync = ((fd: number, bytes: Buffer) => {
+      const took = real.writeSync(fd, bytes);
+      meets("writeSync");
+      return took;
+    }) as typeof fs.writeSync;
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: platform });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(process, "platform", { value: own });
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    }
+  }
+  const say = (dir: string, ref: string): void => enqueueApprovalCommand(dir, { ref, approverId: "op", atMs: 1 });
+
+  for (const platform of new Set([process.platform, "linux"])) {
+    it(`k2: two commands that make the queue at the same moment both stand in it (${platform})`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-queue-new-"));
+      whileQueued(platform, "openSync", 1, () => say(dir, "b"), () => say(dir, "a"));
+      const lines = readFileSync(join(dir, "approval-commands.jsonl"), "utf8").trimEnd().split("\n");
+      assert.deepEqual(lines.map((line) => (JSON.parse(line) as { ref: string }).ref), ["b", "a"]);
+    });
+
+    for (const step of ["openSync", "writeSync"] as const) {
+      it(`k3: a command is applied also when the queue is taken after its ${step} (${platform})`, async () => {
+        const dir = mkdtempSync(join(tmpdir(), "verax-queue-taken-"));
+        const ledger = new FileLedger(dir);
+        const applied: [id: string, ref: string][] = [];
+        const take = (): Promise<void> => drainApprovalCommands(dir, async ({ id, ref }) => void applied.push([id!, ref]), ledger);
+        try {
+          say(dir, "a");
+          let taking = Promise.resolve();
+          whileQueued(platform, step, 1, () => void (taking = take()), () => say(dir, "b"));
+          await taking;
+          await take();
+        } finally {
+          await ledger.close();
+        }
+        // It can come twice. The body knows a command by its id, and gives the first answer again.
+        assert.deepEqual([...new Map(applied).values()], ["a", "b"]);
+      });
+    }
+
+    it(`k4: a command that finds the queue taken each time is refused, and not called queued (${platform})`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-queue-gone-"));
+      let n = 0;
+      const take = (): void => fs.renameSync(join(dir, "approval-commands.jsonl"), join(dir, `taken-${(n += 1)}`));
+      assert.throws(() => whileQueued(platform, "openSync", Infinity, take, () => say(dir, "a")), /approval-commands\.jsonl was taken each time .+ may have been applied/);
+      assert.ok(n > 1 && n < 200, `${n}`);
+    });
+  }
+
+  it("k5: a file that had the name of the queue, and has only another by now, is not written", () => {
+    for (const next of [undefined, ""]) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-queue-link-"));
+      const queue = join(dir, "approval-commands.jsonl");
+      const other = join(mkdtempSync(join(tmpdir(), "verax-queue-other-")), "other");
+      writeFileSync(other, "not a command\n");
+      fs.linkSync(other, queue);
+      assert.throws(() => whileQueued("linux", "openSync", 0, () => undefined, () => say(dir, "a")), /is not a single-link file/);
+      const change = (): void => {
+        fs.unlinkSync(queue);
+        if (next !== undefined) writeFileSync(queue, next);
+      };
+      whileQueued("linux", "openSync", 1, change, () => say(dir, "a"));
+      assert.equal(readFileSync(other, "utf8"), "not a command\n");
+      assert.equal((JSON.parse(readFileSync(queue, "utf8")) as { ref: string }).ref, "a");
+    }
   });
 
   it("l: retry repairs the snapshot after updateStatus throws once", async () => {
