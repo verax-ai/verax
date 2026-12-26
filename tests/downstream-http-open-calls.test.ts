@@ -279,7 +279,7 @@ describe("a tool server behind a URL that does not finish", { concurrency: 4 }, 
         onResume: (_last, res) => events(res).end(answer),
       });
       const first = slow.call();
-      await settles(() => calls.length, (now) => now > 0);
+      assert.equal(await settles(() => calls.length, (now) => now > 0), 1);
       if (between > 0) {
         await first;
         await later(between);

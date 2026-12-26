@@ -25,13 +25,16 @@ export function thirdPartyReceiptCoversRow(receipt: SignedEffectExtract | undefi
   } catch { return false; }
 }
 
+/** Of what a tool server signs, only the channel and the actor are its own words. The rest is this call's. */
+const MAX_BODY_BYTES = 4_096;
+
 /** A valid signature must also describe this dispatch, not another call. */
 export function thirdPartyReceiptRejection(
   value: unknown, key: string, ref: string | undefined, effectClass: string, effectHash: string,
 ): string | null {
   const receipt = value as SignedEffectExtract | undefined;
   try {
-    if (!receipt || !verifyEffectExtract(receipt, key)) return "signature";
+    if (!receipt || typeof receipt.signature !== "string" || !verifyEffectExtract(receipt, key)) return "signature";
     if (receipt.body.effects.length !== 1) return "effect-count";
     const row: EffectRow = receipt.body.effects[0]!;
     if (!ref || row.ref !== ref) return "ref";
@@ -40,6 +43,7 @@ export function thirdPartyReceiptRejection(
     if (receipt.body.deciderId !== "verax-proxy") return "decider";
     if (receipt.body.windowStartMs !== row.timestampMs) return "window-start";
     if (receipt.body.windowEndMs !== row.timestampMs + 1) return "window-end";
+    if (Buffer.byteLength(canonical(receipt.body)) > MAX_BODY_BYTES) return "too-long";
     return null;
   } catch { return "malformed-receipt"; }
 }

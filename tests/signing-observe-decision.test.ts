@@ -414,11 +414,11 @@ describe("signing observe decision writers", () => {
           ["packages/proxy/src/approvals.ts:889", "approval-allow"],
           ["packages/proxy/src/approvals.ts:751", "approval-expired-deny"],
           ["packages/proxy/src/approvals.ts:830", "approval-model-refusal"],
-          ["packages/proxy/src/take-up.ts:46", "approval-taken-up"],
+          ["packages/proxy/src/take-up.ts:48", "approval-taken-up"],
           ["packages/proxy/src/control-sync.ts:525", "halt-resume-control"],
           ["packages/proxy/src/operator-removal-sync.ts:187", "operator-removal-decision"],
           ["packages/proxy/src/revoke-sync.ts:214", "revoke-control"],
-          ["packages/proxy/src/session-taint.ts:336", "taint-clear-decision"],
+          ["packages/proxy/src/session-taint.ts:349", "taint-clear-decision"],
         ];
         for (const [writer, recordType] of expected) {
           assert.equal(

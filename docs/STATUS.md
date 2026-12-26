@@ -986,7 +986,7 @@ Guard: `downstream-http-credential`.
 
 One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. The body refuses a token with none, so every call through the served body is tracked, and any other `jti` is a session. An in-process `proxy.call` without a `jti` is not tracked. The same `jti` under two tenants is two sessions, and one clear does not open both. After a call labelled `reads-untrusted` returns, an egress call in that session is held for an operator. The default labels are `message.read` (`reads-untrusted`), `message.send` and `spend` (`egress`); `memory.get`, `memory.put` and `audit.explain` have neither. An unlabelled downstream tool is both, unless the policy says `unlabelledDownstream: "neither"` or names the tool. `verax doctor` lists the unlabelled ones. The held or denied decision's inputs name the record id of the call that tainted the session. `verax explain` prints that source and the rule. `verax taint clear` appends a line the body signs on its next sync; a tool call cannot clear it.
 
-Taint follows sessions this body can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. An egress call decided before the untrusted call returns is not held. A new `jti` starts clean. Restarting the process does not.
+Taint follows sessions this body can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. An egress call decided before the untrusted call returns is not held. A new `jti` starts clean. Restarting the process does not. The session that is tainted is the one that got the result: for a call an operator approved, that of the caller who came back for it. Up to 0.13.1, when the tool's server had signed the effect row, a restart tainted the session that had asked instead, and freed the other.
 
 Guard: `session-taint`.
 
@@ -1507,15 +1507,17 @@ An operator's approval signs an allow, and the held call runs when its
 caller sends it again. Up to 0.13.1 the ledger did not say whether that had
 happened. An approval nobody came back for looked like a call whose effect
 row had been taken out, and `verax verify` named it
-`decision-without-effect` five minutes later.
+`decision-without-effect` once the ledger held a record more than five minutes
+younger.
 
 The allow now says that its use is recorded (`approver.takeUp` is
 `recorded` in its inputs). When the caller comes back, the proxy signs one
 more decision record before the tool starts: subject `verax.approval`,
 effect class `verax.control`, a deny with the reason `approval-taken-up`
 and no effect. Its `requestHash` is the digest of the refs of the allow and
-of the held call, `{"allow":…,"hold":…}`, and its inputs name both refs and
-the caller. It is a deny so that an earlier verifier reads it as a decision
+of the held call, `{"allow":…,"hold":…}`, and its inputs name both refs, the
+caller and, when the tool reads untrusted content, the caller's session. It is
+a deny so that an earlier verifier reads it as a decision
 that expects no effect. It refuses nothing, and the panel, `verax report`,
 `/api/agents` and a policy rehearsal do not count it as a refusal.
 
@@ -1960,6 +1962,19 @@ state directory if you need a ledger that verifies.
 
 Guard: `tool-name-length`.
 
+## The receipt of a tool server — since 0.14.0
+
+A tool server with a pinned key (`effectKeyPem`) signs the effect rows of its own
+calls. Of what it sends, the ledger now keeps the signed body, the signature and
+the pinned key, and nothing else. A receipt whose signed body is over 4,096 bytes
+is refused like one whose signature does not hold: the body writes and signs the
+row itself, and a line on stderr gives the reason. Up to 0.13.1 anything the
+server put beside these three went into the row. When that could not be written
+(a value nested thousands of levels deep, text with half of a character), the
+allow was left without an effect row, and `verax verify` answered `NOT VERIFIED`.
+
+Guard: `third-party-effect`.
+
 ## Closing the ledger and stopping the body — since 0.14.0
 
 `FileLedger.close()` in `@verax-ai/proxy` used to remove its lock at once,
@@ -2011,7 +2026,8 @@ answered `effect-unrecorded:<ref>`, without its result. Made again with the same
 `_ref` it does not run a second time, and is answered once the row is there: a
 payment that was approved is then allowed and is not to be authorized again. A
 body that ends before the row is written loses it, and `verax verify` names the
-allow. Up to 0.13.1 one such failure was enough for that.
+allow. A body that is stopped names these calls on stderr. Up to 0.13.1 one such
+failure was enough for that.
 
 A call that fails on a system error is answered with the code alone, as
 `storage-fault:EIO`, and stderr has the whole text. Up to 0.13.1 the agent got
@@ -2020,14 +2036,31 @@ that text, which names the file by its full path.
 On Windows a program that opens a file and does not share it for writing keeps
 all others from writing to it. `copy`, a zip of the state directory and .NET's
 `File.ReadAllText` read files that way. A write waits two to three seconds for a
-file that is held like this, and only then does it fail. A read waits the same
-way for a file that nobody else may read. Some of these waits hold up every
+file that is held like this, and only then does it fail. For a file that nobody
+else may read, a read of the memory, the inbox, the revoked tokens, the passkeys
+or the ledger's lock waits the same way. Some of these waits hold up every
 other call. Those are not repeated for a file that stays blocked: each later try
 fails at once, until one goes through. In 0.13.1 a write failed at once, so
 copying the state directory of a running body could leave a call that ran
 without its effect row. `witness-status.jsonl` is a note for whoever watches the
 witness. When it cannot be written, a line on stderr says so and the call goes
 on; up to 0.13.1 that too cost the effect row.
+
+The ledger reads its lock before each write. When the lock cannot be read, that
+write fails and the lock is still held. A lock that is gone or names another
+ends the ledger with `ledger-lost-lock` until the body is started again; up to
+0.13.1 one that could not be read did so too.
+
+Three files close something by being there: the halt switch `halted`, the
+revoked tokens in `revoked-jti.jsonl` and the passkeys in
+`operator-credentials.json`. When the disk cannot say whether one of them is
+there, the body now takes it to be: no tool runs, no token is accepted
+(`revocation-unreadable`), and nothing is approved or resumed over HTTP without a
+passkey.
+Up to 0.13.1 it took the file to be absent. An enrolment that cannot read the
+passkeys of before fails and leaves the file as it was. Up to 0.13.1 it wrote the
+file with the new passkey alone, and with the others went the keys that approvals
+in the ledger were signed by.
 
 The other files in the state directory that grow by a line (the checkpoints, the
 anchors, the halt history, the unlocks, the approval commands, the inbox) are
@@ -2054,7 +2087,8 @@ decision and before a tool starts. While that fails, no new call is recorded and
 no tool runs, and a call whose allow was recorded by then gets the signed row
 that says it did not run (`<tool>:halted`), if the disk takes that one. In 0.13.1
 one such write that failed left the allow without an effect row, that of a call or
-of a halt, and five minutes later `verax verify` named it for good.
+of a halt, and `verax verify` named it for good once the ledger held a record
+more than five minutes younger.
 
 A start, also the one after a crash or a power cut, looks at the end of these
 files first. A last line that was never finished goes to `<file>.torn` beside

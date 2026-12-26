@@ -1051,9 +1051,17 @@ export function lockBeatOf(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isInteger(raw) && raw >= 20 && raw <= 60_000 ? raw : undefined;
 }
 
+/** The lock on disk. Null when there is none, or when it is no lock. Throws when it cannot be read: whose it is stays open. */
 function readLock(path: string): { pid: number; startedAt: number; token?: string; bootId?: string; beatMs?: number } | null {
+  let text: string;
   try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as {
+    text = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
+  try {
+    const raw = JSON.parse(text) as {
       pid?: unknown;
       startedAt?: unknown;
       token?: unknown;
@@ -1688,6 +1696,15 @@ export class FileLedger implements Ledger {
     }
   }
 
+  /** The next start makes up a copy, an index line and the close of a piece. The row of a call that ran is gone with this process. */
+  private sayUnwritten(err: unknown): void {
+    const refs = [...this.owedEffects];
+    if (refs.length === 0) return;
+    process.stderr.write(
+      `verax-ledger: closed without the effect row of ${refs.length} call(s), which could not be written (${terminalText(errorCode(err))}): ${terminalText(refs.join(", "))}\n`,
+    );
+  }
+
   /** After a row is safe. What cannot be written now stays owed. */
   private async follow(steps: Step[]): Promise<void> {
     this.owed.push(...steps);
@@ -1774,12 +1791,7 @@ export class FileLedger implements Ledger {
       await this.closeActivePiece();
       return;
     }
-    let bytes = 0;
-    try {
-      bytes = statSync(this.decisionsPath).size;
-    } catch {
-      bytes = 0;
-    }
+    const bytes = statSync(this.decisionsPath, { throwIfNoEntry: false })?.size ?? 0;
     if (bytes >= this.pieceMaxBytes) await this.closeActivePiece();
   }
 
@@ -1793,9 +1805,17 @@ export class FileLedger implements Ledger {
     return existing?.token === this.token;
   }
 
+  private knownToOwnLock(): boolean {
+    try {
+      return this.ownsLock();
+    } catch {
+      return false;
+    }
+  }
+
   /** Lock file on disk, not a process counter. */
   lockStatus(): "held" | "free" {
-    return this.ownsLock() ? "held" : "free";
+    return this.knownToOwnLock() ? "held" : "free";
   }
 
   /**
@@ -1851,6 +1871,10 @@ export class FileLedger implements Ledger {
     this.lost = true;
   }
 
+  private assertNotLost(): void {
+    if (this.lost) throw new Error("ledger-lost-lock");
+  }
+
   /** A ledger taken with `hold` is not read until `load`: its caches are empty, so nothing may use them. */
   private assertLoaded(): void {
     if (!this.loaded) throw new Error("ledger-not-loaded");
@@ -1861,11 +1885,10 @@ export class FileLedger implements Ledger {
     this.assertLockHeld();
   }
 
+  /** A lock that is gone or another's is lost for good. One that cannot be read fails this write and no other. */
   private assertLockHeld(): void {
-    if (this.lost || !this.ownsLock()) {
-      this.markLost();
-      throw new Error("ledger-lost-lock");
-    }
+    if (!this.lost && !this.ownsLock()) this.markLost();
+    this.assertNotLost();
   }
 
   /** Re-check the lock immediately before a write this ledger did not queue itself. */
@@ -1874,7 +1897,12 @@ export class FileLedger implements Ledger {
   }
 
   private lockedError(): Error {
-    const existing = readLock(this.lockPath);
+    let existing: ReturnType<typeof readLock> = null;
+    try {
+      existing = readLock(this.lockPath);
+    } catch {
+      // there is one, and that is what this error says
+    }
     const pid = existing?.pid ?? "unknown";
     if (existing && lockState(this.lockPath, existing) === "stale") {
       return new Error(`ledger-locked-stale:${pid}\nrun: verax unlock ${this.dir}`);
@@ -1996,7 +2024,7 @@ export class FileLedger implements Ledger {
         this.quiesce ? this.quiesce.drain() : Promise.resolve(),
       ]);
       // Last in the queue, so it also waits for every row already accepted.
-      await this.q.enqueue(() => this.payOwed()).catch(() => undefined);
+      await this.q.enqueue(() => this.payOwed()).catch((err: unknown) => this.sayUnwritten(err));
     } finally {
       try {
         // A log created while the drain was already running was not in the set above.
@@ -2023,7 +2051,7 @@ export class FileLedger implements Ledger {
     this.released = true;
     this.closed = true;
     this.stopLockBeat();
-    if (!this.ownsLock()) {
+    if (!this.knownToOwnLock()) {
       this.lost = true;
       return;
     }
@@ -2265,10 +2293,7 @@ export class FileLedger implements Ledger {
 
   async appendEffect(row: EffectRow, witnessClass: WitnessClass = DEFAULT_WITNESS, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void> {
     this.assertAccepting();
-    return this.q.enqueue(async () => {
-      this.assertOwned();
-      return this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt);
-    });
+    return this.q.enqueue(() => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt));
   }
 
   private async appendEffectUnlocked(
@@ -2277,7 +2302,9 @@ export class FileLedger implements Ledger {
     resultHash?: string,
     externalReceipt?: SignedEffectExtract,
   ): Promise<void> {
-    this.assertOwned();
+    // Not whether the lock can be read now: a row that meets one that cannot is owed, see `landEffect`.
+    this.assertLoaded();
+    this.assertNotLost();
     const isPrimary = row.effectClass !== "duplicate-effect";
     if (isPrimary && this.hasEffect(row.ref)) {
       const dup = lineOf(

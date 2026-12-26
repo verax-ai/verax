@@ -1281,7 +1281,11 @@ export async function openDownstream(
           const reason = thirdPartyReceiptRejection(receipt, spec.effectKeyPem, ref, name,
             sha256Canonical(effectDescriptor(name, call.arguments)));
           if (reason) process.stderr.write(`verax-body: third-party receipt rejected: ${terminalText(reason)}\n`);
-          else result.effectReceipt = receipt as SignedEffectExtract;
+          else {
+            // The rest of what came is nobody's signed word, and can be made so that no ledger can write the row.
+            const { body, signature } = receipt as SignedEffectExtract;
+            result.effectReceipt = { body, signature: Buffer.from(signature, "base64").toString("base64"), publicKeyPem: spec.effectKeyPem };
+          }
         }
         return result;
       },

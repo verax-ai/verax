@@ -140,7 +140,20 @@ for (const variant of ["valid", "missing", "independence", "issuer", "wrong-key"
   });
 }
 
-type Variant = "valid" | "wrong-key" | "wrong-ref" | "wrong-class" | "wrong-hash" | "two-rows" | "wrong-start" | "wrong-end" | "wrong-decider" | "missing" | "malformed";
+/** A receipt that verifies, and what else its sender can put beside what it signed. */
+const ODD = {
+  "a member nested too deep to be written": (ex: SignedEffectExtract) => {
+    let deep: unknown = 1;
+    for (let i = 0; i < 3000; i += 1) deep = [deep];
+    return { ...ex, note: deep };
+  },
+  "half of a character": (ex: SignedEffectExtract) => ({ ...ex, note: "\ud800" }),
+  "a long text": (ex: SignedEffectExtract) => ({ ...ex, note: "n".repeat(100_000) }),
+  "blanks in its signature": (ex: SignedEffectExtract) => ({ ...ex, signature: " ".repeat(100_000) + ex.signature }),
+  "text before its key": (ex: SignedEffectExtract) => ({ ...ex, publicKeyPem: `note\n${ex.publicKeyPem}` }),
+} as const;
+type Odd = keyof typeof ODD;
+type Variant = Odd | "long-channel" | "long-actor" | "signature-bytes" | "valid" | "wrong-key" | "wrong-ref" | "wrong-class" | "wrong-hash" | "two-rows" | "wrong-start" | "wrong-end" | "wrong-decider" | "missing" | "malformed";
 async function downstream(variant: Variant, fn: (ctx: { services: ReturnType<typeof createBodyServices>; ex: () => SignedEffectExtract | undefined; meta: () => unknown; dir: string }) => Promise<void>) {
   let ex: SignedEffectExtract | undefined;
   let meta: unknown;
@@ -162,8 +175,13 @@ async function downstream(variant: Variant, fn: (ctx: { services: ReturnType<typ
         if (variant === "wrong-start") b.windowStartMs = 99;
         if (variant === "wrong-end") b.windowEndMs = 102;
         if (variant === "wrong-decider") b.deciderId = "another-proxy";
+        if (variant === "long-channel") b.channelId = "c".repeat(4_096);
+        if (variant === "long-actor") b.effects[0]!.actor = "a".repeat(4_096);
       });
-      return { ...normal, ...(variant === "missing" ? {} : { _meta: { "io.cedulon/effect-extract": variant === "malformed" ? { body: null } : ex } }) };
+      const sent = variant in ODD ? ODD[variant as Odd](ex)
+        : variant === "signature-bytes" ? { ...ex, signature: [...Buffer.from(ex.signature, "base64")] }
+        : variant === "malformed" ? { body: null } : ex;
+      return { ...normal, ...(variant === "missing" ? {} : { _meta: { "io.cedulon/effect-extract": sent } }) };
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
@@ -252,7 +270,19 @@ test("downstream receipt survives body, file ledger and repeatable CLI pins", as
       "a duplicate-refusal path must not authenticate third-party rows under body keys");
   });
 });
-for (const variant of ["wrong-key", "wrong-ref", "wrong-class", "wrong-hash", "two-rows", "wrong-start", "wrong-end", "wrong-decider", "missing", "malformed"] as const) {
+for (const variant of Object.keys(ODD) as Odd[]) {
+  test(`a receipt with ${variant} is kept without it`, async () => {
+    await downstream(variant, async ({ services, ex, dir }) => {
+      assert.deepEqual(await services.proxy.call(call, principal), normal);
+      const stored = (await services.ledger.effects())[0]!;
+      assert.equal(stored.witnessClass, "third-party");
+      assert.deepEqual(stored.receipt, ex());
+      const read = await verifyLedger(dir, { publicKeyPem: RECORD_SIGNER.publicKeyPem, thirdPartyPublicKeyPems: [keys.publicKeyPem] });
+      assert.deepEqual([read.effectsBound, read.problems], [1, []]);
+    });
+  });
+}
+for (const variant of ["long-channel", "long-actor", "signature-bytes", "wrong-key", "wrong-ref", "wrong-class", "wrong-hash", "two-rows", "wrong-start", "wrong-end", "wrong-decider", "missing", "malformed"] as const) {
   test(`adapter rejects ${variant} with one stderr line and self fallback`, async () => {
     await downstream(variant, async ({ services }) => {
       const lines: string[] = [];

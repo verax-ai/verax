@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { OPERATOR_REMOVED_DIR, operatorRemovalMark, type LedgerMoment } from "@verax-ai/proxy";
+import { OPERATOR_REMOVED_DIR, operatorRemovalMark, whenLetGo, type LedgerMoment } from "@verax-ai/proxy";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import { isFor, type Audience } from "./operator-audience.ts";
@@ -26,10 +26,21 @@ export function credentialsPath(stateDir: string): string {
   return join(stateDir, CREDENTIALS_FILE);
 }
 
+const readText = (path: string): string => whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
+
+/** For a reader who asks whom to let in: a file that cannot be read has no rows. */
 export function readCredentialsAt(path: string, cut?: LedgerMoment): StoredCredential[] {
-  if (!(cut ? cut.exists(path) : existsSync(path))) return [];
+  if (cut && !cut.exists(path)) return [];
   try {
-    const row = JSON.parse(cut ? cut.text(path) : readFileSync(path, "utf8")) as Partial<CredentialStore>;
+    return rowsIn(cut ? cut.text(path) : readText(path));
+  } catch {
+    return [];
+  }
+}
+
+function rowsIn(text: string): StoredCredential[] {
+  try {
+    const row = JSON.parse(text) as Partial<CredentialStore>;
     if (!Array.isArray(row.credentials)) return [];
     return row.credentials.filter(
       (c): c is StoredCredential =>
@@ -73,9 +84,21 @@ export function readRemoved(stateDir: string): Removed | null {
   return { has: (id) => marks.has(operatorRemovalMark(id)) };
 }
 
-/** Every row in the file, the removed among them: for rewriting the file, and for asking whether an id was ever enrolled. */
+/**
+ * Every row in the file, the removed among them: for rewriting the file, and
+ * for asking whether an id was ever enrolled. Throws when the file is there
+ * and cannot be read. Taken for an empty one it would be written over, and
+ * with it would go the keys that approvals in the ledger were signed by.
+ */
 function everyCredential(stateDir: string): StoredCredential[] {
-  return readCredentialsAt(credentialsPath(stateDir));
+  let text: string;
+  try {
+    text = readText(credentialsPath(stateDir));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  return rowsIn(text);
 }
 
 /**
@@ -87,12 +110,12 @@ function everyCredential(stateDir: string): StoredCredential[] {
 export function readCredentials(stateDir: string, audience?: Audience): StoredCredential[] {
   const removed = readRemoved(stateDir);
   if (!removed) return [];
-  return everyCredential(stateDir).filter((c) => !removed.has(c.id) && isFor(c, audience));
+  return readCredentialsAt(credentialsPath(stateDir)).filter((c) => !removed.has(c.id) && isFor(c, audience));
 }
 
 /** Passkeys are enrolled here, and none of them, removed ones counted, was enrolled at this listener. */
 export function enrolledElsewhereOnly(stateDir: string, audience?: Audience): boolean {
-  const rows = everyCredential(stateDir);
+  const rows = readCredentialsAt(credentialsPath(stateDir));
   return rows.length > 0 && !rows.some((c) => isFor(c, audience));
 }
 
@@ -105,10 +128,15 @@ export function everEnrolled(stateDir: string, id: string): boolean {
  * The file is written only when an operator enrolls, so its presence is the
  * answer. Asking whether it parses would read a truncated or mistyped file as
  * "no operator" and reopen the passkey-less flow; the issuer stays closed
- * instead, and a fresh enrollment replaces the file.
+ * instead, and a fresh enrollment replaces the file. So it does when the disk
+ * cannot say whether the file is there.
  */
 export function hasRegisteredOperator(stateDir: string): boolean {
-  return existsSync(credentialsPath(stateDir));
+  try {
+    return statSync(credentialsPath(stateDir), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
 }
 
 export function findCredential(stateDir: string, id: string, audience?: Audience): StoredCredential | null {
@@ -134,12 +162,10 @@ export function saveCredential(stateDir: string, credential: StoredCredential): 
  * whom to let in wants, and not what someone reading a list wants to be told.
  */
 export function credentialsReadable(stateDir: string): boolean {
-  const path = credentialsPath(stateDir);
-  if (!existsSync(path)) return true;
   try {
-    return Array.isArray((JSON.parse(readFileSync(path, "utf8")) as Partial<CredentialStore>).credentials);
-  } catch {
-    return false;
+    return Array.isArray((JSON.parse(readText(credentialsPath(stateDir))) as Partial<CredentialStore>).credentials);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT";
   }
 }
 

@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+import { terminalText } from "./policy.ts";
+
 /**
  * Process-wide halt gate. The on-disk switch is `<stateDir>/halted`. The
  * process flag is only for a halt whose file could not be written; once the
@@ -30,9 +32,15 @@ export function haltSwitchPath(stateDir: string): string {
   return join(stateDir, HALT_SWITCH);
 }
 
+/** Throws when the disk cannot say whether the switch is there. */
+function switchIsThere(stateDir: string): boolean {
+  return statSync(haltSwitchPath(stateDir), { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
+/** The switch is seen to be there. */
 export function isHaltedSwitchFile(stateDir: string): boolean {
   try {
-    return statSync(haltSwitchPath(stateDir)).isFile();
+    return switchIsThere(stateDir);
   } catch {
     return false;
   }
@@ -69,7 +77,24 @@ export function persistHaltedSwitch(stateDir: string): boolean {
   }
 }
 
+/** The directories whose switch could not be looked at the last time, so that stderr says it once. */
+const unseen = new Set<string>();
+
+/** A switch that cannot be looked at may be there, and stops the proxy until it can. */
 export function isProxyHalted(stateDir: string): boolean {
   persistHaltedSwitch(stateDir);
-  return isHaltedSwitchFile(stateDir) || isProcessHalted(stateDir);
+  if (isProcessHalted(stateDir)) return true;
+  const key = keyOf(stateDir);
+  try {
+    const there = switchIsThere(stateDir);
+    unseen.delete(key);
+    return there;
+  } catch (err) {
+    if (!unseen.has(key)) {
+      const code = (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
+      process.stderr.write(`verax-proxy: ${terminalText(haltSwitchPath(stateDir))} cannot be looked at (${terminalText(code)}): no tool runs until it can\n`);
+    }
+    unseen.add(key);
+    return true;
+  }
 }

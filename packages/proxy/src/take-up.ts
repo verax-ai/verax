@@ -37,10 +37,12 @@ export async function recordTakeUp(opts: {
   ref: string;
   principal: DecisionInputs["principal"];
   takeUp: TakeUpInput;
+  /** The token whose session gets what the tool reads, when that is untrusted. */
+  session?: string | undefined;
   timestampMs: number;
 }): Promise<void> {
-  const { inputsLog, policyHash, profile, ref, takeUp, timestampMs } = opts;
-  const inputs: DecisionInputs = { principal: opts.principal, inputs: [], takeUp };
+  const { inputsLog, policyHash, profile, ref, session, takeUp, timestampMs } = opts;
+  const inputs: DecisionInputs = { principal: opts.principal, inputs: [], ...(session === undefined ? {} : { session }), takeUp };
   const inputsHash = profile.digest(inputs);
   const requestHash = profile.digest(takeUp);
   await opts.ledger.appendDecisionChained(profile, { ref, inputs, inputsHash, inputsLog }, () => ({

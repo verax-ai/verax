@@ -5,7 +5,8 @@
 // and `verify` named it for good. The row of a call that ran is owed the same
 // way: the tool cannot be made not to have run.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -69,9 +70,9 @@ const POLICY = loadPolicy({
 });
 const PAYMENT = { amountMinor: 1_000, currency: "TRY", payee: "shop", reference: "r", _ref: "pay" };
 
-function world(pieceMaxRows = 100, inner?: () => never) {
+function world(pieceMaxRows = 100, inner?: () => never, pieceMaxBytes?: number) {
   const dir = mkdtempSync(join(tmpdir(), "verax-owed-"));
-  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows });
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows, ...(pieceMaxBytes === undefined ? {} : { pieceMaxBytes }) });
   let at = 1_700_000_000_000;
   let nonce = 0;
   const ran: unknown[] = [];
@@ -273,6 +274,37 @@ describe("a disk that refuses what follows a row", () => {
   });
 });
 
+describe("a full piece whose size cannot be read", () => {
+  it("closes before the next decision, at whichever look the size is not told", async () => {
+    /** Makes three calls. At the second, the `at`-th look at the open file of the decisions fails. */
+    const pieces = async (at: number): Promise<[pieces: number, looks: number]> => {
+      const w = world(100, undefined, 1);
+      await w.get("first");
+      const open = fs as { statSync: unknown };
+      const real = fs.statSync;
+      let looks = 0;
+      open.statSync = (path: unknown, ...rest: unknown[]) => {
+        if (String(path).endsWith("decisions.jsonl") && looks++ === at) throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+        return (real as (...args: unknown[]) => unknown)(path, ...rest);
+      };
+      syncBuiltinESMExports();
+      try {
+        await w.get("second").catch(() => undefined);
+      } finally {
+        open.statSync = real;
+        syncBuiltinESMExports();
+      }
+      assert.equal(await w.get("third"), "done", `look ${at}`);
+      const { decisions, pieces: count } = w.ledger.counts()!;
+      await w.sound();
+      return [count - decisions, looks];
+    };
+    const [whole, looks] = await pieces(-1);
+    assert.ok(looks > 1, `${looks}`);
+    for (let at = 0; at < looks; at += 1) assert.equal((await pieces(at))[0], whole, `look ${at}`);
+  });
+});
+
 describe("a disk that refuses the row of a call that ran", () => {
   it("has the row before anything else is recorded, and runs no other tool until then", async () => {
     const w = world();
@@ -291,6 +323,24 @@ describe("a disk that refuses the row of a call that ran", () => {
     assert.equal(await w.get("second"), "allowed:second");
     assert.deepEqual(w.ran, ["first", "second", "third"]);
     await w.sound();
+  });
+
+  it("names the calls whose row the ledger could not write to its end, and lets the lock go", async () => {
+    const w = world();
+    await w.get("first");
+    failing(EFFECTS);
+    assert.equal(await w.get("second"), "effect-unrecorded:second");
+    const said: string[] = [];
+    const write = process.stderr.write;
+    process.stderr.write = ((text: string) => said.push(text) > 0) as typeof process.stderr.write;
+    try {
+      await w.ledger.close();
+    } finally {
+      process.stderr.write = write;
+      healed();
+    }
+    assert.deepEqual(said, ["verax-ledger: closed without the effect row of 1 call(s), which could not be written (EIO): second\n"]);
+    assert.equal(existsSync(join(w.dir, "ledger.lock")), false);
   });
 
   it("has the row when the ledger closes", async () => {

@@ -37,8 +37,8 @@ const PINNED_WRITER_SITES = [
   "packages/proxy/src/proxy.ts:429",
   "packages/proxy/src/proxy.ts:439",
   "packages/proxy/src/revoke-sync.ts:214",
-  "packages/proxy/src/session-taint.ts:336",
-  "packages/proxy/src/take-up.ts:46",
+  "packages/proxy/src/session-taint.ts:349",
+  "packages/proxy/src/take-up.ts:48",
 ] as const;
 
 const PINNED_MENTIONS: readonly PinnedMention[] = [
@@ -57,16 +57,16 @@ const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/proxy/src/ledger.ts", line: 792, enclosing: "inOneTurn", kind: "forwarding" },
   { file: "packages/proxy/src/ledger.ts", line: 859, enclosing: "MemoryLedger.appendDecisionChained", kind: "ledger" },
   { file: "packages/proxy/src/ledger.ts", line: 895, enclosing: "MemoryLedger.exclusive", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 2047, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 2113, enclosing: "FileLedger.exclusive", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 2075, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 2141, enclosing: "FileLedger.exclusive", kind: "ledger" },
   { file: "packages/proxy/src/operator-removal-sync.ts", line: 187, enclosing: "writeRemoval", kind: "writer" },
   { file: "packages/proxy/src/proxy.ts", line: 429, enclosing: "writeRecord", kind: "writer" },
   { file: "packages/proxy/src/proxy.ts", line: 439, enclosing: "writeRecord", kind: "writer" },
   { file: "packages/proxy/src/proxy.ts", line: 932, enclosing: "syncControlRecords", kind: "declaration" },
   { file: "packages/proxy/src/proxy.ts", line: 932, enclosing: "syncControlRecords", kind: "forwarding" },
   { file: "packages/proxy/src/revoke-sync.ts", line: 214, enclosing: "writeRevoke", kind: "writer" },
-  { file: "packages/proxy/src/session-taint.ts", line: 336, enclosing: "applyTaintClearFile", kind: "writer" },
-  { file: "packages/proxy/src/take-up.ts", line: 46, enclosing: "recordTakeUp", kind: "writer" },
+  { file: "packages/proxy/src/session-taint.ts", line: 349, enclosing: "applyTaintClearFile", kind: "writer" },
+  { file: "packages/proxy/src/take-up.ts", line: 48, enclosing: "recordTakeUp", kind: "writer" },
   { file: "packages/proxy/src/types.ts", line: 197, enclosing: "Ledger", kind: "declaration" },
 ];
 

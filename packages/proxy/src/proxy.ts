@@ -1741,6 +1741,7 @@ export function createProxy(deps: ProxyDeps) {
                     ref: deps.nonce(),
                     principal: principalInputs(principal),
                     takeUp: takeUpOf(allow.ref),
+                    session: taintMark?.jti,
                     timestampMs,
                   }),
                 );

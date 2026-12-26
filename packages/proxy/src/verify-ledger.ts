@@ -2731,9 +2731,9 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
       : null,
   );
 
+  const unused = new Set(unbound.unused);
   const allowExpectsRow = attested.some(
-    ({ claims: { decision, ref } }) =>
-      decision === "allow" && typeof ref === "string" && !resultMeta.has(ref) && !unbound.unused.includes(ref),
+    ({ claims: { decision, ref } }) => decision === "allow" && typeof ref === "string" && !resultMeta.has(ref) && !unused.has(ref),
   );
   const complete = completenessOf(allowExpectsRow);
   const scopeMatters = allowExpectsRow || effectRows.some((row) => row.receipt !== undefined);

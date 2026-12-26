@@ -8,6 +8,7 @@ import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { appendLine } from "./append-line.ts";
 import { inputsMatchingHash, readInputsIndex } from "./inputs.ts";
+import { isTakeUp } from "./take-up.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
 import { tenantKey } from "./tenant.ts";
@@ -218,6 +219,10 @@ export const taintReplayHooks: { afterRead: ((memory: TaintMemory) => void) | nu
  * decision with no effect is not a completed read and is not a completed
  * clear. The source stays the first completed return until the clear.
  *
+ * The session that is tainted is the one that got the result. For a call an
+ * operator approved it need not be the one that asked: it is on the effect
+ * row, or, when the tool server signed that row, in the record of the take-up.
+ *
  * The replay is built into fresh maps and then merged. A session the
  * snapshot has keeps the ledger's source, because that is the first
  * return. A live entry the snapshot does not have stays: it is newer
@@ -235,10 +240,21 @@ export async function loadTaintFromLedger(opts: {
   const index = await readInputsIndex(opts.inputsLog);
   taintReplayHooks.afterRead?.(opts.memory);
   const replay = createTaintMemory();
+  const inputsOf = async (rec: (typeof decisions)[number], ref: string): Promise<DecisionInputs | null> => {
+    const { inputsHash } = rec.claims;
+    if (typeof inputsHash !== "string") return null;
+    return index ? (index.get(`${inputsHash}:${ref}`) ?? null) : inputsMatchingHash(opts.inputsLog, ref, inputsHash);
+  };
   const byRef = new Map<string, typeof decisions>();
+  const takenBy = new Map<string, NonNullable<ReturnType<typeof storedSession>>>();
   for (const rec of decisions) {
     const ref = rec.claims.ref;
     if (typeof ref !== "string") continue;
+    if (isTakeUp(rec.claims)) {
+      const inputs = await inputsOf(rec, ref);
+      const by = inputs ? storedSession(inputs) : null;
+      if (by && inputs?.takeUp) takenBy.set(inputs.takeUp.allow, by);
+    }
     const list = byRef.get(ref);
     if (list) list.push(rec);
     else byRef.set(ref, [rec]);
@@ -254,10 +270,7 @@ export async function loadTaintFromLedger(opts: {
     const recs = byRef.get(ref);
     if (!recs) continue;
     for (const rec of recs) {
-      if (typeof rec.claims.inputsHash !== "string") continue;
-      const inputs = index
-        ? (index.get(`${rec.claims.inputsHash}:${ref}`) ?? null)
-        : await inputsMatchingHash(opts.inputsLog, ref, rec.claims.inputsHash);
+      const inputs = await inputsOf(rec, ref);
       if (!inputs) continue;
       if (inputs.taintClear && rec.claims.reasonCode === TAINT_CLEAR_REASON && effectClass === CONTROL_EFFECT) {
         noteTaintClear(replay, inputs.taintClear.session);
@@ -272,7 +285,7 @@ export async function loadTaintFromLedger(opts: {
         receiving.sessionId !== ""
           ? { id: receiving.sessionId, jti: receiving.jti }
           : null;
-      const stored = fromEffect ?? storedSession(inputs);
+      const stored = fromEffect ?? takenBy.get(ref) ?? storedSession(inputs);
       const subject = rec.claims.subject;
       if (
         stored &&

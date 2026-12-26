@@ -38,7 +38,7 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "approval-taken-up",
-    writers: ["packages/proxy/src/take-up.ts:46"],
+    writers: ["packages/proxy/src/take-up.ts:48"],
     hasResultOf: false,
   },
   {
@@ -58,7 +58,7 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "taint-clear-decision",
-    writers: ["packages/proxy/src/session-taint.ts:336"],
+    writers: ["packages/proxy/src/session-taint.ts:349"],
     hasResultOf: false,
   },
 ];

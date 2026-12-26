@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { revokedIdOf } from "@verax-ai/proxy";
+import { revokedIdOf, whenLetGo } from "@verax-ai/proxy";
 
 /**
  * `revoked`: this jti is on a line that was read.
@@ -13,17 +13,16 @@ export type RevocationRefusal = "revoked" | "revocation-unreadable";
 
 export function revocationRefusal(stateDir: string, jti: string): RevocationRefusal | null {
   const path = join(stateDir, "revoked-jti.jsonl");
-  if (!existsSync(path)) return null;
   let revoked = false;
   try {
-    for (const line of readFileSync(path, "utf8").split("\n")) {
+    for (const line of whenLetGo(`read ${path}`, () => readFileSync(path, "utf8")).split("\n")) {
       if (line.trim() === "") continue;
       const named = revokedIdOf(line);
       if (named === null) return "revocation-unreadable";
       if (named === jti) revoked = true;
     }
-  } catch {
-    return "revocation-unreadable";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : "revocation-unreadable";
   }
   return revoked ? "revoked" : null;
 }
