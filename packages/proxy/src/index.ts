@@ -16,7 +16,7 @@ export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText,
 export type { PolicyParseOptions } from "./policy.ts";
 export { appendLine } from "./append-line.ts";
 export { laterWhenLetGo, whenLetGo } from "./file-in-use.ts";
-export { FileLedger, MemoryLedger, readLedgerTail, settleTail, lockHolderAlive, lockState, lockBeatOf, assertLedgerOpen } from "./ledger.ts";
+export { appendDurable, FileLedger, isUnsettled, MemoryLedger, readLedgerTail, requireSettled, settleTail, lockHolderAlive, lockState, lockBeatOf, assertLedgerOpen } from "./ledger.ts";
 export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 // One reader for ledger lines, so the body's readers leave out a line with a
 // repeated member name the same way the proxy's do, and count it.

@@ -468,6 +468,14 @@ function previewSettledIndex(buf: Buffer): Buffer {
 /** Files that end in a line that could not be finished and not be taken out. Opening the ledger settles them. */
 const unsettledFiles = new Set<string>();
 
+/** True when a line that was refused may stand at the end of this file all the same. */
+export const isUnsettled = (path: string): boolean => unsettledFiles.has(path);
+
+/** Nothing is written behind such a line. */
+export function requireSettled(path: string): void {
+  if (isUnsettled(path)) throw new Error(LEDGER_UNSETTLED);
+}
+
 /** Something this ledger has to write, and what has to be written after it. */
 type Step = () => Promise<Step[] | void> | Step[] | void;
 
@@ -493,7 +501,7 @@ export type AppendOpts = {
  * it for reading only, as `copy` does.
  */
 export async function appendDurable(path: string, line: string, opts: AppendOpts = {}): Promise<void> {
-  if (unsettledFiles.has(path)) throw new Error(LEDGER_UNSETTLED);
+  requireSettled(path);
   const fh = await laterWhenLetGo(() => ledgerFs.open(path, "a"));
   try {
     const size = statSync(path).size;

@@ -1123,7 +1123,7 @@ function dropLegacyOwner(file: string): void {
 }
 
 function reasonOf(err: unknown): string {
-  return terminalText(err instanceof Error ? err.message : String(err));
+  return err instanceof Error ? err.message : String(err);
 }
 
 function noteLegacyLiveDrain(dir: string, name: string): void {
@@ -1237,7 +1237,7 @@ export async function drainApprovalCommands(
           });
         } catch (err) {
           if (err instanceof DrainLockLost) return;
-          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${reasonOf(err)}\n`);
+          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(reasonOf(err))}\n`);
         }
       };
       let text: string;
@@ -1260,7 +1260,7 @@ export async function drainApprovalCommands(
           keptAt = existsSync(file) ? file : listed;
         }
         process.stderr.write(
-          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${reasonOf(err)}\n`,
+          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(reasonOf(err))}\n`,
         );
         continue;
       }
@@ -1291,7 +1291,7 @@ export async function drainApprovalCommands(
             );
           }
           const cmd = JSON.parse(line) as ApprovalCommand;
-          if (typeof cmd?.ref === "string") name = terminalText(cmd.ref);
+          if (typeof cmd?.ref === "string") name = cmd.ref;
           requireDrainLock(ledger, dir);
           const outcome =
             cmd !== null &&
@@ -1314,7 +1314,7 @@ export async function drainApprovalCommands(
             appendLine(donePath, recorded);
           } catch (err) {
             // The command has had its effect. Kept among the failed ones it would be given once more.
-            process.stderr.write(`verax-drain: ${name} is done, but approval-commands.applied.jsonl could not be written: ${reasonOf(err)}\n`);
+            process.stderr.write(`verax-drain: ${terminalText(name)} is done, but approval-commands.applied.jsonl could not be written: ${terminalText(reasonOf(err))}\n`);
           }
           if (refused) {
             process.stderr.write(`verax-drain: ${terminalText(cmd.ref)} ${terminalText(outcome.reason)}\n`);
@@ -1328,7 +1328,7 @@ export async function drainApprovalCommands(
           try {
             requireDrainLock(ledger, dir);
             appendLine(poisonPath, JSON.stringify({ line, error, atMs: Date.now() }));
-            process.stderr.write(`verax-drain: ${name} was not applied and is kept in approval-commands.poison.jsonl: ${reasonOf(err)}\n`);
+            process.stderr.write(`verax-drain: ${terminalText(name)} was not applied and is kept in approval-commands.poison.jsonl: ${terminalText(reasonOf(err))}\n`);
           } catch (poisonErr) {
             if (isLostLockError(poisonErr) || !drainHoldsLock(ledger, dir)) {
               stopped = true;

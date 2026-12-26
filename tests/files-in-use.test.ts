@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import fs, { copyFileSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -159,14 +159,21 @@ describe("a body that can open no more files", () => {
 });
 
 describe("a file that is never let go", () => {
-  it("fails the call that puts an item, and leaves nothing half made beside it", async () => {
+  it("does not undo an item that is safe, and keeps it readable under the name its object waited with", async () => {
     const dir = stateDir();
     const store = memory(dir);
+    const { tenantKey } = item("n1");
+    const waiting = (): string[] => readdirSync(dir, { recursive: true }).map(String).filter((name) => name.endsWith(".tmp"));
     await store.put(item("n1"));
-    await assert.rejects(whileHeld(Infinity, () => store.put(item("n1"))), /^Error: E[A-Z]+: rename/);
-    const left = readdirSync(dir, { recursive: true }).filter((name) => String(name).endsWith(".tmp"));
-    assert.deepEqual(left, []);
-    assert.equal(store.lookup(item("n1").tenantKey, "n1")?.revision, 1);
+    const old = store.lookup(tenantKey, "n1")!.objectPath;
+    assert.equal((await whileHeld(Infinity, () => store.put(item("n1")))).ok, true);
+    const { objectPath, revision } = store.lookup(tenantKey, "n1")!;
+    assert.equal(revision, 2);
+    assert.deepEqual(waiting(), [join(`${objectPath}.tmp`)]);
+    assert.ok(!existsSync(join(dir, old)));
+    for (const reader of [store, memory(dir)]) assert.equal(reader.verifiedRead(tenantKey, "n1").kind, "ok");
+    assert.equal((await store.put(item("n1"))).ok, true);
+    assert.deepEqual(waiting(), []);
   });
 
   it("holds an older revision, and the call that put the new one still answers that it is safe", async () => {

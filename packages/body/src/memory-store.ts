@@ -12,7 +12,6 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  rmSync,
   statSync,
   writeFileSync,
   writeSync,
@@ -20,16 +19,9 @@ import {
 import { chmod, mkdir, open, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
-import { repeatedMemberDocument, repeatedMemberLine, whenLetGo } from "@verax-ai/proxy";
-import { onceLetGo, renameLaterWhenLetGo, renameWhenLetGo } from "./atomic-write.ts";
+import { appendDurable, isUnsettled, laterWhenLetGo, repeatedMemberDocument, repeatedMemberLine, requireSettled, settleTail, terminalText, whenLetGo } from "@verax-ai/proxy";
+import { renameLaterWhenLetGo, renameWhenLetGo } from "./atomic-write.ts";
 import { canonicalizeDirPath, resolveHeadDir } from "./keys.ts";
-
-class UncertainAppendError extends Error {
-  constructor() {
-    super("memory-append-uncertain");
-    this.name = "UncertainAppendError";
-  }
-}
 
 /** A memory line or memory JSON file repeated a member name. The message is the error name. */
 export class MemoryRepeatedMemberError extends Error {
@@ -461,18 +453,23 @@ async function mkdirDurable(dir: string): Promise<void> {
   await fsyncDir(current);
 }
 
+/** `wx`: a name that somebody planted is not followed. */
+async function writeNewFile(path: string, payload: string): Promise<void> {
+  const fh = await open(path, "wx", 0o600);
+  try {
+    await fh.writeFile(payload, "utf8");
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
 async function writeFileDurable(finalPath: string, payload: string): Promise<void> {
   const dir = dirname(finalPath);
   await mkdirDurable(dir);
   const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
-    const fh = await open(tmp, "w", 0o600);
-    try {
-      await fh.writeFile(payload, "utf8");
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
+    await writeNewFile(tmp, payload);
     await renameLaterWhenLetGo(tmp, finalPath);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => undefined);
@@ -596,32 +593,20 @@ function readVerifiedHead(
   }
 }
 
-async function appendLineDurable(path: string, line: string): Promise<void> {
-  const existed = existsSync(path);
-  const fh = await open(path, "a", 0o600);
-  let writeStarted = false;
-  let firstErr: unknown;
-  try {
-    writeStarted = true;
-    await fh.writeFile(line, "utf8");
-    await fh.sync();
-  } catch (err) {
-    firstErr = err;
-  }
-  try {
-    await fh.close();
-  } catch (err) {
-    firstErr ??= err;
-  }
-  if (writeStarted && firstErr) throw new UncertainAppendError();
-  if (firstErr) throw firstErr;
-  if (!existed) {
-    try {
-      await fsyncDir(dirname(path));
-    } catch {
-      throw new UncertainAppendError();
-    }
-  }
+/**
+ * Until its commit is safe an object has a name that nobody takes for an object. A put that ends before that, with the
+ * body or by itself, then leaves nothing that looks planted. The object gets its own name behind the commit. It is read
+ * under either: a commit is only made for an object that is safe.
+ */
+const waitingName = (path: string): string => `${path}.tmp`;
+const objectFile = (path: string): string => (!existsSync(path) && existsSync(waitingName(path)) ? waitingName(path) : path);
+
+async function writeWaiting(path: string, payload: string): Promise<void> {
+  await mkdirDurable(dirname(path));
+  // Left by a put that ended before its commit.
+  await rm(path, { force: true });
+  await writeNewFile(path, payload);
+  await fsyncDir(dirname(path));
 }
 
 /** The bytes behind the last newline. `whole` is false when they are no JSON object: the write of that line was cut. */
@@ -774,6 +759,8 @@ export class MemoryStore {
   private chainLink: string | null = null;
   /** `lastHash` of the signed head at `lastSeq`, under the schema that head was signed with. */
   private headHash: string | null = null;
+  /** The last commit is safe, and the signed head on the disk does not name it yet. */
+  private headIsBehind = false;
   private writesClosed = false;
 
   constructor(opts: {
@@ -808,15 +795,18 @@ export class MemoryStore {
     return this.writesClosed;
   }
 
-  private async persistHead(seq: number, lastHash: string | null): Promise<void> {
+  /** Before every commit, so the head is one commit behind at most, as after a crash. */
+  private async bringHeadUp(): Promise<void> {
+    if (!this.headIsBehind) return;
     const payload: MemoryHeadPayload = {
       v: 1,
       stateDirHash: memoryStateDirHash(this.stateDir),
-      seq,
-      lastHash,
+      seq: this.lastSeq,
+      lastHash: this.headHash,
       ts: Date.now(),
     };
     await writeFileDurable(memoryHeadPath(this.stateDir, this.headDir), encodeHeadLine(payload, this.privateKeyPem));
+    this.headIsBehind = false;
   }
 
   rememberDecisionSnapshot(_tenantKey: string, _object: MemoryObject): void {}
@@ -885,7 +875,7 @@ export class MemoryStore {
       if (path === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
       let raw: string;
       try {
-        raw = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
+        raw = whenLetGo(`read ${path}`, () => readFileSync(objectFile(path), "utf8"));
       } catch (err) {
         const { code } = err as NodeJS.ErrnoException;
         if (code === "ENOENT") return { kind: "integrity", reason: "memory-integrity-missing" };
@@ -969,9 +959,20 @@ export class MemoryStore {
       if (used + Buffer.byteLength(payload) > opts.quotaBytes) {
         return { ok: false as const, error: "memory-quota" as const };
       }
-      await writeFileDurable(abs, payload);
-      await withLock(commitLock, this.stateDir, async () => {
-        if (this.historyUnavailable) return;
+      const waiting = waitingName(abs);
+      const commits = join(this.stateDir, MEMORY_COMMITS_FILE);
+      // The commit of an earlier put may be on the disk although that put failed. The object it names stays as it is.
+      requireSettled(commits);
+      let begun = false;
+      const committed = withLock(commitLock, this.stateDir, async () => {
+        if (this.historyUnavailable) return false;
+        await this.bringHeadUp();
+        await writeWaiting(waiting, payload);
+        if (!existsSync(commits)) {
+          await (await open(commits, "a", 0o600)).close();
+          // Its name first, or a power cut could take the first commit with it.
+          await fsyncDir(this.stateDir);
+        }
         const commit: MemoryCommitPayload = {
           v: 1,
           seq: this.lastSeq + 1,
@@ -985,39 +986,42 @@ export class MemoryStore {
           ts: Date.now(),
         };
         const line = `${JSON.stringify({ payload: commit, sig: recordSigner.sign(commit, this.privateKeyPem) })}\n`;
-        try {
-          await appendLineDurable(join(this.stateDir, MEMORY_COMMITS_FILE), line);
-        } catch (err) {
-          if (err instanceof UncertainAppendError) {
-            this.historyUnavailable = true;
-            return;
-          }
-          throw err;
-        }
         const nextHash = sha256Canonical(commit);
-        try {
-          await this.persistHead(commit.seq, nextHash);
-          this.lastSeq = commit.seq;
-          this.chainLink = nextHash;
-          this.headHash = nextHash;
-          this.index.set(indexKey(opts.tenantKey, opts.id), {
-            revision,
-            versionHash,
-            objectPath,
-            hashSchema: payloadHashSchema(commit),
-          });
-        } catch {
-          this.historyUnavailable = true;
-        }
+        await appendDurable(commits, line, { begins: () => void (begun = true) });
+        // The item is in memory from here on, whatever else fails.
+        this.lastSeq = commit.seq;
+        this.chainLink = nextHash;
+        this.headHash = nextHash;
+        this.headIsBehind = true;
+        this.index.set(indexKey(opts.tenantKey, opts.id), {
+          revision,
+          versionHash,
+          objectPath,
+          hashSchema: payloadHashSchema(commit),
+        });
+        await this.bringHeadUp().catch((err: NodeJS.ErrnoException) => {
+          process.stderr.write(
+            `verax-memory: the memory head could not be written (${terminalText(err.code ?? "unknown")}); it is one commit behind, and no item is put before it is written\n`,
+          );
+        });
+        return true;
       });
-      if (this.historyUnavailable) {
+      if (!(await committed.catch(async (err: unknown) => {
+        // Where its commit may stand on the disk after all, the object has to be there too.
+        if (!begun || !isUnsettled(commits)) await rm(waiting, { force: true }).catch(() => undefined);
+        throw err;
+      }))) {
         return { ok: false as const, error: "memory-integrity-history-unavailable" as const };
       }
+      await renameLaterWhenLetGo(waiting, abs).catch(() => undefined);
       if (current) {
-        const old = resolveObjectPath(this.stateDir, current.objectPath);
-        // The new revision is safe by now: what cannot be removed does not make the call a failure.
-        if (old !== null && old !== abs && !onceLetGo(() => rmSync(old, { force: true }))) {
-          process.stderr.write(`verax: ${old} holds an older revision of a memory item and could not be removed\n`);
+        const last = resolveObjectPath(this.stateDir, current.objectPath);
+        const old = last === null ? null : objectFile(last);
+        if (old !== null && old !== abs) {
+          // The new revision is safe by now: what cannot be removed does not make the call a failure.
+          await laterWhenLetGo(() => rm(old, { force: true }), 25).catch(() => {
+            process.stderr.write(`verax: ${terminalText(old)} holds an older revision of a memory item and could not be removed\n`);
+          });
         }
       }
       return { ok: true as const, id: opts.id, revision, versionHash };
@@ -1065,7 +1069,7 @@ export class MemoryStore {
       const path = resolveObjectPath(this.stateDir, entry.objectPath);
       if (path === null) continue;
       try {
-        const info = await stat(path);
+        const info = await stat(objectFile(path));
         if (info.isFile()) used += info.size;
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -1390,6 +1394,8 @@ export function openMemoryStoreSync(opts: {
   if (loaded.historyUnavailable) return unavailableStore(bound);
   const store = bindHead(bound, loaded, head);
   if (tail !== null && !store.historyUnavailable && !settleCommitTail(commits, tail)) return unavailableStore(bound);
+  // A line that this process could not take out again is settled by now, like any other.
+  if (isUnsettled(commits)) settleTail(commits, () => undefined, "keep");
   return store;
 }
 

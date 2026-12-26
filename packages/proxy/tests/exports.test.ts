@@ -9,6 +9,14 @@ const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = join(pkgRoot, "..", "..");
 
 const ALLOWED = new Set([
+  // The body keeps files beside the ledger: it adds to them, mends them and waits for them the way the ledger does.
+  "appendDurable",
+  "appendLine",
+  "isUnsettled",
+  "laterWhenLetGo",
+  "requireSettled",
+  "settleTail",
+  "whenLetGo",
   "verifyLedger",
   "createProxy",
   // The downstream adapter validates the same dispatch descriptor as the proxy.
