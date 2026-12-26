@@ -87,10 +87,10 @@ the downstream's own credential is stored.
 
 A security fix is published in the latest release.
 
-A customer on the Business tier or above also receives the fix for the
-release they run, for 12 months after that release's publication date, as
-a patch release on the same line. Before 1.0 a line is a minor version:
-0.8.x is one line.
+A customer with a yearly contract also receives the fix for the release
+they run, for 12 months after that release's publication date, as a patch
+release on the same line. Before 1.0 a line is a minor version: 0.8.x is
+one line.
 
 Response times are in the customer's contract, not in this file.
 
