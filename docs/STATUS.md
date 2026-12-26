@@ -2093,10 +2093,13 @@ moment went with what the upgrade had made, the ledger and the keys in it.
 The other files in the state directory that grow by a line (the checkpoints, the
 anchors, the halt history, the unlocks, the approval commands, the inbox) are
 written in one way. A line begins on a line of its own, also behind one that was
-cut short, and what the disk took of a line that it then refused is overwritten
-with line ends: empty lines, which every reader passes over. It is not cut off,
-since another process may have added its own line behind it by then. Up to 0.13.1
-the next line went right behind such a part, and neither could be read. A witness
+cut short, and goes to the disk in one piece. When the disk takes only a part of
+it, or cannot make it safe, the call fails and what stands in the file is
+overwritten with line ends: empty lines, which every reader passes over. It is not
+cut off, since another process may have added its own line behind it by then. A
+disk that refuses this too keeps what it took, and a line that is whole counts for
+its readers, although the call failed. Up to 0.13.1 the next line went right behind
+a part, and neither could be read. A witness
 that starts moves a last line of `checkpoints.jsonl` or `checkpoint-anchors.jsonl`
 that was never finished to `<file>.torn`. Up to 0.13.1 it signed no checkpoint, or
 anchored none, after such a line until the file was repaired by hand. When that

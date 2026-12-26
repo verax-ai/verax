@@ -33,7 +33,7 @@ export function whenLetGo<T>(name: string, step: () => T, tries = TRIES): T {
       return done;
     } catch (err) {
       if (!inUse(err) || stuck.has(name)) throw err;
-      if (attempt >= tries / 2 ** lost) {
+      if (attempt >= Math.max(tries / 2 ** lost, 1)) {
         stuck.add(name);
         if ((lost += 1) === 1) setImmediate(() => (lost = 0)).unref();
         throw err;

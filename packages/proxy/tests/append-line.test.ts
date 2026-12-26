@@ -3,7 +3,7 @@
  * such a file, and what is written right behind that is lost with it.
  */
 import assert from "node:assert/strict";
-import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +39,13 @@ function disk(write: (real: Write) => Write, run: () => void): void {
   }
 }
 
+/** A line of another process, past the disk of the test. */
+function another(path: string, text: string): void {
+  const fd = openSync(path, "a");
+  realWrite(fd, text);
+  closeSync(fd);
+}
+
 const full = (): Error => Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
 
 /** Five bytes, then `then`, and nothing more. What stands in the file already can be written over. */
@@ -69,11 +76,17 @@ describe("a line that is added to a file", () => {
     }
   });
 
-  it("is whole when the disk takes a few bytes at a time", () => {
+  it("goes to the disk in one piece, and is taken back when the disk takes less", () => {
     const path = file("old\n");
-    const line = JSON.stringify({ text: "ş".repeat(40) });
-    disk((real) => (fd, bytes, offset, length) => real(fd, bytes, offset, Math.min(length, 7)), () => appendLine(path, line, { sync: true }));
-    assert.equal(readFileSync(path, "utf8"), `old\n${line}\n`);
+    // Between two pieces another process adds a line of its own.
+    const pieces = (real: Write): Write => (fd, bytes, offset, length, position) => {
+      if (typeof position === "number") return real(fd, bytes, offset, Math.min(length, 2), position);
+      const n = real(fd, bytes, offset, Math.min(length ?? bytes.length, 5));
+      if (typeof offset === "number" || length === undefined) another(path, "\nother\n");
+      return n;
+    };
+    assert.throws(() => disk(pieces, () => appendLine(path, "a longer line")), { code: "ENOSPC" });
+    assert.equal(readFileSync(path, "utf8"), `old\n${BLANK}\nother\n`);
   });
 
   it("is safe before the call comes back when that is asked for", () => {
@@ -106,9 +119,9 @@ describe("a line that is added to a file", () => {
   });
 
   it("takes back its own half and no line of anybody else, whenever that one is written", () => {
-    for (const when of ["behind the half", "while the half is looked at", "while it is taken back"]) {
+    for (const when of ["behind the half", "while the half is looked for", "while it is taken back"]) {
       const path = file("old\n");
-      const other = () => fs.appendFileSync(path, "\nother\n");
+      const other = () => another(path, "\nother\n");
       const real = { readSync: fs.readSync, openSync: fs.openSync };
       let done = when === "behind the half";
       const once = (now: boolean) => {
@@ -116,9 +129,9 @@ describe("a line that is added to a file", () => {
         done = true;
         other();
       };
-      fs.readSync = ((fd: number, into: Buffer, ...rest: [number, number, number]) => {
+      fs.readSync = ((fd: number, into: Buffer, ...rest: [number, number, number | null]) => {
         const n = real.readSync(fd, into, ...rest);
-        once(when === "while the half is looked at" && into.toString().startsWith("a lon"));
+        once(when === "while the half is looked for" && n === 0);
         return n;
       }) as typeof fs.readSync;
       fs.openSync = ((at: string, flags: string, mode?: number) => {
@@ -137,34 +150,61 @@ describe("a line that is added to a file", () => {
     }
   });
 
-  it("leaves everything as it is when it does not find its half where it wrote it", () => {
-    const path = file("old\n");
-    // Somebody was faster: the half stands behind a line that was not there a moment ago.
-    const late = (real: Write): Write => {
-      let first = true;
-      return (fd, bytes, offset, length, position) => {
-        if (typeof position === "number") return real(fd, bytes, offset, length, position);
-        if (!first) throw full();
-        first = false;
-        fs.appendFileSync(path, "faster\n");
-        return real(fd, bytes, offset, 5);
+  it("takes back its own half behind a line that somebody else was faster with, also when that one begins the same", () => {
+    for (const faster of ["faster\n", "a lonely line\n"]) {
+      const path = file("old\n");
+      const late = (real: Write): Write => {
+        let first = true;
+        return (fd, bytes, offset, length, position) => {
+          if (typeof position === "number") return real(fd, bytes, offset, length, position);
+          if (!first) throw full();
+          first = false;
+          another(path, faster);
+          return real(fd, bytes, 0, 5);
+        };
       };
-    };
-    const appendFileSync = fs.appendFileSync;
-    const bytes = Buffer.from("faster\n");
-    // Written past the fake disk.
-    fs.appendFileSync = (() => {
-      const fd = fs.openSync(path, "r+");
-      fs.ftruncateSync(fd, 4 + bytes.length);
-      realWrite(fd, bytes, 0, bytes.length, 4);
-      fs.closeSync(fd);
-    }) as typeof fs.appendFileSync;
-    try {
       assert.throws(() => disk(late, () => appendLine(path, "a longer line")), { code: "ENOSPC" });
-    } finally {
-      fs.appendFileSync = appendFileSync;
+      assert.equal(readFileSync(path, "utf8"), `old\n${faster}${BLANK}`);
     }
-    assert.equal(readFileSync(path, "utf8"), "old\nfaster\na lon");
+  });
+
+  it("is taken back when it is not safe on the disk", () => {
+    const real = fs.fsyncSync;
+    for (const [before, fails] of [["old\n", 1], ["", 1], ["", 2]] as const) {
+      const path = file(before);
+      let n = 0;
+      fs.fsyncSync = (fd) => {
+        if ((n += 1) === fails) throw Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+        try {
+          real(fd);
+        } catch {
+          // Windows cannot do that with a directory.
+        }
+      };
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => appendLine(path, "new", { sync: true }), { code: "EIO" });
+      } finally {
+        fs.fsyncSync = real;
+        syncBuiltinESMExports();
+      }
+      assert.equal(readFileSync(path, "utf8"), `${before}\n\n\n\n`);
+    }
+  });
+
+  it("holds nobody up twice when its file can be opened and not written", () => {
+    const path = file("old\n");
+    let tries = 0;
+    const held = (): Write => () => {
+      tries += 1;
+      throw Object.assign(new Error("EBUSY: resource busy or locked, write"), { code: "EBUSY" });
+    };
+    for (const now of [4, 5]) {
+      assert.throws(() => disk(held, () => appendLine(path, "new", { tries: 3 })), { code: "EBUSY" });
+      assert.equal(tries, now);
+    }
+    appendLine(path, "new");
+    assert.equal(readFileSync(path, "utf8"), "old\nnew\n");
   });
 
   it("goes into another file no more than into its own, when a file takes the place of this one", () => {

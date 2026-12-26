@@ -18,8 +18,8 @@ export type AppendLine = {
 
 /**
  * Adds one line to a file of lines, whole and on a line of its own. A crash or a full disk leaves half a line at the
- * end of such a file: what is written right behind that is lost with it. A line that the disk does not take whole
- * is taken back.
+ * end of such a file: what is written right behind that is lost with it. What the disk took of a line that this does
+ * not answer for is taken back.
  */
 export function appendLine(
   path: string,
@@ -27,42 +27,35 @@ export function appendLine(
   { sync, tries, mode = 0o600, most = Infinity, open = (at) => openSync(at, "a+", mode) }: AppendLine = {},
 ): boolean {
   const fd = whenLetGo(`append ${path}`, () => open(path), tries);
+  let took = 0;
   try {
     const { size } = fstatSync(fd);
     const bytes = Buffer.from(`${size > 0 && byteAt(fd, size - 1) !== 0x0a ? "\n" : ""}${line}\n`);
     if (size + bytes.length > most) return false;
-    writeAll(path, fd, bytes, (took) => takeBack(path, fd, size, bytes.subarray(0, took)));
+    took = whenLetGo(`write ${path}`, () => writeSync(fd, bytes), tries);
+    // The rest is not sent after it: between the two another process can write a line of its own.
+    if (took < bytes.length) throw Object.assign(new Error(`ENOSPC: the disk took ${took} of ${bytes.length} bytes, write`), { code: "ENOSPC" });
     if (sync) {
       fsyncSync(fd);
       if (size === 0) syncName(path);
     }
     return true;
+  } catch (err) {
+    if (took > 0) takeBack(path, fd, took);
+    throw err;
   } finally {
     closeSync(fd);
   }
 }
 
-/** Adds `bytes` to the end of a file. */
+/** Adds `bytes` to the end of a file that nobody else writes. */
 export function appendBytes(path: string, bytes: Buffer): void {
   const fd = whenLetGo(`append ${path}`, () => openSync(path, "a"));
   try {
-    writeAll(path, fd, bytes);
+    // `writeSync` may stop before the last byte, and only says so.
+    for (let took = 0; took < bytes.length; ) took += whenLetGo(`write ${path}`, () => writeSync(fd, bytes, took));
   } finally {
     closeSync(fd);
-  }
-}
-
-/**
- * Goes on until the last byte is written. `writeSync` may stop before that, and only says so. After a wait for another
- * program it goes on where it was, and writes nothing twice. `stopped` hears how much the disk took when it takes no more.
- */
-function writeAll(path: string, fd: number, bytes: Buffer, stopped?: (took: number) => void): void {
-  let took = 0;
-  try {
-    while (took < bytes.length) took += whenLetGo(`append ${path}`, () => writeSync(fd, bytes, took, bytes.length - took));
-  } catch (err) {
-    stopped?.(took);
-    throw err;
   }
 }
 
@@ -87,23 +80,37 @@ function byteAt(fd: number, at: number): number | undefined {
 }
 
 /**
- * Makes empty lines of the half that the disk took, if it stands where it was written: every reader passes over them.
- * It is not cut off. Other processes add lines to some of these files, and a cut could take one that they wrote
- * meanwhile.
+ * Makes empty lines of the `took` bytes that were just written through `fd`: every reader passes over them. They are not
+ * cut off. Other processes add lines to some of these files, and a cut could take one that they wrote meanwhile.
  */
-function takeBack(path: string, fd: number, from: number, half: Buffer): void {
+function takeBack(path: string, fd: number, took: number): void {
   let own: number | undefined;
   try {
-    const there = Buffer.alloc(half.length);
-    if (readSync(fd, there, 0, there.length, from) !== there.length || !there.equals(half)) return;
+    const from = standsAt(fd) - took;
     // A handle that was opened to append writes nowhere else. By now the name may be that of another file.
     own = openSync(path, "r+");
     const file = fstatSync(fd, { bigint: true });
     const named = fstatSync(own, { bigint: true });
-    if (named.dev === file.dev && named.ino === file.ino) writeSync(own, Buffer.alloc(half.length, "\n"), 0, half.length, from);
+    if (named.dev !== file.dev || named.ino !== file.ino) return;
+    for (let left = took; left > 0; ) left -= writeSync(own, Buffer.alloc(left, "\n"), 0, left, from + took - left);
   } catch {
     // The fault that stopped the line says more.
   } finally {
     if (own !== undefined) closeSync(own);
+  }
+}
+
+/**
+ * The byte that `fd` stands at: right behind what was last written through it, wherever in the file that went. Node
+ * does not say it, so what others wrote behind it is read and counted from the end.
+ */
+function standsAt(fd: number): number {
+  const rest = Buffer.alloc(65_536);
+  let behind = 0;
+  for (let size = fstatSync(fd).size; ; ) {
+    for (let n = 1; n > 0; behind += n) n = readSync(fd, rest, 0, rest.length, null);
+    const now = fstatSync(fd).size;
+    if (now === size) return size - behind;
+    size = now;
   }
 }

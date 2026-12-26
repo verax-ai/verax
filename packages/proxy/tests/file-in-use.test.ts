@@ -42,6 +42,19 @@ describe("steps that other programs hold up", () => {
     assert.equal(step("k", TRIES).run(), "k");
   });
 
+  it("get their second try behind any number that were not let through", async () => {
+    await nextTurn();
+    const wait = Atomics.wait;
+    // Without the naps: a thousand of them take half a minute.
+    Atomics.wait = () => "timed-out";
+    try {
+      for (let n = 0; n < 1_100; n += 1) assert.throws(step(`m${n}`, Infinity).run, { code: "EBUSY" });
+      assert.equal(step("n", 1).run(), "n");
+    } finally {
+      Atomics.wait = wait;
+    }
+  });
+
   it("have their wait again once they were let through", async () => {
     await nextTurn();
     const { seen, run } = step("l", TRIES + 2);

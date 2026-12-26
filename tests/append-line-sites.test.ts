@@ -1,7 +1,7 @@
 /**
  * Beside its ledger the body keeps files of lines: who halted it, what an operator approved, what the witness signed.
- * Behind half a line, on a disk that takes a few bytes at a time and in a file that another program has open, a line
- * still goes in whole.
+ * Behind half a line and in a file that another program has open, a line still goes in whole. Of one that the disk
+ * takes only a part of, nothing stays.
  */
 import assert from "node:assert/strict";
 import fs, { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -122,10 +122,11 @@ for (const [what, name, mode, add] of SITES) {
       whole(rest);
     });
 
-    it("is whole on a disk that takes a few bytes at a time", async () => {
+    it("leaves nothing of itself when the disk takes only a part, and the call fails", async () => {
       const [dir, file] = place();
-      await inPieces(() => add(dir));
-      whole(lines(file));
+      await assert.rejects(inPieces(async () => add(dir)));
+      assert.ok(lines(file).length > 1);
+      assert.equal(lines(file).join(""), "");
     });
 
     it("goes into a new file that the same accounts can read as up to 0.13.1", async () => {
@@ -219,11 +220,11 @@ describe("a witness whose last line was cut short", () => {
       let taken = 0;
       const writeSync = (fd: number, what: Buffer, ...rest: unknown[]) => {
         if (!Buffer.isBuffer(what) || !what.includes("coseHex")) return real(fd, what, ...rest);
-        if ((taken += 1) > 1) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+        taken += 1;
         return real(fd, what, 0, 5);
       };
       const signed = await epochs(stateDir(), [1, 2, 2], (sign, at) => (at === full ? withFs({ writeSync }, sign) : sign()));
-      assert.deepEqual([signed, taken], [wanted, 2]);
+      assert.deepEqual([signed, taken], [wanted, 1]);
     }
   });
 
