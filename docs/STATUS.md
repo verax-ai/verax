@@ -2080,7 +2080,11 @@ passkey. For the switch, stderr names the file, and `GET /api/halt` answers
 resumes nothing: `verax resume` says `resume-failed: switch-unreadable` and exits
 with 1, and `POST /api/resume` answers 500 with that reason. No halt and no resume
 is signed for a switch that nobody could see. Up to 0.13.1 the body took the file
-to be absent, and signed a `via: "file"` resume when it had been halted. An
+to be absent, and signed a `via: "file"` resume when it had been halted. The signed
+record follows the switch both ways: one that is there while the last control
+record in the ledger is a resume, or there is none, is signed as a `via: "file"` halt.
+Up to 0.13.1 a switch that came back after a resume stopped every call, and the
+ledger went on saying that the body runs. An
 enrolment that cannot read the passkeys of before fails and leaves the file as it
 was. Up to 0.13.1 it wrote the file with the new passkey alone, and with the
 others went the keys that approvals in the ledger were signed by.
@@ -2098,6 +2102,14 @@ when it cannot be spent, nothing is enrolled; it stayed good until it expired.
 the policy that Verax ships in its place. An upgrade that fails and is taken back
 leaves the state directory it found; one that the disk could not look at for a
 moment went with what the upgrade had made, the ledger and the keys in it.
+
+A setup or an install that fails puts back what it had written over: the keys, the
+key set, the token, the settings, `install.json` and the service file. A file that
+is there and cannot be read is not written over, for nobody could put it back, and
+the command ends with that error. What did not come back is named on stderr. Up to
+0.13.1 only files that were new went away again. A `verax init --local --force` that
+stopped halfway could leave a new key beside the old key set, and a failed install its
+own service file in place of the one before.
 
 The other files in the state directory that grow by a line (the checkpoints, the
 anchors, the halt history, the unlocks, the approval commands, the inbox) are
@@ -2626,9 +2638,9 @@ A JSON line in `halt-history.jsonl` that repeats a member name is not
 copied into a signed control record. The control sync writes
 `verax-proxy: halt-history skipped halt-history.jsonl:<line>` on stderr
 once for that line. A later clean halt or resume is still copied.
-`lastAction` passes over that line, so a switch that is still present
-does not write a `via: "file"` halt when the last clean action is
-already a halt. The body's `lastHalt` passes over that line as well:
+The last control record in the ledger decides whether the switch needs one of
+its own: a switch that is still present writes no `via: "file"` halt while that
+record is a halt. The body's `lastHalt` passes over that line as well:
 `GET /api/halt` still answers `halted` from the switch file, and `since`
 names the newest clean halt line when no clean resume comes after it;
 otherwise it is left out.

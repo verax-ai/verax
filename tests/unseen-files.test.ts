@@ -337,6 +337,27 @@ describe("a file that is there and cannot be looked at", () => {
     const gone = join(dir, "gone");
     assert.deepEqual([foreignFileRefusal(gone, gone), secondNameRefusal(gone)], [null, null]);
   });
+
+  it("is no file that a scanner puts there and takes away again", () => {
+    const dir = newDir();
+    const brief = join(dir, "MANIFEST.SHA256.tmp");
+    writeFileSync(brief, "");
+    const real = fs.lstatSync;
+    let looks = 0;
+    const lstatSync = (at: string, how?: fs.StatSyncOptions) => {
+      if (at === brief && (looks += 1) === 3) fs.unlinkSync(brief);
+      return real(at, how);
+    };
+    Object.assign(fs, { lstatSync });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(foreignFileRefusal(dir, dir), null);
+    } finally {
+      Object.assign(fs, { lstatSync: real });
+      syncBuiltinESMExports();
+    }
+    assert.equal(looks, 3);
+  });
 });
 
 describe("passkeys that cannot be read", () => {

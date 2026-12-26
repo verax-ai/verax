@@ -4313,6 +4313,15 @@ const OWN_LEFTOVER = /^(\.\.\/)?(\.install-tmp-[0-9a-f]+\/|(install\.json|MANIFE
 /** Without its list, what an install is known to put into the code directory. */
 const NPM_PLACES = /^(node_modules\/|package(-lock)?\.json$)/;
 
+/** Whether the file is gone within half a second. A scanner puts copies of its own beside the files it looks at, and takes them away. */
+function goesAway(file: string): boolean {
+  for (let waited = 0; lstatSync(file, { throwIfNoEntry: false }) !== undefined; waited += 50) {
+    if (waited >= 500) return false;
+    waitMs(50);
+  }
+  return true;
+}
+
 /**
  * The refusal for the first file under `removed` that is not as the install left it. An uninstall takes the
  * directory away whole, and rules of the administrator's own would go with it, in a file of their own or in one
@@ -4329,7 +4338,7 @@ export function foreignFileRefusal(removed: string, codeDir: string): string | n
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       at = path.join(dir, entry.name);
       const rel = path.relative(codeDir, at).split(path.sep).join("/");
-      const found = entry.isDirectory() ? walk(at) : own(rel, at) ? null : at;
+      const found = entry.isDirectory() ? walk(at) : own(rel, at) || goesAway(at) ? null : at;
       if (found) return found;
     }
     return null;
