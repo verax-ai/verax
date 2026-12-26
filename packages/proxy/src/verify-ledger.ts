@@ -1911,7 +1911,7 @@ function anchorStatement(
     if (checkpoint.covers !== null) reaches = Math.max(reaches ?? 0, checkpoint.covers);
   }
   problems.push(...requireAnchoredProblems(checkpoints, anchoredHashes, required));
-  const covers = reaches === null ? "" : `; the newest anchored checkpoint covers ${reaches} record(s)`;
+  const covers = reaches === null ? "" : `; the furthest anchored checkpoint covers ${reaches} record(s)`;
   return {
     line:
       verified === receipts

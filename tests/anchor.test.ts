@@ -104,7 +104,7 @@ describe("anchors in verify", () => {
       const result = await verifyLedger(dir, { ...pinned(), anchorPublicKeyPem: serviceKey });
       assert.equal(result.ok, true, JSON.stringify(result.problems));
       assert.equal(result.anchors.verified, 1);
-      assert.match(result.anchors.line, /verify under the key you supplied; the newest anchored checkpoint covers 8 record/);
+      assert.match(result.anchors.line, /verify under the key you supplied; the furthest anchored checkpoint covers 8 record/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -129,7 +129,7 @@ describe("anchors in verify", () => {
     }
     const { ok, anchors } = await verifyLedger(dir, { anchorPublicKeyPem: pub, ...(checkpointPublicKeyPem ? { checkpointPublicKeyPem } : {}) });
     assert.equal(anchors.verified, order.length, anchors.line);
-    return { ok, covers: /; the newest anchored checkpoint covers (\d+) record\(s\)$/.exec(anchors.line)?.[1] };
+    return { ok, covers: /; the furthest anchored checkpoint covers (\d+) record\(s\)$/.exec(anchors.line)?.[1] };
   }
   const kept = join(root, "tests", "fixtures", "v0.13.1-two-checkpoints");
 
