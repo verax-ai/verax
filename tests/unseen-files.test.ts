@@ -355,25 +355,34 @@ describe("a file that is there and cannot be looked at", () => {
     assert.deepEqual([foreignFileRefusal(gone, gone), secondNameRefusal(gone)], [null, null]);
   });
 
-  it("is no file that a scanner puts there and takes away again", () => {
+  /** What the check says of a file that is there for two looks and then goes as `goes` has it. */
+  const brief = (goes: (file: string, dir: string) => void): string | null => {
     const dir = newDir();
-    const brief = join(dir, "MANIFEST.SHA256.tmp");
-    writeFileSync(brief, "");
+    const file = join(dir, "MANIFEST.SHA256.tmp");
+    writeFileSync(file, "");
     const real = fs.lstatSync;
     let looks = 0;
     const lstatSync = (at: string, how?: fs.StatSyncOptions) => {
-      if (at === brief && (looks += 1) === 3) fs.unlinkSync(brief);
+      if (at === file && (looks += 1) === 3) goes(file, dir);
       return real(at, how);
     };
     Object.assign(fs, { lstatSync });
     syncBuiltinESMExports();
     try {
-      assert.equal(foreignFileRefusal(dir, dir), null);
+      return foreignFileRefusal(dir, dir);
     } finally {
       Object.assign(fs, { lstatSync: real });
       syncBuiltinESMExports();
+      assert.equal(looks, 3);
     }
-    assert.equal(looks, 3);
+  };
+
+  it("is no file that a scanner puts there and takes away again", () => {
+    assert.equal(brief((file) => fs.unlinkSync(file)), null);
+  });
+
+  it("is one that got its real name in the meantime, as an editor saves it", () => {
+    assert.match(brief((file, dir) => fs.renameSync(file, join(dir, "rules.json"))) ?? "", /rules\.json is not of the install/);
   });
 });
 

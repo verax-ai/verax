@@ -1,9 +1,24 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { rename } from "node:fs/promises";
 import { dirname } from "node:path";
 
-import { laterWhenLetGo, whenLetGo } from "@verax-ai/proxy";
+import { laterWhenLetGo, terminalText, whenLetGo } from "@verax-ai/proxy";
 
 /**
  * Replace a file's contents in one step, so a reader sees the old bytes or the
@@ -54,13 +69,37 @@ export function onceLetGo(remove: () => void): boolean {
   }
 }
 
-/** What a file held before it was written over; null where there was none. */
-export type Before = { bytes: Buffer; mode: number } | null;
+/** What stood at a path before it was written over: a file, or a link. Null where there was nothing. */
+export type Before = { bytes: Buffer; mode: number } | { link: string } | null;
 
-/** Throws when the disk cannot say what is there: nothing is written over that could not be put back. */
-export function asBefore(path: string): Before {
-  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return null;
-  return whenLetGo(`read ${path}`, () => ({ bytes: readFileSync(path), mode: statSync(path).mode & 0o777 }));
+/**
+ * Throws when the disk cannot say what is there, or when it is no file: nothing is written over that could not be put
+ * back. A link is remembered as the link it is. Whoever can change the directory chose what it points to, and could
+ * not always read that. `through`: a file that is written through its link is read through it as well.
+ */
+export function asBefore(path: string, through = false): Before {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (st === undefined) return null;
+  if (!through && st.isSymbolicLink()) return { link: readlinkSync(path) };
+  // What takes its place after that look is neither followed nor waited for.
+  const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (through ? 0 : (constants.O_NOFOLLOW ?? 0));
+  return whenLetGo(`read ${path}`, () => {
+    const fd = openSync(path, flags);
+    try {
+      const there = fstatSync(fd);
+      if (!there.isFile()) throw new Error(`refusing: ${terminalText(path)} is not a file`);
+      return { bytes: readFileSync(fd), mode: there.mode & 0o777 };
+    } finally {
+      closeSync(fd);
+    }
+  });
+}
+
+/** Puts back what `asBefore` saw, in one step. */
+export function putBackAtomic(path: string, was: Before, prepare?: (tmp: string) => void): void {
+  if (was === null) rmSync(path, { force: true });
+  else if ("bytes" in was) writeFileAtomic(path, was.bytes, prepare, was.mode);
+  else inOneStep(path, (tmp) => symlinkSync(was.link, tmp));
 }
 
 /** `before` is asked ahead of every try, and what it throws ends them unless it says that the file is held. */
@@ -78,11 +117,19 @@ export async function renameLaterWhenLetGo(from: string, to: string, tries?: num
 
 export function writeFileAtomic(path: string, text: string | Uint8Array, prepare?: (tmp: string) => void, mode = 0o600, before?: () => void): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  try {
+  const make = (tmp: string): void => {
     writeFileSync(tmp, text, { encoding: "utf8", mode, flag: "wx" });
     chmodSync(tmp, mode);
     prepare?.(tmp);
+  };
+  inOneStep(path, make, before);
+}
+
+/** What `make` writes beside `path` takes its place in one step. */
+function inOneStep(path: string, make: (tmp: string) => void, before?: () => void): void {
+  const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    make(tmp);
     renameWhenLetGo(tmp, path, before);
   } catch (err) {
     try {

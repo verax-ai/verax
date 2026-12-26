@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import fs, { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import fs, { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 import { createLocalJWKSet, exportJWK, importPKCS8, jwtVerify, type JSONWebKeySet } from "jose";
 
+import { asBefore } from "../packages/body/src/atomic-write.ts";
 import { readOperatorDoor } from "../packages/body/src/config.ts";
 import { runInitLocal } from "../packages/body/src/init-local.ts";
 import { refusedAsElevated } from "./elevated-refusal.ts";
@@ -208,7 +209,7 @@ describe("a setup that the disk stops", () => {
     );
   /** Runs a setup while the disk refuses the steps in `dir` that `refused` names by their number and what they are. */
   const setup = async (dir: string, argv: string[], refused: (n: number, step: string) => boolean, tokenPath?: string): Promise<{ code: number; steps: string[]; said: string }> => {
-    const names = ["chmodSync", "lstatSync", "mkdirSync", "readFileSync", "renameSync", "statSync", "unlinkSync", "writeFileSync"] as const;
+    const names = ["chmodSync", "lstatSync", "mkdirSync", "openSync", "readFileSync", "renameSync", "statSync", "unlinkSync", "writeFileSync"] as const;
     const open = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
     const real = Object.fromEntries(names.map((name) => [name, open[name]!]));
     const steps: string[] = [];
@@ -280,6 +281,90 @@ describe("a setup that the disk stops", () => {
       assert.ok(refusals > 30, `${refusals} refusals`);
     } finally {
       rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("puts a link back as the link it was, and reads nothing through it", async (t) => {
+    const parent = mkdtempSync(join(tmpdir(), "verax-init-link-"));
+    try {
+      const dir = join(parent, "state");
+      const theirs = join(parent, "theirs.txt");
+      writeFileSync(theirs, "kept elsewhere\n");
+      assert.equal((await setup(dir, [], () => false)).code, 0);
+      const key = join(dir, "local-issuer", "key.pem");
+      rmSync(key);
+      try {
+        symlinkSync(theirs, key, "file");
+      } catch (err) {
+        t.skip(`symlink not created: ${(err as NodeJS.ErrnoException).code ?? err}`);
+        return;
+      }
+      const stopped = await setup(dir, ["--force"], (_, step) => step === "renameSync jwks.json");
+      assert.equal(stopped.code, 1, stopped.said);
+      assert.equal(readlinkSync(key), theirs, stopped.said);
+      assert.deepEqual(stopped.steps.filter((step) => /^(open|readFile)Sync key\.pem$/.test(step)), []);
+      const done = await setup(dir, ["--force"], () => false);
+      assert.equal(done.code, 0, done.said);
+      assert.equal(lstatSync(key).isFile(), true);
+      await oneIssuer(dir);
+      assert.equal(readFileSync(theirs, "utf8"), "kept elsewhere\n");
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("writes over nothing that is no file", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-init-dir-"));
+    try {
+      assert.equal((await setup(dir, [], () => false)).code, 0);
+      const jwks = join(dir, "local-issuer", "jwks.json");
+      rmSync(jwks);
+      mkdirSync(jwks);
+      writeFileSync(join(jwks, "theirs"), "kept\n");
+      const was = files(dir);
+      const { code, said } = await setup(dir, ["--force"], () => false);
+      assert.equal(code, 1);
+      assert.match(said, /refusing: .*jwks\.json is not a file/);
+      assert.deepEqual(files(dir), was);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not wait for a pipe that stands where a file belongs", { skip: process.platform === "win32" ? "a directory on Windows holds no pipes" : false }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-init-pipe-"));
+    try {
+      const again = ["init", "--local", dir, "--force"];
+      assert.equal(run(again).status, 0);
+      const key = join(dir, "local-issuer", "key.pem");
+      rmSync(key);
+      assert.equal(spawnSync("mkfifo", [key]).status, 0);
+      const r = spawnSync(process.execPath, ["--experimental-strip-types", cli, ...again], { encoding: "utf8", timeout: 60_000 });
+      assert.equal(r.status, 1, `${r.signal} ${r.stderr}`);
+      assert.match(r.stderr, /refusing: .*key\.pem is not a file/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("follows no link and waits for no pipe that takes the place of a file after the look at it", { skip: process.platform === "win32" ? "Windows has no O_NOFOLLOW" : false }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-init-swap-"));
+    const real = fs.lstatSync;
+    try {
+      const [file, theirs] = [join(dir, "key.pem"), join(dir, "theirs.txt")];
+      writeFileSync(theirs, "kept elsewhere\n");
+      // The look sees the file that stood there until then.
+      Object.assign(fs, { lstatSync: (path: string, options: object) => real(path === file ? theirs : path, options) });
+      syncBuiltinESMExports();
+      symlinkSync(theirs, file);
+      assert.throws(() => asBefore(file), { code: "ELOOP" });
+      rmSync(file);
+      assert.equal(spawnSync("mkfifo", [file]).status, 0);
+      assert.throws(() => asBefore(file), /^Error: refusing: .*key\.pem is not a file$/);
+    } finally {
+      Object.assign(fs, { lstatSync: real });
+      syncBuiltinESMExports();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

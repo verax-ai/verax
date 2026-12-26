@@ -1044,7 +1044,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
 
   it("an upgrade that is taken back leaves install.json as it was, and does not write over one that it cannot read", async () => {
     const on = await windowsInstall();
-    const { readFileSync: read } = fs;
+    const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
     try {
       const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
       assert.equal(first.code, 0, first.err);
@@ -1055,12 +1055,13 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       for (const unread of [false, true]) {
         // The plan has read it. From the packages on it cannot be read, or the task does not start.
         let fetched = false;
-        Object.assign(fs, {
-          readFileSync: (path: string, how?: BufferEncoding) => {
-            if (unread && fetched && path === marker) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
-            return read(path, how);
-          },
-        });
+        for (const name of ["openSync", "readFileSync"] as const) {
+          const call = real[name] as (...args: unknown[]) => unknown;
+          (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+            if (unread && fetched && args[0] === marker) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+            return call(...args);
+          };
+        }
         syncBuiltinESMExports();
         const upgrade = await on.run(["install", "--force"], {
           fails: (command) => {
@@ -1068,13 +1069,13 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
             return command.includes("Start-ScheduledTask");
           },
         });
-        Object.assign(fs, { readFileSync: read });
+        Object.assign(fs, real);
         syncBuiltinESMExports();
         assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
         assert.equal(existsSync(marker) && readFileSync(marker, "utf8"), before, unread ? "unread" : "read");
       }
     } finally {
-      Object.assign(fs, { readFileSync: read });
+      Object.assign(fs, real);
       syncBuiltinESMExports();
       await on.close();
     }

@@ -32,7 +32,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { terminalLines, terminalText, whenLetGo } from "@verax-ai/proxy";
-import { asBefore, renameWhenLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
+import { asBefore, putBackAtomic, renameWhenLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
 import { connectText, psQuoted, shQuoted } from "./connect-text.ts";
 import { DEFAULT_PANEL_PORT, doorListener, keptSettingsRefusal, type Listener, mainListener, prepareSettings, readEnvFile, settingsThere } from "./env-upgrade.ts";
@@ -4337,7 +4337,7 @@ export function foreignFileRefusal(removed: string, codeDir: string): string | n
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       at = path.join(dir, entry.name);
       const rel = path.relative(codeDir, at).split(path.sep).join("/");
-      const found = entry.isDirectory() ? walk(at) : own(rel, at) || goesAway(at) ? null : at;
+      const found = entry.isDirectory() ? walk(at) : own(rel, at) ? null : at;
       if (found) return found;
     }
     return null;
@@ -4354,7 +4354,9 @@ export function foreignFileRefusal(removed: string, codeDir: string): string | n
     const lines = text.split("\n");
     whole = lines.pop() === "" && lines.length > 0 && lines.every((line) => /^[0-9a-f]{64} {2}./.test(line));
     for (const line of whole ? lines : []) known.set(line.slice(66), line.slice(0, 64));
-    const found = walk(removed);
+    let found = walk(removed);
+    // One that is gone again can stand there under another name, so the whole directory is looked at anew.
+    for (let again = 0; found !== null && again < 5 && goesAway(found); again += 1) found = walk(removed);
     return found && `refusing: ${terminalText(found)} is not of the install, or was changed after it, and an uninstall removes the whole directory. Move it; if verax.env names it, write its new path there`;
   } catch {
     return `refusing: ${terminalText(at)} could not be read`;
@@ -5433,7 +5435,7 @@ function putBack(file: string, was: Before, io: InstallIo): void {
   if (was === null) return removeRollbackPath(file, io);
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    if (isInstallMarker(file)) return writeFileAtomic(file, was.bytes, undefined, was.mode);
+    if (isInstallMarker(file) || !("bytes" in was)) return putBackAtomic(file, was);
     writeFileSync(file, was.bytes);
     chmodSync(file, was.mode);
   } catch (err) {
@@ -5814,10 +5816,11 @@ async function execute(
     if (step.op === "write") {
       const service = step.path.endsWith("/verax.service") || step.path.endsWith("/com.verax-ai.body.plist");
       let contents = step.contents;
-      if ((service || isInstallMarker(step.path)) && !created.before.has(step.path)) created.before.set(step.path, asBefore(step.path));
+      if ((service || isInstallMarker(step.path)) && !created.before.has(step.path)) created.before.set(step.path, asBefore(step.path, service));
       if (isInstallMarker(step.path)) {
         if (winSid !== "") contents = stampAccountSid(contents, winSid);
-        const priorRecord = markerRecord(created.before.get(step.path)?.bytes.toString("utf8") ?? null);
+        const was = created.before.get(step.path);
+        const priorRecord = markerRecord(was && "bytes" in was ? was.bytes.toString("utf8") : null);
         const carriedModules = mergeParentModuleDirs([parentModuleDirsIn(priorRecord), created.parentModules]);
         if (carriedModules.length > 0) contents = stampParentModuleDirs(contents, carriedModules);
         if (platform === "linux") contents = stampLinuxAccountIds(contents, created);

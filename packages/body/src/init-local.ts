@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { terminalText, whenLetGo } from "@verax-ai/proxy";
-import { asBefore, onceLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
+import { asBefore, onceLetGo, putBackAtomic, writeFileAtomic, type Before } from "./atomic-write.ts";
 import { parseEnvLines } from "./env-upgrade.ts";
 import { beginWinOwnerRun, endWinOwnerRun, ensureTokenParent, mkdirLeaf, restrictToOwnerWin32, SystemToolError } from "./install.ts";
 import {
@@ -306,7 +306,7 @@ async function runInitLocalBody(
   const rollback = (): void => {
     for (const [p, was] of [...before].reverse()) {
       const prepare = process.platform === "win32" ? (tmp: string) => ownerOnly(tmp, grantOwner) : undefined;
-      const back = onceLetGo(() => (was === null ? rmSync(p, { force: true }) : writeFileAtomic(p, was.bytes, prepare, was.mode)));
+      const back = onceLetGo(() => putBackAtomic(p, was, prepare));
       if (!back) io.stderr.write(`${terminalText(p)} is not as it was before\n`);
     }
     for (const dir of [...createdDirs].reverse()) onceLetGo(() => rmdirSync(dir));

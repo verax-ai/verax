@@ -336,6 +336,24 @@ describe("init writes through a rename", () => {
 
 const SOUND = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
 
+/** The next `times` reads of `file` fail, until what this returns is called. */
+function unreadable(file: string, times = Infinity): () => void {
+  const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
+  let left = times;
+  for (const name of ["openSync", "readFileSync"] as const) {
+    const call = real[name] as (...args: unknown[]) => unknown;
+    (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      if (String(args[0]).replaceAll("\\", "/") === file && left-- > 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return call(...args);
+    };
+  }
+  syncBuiltinESMExports();
+  return () => {
+    Object.assign(fs, real);
+    syncBuiltinESMExports();
+  };
+}
+
 /** Every name under `dir` with its bytes. */
 function treeDigest(dir: string): string {
   const names = readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
@@ -817,6 +835,19 @@ async function machine(platform: "linux" | "darwin", node: string, panel = false
     home,
     parent,
     digest: () => treeDigest(live),
+    /** Every file as it is now. The answer says that an install that failed left them so, but for what each install makes anew. */
+    found: (): ((after: string) => void) => {
+      const anew = /\/local-issuer\/(key\.pem|jwks\.json|agent\.token)$|\/\.verax\/agent\.token$|\/panel-identity\.pem$|\/install-health-nonce$/;
+      const now = () =>
+        Object.fromEntries(
+          readdirSync(live, { recursive: true, encoding: "utf8" })
+            .map((name) => name.replaceAll("\\", "/"))
+            .filter((name) => !anew.test(name) && lstatSync(`${live}/${name}`).isFile())
+            .map((name) => [name, readFileSync(`${live}/${name}`, "utf8")]),
+        );
+      const was = now();
+      return (after) => assert.deepEqual(now(), was, after);
+    },
     setAccount: (over: Partial<typeof has>) => {
       has = { ...has, ...over };
     },
@@ -960,7 +991,6 @@ for (const platform of ["linux", "darwin"] as const) {
 
     needsNode("a service file from before stands there again when an install fails, and is not written over unread", async (node) => {
       const on = await machine(platform, node);
-      const { readFileSync: read } = fs;
       const install = async (): Promise<Run & { wrote: boolean }> => {
         // A failed install leaves it empty, and it is root's on a real Mac.
         rmSync(on.parent, { recursive: true, force: true });
@@ -980,22 +1010,12 @@ for (const platform of ["linux", "darwin"] as const) {
         const second = await install();
         assert.deepEqual([second.code, second.wrote], [1, true], second.err);
         assert.deepEqual([readFileSync(on.service, "utf8"), lstatSync(on.service).mode], ["theirs\n", mode]);
-        Object.assign(fs, {
-          readFileSync: (path: string, how?: BufferEncoding) => {
-            if (String(path).replaceAll("\\", "/") === on.service) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
-            return read(path, how);
-          },
-        });
-        syncBuiltinESMExports();
-        const third = await install();
-        Object.assign(fs, { readFileSync: read });
-        syncBuiltinESMExports();
+        const readable = unreadable(on.service);
+        const third = await install().finally(readable);
         assert.deepEqual([third.code === 0, third.wrote], [false, false], third.err);
         assert.match(third.err, /EIO/);
         assert.equal(readFileSync(on.service, "utf8"), "theirs\n");
       } finally {
-        Object.assign(fs, { readFileSync: read });
-        syncBuiltinESMExports();
         on.close();
       }
     });
@@ -1031,6 +1051,7 @@ for (const platform of ["linux", "darwin"] as const) {
         assert.ok(told > 0, "no kill left code behind");
         for (const [i, { step }] of kills.entries()) {
           kept();
+          const same = on.found();
           let n = 0;
           // npm is asked three times about the signatures; a step that failed is one that went on failing.
           const audit = step.includes("audit signatures");
@@ -1040,6 +1061,7 @@ for (const platform of ["linux", "darwin"] as const) {
           assert.ok(n > i, `never came to ${step}`);
           if (/^(writeFileSync|renameSync) /.test(step)) assert.match(stopped.err, /ENOSPC/, step);
           if (step === "place the token") assert.equal(stopped.code, 1, stopped.err);
+          if (stopped.code !== 0) same(`failed at ${step}: ${stopped.err}`);
           // The health is asked for again until the time is up, and a system without SELinux has no getenforce.
           assert.equal(stopped.code !== 0, !/ask for health|getenforce|selinux/.test(step), `${step}: ${stopped.code}`);
           await again(`failed at ${step}`);
@@ -1078,6 +1100,7 @@ for (const platform of ["linux", "darwin"] as const) {
         assert.ok(told > 0, "no kill left code behind");
         for (const [i, { step }] of kills.entries()) {
           kept();
+          const same = on.found();
           let n = 0;
           // npm is asked three times about the signatures; a step that failed is one that went on failing.
           const audit = step.includes("audit signatures");
@@ -1087,6 +1110,7 @@ for (const platform of ["linux", "darwin"] as const) {
           assert.ok(n > i, `never came to ${step}`);
           if (/^(writeFileSync|renameSync) /.test(step)) assert.match(stopped.err, /ENOSPC/, step);
           if (step === "place the token") assert.equal(stopped.code, 1, stopped.err);
+          if (stopped.code !== 0) same(`failed at ${step}: ${stopped.err}`);
           // The pairing code comes after the install has held, and does not undo it.
           assert.equal(stopped.code !== 0, !/ask for health|ask for panel|operator list|getenforce|selinux/.test(step), `${step}: ${stopped.code}`);
           if (step.includes("operator list")) assert.match(stopped.out, /No pairing code was made: stopped\n.*operator enroll --panel --state/);
@@ -1279,6 +1303,7 @@ for (const platform of ["linux", "darwin"] as const) {
         on.wait(2_000);
         for (const [i, step] of steps.entries()) {
           bare();
+          const same = on.found();
           let n = 0;
           // npm is asked three times about the signatures; a step that failed is one that went on failing.
           const audit = step.includes("audit signatures");
@@ -1286,6 +1311,7 @@ for (const platform of ["linux", "darwin"] as const) {
           const failed = await on.run(...install);
           on.before();
           if (failed.code === 0) continue;
+          same(`failed at ${step}: ${failed.err}`);
           // What this install wrote is nobody else's, and leaves with it.
           assert.doesNotMatch(failed.err, /It is kept as/);
           const again = await on.run(...install);
@@ -1517,26 +1543,9 @@ for (const platform of ["linux", "darwin"] as const) {
         writeFileSync(`${on.state}/verax.env`, env);
         await on.ok("install", "--force");
 
-        const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
-        /** `times` reads of `file` fail. */
-        const unreadable = (file: string, times: number): void => {
-          let left = times;
-          for (const name of ["openSync", "readFileSync"] as const) {
-            const call = real[name] as (...args: unknown[]) => unknown;
-            (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
-              if (String(args[0]).replaceAll("\\", "/") === file && left-- > 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
-              return call(...args);
-            };
-          }
-          syncBuiltinESMExports();
-        };
-        const readable = (): void => {
-          Object.assign(fs, real);
-          syncBuiltinESMExports();
-        };
         const lost = async (file: string, times: number, ...flags: string[]): Promise<void> => {
           const was = on.digest();
-          unreadable(file, times);
+          const readable = unreadable(file, times);
           const said = await on.run("uninstall", ...flags).finally(readable);
           assert.deepEqual([said.code, on.digest() === was], [78, true], said.err);
           assert.match(said.err, /could not be read \(EIO: i\/o error\), and it says which account is Verax's own; nothing was removed/);
@@ -1546,7 +1555,7 @@ for (const platform of ["linux", "darwin"] as const) {
         await on.ok("uninstall", "--keep-state");
         await lost(on.kept, 1);
         back();
-        unreadable(`${on.code}/MANIFEST.sha256`, 1);
+        const readable = unreadable(`${on.code}/MANIFEST.sha256`, 1);
         const unlisted = await on.run("uninstall", "--keep-state").finally(readable);
         assert.deepEqual([unlisted.code, /MANIFEST\.sha256 could not be read; nothing was removed/.test(unlisted.err)], [78, true], unlisted.err);
 
