@@ -1625,13 +1625,14 @@ function tailStatement(
   const places = rows.length === 0 ? new Map<string, number>() : placesOf(records);
   // One of an empty window names no record. What the ones before it covered stays covered.
   let reaches: number | null = 0;
-  const covers = rows.map(({ claims: { chainHeadHash } }) => {
-    if (typeof chainHeadHash === "string") reaches = places.has(chainHeadHash) ? places.get(chainHeadHash)! + 1 : null;
-    return reaches;
-  });
+  const covers: (number | null)[] = [];
   noteEd25519(key, problems);
   for (let i = 0; i < rows.length; i += 1) {
-    if (!checkpointRowVerifies(rows[i]!, key)) {
+    const verifies = checkpointRowVerifies(rows[i]!, key);
+    const { chainHeadHash } = rows[i]!.claims;
+    if (verifies && typeof chainHeadHash === "string") reaches = places.has(chainHeadHash) ? places.get(chainHeadHash)! + 1 : null;
+    covers.push(reaches);
+    if (!verifies) {
       problems.push(`checkpoint signature does not verify: checkpoint ${i}`);
       continue;
     }

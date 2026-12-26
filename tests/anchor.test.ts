@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { checkpointHash, type SignedCheckpoint } from "@cedulon/checkpoint";
-import { anchorEntryHash, appendAnchor, verifyLedger, verifyReceipt } from "@verax-ai/proxy";
+import { buildCheckpointClaims, checkpointHash, signCheckpoint, totalsFromDecisionRecords, type SignedCheckpoint } from "@cedulon/checkpoint";
+import { decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
+import { anchorEntryHash, appendAnchor, listPieceFiles, verifyLedger, verifyReceipt } from "@verax-ai/proxy";
 import { MerkleLog } from "../packages/anchor-service/src/merkle.ts";
 import { issueReceipt } from "../packages/anchor-service/src/receipt.ts";
 import {
@@ -109,33 +110,64 @@ describe("anchors in verify", () => {
     }
   });
 
+  const pemPair = (): { key: string; pub: string } => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    return { key: privateKey.export({ type: "pkcs8", format: "pem" }).toString(), pub: publicKey.export({ type: "spki", format: "pem" }).toString() };
+  };
+  /** Registers these checkpoints with a service of its own, in this order, and says how many records the furthest covers. */
+  async function furthest(dir: string, order: readonly string[], checkpointPublicKeyPem?: string) {
+    const { key, pub } = pemPair();
+    const log = new MerkleLog();
+    for (const hash of order) {
+      const entryHash = anchorEntryHash(hash, "register");
+      const leaf = log.append({ ownerId: "owner", entry: Buffer.from(entryHash, "hex"), atMs: 1 });
+      const { receipt, treeSize, leafIndex } = issueReceipt(log, leaf, key);
+      appendAnchor(dir, {
+        v: 1, checkpointHash: hash, service: "https://anchor.example", route: "register", entryHash, leafIndex, treeSize,
+        receiptB64: receipt.toString("base64"), atMs: 1,
+      });
+    }
+    const { ok, anchors } = await verifyLedger(dir, { anchorPublicKeyPem: pub, ...(checkpointPublicKeyPem ? { checkpointPublicKeyPem } : {}) });
+    assert.equal(anchors.verified, order.length, anchors.line);
+    return { ok, covers: /; the newest anchored checkpoint covers (\d+) record\(s\)$/.exec(anchors.line)?.[1] };
+  }
+  const kept = join(root, "tests", "fixtures", "v0.13.1-two-checkpoints");
+
   it("names what the furthest anchored checkpoint covers, in whatever order the receipts came", async () => {
-    const service = generateKeyPairSync("ed25519");
-    const key = service.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-    const anchorPublicKeyPem = service.publicKey.export({ type: "spki", format: "pem" }).toString();
-    const kept = join(root, "tests", "fixtures", "v0.13.1-two-checkpoints");
     const rows = readFileSync(join(kept, "checkpoints.jsonl"), "utf8").trim().split("\n");
     const [first, second] = rows.map((line) => checkpointHash(JSON.parse(line) as SignedCheckpoint));
     for (const [order, covers] of [[[first!], 1], [[first!, second!], 2], [[second!, first!], 2]] as const) {
       const dir = mkdtempSync(join(tmpdir(), "verax-anchor-two-"));
       try {
         cpSync(kept, dir, { recursive: true });
-        const log = new MerkleLog();
-        for (const hash of order) {
-          const entryHash = anchorEntryHash(hash, "register");
-          const leaf = log.append({ ownerId: "owner", entry: Buffer.from(entryHash, "hex"), atMs: 1 });
-          const { receipt, treeSize, leafIndex } = issueReceipt(log, leaf, key);
-          appendAnchor(dir, {
-            v: 1, checkpointHash: hash, service: "https://anchor.example", route: "register", entryHash, leafIndex, treeSize,
-            receiptB64: receipt.toString("base64"), atMs: 1,
-          });
-        }
-        const { anchors } = await verifyLedger(dir, { anchorPublicKeyPem });
-        assert.equal(anchors.verified, order.length, anchors.line);
-        assert.ok(anchors.line.endsWith(`; the newest anchored checkpoint covers ${covers} record(s)`), anchors.line);
+        assert.equal((await furthest(dir, order)).covers, `${covers}`);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("does not count what only a checkpoint of another key names", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-anchor-foreign-"));
+    try {
+      cpSync(kept, dir, { recursive: true });
+      const records = listPieceFiles(kept).flatMap(({ decisions }) => readFileSync(decisions, "utf8").split("\n")).filter((line) => line !== "").map((line) => JSON.parse(line) as SignedDecisionRecord);
+      assert.equal(records.length, 2);
+      const [witness, other] = [pemPair(), pemPair()];
+      const signed = (epoch: number, of: SignedDecisionRecord[], prev: SignedCheckpoint | null, { key, pub } = witness): SignedCheckpoint =>
+        signCheckpoint(
+          buildCheckpointClaims(epoch, of, epoch, Math.max(...records.map(({ claims }) => claims.timestampMs)) + 1 + epoch, prev && checkpointHash(prev), totalsFromDecisionRecords, (row: SignedDecisionRecord) => decisionRecordHash(row)),
+          key,
+          pub,
+        );
+      const first = signed(0, records.slice(0, 1), null);
+      const foreign = signed(1, records, first, other);
+      // Of an empty window: it names no record, and covers what the ones before it do.
+      const last = signed(2, [], foreign);
+      writeFileSync(join(dir, "checkpoints.jsonl"), [first, foreign, last].map((row) => `${JSON.stringify(row)}\n`).join(""));
+      assert.deepEqual(await furthest(dir, [first, last].map((row) => checkpointHash(row)), witness.pub), { ok: false, covers: "1" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
