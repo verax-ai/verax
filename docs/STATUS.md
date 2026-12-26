@@ -496,8 +496,12 @@ call is answered `denied:halted:<ref>` — the integrity code is not
 returned on the `_inputs` path. An object that cannot be read, because the
 disk fails or another program holds it for longer than a call waits, says nothing of
 the item, and nothing is halted. `memory.get` fails with `storage-fault:<code>`, and a
-call that names the item in `_inputs` is refused with a signed `input-unreadable`. Up to
-0.13.1 it was taken for `memory-integrity-mismatch`. When a webhook is configured, one signed
+call that names the item in `_inputs` is refused with a signed `input-unreadable`. That
+stays the answer to its `_ref`: ask again with a new one. Up to
+0.13.1 it was taken for `memory-integrity-mismatch`. An object can stand under two names,
+`<revision>.json` and `<revision>.json.tmp`. What can be read under one of them and is not
+the object that its commit names is a mismatch, and halts, also while the other name
+cannot be read. When a webhook is configured, one signed
 incident is written. A body that is already halted does not open a
 second incident. Later gateway calls are `denied:halted:<ref>`.
 
@@ -551,7 +555,11 @@ when the switch could not be written. `verax resume` from another
 process exits non-zero with `resume-failed: switch-path-blocked` when the
 switch path holds something that is not the halt file, because a running
 body may still hold the halt in memory. Clear the path, then resume
-through `POST /api/resume` on that body. Since 0.8.2 both commands also
+through `POST /api/resume` on that body. A body writes its switch when it looks
+again and the path is free. Until then the disk shows no halt, so `verax resume` answers
+`not halted: no switch in this directory` and adds that a running body can hold one in
+memory: `GET /api/halt` on it tells. Up to 0.13.1 the answer was `not halted`.
+Since 0.8.2 both commands also
 exit non-zero with `not-a-state-dir` for a path that does not exist or a
 directory holding no ledger files, and create nothing there; before that,
 `verax halt` on a mistyped path created it and answered `halted` while the
@@ -704,10 +712,11 @@ issuer is left as it is: the install does not place a local agent token.
 
 The settings file is checked before anything is changed: a setting the body would
 refuse is named, and so is a `VERAX_POLICY_FILE` or `VERAX_JWKS_FILE` that is not a
-file on this computer. `uninstall --keep-state` removes nothing while a file of
-your own, or one that you changed, is under the code directory, because it takes that
+file on this computer. `uninstall --keep-state` removes nothing when it finds a file of
+your own, or one that you changed, under the code directory, because it takes that
 directory away whole: move the file, and if `verax.env` names it, write its new path
-there. It stops as well at settings that the install after it would refuse whatever
+there. What you put there while it runs goes with the directory.
+It stops as well at settings that the install after it would refuse whatever
 its flags. A setting that a flag puts right does not stop it, so run `verax install`
 first: it names everything while the service still runs. Type it once more with the
 flags you mean to use, those in the printed command as well: they are checked with it.
@@ -1687,8 +1696,13 @@ one, or 0 when there is no file or an empty one. It ignores the `epoch` a caller
 accepts a request without one. A last row whose epoch is not a safe
 non-negative integer is `checkpoint-unreadable`, as an unreadable file is. So is a
 file that is missing or empty although `witness-status.jsonl` names a checkpoint that
-was signed before, or cannot be read. Up to 0.13.1 the witness began a second chain
-where the file was gone. Put the file back from a copy. To begin a new chain on
+was signed before, or cannot be read. The witness names the `file` it was about and `why`
+in its answer, in the `checkpoint-refused` line of `witness-status.jsonl` and on stderr:
+`gone` when `checkpoints.jsonl` is missing or empty, `last-row` when its last row is no
+checkpoint, and otherwise the code of the read that failed, such as `EACCES`. Put a file
+that is gone or damaged back from a copy. After a read that failed there is nothing to put
+back: the piece that was closing stays without a checkpoint, and the next one asks again.
+Up to 0.13.1 the witness began a second chain where the file was gone. To begin a new chain on
 purpose, stop the body and the witness and move `checkpoints.jsonl`,
 `checkpoint-anchors.jsonl` and `witness-status.jsonl` out of the state directory
 together.
@@ -2106,9 +2120,16 @@ the policy that Verax ships in its place. An upgrade that fails and is taken bac
 leaves the state directory it found; one that the disk could not look at for a
 moment went with what the upgrade had made, the ledger and the keys in it.
 
-A setup or an install that fails puts back what it had written over: the keys, the
-key set, the token, the settings, `install.json` and the service file. A file that
-is there and cannot be read is not written over, for nobody could put it back, and
+A `verax init --local --force` that fails puts back what it had written over: the keys,
+the key set, the token and the settings. A `verax install` that fails puts back the
+settings, `install.json` and the service file. What every install makes anew for the
+service it sets up is not put back: the keys and the key set of the local issuer, the agent
+token, the key of the panel and the nonce of the health check. The service they belonged to
+is gone by then, and the next install makes its own. A file comes back with its bytes and
+its permission bits; an owner or an access list that you gave it by hand may not.
+A link comes back as the link it was, and nothing is read through it. Only the service file
+is written, and put back, through a link: some keep it in another place. What cannot be read,
+or is neither a file nor a link, is not written over, for nobody could put it back, and
 the command ends with that error. What did not come back is named on stderr. Up to
 0.13.1 only files that were new went away again. A `verax init --local --force` that
 stopped halfway could leave a new key beside the old key set, and a failed install its
@@ -2117,11 +2138,14 @@ own service file in place of the one before.
 The other files in the state directory that grow by a line (the checkpoints, the
 anchors, the halt history, the unlocks, the approval commands, the inbox) are
 written in one way. A line begins on a line of its own, also behind one that was
-cut short, and goes to the disk in one piece. When the disk takes only a part of
+cut short, and is handed to the system whole. When the disk takes only a part of
 it, or cannot make it safe, the call fails and what stands in the file is
 overwritten with line ends: empty lines, which every reader passes over. It is not
-cut off, since another process may have added its own line behind it by then. A
-disk that refuses this too keeps what it took, and a line that is whole counts for
+cut off, since another process may have added its own line behind it by then. On Linux
+and macOS the rest of a part is sent by the library below Node, which does not say so.
+When a line of another process went between the two, the call fails and both parts stay
+where they are, for what lies between them is not ours to overwrite. A
+disk that refuses the line ends too keeps what it took, and a line that is whole counts for
 its readers, although the call failed. Up to 0.13.1 the next line went right behind
 a part, and neither could be read. A witness
 that starts moves a last line of `checkpoints.jsonl` or `checkpoint-anchors.jsonl`
@@ -2145,7 +2169,11 @@ What the ledger writes after a row that is safe is a row's line in
 The row is recorded whatever becomes of these, so an append does not fail for
 them. What could not be written is tried again, in order, before the next
 decision and before a tool starts. When the disk took a part of a line of the
-copy or the index, the rest is added then. While that fails, no new call is recorded and
+copy or the index, the rest is added then. A copy or an index that no longer ends as the
+ledger left it was changed by another program. It gets no more lines until the next start,
+and stderr says so. That start makes the index again, and adds what the copy lacks when the
+copy is still the beginning of its file; `verax doctor` names it until then.
+While a write fails, no new call is recorded and
 no tool runs, and a call whose allow was recorded by then gets the signed row
 that says it did not run (`<tool>:halted`), if the disk takes that one. In 0.13.1
 one such write that failed left the allow without an effect row, that of a call or
@@ -3367,11 +3395,12 @@ heartbeat is `heartbeat` / silent; a short or corrupt copy is
 `evidence-copy`. The panel is a session UI and is not watching this.
 A body that ended between a row and its copy leaves the copy short. Since
 0.14.0 the lines that a copy lacks are added when the
-ledger is opened again, and stderr says so. A last line of the copy that was never
-finished goes to `<file>.torn` beside it first. That is done only when the copy is
+ledger is opened again, and stderr says so. A last line of such a copy that was never
+finished goes to `<file>.torn` beside it first, whatever comes of the rest. The lines are
+added only when what is left of the copy is
 the beginning of the piece's file, and for a closed piece only when that file has
 as many lines as the piece was closed with and the copy is still there. Any other
-copy is left as it is, for `verax doctor` to name. One with a gap, which a failed write could leave up to
+copy gets no line, and `verax doctor` names it. One with a gap, which a failed write could leave up to
 0.13.1, holds nothing that its source lacks: with the body stopped and
 `verax verify` at `VERIFIED`, copy the piece's file over it. One that is
 longer than its source, or holds a line that the source does not, is evidence.

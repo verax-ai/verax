@@ -50,7 +50,7 @@ describe("a call that meets a fault of the disk", () => {
   after(async () => {
     await new Promise((resolve) => server.close(resolve));
     await issuer.close();
-    rmSync(home, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   const call = async (name: string, args: Record<string, unknown>, scope: string): Promise<{ status: number; text: string; said: string }> => {
