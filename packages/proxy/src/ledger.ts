@@ -1653,7 +1653,7 @@ export class FileLedger implements Ledger {
   async assertWritable(): Promise<void> {
     this.assertOwned();
     this.assertSettled();
-    if (this.owes()) await this.q.enqueue(() => this.payOwed());
+    if (this.owed.length > 0) await this.q.enqueue(() => this.payOwed());
   }
 
   /** Writes the effect row of this call if it is owed. Fails while it cannot. */
@@ -1666,23 +1666,17 @@ export class FileLedger implements Ledger {
    * heartbeat, its index line, the close of a full piece. A row on the chain is recorded whatever
    * becomes of these, so its append does not fail for them. An effect row that could not be written
    * is owed too: what it tells has happened. They are written in order, each once, and before the
-   * next decision or the start of a tool. What goes with safe rows comes first, or the copy would
-   * have the rows in another order: the row of another call can land while one is owed.
+   * next decision or the start of a tool. What goes with a row that was owed comes last: rows of
+   * other calls can have landed before it, and the copy has them in the same order.
    */
   private readonly owed: Step[] = [];
-  private readonly owedRows: Step[] = [];
   /** The calls whose effect row is owed. */
   private readonly owedEffects = new Set<string>();
 
-  private owes(): boolean {
-    return this.owed.length > 0 || this.owedRows.length > 0;
-  }
-
   private async payOwed(): Promise<void> {
-    while (this.owes()) {
-      const steps = this.owed.length > 0 ? this.owed : this.owedRows;
-      const then = await steps[0]!();
-      steps.shift();
+    while (this.owed.length > 0) {
+      const then = await this.owed[0]!();
+      this.owed.shift();
       this.owed.push(...(then ?? []));
     }
   }
@@ -1729,8 +1723,11 @@ export class FileLedger implements Ledger {
     mkdirSync(dirname(this.pieceFile(piece.decisions)), { recursive: true, mode: 0o700 });
     mkdirSync(dirname(this.pieceFile(copyRel(piece.id, "decisions.jsonl"))), { recursive: true, mode: 0o700 });
     for (const rel of [piece.decisions, piece.effects, piece.inputs, copyRel(piece.id, "decisions.jsonl"), copyRel(piece.id, "effects.jsonl")]) {
-      const path = this.pieceFile(rel);
-      if (!existsSync(path)) writeFileSync(path, "", { encoding: "utf8", mode: 0o600 });
+      try {
+        writeFileSync(this.pieceFile(rel), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
     }
   }
 
@@ -1950,6 +1947,9 @@ export class FileLedger implements Ledger {
    * lock. When nothing is queued or owed the lock is gone before this returns, so
    * a caller can open the directory again on the next line. A second call waits
    * for the first. The lock is removed only when this process still owns it.
+   *
+   * It does not fail for what the disk refuses to the end: stderr names the calls
+   * whose effect row is missing then, and the next open makes up the rest.
    */
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
@@ -1993,7 +1993,7 @@ export class FileLedger implements Ledger {
   }
 
   private writersIdle(): boolean {
-    if (this.q.pending !== 0 || this.owes()) return false;
+    if (this.q.pending !== 0 || this.owed.length > 0) return false;
     const approvals = this.approvalQueue();
     if (approvals && approvals.pending !== 0) return false;
     const inputs = this.inputsWriter();
@@ -2347,7 +2347,7 @@ export class FileLedger implements Ledger {
     } catch (err) {
       // A line that could not be taken out again may be the whole row: the next start goes by what the file holds.
       if (!unsettledFiles.has(this.effectsPath)) {
-        this.owedRows.push(land);
+        this.owed.push(land);
         if (ref !== null) this.owedEffects.add(ref);
       }
       throw err;

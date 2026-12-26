@@ -43,7 +43,7 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "halt-resume-control",
-    writers: ["packages/proxy/src/control-sync.ts:525"],
+    writers: ["packages/proxy/src/control-sync.ts:534"],
     hasResultOf: false,
   },
   {

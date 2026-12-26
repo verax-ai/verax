@@ -17,7 +17,7 @@
  * running the tool a second time.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const KLASOR = "in-flight";
@@ -63,11 +63,11 @@ export function markEnded(stateDir: string, ref: string): void {
   }
 }
 
-/** True when a run started and no end was recorded: the outcome is unknown. */
+/** True when a run started and no end was recorded: the outcome is unknown. So it is when the disk cannot say. */
 export function startedWithoutEnd(stateDir: string, ref: string): boolean {
   try {
-    return existsSync(markPath(stateDir, ref));
+    return statSync(markPath(stateDir, ref), { throwIfNoEntry: false }) !== undefined;
   } catch {
-    return false;
+    return true;
   }
 }

@@ -571,7 +571,6 @@ function readVerifiedHead(
   publicKeyPem: string,
   expectedStateDirHash: string,
 ): { kind: "missing" } | { kind: "invalid" } | { kind: "ok"; payload: MemoryHeadPayload } {
-  if (!existsSync(path)) return { kind: "missing" };
   try {
     if (!statSync(path).isFile()) return { kind: "invalid" };
     const text = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
@@ -589,7 +588,7 @@ function readVerifiedHead(
     return { kind: "ok", payload: row.payload };
   } catch (err) {
     if (err instanceof MemoryRepeatedMemberError) throw err;
-    return { kind: "invalid" };
+    return { kind: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "invalid" };
   }
 }
 

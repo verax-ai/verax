@@ -4320,10 +4320,9 @@ const NPM_PLACES = /^(node_modules\/|package(-lock)?\.json$)/;
  * then only what npm does not make is taken for the administrator's.
  */
 export function foreignFileRefusal(removed: string, codeDir: string): string | null {
-  if (!existsSync(removed)) return null;
   const known = new Map<string, string>();
   let whole = false;
-  let at = path.join(codeDir, "MANIFEST.sha256");
+  let at = removed;
   const own = (rel: string, full: string): boolean =>
     OWN_LEFTOVER.test(rel) || (whole ? known.has(rel) && known.get(rel) === hashFile(full) : NPM_PLACES.test(rel));
   const walk = (dir: string): string | null => {
@@ -4336,6 +4335,8 @@ export function foreignFileRefusal(removed: string, codeDir: string): string | n
     return null;
   };
   try {
+    if (lstatSync(removed, { throwIfNoEntry: false }) === undefined) return null;
+    at = path.join(codeDir, "MANIFEST.sha256");
     let text = "";
     try {
       text = readFileSync(at, "utf8");
@@ -4369,9 +4370,9 @@ function applyLeafMode(target: string, mode: number): void {
 /**
  * Create one directory. By default an existing target is EEXIST: the installer relies on that to
  * refuse a directory someone planted between its check and this call. `existingOk` (init --force)
- * keeps an existing real directory that this process's user owns.
+ * keeps an existing real directory that this process's user owns. True when this call made it.
  */
-export function mkdirLeaf(target: string, mode: number, opts: { existingOk?: boolean } = {}): void {
+export function mkdirLeaf(target: string, mode: number, opts: { existingOk?: boolean } = {}): boolean {
   const parent = path.dirname(target);
   if (parent !== target && !existsSync(parent)) mkdirLeaf(parent, 0o755);
   let listed: ReturnType<typeof lstatSync> | undefined;
@@ -4390,10 +4391,11 @@ export function mkdirLeaf(target: string, mode: number, opts: { existingOk?: boo
       throw error;
     }
     applyLeafMode(target, mode);
-    return;
+    return false;
   }
   mkdirSync(target, { mode });
   applyLeafMode(target, mode);
+  return true;
 }
 
 /** True when the body answered /healthz with this install's nonce. A bare 200 is not the service. */
@@ -5642,10 +5644,9 @@ async function execute(
       continue;
     }
     if (step.op === "mkdir") {
-      const existed = existsSync(step.path);
-      mkdirLeaf(step.path, step.mode ?? 0o755, { existingOk: step.existingOk === true });
-      if (!existed && step.path === plan.codeDir) created.codeDir = true;
-      if (!existed && step.path === plan.stateDir) created.stateDir = true;
+      const made = mkdirLeaf(step.path, step.mode ?? 0o755, { existingOk: step.existingOk === true });
+      if (made && step.path === plan.codeDir) created.codeDir = true;
+      if (made && step.path === plan.stateDir) created.stateDir = true;
       continue;
     }
     if (step.op === "manifest") {
@@ -5807,7 +5808,7 @@ async function execute(
     }
     if (step.op === "write") {
       const service = step.path.endsWith("/verax.service") || step.path.endsWith("/com.verax-ai.body.plist");
-      const priorService = service && existsSync(step.path);
+      const priorService = service && lstatSync(step.path, { throwIfNoEntry: false }) !== undefined;
       let contents = step.contents;
       if (isInstallMarker(step.path)) {
         if (markerPrior === null) {
@@ -6492,7 +6493,7 @@ function takeStateDir(dir: string, mode?: number, accountUid?: number, clearAcl?
 /** Every directory under `dir`, outermost first: what is above a name is root's before the name is read. */
 function takeStateTree(dir: string, mode?: number, accountUid?: number, clearAcl?: ClearAcl): string | null {
   const refused = takeStateDir(dir, mode, accountUid, clearAcl);
-  if (refused || !existsSync(dir)) return refused;
+  if (refused || lstatSync(dir, { throwIfNoEntry: false }) === undefined) return refused;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const inner = takeStateTree(path.join(dir, entry.name), undefined, accountUid, clearAcl);
@@ -6506,7 +6507,7 @@ function takeStateTree(dir: string, mode?: number, accountUid?: number, clearAcl
  * give the service account that other file too, wherever its name is.
  */
 export function secondNameRefusal(dir: string): string | null {
-  if (!existsSync(dir)) return null;
+  if (lstatSync(dir, { throwIfNoEntry: false }) === undefined) return null;
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const name = path.join(dir, entry.name);
     if (entry.isDirectory()) {

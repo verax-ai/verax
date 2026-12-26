@@ -454,7 +454,7 @@ describe("a disk that refuses the row of a call that ran", () => {
   });
 
   it("stands in the copy where it stands in the ledger, also when the row of another call overtakes it", async () => {
-    for (const pieceMaxRows of [100, 2]) {
+    for (const pieceMaxRows of [100, 2, 1]) {
       let running = 0;
       let both!: () => void;
       const all = new Promise<void>((resolve) => (both = resolve));

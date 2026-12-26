@@ -1009,6 +1009,39 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     }
   });
 
+  it("an upgrade that is taken back leaves the state it found, also when the disk could not look at it for a moment", async () => {
+    const on = await windowsInstall();
+    const look = fs.existsSync;
+    try {
+      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      assert.equal(first.code, 0, first.err);
+      const kept = await on.run(["uninstall", "--keep-state"]);
+      assert.equal(kept.code, 0, kept.err);
+      writeFileSync(join(on.state, "decisions.jsonl"), "a row\n");
+      const before = readdirSync(on.state).sort();
+      // The directory is there for the plan. It cannot be looked at from the packages on, and the task does not start.
+      let fetched = false;
+      Object.assign(fs, { existsSync: (at: string) => !(fetched && at === on.state) && look(at) });
+      syncBuiltinESMExports();
+      const upgrade = await on.run(["install", "--force"], {
+        fails: (command) => {
+          fetched ||= command.includes("--prefix");
+          return command.includes("/Run");
+        },
+      });
+      Object.assign(fs, { existsSync: look });
+      syncBuiltinESMExports();
+      assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
+      assert.equal(existsSync(on.state), true, "the state directory");
+      assert.equal(readFileSync(join(on.state, "decisions.jsonl"), "utf8"), "a row\n");
+      assert.deepEqual(readdirSync(on.state).sort(), before);
+    } finally {
+      Object.assign(fs, { existsSync: look });
+      syncBuiltinESMExports();
+      await on.close();
+    }
+  });
+
   it("a first install that was stopped at any step is finished by an uninstall and an install, also after an earlier uninstall", async () => {
     const on = await windowsInstall();
     const install = ["install", "--port", String(on.port), "--no-panel"];

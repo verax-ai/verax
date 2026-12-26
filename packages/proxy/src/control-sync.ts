@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import type { EffectRow } from "@cedulon/effect-extract";
@@ -8,6 +8,7 @@ import { sha256Canonical } from "./hash.ts";
 import { inputsMatchingHash } from "./inputs.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
+import { haltSwitchPath } from "./process-halt.ts";
 import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
 import type { ControlInput, ControlSignature, DecisionInputs, InputsLog } from "./types.ts";
 
@@ -29,7 +30,6 @@ import type { ControlInput, ControlSignature, DecisionInputs, InputsLog } from "
  * The proxy catches a sync throw, leaves this snapshot unloaded, and lets the
  * call continue; halt and rate limits stay fail-closed on their own path.
  */
-const HALT_SWITCH = "halted";
 const HALT_HISTORY = "halt-history.jsonl";
 
 const CONTROL_EFFECT = "verax.control";
@@ -94,6 +94,15 @@ export function createControlMemory(): ControlMemory {
   };
 }
 
+/** Whether something is at the switch's path. Null while the disk cannot say: no halt and no resume is signed for that. */
+function switchSeen(stateDir: string): boolean | null {
+  try {
+    return statSync(haltSwitchPath(stateDir), { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * True when the history file and the switch look as they did at the last sync,
  * so there is nothing to record. Cheap enough to run before taking the ledger
@@ -105,7 +114,7 @@ export function controlUnchanged(stateDir: string, memory: ControlMemory): boole
   return (
     memory.loaded &&
     sameStamp(memory.stamp, historyStamp(stateDir)) &&
-    memory.haltedPresent === existsSync(join(stateDir, HALT_SWITCH))
+    memory.haltedPresent === switchSeen(stateDir)
   );
 }
 
@@ -125,7 +134,7 @@ export async function syncHaltControl(opts: {
   if (
     memory.loaded &&
     sameStamp(memory.stamp, historyStamp(opts.stateDir)) &&
-    memory.haltedPresent === existsSync(join(opts.stateDir, HALT_SWITCH))
+    memory.haltedPresent === switchSeen(opts.stateDir)
   ) {
     return;
   }
@@ -137,11 +146,11 @@ export async function syncHaltControl(opts: {
   // body was halted. If the history changed while it was read, read again.
   let stamp = historyStamp(opts.stateDir);
   let history: string[] = [];
-  let haltedPresent = false;
+  let haltedPresent: boolean | null = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     opts.beforeHistoryRead?.();
     history = readHistory(opts.stateDir);
-    haltedPresent = existsSync(join(opts.stateDir, HALT_SWITCH));
+    haltedPresent = switchSeen(opts.stateDir);
     const after = historyStamp(opts.stateDir);
     if (sameStamp(stamp, after)) break;
     stamp = after;
@@ -207,7 +216,7 @@ export async function syncHaltControl(opts: {
     // history resume that closed this window has already cleared `openHalt`.
     // One file resume, symmetric with the file halt, and not repeated while
     // the window stays closed.
-    if (!haltedPresent && recorded.openHalt) {
+    if (haltedPresent === false && recorded.openHalt) {
       await writeControlAllow(
         opts,
         { action: "resume", atMs: opts.now(), by: "unknown", via: "file", line: -1 },

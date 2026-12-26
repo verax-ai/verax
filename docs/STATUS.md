@@ -2069,11 +2069,26 @@ there, the body now takes it to be: no tool runs, no token is accepted
 passkey. For the switch, stderr names the file, and `GET /api/halt` answers
 `{"halted":true,"switch":"unreadable"}`. A resume that cannot see the switch
 resumes nothing: `verax resume` says `resume-failed: switch-unreadable` and exits
-with 1, and `POST /api/resume` answers 500 with that reason.
-Up to 0.13.1 the body took the file to be absent. An enrolment that cannot read the
-passkeys of before fails and leaves the file as it was. Up to 0.13.1 it wrote the
-file with the new passkey alone, and with the others went the keys that approvals
-in the ledger were signed by.
+with 1, and `POST /api/resume` answers 500 with that reason. No halt and no resume
+is signed for a switch that nobody could see. Up to 0.13.1 the body took the file
+to be absent, and signed a `via: "file"` resume when it had been halted. An
+enrolment that cannot read the passkeys of before fails and leaves the file as it
+was. Up to 0.13.1 it wrote the file with the new passkey alone, and with the
+others went the keys that approvals in the ledger were signed by.
+
+Nor is a file written anew, or a call run again, because the disk could not say
+that there was one before. Up to 0.13.1 each of these was taken to be absent as
+well. When the first piece of a ledger closes, a file of it that cannot be looked
+at keeps its rows; it was emptied. The start mark of a call counts, and the call is
+`outcome-unknown`. A memory head that is there and cannot be read leaves memory
+closed; with the commits gone too, a head for an empty memory was signed in its
+place. A pairing code is spent before the passkey that it lets in is saved, and
+when it cannot be spent, nothing is enrolled; it stayed good until it expired.
+`verax init --local` and `verax install` end with an error when they cannot look at
+`policy.json`, and leave a link there that leads nowhere at the moment; they put
+the policy that Verax ships in its place. An upgrade that fails and is taken back
+leaves the state directory it found; one that the disk could not look at for a
+moment went with what the upgrade had made, the ledger and the keys in it.
 
 The other files in the state directory that grow by a line (the checkpoints, the
 anchors, the halt history, the unlocks, the approval commands, the inbox) are

@@ -238,13 +238,12 @@ export async function signLocalAgentToken(key: CryptoKey, kid: string, audience:
     .sign(key);
 }
 
+/**
+ * Whether something stands at `target`, a link to nothing included. Throws when the disk cannot say:
+ * what may be there is not written over, and not taken away as this run's own.
+ */
 function pathExists(target: string): boolean {
-  try {
-    lstatSync(target);
-    return true;
-  } catch {
-    return false;
-  }
+  return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
 }
 
 export async function runInitLocal(
@@ -277,8 +276,8 @@ async function runInitLocalBody(
     return EX_CONFIG;
   }
   const policyDest = join(stateDir, "policy.json");
-  const policySrc = existsSync(policyDest) ? null : shippedPolicyPath();
-  if (!existsSync(policyDest) && !policySrc) {
+  const policySrc = pathExists(policyDest) ? null : shippedPolicyPath();
+  if (!pathExists(policyDest) && !policySrc) {
     io.stderr.write("shipped policy file not found\n");
     return EX_CONFIG;
   }
@@ -308,9 +307,7 @@ async function runInitLocalBody(
     for (const dir of [...createdDirs].reverse()) onceLetGo(() => rmdirSync(dir));
   };
   const makeDir = (dir: string, existingOk: boolean): void => {
-    const existed = pathExists(dir);
-    mkdirLeaf(dir, 0o700, { existingOk });
-    if (!existed) createdDirs.push(dir);
+    if (mkdirLeaf(dir, 0o700, { existingOk })) createdDirs.push(dir);
   };
   const grantOwner = opts.noOwnerGrant !== true;
   const writeNew = (target: string, contents: string, mode = 0o600, before?: () => void): void => {
@@ -347,7 +344,7 @@ async function runInitLocalBody(
   writeNew(tokenPath, token, 0o600);
   if (external && existsSync(insideToken)) unlinkSync(insideToken);
 
-  if (!existsSync(policyDest) && policySrc) {
+  if (!pathExists(policyDest) && policySrc) {
     writeNew(policyDest, readFileSync(policySrc, "utf8"));
   }
   const shownToken = opts.displayTokenPath ?? tokenPath;

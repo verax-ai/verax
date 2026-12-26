@@ -1,9 +1,10 @@
 /**
  * Three files say by being there that something is closed: the halt switch, the revoked tokens and the operator's
- * passkeys. When the disk cannot say whether one is there, it is taken to be.
+ * passkeys. When the disk cannot say whether one is there, it is taken to be. And no file is written anew, and no call
+ * run again, because the disk could not say that there was one before.
  */
 import { strict as assert } from "node:assert";
-import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,8 +21,14 @@ import {
   updateCounter,
   type StoredCredential,
 } from "../packages/body/src/operator-credentials.ts";
-import { haltShown, resumeBody, runResume } from "../packages/body/src/halt.ts";
+import { haltBody, haltShown, resumeBody, runResume } from "../packages/body/src/halt.ts";
+import { runInitLocal } from "../packages/body/src/init-local.ts";
+import { foreignFileRefusal, secondNameRefusal } from "../packages/body/src/install.ts";
+import { resolveHeadDir } from "../packages/body/src/keys.ts";
+import { memoryHeadPath, openMemoryStoreSync } from "../packages/body/src/memory-store.ts";
+import { beginPairing, checkPairing, consumePairing, pairingPath } from "../packages/body/src/operator-pairing.ts";
 import { revocationRefusal } from "../packages/body/src/revoke.ts";
+import { markEnded, markStarted, startedWithoutEnd } from "../packages/proxy/src/in-flight-log.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { clearProcessHalted, markProcessHalted } from "../packages/proxy/src/process-halt.ts";
@@ -41,13 +48,14 @@ after(() => {
 /** While `run` runs, the disk fails the first `times` looks at `path`. */
 async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", times = Infinity): Promise<T> {
   const open = fs as unknown as Record<string, (path: unknown, ...rest: unknown[]) => unknown>;
-  const real = { existsSync: open.existsSync!, readFileSync: open.readFileSync!, statSync: open.statSync! };
+  const real = { existsSync: open.existsSync!, lstatSync: open.lstatSync!, readFileSync: open.readFileSync!, statSync: open.statSync! };
   let looks = 0;
   const failing = (look: (path: unknown, ...rest: unknown[]) => unknown) => (at: unknown, ...rest: unknown[]) => {
     if (at === path && ++looks <= times) throw Object.assign(new Error(`${code}: '${path}'`), { code });
     return look(at, ...rest);
   };
   open.existsSync = (at) => !(at === path && looks < times) && real.existsSync(at);
+  open.lstatSync = failing(real.lstatSync);
   open.readFileSync = failing(real.readFileSync);
   open.statSync = failing(real.statSync);
   syncBuiltinESMExports();
@@ -57,6 +65,27 @@ async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", 
     Object.assign(open, real);
     syncBuiltinESMExports();
   }
+}
+
+/** A proxy with a ledger of its own in `dir`. `call` reads an item and gives the text of the answer. */
+function proxyOn(dir: string, pieceMaxRows = 100) {
+  const ran: string[] = [];
+  let ref = 0;
+  const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows });
+  const proxy = createProxy({
+    policy: loadPolicy({ version: 1, default: "deny", rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "Reading needs the read scope." }] }),
+    ledger,
+    effectSigner: EFFECT_SIGNER,
+    now: () => 1_800_000_000_000 + ref,
+    nonce: () => `r-${(ref += 1)}`,
+    inner: async (call) => {
+      ran.push(call.name);
+      return { content: [{ type: "text", text: "ok" }], isError: false };
+    },
+  });
+  const call = async (): Promise<string> =>
+    (await proxy.call({ name: "memory.get", arguments: { id: "a" } }, { brain: "brain-1", scopes: new Set(["verax:read"]) })).content[0]?.text ?? "";
+  return { call, ledger, ran };
 }
 
 describe("whoever asks whether the body is halted", () => {
@@ -88,22 +117,7 @@ describe("whoever asks whether the body is halted", () => {
 describe("a file that closes something and cannot be looked at", () => {
   it("is a halt: no tool runs, and it runs again once the disk can say that there is none", async () => {
     const dir = newDir();
-    const ran: string[] = [];
-    let ref = 0;
-    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
-    const proxy = createProxy({
-      policy: loadPolicy({ version: 1, default: "deny", rules: [{ id: "get", tool: "memory.get", requires: ["verax:read"], text: "Reading needs the read scope." }] }),
-      ledger,
-      effectSigner: EFFECT_SIGNER,
-      now: () => 1_800_000_000_000 + ref,
-      nonce: () => `r-${(ref += 1)}`,
-      inner: async (call) => {
-        ran.push(call.name);
-        return { content: [{ type: "text", text: "ok" }], isError: false };
-      },
-    });
-    const call = async (): Promise<string> =>
-      (await proxy.call({ name: "memory.get", arguments: { id: "a" } }, { brain: "brain-1", scopes: new Set(["verax:read"]) })).content[0]?.text ?? "";
+    const { call, ledger, ran } = proxyOn(dir);
     const halted = join(dir, "halted");
     const said: string[] = [];
     const write = process.stderr.write;
@@ -122,6 +136,28 @@ describe("a file that closes something and cannot be looked at", () => {
     }
     const once = `verax-proxy: ${halted} cannot be looked at (EIO): no tool runs until it can\n`;
     assert.deepEqual(said, [once, once]);
+    await ledger.close();
+  });
+
+  it("is no halt and no resume in the signed records, which are of what was seen", async () => {
+    const dir = newDir();
+    const { call, ledger } = proxyOn(dir);
+    const halted = join(dir, "halted");
+    const signed = (): string[] =>
+      readFileSync(join(dir, "decisions.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => (JSON.parse(line) as { claims: { subject: string } }).claims.subject)
+        .filter((subject) => subject.startsWith("verax."));
+    assert.match(await unseen(halted, call), /^denied:halted:/);
+    assert.deepEqual([await call(), signed()], ["ok", []]);
+    haltBody(dir, "operator", "cli");
+    for (const ask of [call, () => unseen(halted, call), () => unseen(halted, call), call]) {
+      assert.match(await ask(), /^denied:halted:/);
+      assert.deepEqual(signed(), ["verax.halt"]);
+    }
+    rmSync(halted);
+    assert.deepEqual([await call(), signed()], ["ok", ["verax.halt", "verax.resume"]]);
     await ledger.close();
   });
 
@@ -148,6 +184,84 @@ describe("a file that closes something and cannot be looked at", () => {
       { ok: false, status: 403, error: "approve-signature-required" },
       { ok: false, status: 403, error: "resume-signature-required" },
     ]);
+  });
+});
+
+describe("a file that is there and cannot be looked at", () => {
+  it("keeps its rows when the ledger goes on in the next piece", async () => {
+    // The first piece is full with its second decision. The effect of that call is in the next one.
+    for (const [name, rows] of [["decisions.jsonl", 2], ["effects.jsonl", 1], ["inputs.jsonl", 2], ["evidence-copy/decisions.jsonl", 2], ["evidence-copy/effects.jsonl", 1]] as const) {
+      const dir = newDir();
+      const { call, ledger } = proxyOn(dir, 2);
+      const path = join(dir, name);
+      const { existsSync } = fs;
+      Object.assign(fs, { existsSync: (at: string) => at !== path && existsSync(at) });
+      syncBuiltinESMExports();
+      try {
+        for (let n = 0; n < 3; n += 1) assert.equal(await call(), "ok");
+      } finally {
+        Object.assign(fs, { existsSync });
+        syncBuiltinESMExports();
+        await ledger.close();
+      }
+      assert.equal(existsSync(join(dir, "pieces")), true, "the ledger went on in the next piece");
+      assert.equal(readFileSync(path, "utf8").split("\n").length - 1, rows, name);
+    }
+  });
+
+  it("is a call that may have started, so nothing runs it again", async () => {
+    const dir = newDir();
+    assert.equal(startedWithoutEnd(dir, "r-1"), false);
+    assert.equal(markStarted(dir, "r-1", "spend"), true);
+    const mark = join(dir, "in-flight", readdirSync(join(dir, "in-flight"))[0]!);
+    assert.deepEqual([startedWithoutEnd(dir, "r-1"), await unseen(mark, () => startedWithoutEnd(dir, "r-1"))], [true, true]);
+    markEnded(dir, "r-1");
+    assert.equal(startedWithoutEnd(dir, "r-1"), false);
+  });
+
+  it("is no reason to sign a new head for the memory", async () => {
+    const dir = newDir();
+    const open = () => openMemoryStoreSync({ stateDir: dir, ...RECORD_SIGNER });
+    await open().put({ tenantKey: "t", id: "a", body: 1, source: 1, validFromMs: 1, validUntilMs: 2, putRef: "r-1", quotaBytes: 1_000 });
+    const head = memoryHeadPath(dir, resolveHeadDir(dir));
+    const before = readFileSync(head, "utf8");
+    rmSync(join(dir, "memory-commits.jsonl"));
+    assert.equal((await unseen(head, open)).historyUnavailable, true);
+    assert.equal(readFileSync(head, "utf8"), before);
+    assert.equal(open().historyUnavailable, true);
+  });
+
+  it("is an enrolment code that is spent like any other", async () => {
+    const dir = newDir();
+    const { code } = beginPairing(dir);
+    assert.deepEqual(checkPairing(dir, code), { ok: true });
+    await unseen(pairingPath(dir), () => consumePairing(dir));
+    assert.deepEqual(checkPairing(dir, code), { ok: false, reason: "burned" });
+  });
+
+  it("is a policy that a setup does not write over with the one it ships", async () => {
+    const setUp = (dir: string) => runInitLocal(["--local", dir], { stdout: { write: () => true }, stderr: { write: () => true } }, { quiet: true, noOwnerGrant: true });
+    const dir = newDir();
+    const file = join(dir, "policy.json");
+    writeFileSync(file, "the operator's own");
+    await assert.rejects(unseen(file, () => setUp(dir)), /EIO/);
+    assert.deepEqual([readFileSync(file, "utf8"), readdirSync(dir)], ["the operator's own", ["policy.json"]]);
+    // A link to a place that is not there now, such as a volume that is not mounted yet.
+    const linked = newDir();
+    symlinkSync(join(linked, "later"), join(linked, "policy.json"), "junction");
+    assert.equal(await setUp(linked), 0);
+    assert.equal(lstatSync(join(linked, "policy.json")).isSymbolicLink(), true);
+  });
+
+  it("is not passed over where an uninstall or an upgrade asks whose files these are", async () => {
+    const dir = newDir();
+    assert.equal(foreignFileRefusal(dir, dir), null);
+    writeFileSync(join(dir, "rules.json"), "the administrator's own");
+    assert.match(foreignFileRefusal(dir, dir) ?? "", /rules\.json is not of the install/);
+    assert.equal(await unseen(dir, () => foreignFileRefusal(dir, dir)), `refusing: ${dir} could not be read`);
+    await assert.rejects(unseen(dir, () => secondNameRefusal(dir)), /EIO/);
+    const gone = join(dir, "gone");
+    assert.deepEqual([foreignFileRefusal(gone, gone), secondNameRefusal(gone)], [null, null]);
   });
 });
 
