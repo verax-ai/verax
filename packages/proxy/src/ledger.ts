@@ -374,18 +374,30 @@ function mendCopy(path: string, copy: string, owned: () => void, rows?: number):
   settleTail(copy, owned, "keep");
   if (!short()) return;
   const whole = readFileSync(path);
-  if (rows !== undefined && linesIn(whole) !== rows) return;
+  if (rows !== undefined && rowsIn(whole) !== rows) return;
   const had = statSync(copy, { throwIfNoEntry: false })?.size ?? 0;
   if (had > 0 && !readFileSync(copy).equals(whole.subarray(0, had))) return;
   const lacked = whole.subarray(had);
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
   appendBytes(copy, lacked);
-  const lines = linesIn(lacked);
+  const lines = rowsIn(lacked);
   process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
 }
 
-const linesIn = (bytes: Buffer): number => bytes.reduce((n, byte) => n + Number(byte === 0x0a), 0);
+/** Counted as the readers do, who pass over an empty line. */
+const rowsIn = (bytes: Buffer): number => bytes.reduce((n, byte, i) => n + Number(byte === 0x0a && i > 0 && bytes[i - 1] !== 0x0a), 0);
+
+/** Whether the file is `size` bytes long and what stands in it from `at` on is a beginning of `line`, or nothing. */
+function endsInPartOf(path: string, at: number, size: number, line: Buffer): boolean {
+  if (size <= at || size > at + line.length) return size === at;
+  const fd = whenLetGo(`open ${path}`, () => openSync(path, "r"));
+  try {
+    return readExact(fd, at, size - at).equals(line.subarray(0, size - at));
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function keepTorn(path: string, tail: Buffer): void {
   // The bytes are whatever stood in the file: never into a file that a link of this name points to. Windows has no
@@ -1368,6 +1380,7 @@ export class FileLedger implements Ledger {
     // A piece can close before the copy of its last row is written.
     for (const { id, closed, decisions, effects, n, effectN } of this.pieces) {
       if (!closed) continue;
+      this.touchHeldLock();
       mendCopy(this.pieceFile(decisions), this.pieceFile(copyRel(id, "decisions.jsonl")), owned, n);
       mendCopy(this.pieceFile(effects), this.pieceFile(copyRel(id, "effects.jsonl")), owned, effectN);
     }
@@ -1393,6 +1406,9 @@ export class FileLedger implements Ledger {
         // that cannot be written is tried again then.
         warnLedger("index stamp not written", indexFormatPath(this.dir), err);
       }
+    }
+    for (const path of [this.copyDecisionsPath, this.copyEffectsPath, indexFile]) {
+      this.madeUpTo.set(path, statSync(path, { throwIfNoEntry: false })?.size ?? 0);
     }
   }
 
@@ -1605,23 +1621,36 @@ export class FileLedger implements Ledger {
     return { line, text: lineOf(line), ...(recentKey !== undefined ? { recentKey } : {}) };
   }
 
+  /** The files that are made from the others, with the bytes each has by what this ledger knows. Those of a new piece are empty. */
+  private readonly madeUpTo = new Map<string, number>();
+  /** Those that another program changed. */
+  private readonly changedByOthers = new Set<string>();
+
   /**
    * Adds a line to a file that is made from the others: the copy, or the index. It is not synced, for a start makes up
    * what such a file lacks. When the disk took a part of the line, the next try adds the rest. Nothing has to be cut then.
+   *
+   * A file that another program changed gets no line more. Behind a gap, a line would keep the next start from making up
+   * what the file lacks. `verax doctor` names such a file, for it stays shorter than the one that it is made from.
    */
   private adds(path: string, text: string): Step {
     const line = Buffer.from(text);
-    let from = Infinity;
     return async () => {
       this.assertOwned();
+      if (this.changedByOthers.has(path)) return;
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       const fh = await laterWhenLetGo(() => ledgerFs.open(path, "a"));
       try {
+        const begins = this.madeUpTo.get(path) ?? 0;
         const { size } = statSync(path);
-        // The first try, or somebody changed the file since the last one: the line is written whole.
-        if (size < from || size > from + line.length) from = size;
-        const rest = line.subarray(size - from);
+        if (!endsInPartOf(path, begins, size, line)) {
+          this.changedByOthers.add(path);
+          process.stderr.write(`verax-ledger: ${terminalText(path)} is not as it was left; it gets no more lines until the next start\n`);
+          return;
+        }
+        const rest = line.subarray(size - begins);
         requireTaken((await fh.write(rest)).bytesWritten, rest.length);
+        this.madeUpTo.set(path, begins + line.length);
       } finally {
         await fh.close().catch(() => undefined);
       }

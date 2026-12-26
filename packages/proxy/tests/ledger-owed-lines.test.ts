@@ -5,7 +5,7 @@
 // and `verify` named it for good. The row of a call that ran is owed the same
 // way: the tool cannot be made not to have run.
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, existsSync, mkdtempSync, readFileSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -70,8 +70,7 @@ const POLICY = loadPolicy({
 });
 const PAYMENT = { amountMinor: 1_000, currency: "TRY", payee: "shop", reference: "r", _ref: "pay" };
 
-function world(pieceMaxRows = 100, inner?: () => unknown, pieceMaxBytes?: number) {
-  const dir = mkdtempSync(join(tmpdir(), "verax-owed-"));
+function world(pieceMaxRows = 100, inner?: () => unknown, pieceMaxBytes?: number, dir = mkdtempSync(join(tmpdir(), "verax-owed-"))) {
   const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows, ...(pieceMaxBytes === undefined ? {} : { pieceMaxBytes }) });
   let at = 1_700_000_000_000;
   let nonce = 0;
@@ -127,6 +126,30 @@ function world(pieceMaxRows = 100, inner?: () => unknown, pieceMaxBytes?: number
       }
     },
   };
+}
+
+/** Right after the file is closed, another program does this to it. */
+function thenBy(change: () => void): (fh: Handle) => void {
+  return (fh) => {
+    const close = fh.close.bind(fh);
+    fh.close = async () => {
+      await close();
+      change();
+    };
+  };
+}
+
+/** What `run` says on stderr. */
+async function said(run: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = [];
+  const write = process.stderr.write;
+  process.stderr.write = ((text: string) => lines.push(String(text)) > 0) as typeof process.stderr.write;
+  try {
+    await run();
+  } finally {
+    process.stderr.write = write;
+  }
+  return lines;
 }
 
 /** Half of the line reaches the file, and from then on nothing can be cut in it. */
@@ -252,19 +275,81 @@ describe("a disk that refuses what follows a row", () => {
       await w.sound();
     });
 
-    it(`writes ${what} whole when the file with half of it was taken away`, async () => {
+    it(`writes ${what} once when the disk took all of it and reported a fault`, async () => {
       const w = world();
       await w.get("first");
-      failing(AFTER_THE_ROW[what], 1, (fh) => {
-        half(fh);
-        const close = fh.close.bind(fh);
-        fh.close = async () => {
-          await close();
-          unlinkSync(join(w.dir, file));
-        };
+      const fault = failing(AFTER_THE_ROW[what], 1, (fh) => {
+        const write = fh.write.bind(fh) as (line: Buffer) => Promise<unknown>;
+        fh.write = (async (line: Buffer) => {
+          await write(line);
+          throw eio();
+        }) as unknown as Handle["write"];
       });
       assert.equal(await w.get("second"), "done");
-      assert.deepEqual(refs(w.rows(file)), ["second"]);
+      assert.deepEqual([fault.met, refs(w.rows(file))], [1, ["first", "second"]]);
+      await w.sound();
+    });
+
+    const line = (path: string) => readFileSync(path, "utf8").indexOf("\n") + 1;
+    for (const [how, inTheLine, change] of [
+      ["cut into the line before half of a new one", true, (path: string) => truncateSync(path, line(path) - 10)],
+      ["took away with half of a line", true, unlinkSync],
+      ["took away", false, unlinkSync],
+      ["cut to an older state", false, (path: string) => truncateSync(path, line(path))],
+      ["wrote a few bytes into", false, (path: string) => appendFileSync(path, "xx")],
+    ] as const) {
+      it(`adds nothing to the file of ${what} that another program ${how}, and the next start completes it`, async () => {
+        const w = world();
+        const path = join(w.dir, file);
+        await w.get("first");
+        if (inTheLine) {
+          failing(AFTER_THE_ROW[what], 1, (fh) => {
+            half(fh);
+            thenBy(() => change(path))(fh);
+          });
+        }
+        let left = "";
+        const lines = await said(async () => {
+          assert.equal(await w.get("second"), "done");
+          if (!inTheLine) change(path);
+          left = existsSync(path) ? w.rows(file) : "";
+          assert.equal(await w.get("third"), "done");
+          assert.equal(await w.get("fourth"), "done");
+        });
+        assert.equal(w.rows(file), left);
+        assert.deepEqual(lines.map((text) => text.includes("is not as it was left") && text.includes(file.split("/").at(-1)!)), [true], lines.join(""));
+        healed();
+        await w.ledger.close();
+        await new FileLedger(w.dir, { recordSigner: RECORD_SIGNER }).close();
+        assert.deepEqual(refs(w.rows(file)), ["first", "second", "third", "fourth"]);
+        await w.sound();
+      });
+    }
+
+    it(`goes on with the file of ${what} after a restart`, async () => {
+      const before = world();
+      await before.get("first");
+      await before.ledger.close();
+      const w = world(100, undefined, undefined, before.dir);
+      assert.deepEqual(await said(async () => assert.equal(await w.get("second"), "done")), []);
+      assert.deepEqual(refs(w.rows(file)), ["first", "second"]);
+      await w.sound();
+    });
+
+    it(`does not write ${what} twice when another program put a longer file in its place`, async () => {
+      const w = world();
+      const path = join(w.dir, file);
+      await w.get("first");
+      failing(AFTER_THE_ROW[what], 1, (fh) => {
+        const write = fh.write.bind(fh) as (row: Buffer) => Promise<unknown>;
+        fh.write = (async (row: Buffer) => {
+          await write(row);
+          throw eio();
+        }) as unknown as Handle["write"];
+        thenBy(() => appendFileSync(path, '{"ref":"other"}\n'))(fh);
+      });
+      await said(async () => assert.equal(await w.get("second"), "done"));
+      assert.deepEqual(refs(w.rows(file)), ["first", "second", "other"]);
       await w.ledger.close();
     });
   }

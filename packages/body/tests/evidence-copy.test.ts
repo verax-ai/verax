@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -219,6 +220,8 @@ describe("evidence copy and heartbeat", () => {
         [cut, same, true],
         [(text: string) => text.slice(0, text.length - 40), same, true],
         [cut, (text: string) => `${text}${text.split("\n")[0]}\n`, false],
+        // A reader passes over an empty line, so it is no row too many.
+        [cut, (text: string) => `${text}\n`, true],
         [() => null, same, false],
       ] as const) {
         const dir = mkdtempSync(join(tmpdir(), "verax-copy-closed-"));
@@ -237,6 +240,37 @@ describe("evidence copy and heartbeat", () => {
         await new FileLedger(dir, opts).close();
         assert.deepEqual([copyDecisions, copyEffects].map(read), whole ? [decisions, effects].map(read) : left, `${change} ${source}`);
       }
+    });
+
+    it("gets those of many closed pieces while the lock is seen to beat", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-copy-beat-"));
+      const opts = { recordSigner: testKeys(), pieceMaxRows: 1 };
+      const ledger = new FileLedger(dir, opts);
+      for (const ref of ["c1", "c2", "c3", "c4"]) await putOn(ledger, ref);
+      await ledger.close();
+      const closed = listPieceFiles(dir).slice(0, 4);
+      for (const { copyDecisions } of closed) writeFileSync(copyDecisions, "");
+      const real = fs.utimesSync;
+      const write = process.stderr.write;
+      const seen: string[] = [];
+      Object.assign(fs, {
+        utimesSync: (at: string, ...rest: unknown[]) => {
+          if (String(at).endsWith("ledger.lock")) seen.push("beat");
+          return (real as (...all: unknown[]) => unknown)(at, ...rest);
+        },
+      });
+      process.stderr.write = ((text: string) => seen.push(String(text).includes("lacked") ? "completed" : "said") > 0) as typeof process.stderr.write;
+      syncBuiltinESMExports();
+      try {
+        await new FileLedger(dir, opts).close();
+      } finally {
+        Object.assign(fs, { utimesSync: real });
+        process.stderr.write = write;
+        syncBuiltinESMExports();
+      }
+      assert.deepEqual(closed.map(({ copyDecisions }) => read(copyDecisions)), closed.map(({ decisions }) => read(decisions)));
+      const from = seen.indexOf("completed");
+      assert.deepEqual(seen.slice(from, seen.lastIndexOf("completed") + 1), ["completed", "beat", "completed", "beat", "completed", "beat", "completed"]);
     });
 
     it("is not written to when nothing is missing", async () => {
