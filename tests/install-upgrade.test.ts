@@ -1142,6 +1142,7 @@ for (const platform of ["linux", "darwin"] as const) {
         // A flag that kept the service from answering is not what the next install reads as the owner's own.
         kept();
         const settings = readFileSync(`${on.state}/verax.env`, "utf8");
+        chmodSync(`${on.state}/verax.env`, 0o640);
         const asked: string[] = [];
         on.before((step) => (step === "ask for panel" ? (asked.push(readFileSync(`${on.state}/verax.env`, "utf8")), { status: 1 }) : null));
         on.wait(2_000);
@@ -1152,7 +1153,40 @@ for (const platform of ["linux", "darwin"] as const) {
         assert.equal(moved.code, 1, moved.err);
         assert.match(asked[0] ?? "", new RegExp(`VERAX_OPERATOR_PANEL_PORT=${other}\n`));
         assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings);
+        assert.equal(lstatSync(`${on.state}/verax.env`).mode & 0o777, 0o640);
         await again("another port never answered");
+        // The same when the install wrote what was there.
+        kept();
+        chmodSync(`${on.state}/verax.env`, 0o640);
+        on.before((step) => (step === "ask for panel" ? { status: 1 } : null));
+        on.wait(2_000);
+        const alike = await on.run("install", "--force");
+        on.wait(0);
+        on.before();
+        assert.equal(alike.code, 1, alike.err);
+        assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings);
+        assert.equal(lstatSync(`${on.state}/verax.env`).mode & 0o777, 0o640);
+        await again("the same settings, and no answer");
+        // Where there were none, none stay, but for what somebody wrote there since.
+        for (const theirs of [null, `${settings}# written while the install waited\n`]) {
+          kept();
+          rmSync(`${on.state}/verax.env`);
+          on.before((step) => {
+            if (step !== "ask for panel") return null;
+            assert.match(readFileSync(`${on.state}/verax.env`, "utf8"), new RegExp(`VERAX_OPERATOR_PANEL_PORT=${other}\n|# written while`));
+            if (theirs !== null) writeFileSync(`${on.state}/verax.env`, theirs);
+            return { status: 1 };
+          });
+          on.wait(2_000);
+          const none = await on.run("install", "--force", "--port", String(on.port), "--panel-port", String(other));
+          on.wait(0);
+          on.before();
+          assert.equal(none.code, 1, none.err);
+          assert.equal(existsSync(`${on.state}/verax.env`) ? readFileSync(`${on.state}/verax.env`, "utf8") : null, theirs, none.err);
+          assert.equal(/verax\.env was changed while this install ran/.test(none.err), theirs !== null, none.err);
+          writeFileSync(`${on.state}/verax.env`, settings);
+          await again("no settings before, and no answer");
+        }
         // What the owner wrote while the install ran is theirs: it is not put back over, and not written over.
         const EDITED = `${settings}# written while the install ran\n`;
         const meanwhile = async (at: (step: string) => boolean, answer: { status: number } | null) => {

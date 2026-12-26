@@ -5228,10 +5228,8 @@ type CreatedThisRun = {
   parentModules: string[];
   /** Identity files this run wrote. */
   panelFiles: string[];
-  /** The kept settings as they were before this run wrote its own. */
-  settings: { path: string; was: string; text: string } | null;
-  /** What this run wrote there. */
-  settingsText: string | null;
+  /** The settings this run wrote, and what stood there before: `was` is null where nothing did. */
+  settings: { path: string; text: string; was: string | null; stood: Stats | undefined } | null;
 };
 
 function rememberCreatedAccount(created: CreatedThisRun, argv: readonly string[]): void {
@@ -5486,20 +5484,26 @@ function removeMadeState(stateDir: string, made: string, wrote: string | null, i
 
 /**
  * An upgrade that is taken back gives the settings back too: a flag that kept the service from
- * answering must not be what the next install reads as the owner's own. The new file is written
- * beside the old one, owned as that one is, and takes its place. Only over what this install wrote:
- * what somebody else wrote there since is theirs.
+ * answering must not be what the next install reads as the owner's own. Where there were none, none
+ * stay. The old ones are written beside the new, with the owner and the rights that they had, and
+ * take their place. Only over what this install wrote: what somebody else wrote there since is theirs.
  */
 function putBackSettings(saved: CreatedThisRun["settings"], io: InstallIo): void {
   if (saved === null) return;
-  const there = readEnvFile(saved.path);
-  if (there.ok && there.text === saved.was) return;
-  const tmp = `${saved.path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const { path: file, text, was, stood } = saved;
+  const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
-    const { uid, gid, mode } = lstatSync(saved.path);
+    if (was === null) {
+      whenLetGo(`remove ${file}`, () => {
+        sameSettings(file, text);
+        unlinkSync(file);
+      });
+      return;
+    }
+    const { uid, gid, mode } = stood ?? lstatSync(file);
     const fd = openSync(tmp, "wx", 0o600);
     try {
-      writeFileSync(fd, saved.was);
+      writeFileSync(fd, was);
       if (process.platform !== "win32") {
         fchownSync(fd, uid, gid);
         fchmodSync(fd, mode & 0o777);
@@ -5507,14 +5511,15 @@ function putBackSettings(saved: CreatedThisRun["settings"], io: InstallIo): void
     } finally {
       closeSync(fd);
     }
-    renameWhenLetGo(tmp, saved.path, () => sameSettings(saved.path, saved.text));
+    renameWhenLetGo(tmp, file, () => sameSettings(file, text));
   } catch (err) {
     try {
       unlinkSync(tmp);
     } catch {
       // Not made, or already in its place.
     }
-    io.stderr.write(`the settings from before this install were not put back: ${err instanceof Error ? err.message : String(err)}\n`);
+    const what = was === null ? "the settings that this install wrote were not removed" : "the settings from before this install were not put back";
+    io.stderr.write(`${what}: ${err instanceof Error ? err.message : String(err)}\n`);
   }
 }
 
@@ -5567,7 +5572,7 @@ function rollbackCreatedThisRun(
       // Already gone with the directory this run created.
     }
   }
-  if (created.stateDir) removeMadeState(plan.stateDir, created.winRoot || plan.stateDir, created.settingsText, io);
+  if (created.stateDir) removeMadeState(plan.stateDir, created.winRoot || plan.stateDir, created.settings?.text ?? null, io);
   else putBackSettings(created.settings, io);
   if (created.codeDir) removeRollbackPath(plan.codeDir, io);
 }
@@ -5624,7 +5629,6 @@ async function execute(
     parentModules: [],
     panelFiles: [],
     settings: null,
-    settingsText: null,
   };
   let status = 0;
   const finish = (code: number): number => {
@@ -5839,6 +5843,7 @@ async function execute(
     }
     if (step.op === "init") {
       const file = path.join(step.stateDir, "verax.env");
+      const stood = lstatSync(file, { throwIfNoEntry: false });
       const code = await runInitLocal(
         [
           "--local",
@@ -5863,8 +5868,7 @@ async function execute(
         },
       );
       if (code !== 0) return finish(code);
-      created.settingsText = step.envText ?? null;
-      if (step.envWas !== undefined && step.envText !== undefined) created.settings = { path: file, was: step.envWas, text: step.envText };
+      if (step.envText) created.settings = { path: file, text: step.envText, was: step.envWas ?? null, stood };
       continue;
     }
     if (step.op === "take-state") {

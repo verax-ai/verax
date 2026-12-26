@@ -70,7 +70,7 @@ export function onceLetGo(remove: () => void): boolean {
 }
 
 /** What stood at a path before it was written over: a file, or a link. Null where there was nothing. */
-export type Before = { bytes: Buffer; mode: number } | { link: string } | null;
+export type Before = { bytes: Buffer; mode: number } | { link: Buffer } | null;
 
 /**
  * Throws when the disk cannot say what is there, or when it is no file: nothing is written over that could not be put
@@ -80,7 +80,8 @@ export type Before = { bytes: Buffer; mode: number } | { link: string } | null;
 export function asBefore(path: string, through = false): Before {
   const st = lstatSync(path, { throwIfNoEntry: false });
   if (st === undefined) return null;
-  if (!through && st.isSymbolicLink()) return { link: readlinkSync(path) };
+  // Its target is bytes, and need not be text.
+  if (!through && st.isSymbolicLink()) return { link: readlinkSync(path, "buffer") };
   // What takes its place after that look is neither followed nor waited for.
   const flags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (through ? 0 : (constants.O_NOFOLLOW ?? 0));
   return whenLetGo(`read ${path}`, () => {

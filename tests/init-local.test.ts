@@ -313,6 +313,29 @@ describe("a setup that the disk stops", () => {
     }
   });
 
+  it("puts a link back whose target is no text", async (t) => {
+    const parent = mkdtempSync(join(tmpdir(), "verax-init-bytes-"));
+    try {
+      const dir = join(parent, "state");
+      assert.equal((await setup(dir, [], () => false)).code, 0);
+      const key = join(dir, "local-issuer", "key.pem");
+      const target = Buffer.concat([Buffer.from(join(parent, "theirs-")), Buffer.from([0xff, 0xfe])]);
+      rmSync(key);
+      try {
+        symlinkSync(target, key, "file");
+        assert.deepEqual(readlinkSync(key, "buffer"), target);
+      } catch (err) {
+        t.skip(`no link to such a name here: ${(err as NodeJS.ErrnoException).code ?? err}`);
+        return;
+      }
+      const stopped = await setup(dir, ["--force"], (_, step) => step === "renameSync jwks.json");
+      assert.equal(stopped.code, 1, stopped.said);
+      assert.deepEqual(readlinkSync(key, "buffer"), target, stopped.said);
+    } finally {
+      rmSync(parent, { recursive: true, force: true });
+    }
+  });
+
   it("writes over nothing that is no file", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-init-dir-"));
     try {
