@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -139,6 +139,82 @@ describe("evidence copy and heartbeat", () => {
     const lag = runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]).find((c) => c.id === "evidence-copy");
     assert.equal(lag?.level, "fail", JSON.stringify(lag));
     assert.match(lag?.detail ?? "", /legacy|stale|behind/);
+  });
+
+  describe("a copy that is short when the ledger is opened again", () => {
+    const FILES = ["decisions.jsonl", "effects.jsonl"] as const;
+    const read = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : null);
+    const mirror = (dir: string) => runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]).find((c) => c.id === "evidence-copy");
+
+    /** Three calls on a ledger; then `change` has the text of each copy, and the ledger is opened again. */
+    async function reopened(change: (copy: string, file: string) => string | null, spoil = (_dir: string): void => {}) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-copy-short-"));
+      const keys = testKeys();
+      const ledger = new FileLedger(dir, { recordSigner: keys });
+      for (const ref of ["c1", "c2", "c3"]) await putOn(ledger, ref);
+      await ledger.close();
+      const copyOf = (file: string) => join(dir, "evidence-copy", file);
+      spoil(dir);
+      const left = FILES.map((file) => {
+        const text = change(readFileSync(copyOf(file), "utf8"), file);
+        if (text === null) unlinkSync(copyOf(file));
+        else writeFileSync(copyOf(file), text);
+        return text;
+      });
+      if (left.every((text) => text === null)) rmdirSync(join(dir, "evidence-copy"));
+      const said: string[] = [];
+      const write = process.stderr.write;
+      process.stderr.write = ((text: string) => said.push(String(text)) > 0) as typeof process.stderr.write;
+      try {
+        const again = new FileLedger(dir, { recordSigner: keys });
+        await again.close();
+      } finally {
+        process.stderr.write = write;
+      }
+      return {
+        level: mirror(dir)?.level,
+        whole: FILES.map((file) => read(copyOf(file)) === readFileSync(join(dir, file), "utf8")),
+        asLeft: FILES.map((file, i) => read(copyOf(file)) === left[i]),
+        said: said.filter((line) => line.includes("evidence-copy")),
+      };
+    }
+
+    // A process that ends between a line and its copy leaves this.
+    it("gets the lines it lacks, and the operator is told", async () => {
+      for (const [change, lines] of [
+        [(copy: string) => copy.slice(0, copy.lastIndexOf("\n", copy.length - 2) + 1), 1],
+        [(copy: string) => copy.slice(0, copy.length - 40), 1],
+        [() => "", 3],
+        [() => null, 3],
+      ] as const) {
+        const { level, whole, said } = await reopened(change);
+        assert.deepEqual([level, whole], ["ok", [true, true]], String(change));
+        assert.equal(said.length, 2, said.join(""));
+        assert.match(said[0]!, new RegExp(`evidence-copy.* lacked ${lines} line\\(s\\) of decisions\\.jsonl;`));
+      }
+    });
+
+    it("is left as it is when it is no beginning of the file, so that doctor names it", async () => {
+      const other = await reopened((copy) => copy.slice(0, copy.lastIndexOf("\n", copy.length - 2) + 1).replace("c1", "x1"));
+      assert.deepEqual(other, { level: "fail", whole: [false, false], asLeft: [true, true], said: [] });
+      const longer = await reopened((copy) => `${copy}${copy.split("\n")[0]}\n`);
+      assert.deepEqual(longer, { level: "fail", whole: [false, false], asLeft: [true, true], said: [] });
+    });
+
+    it("gets no line of a file that cannot be read", async () => {
+      const first = (copy: string) => copy.slice(0, copy.indexOf("\n") + 1);
+      const { whole, asLeft } = await reopened(first, (dir) => {
+        const path = join(dir, "decisions.jsonl");
+        const [one, two, ...rest] = readFileSync(path, "utf8").split("\n");
+        writeFileSync(path, [one, two!.slice(0, 50), ...rest].join("\n"));
+      });
+      assert.deepEqual([whole, asLeft], [[false, true], [true, false]]);
+    });
+
+    it("is not written to when nothing is missing", async () => {
+      const same = await reopened((copy) => copy);
+      assert.deepEqual(same, { level: "ok", whole: [true, true], asLeft: [true, true], said: [] });
+    });
   });
 
   it("ledger-index is ok when the index names every decision", async () => {

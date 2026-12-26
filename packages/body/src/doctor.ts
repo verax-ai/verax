@@ -1021,13 +1021,13 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
       fail = {
         id: "evidence-copy",
         level: "fail",
-        detail: `evidence copy is stale on piece ${piece.id}: ${copy.lines} lines behind source ${src.lines}`,
+        detail: `evidence copy is stale on piece ${piece.id}: it has ${copy.lines} of ${src.lines} decision line(s)`,
       };
     } else if (copyEffects.lines < srcEffects.lines) {
       fail = {
         id: "evidence-copy",
         level: "fail",
-        detail: `evidence copy is stale on piece ${piece.id} effects: ${copyEffects.lines} effect line(s) behind source ${srcEffects.lines}`,
+        detail: `evidence copy is stale on piece ${piece.id}: it has ${copyEffects.lines} of ${srcEffects.lines} effect line(s)`,
       };
     } else if (copy.lines > src.lines || copyEffects.lines > srcEffects.lines) {
       fail = {

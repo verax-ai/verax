@@ -357,6 +357,25 @@ function settleTail(path: string, owned: () => void, keep?: "keep"): void {
   }
 }
 
+/**
+ * Adds to the evidence copy of a file the lines it lacks. A process that ended between a line and its copy left it
+ * short, and no later line fills the gap. A copy that is not the beginning of the file is left for `verax doctor` to name.
+ *
+ * `owned` throws when the lock is another's by now. It is asked before the copy is written.
+ */
+function mendCopy(path: string, copy: string, owned: () => void): void {
+  const had = statSync(copy, { throwIfNoEntry: false })?.size ?? 0;
+  if (had >= (statSync(path, { throwIfNoEntry: false })?.size ?? 0)) return;
+  const whole = readFileSync(path);
+  if (had > 0 && !readFileSync(copy).equals(whole.subarray(0, had))) return;
+  const lacked = whole.subarray(had);
+  owned();
+  mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
+  appendFileSync(copy, lacked);
+  const lines = lacked.reduce((n, byte) => n + Number(byte === 0x0a), 0);
+  process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
+}
+
 /** The name of a new file beside `path` reaches the disk, or a power cut could lose the file and keep what follows it. */
 function syncName(path: string): void {
   try {
@@ -1325,6 +1344,9 @@ export class FileLedger implements Ledger {
       this.appendIndexEffectIfMissing(effect.row.ref, this.activeId);
       this.effectRefs.add(effect.row.ref);
     }
+    // Decisions that could not be read are not copied: doctor names the file first.
+    if (this.countsReadable) mendCopy(this.decisionsPath, this.copyDecisionsPath, owned);
+    mendCopy(this.effectsPath, this.copyEffectsPath, owned);
     this.activeEffectN = activeEffects.length;
     const closedEffects = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.effectN, 0);
     this.effectCount = closedEffects + activeEffects.length;

@@ -3199,6 +3199,15 @@ decision/effect line to `evidence-copy/` and writes `heartbeat.json`
 (`alive` + last row n). `verax doctor` is the speaker: a stale
 heartbeat is `heartbeat` / silent; a short or corrupt copy is
 `evidence-copy`. The panel is a session UI and is not watching this.
+A body that ended between a row and its copy leaves the copy short. Since
+0.14.0 the lines that the copy of the open piece lacks are added when the
+ledger is opened again, and stderr says so. That is done only when the copy is
+the beginning of the piece's file. Any other copy is left as it is, for
+`verax doctor` to name. One with a gap, which a failed write could leave up to
+0.13.1, holds nothing that its source lacks: with the body stopped and
+`verax verify` at `VERIFIED`, copy the piece's file over it. One that is
+longer than its source, or holds a line that the source does not, is evidence.
+Keep it.
 Seven pilot drills live in `tests/pilot-drills.test.ts` (stolen token,
 hostile tool, cross-tenant record, repeated `_ref`, tampered memory,
 full disk, silenced copy). They are tests, not a live body.
