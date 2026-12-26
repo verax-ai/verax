@@ -3,7 +3,7 @@
 // File.ReadAllText. Such a program lets go again. A call that ran in that
 // moment had no effect row then, and `verify` named its allow for good.
 import assert from "node:assert/strict";
-import fs, { appendFileSync, mkdtempSync, readFileSync, rmSync, truncateSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,8 +41,8 @@ function held(path: string, flags: string, times: number, opened?: (fh: Handle) 
   return seen;
 }
 
-/** The same for a file that a start mends, or adds to. */
-function heldAtStart(path: string, flags: "r+" | "a", times: number): { met: number } {
+/** The same for a file that a start reads, mends or adds to. */
+function heldAtStart(path: string, flags: "r" | "r+" | "a", times: number): { met: number } {
   const seen = { met: 0 };
   fs.openSync = ((file: string, how: string, mode?: number) => {
     if (file === path && how === flags && seen.met < times) {
@@ -136,12 +136,13 @@ describe("a file of the ledger that another program has open for a moment", () =
     await w.ledger.close();
     const copy = join(w.dir, "evidence-copy", "decisions.jsonl");
     const whole = readFileSync(copy, "utf8");
-    for (const [path, flags] of [
-      [join(w.dir, "decisions.jsonl"), "r+"],
-      [copy, "r+"],
-      [copy, "a"],
+    for (const [path, flags, had] of [
+      [join(w.dir, "decisions.jsonl"), "r+", ""],
+      [copy, "r", ""],
+      [copy, "r+", whole.slice(0, 40)],
+      [copy, "a", ""],
     ] as const) {
-      truncateSync(copy, 0);
+      writeFileSync(copy, had);
       const seen = heldAtStart(path, flags, 3);
       const again = world(w.dir);
       assert.deepEqual([seen.met, readFileSync(copy, "utf8")], [3, whole], `${flags} ${path}`);

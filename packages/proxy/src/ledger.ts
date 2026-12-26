@@ -367,25 +367,26 @@ export function settleTail(path: string, owned: () => void, keep?: "keep"): void
  * each row it has stands in the file, in the same order. Any other copy is left for `verax doctor` to name.
  *
  * `owned` throws when the lock is another's by now. It is asked before the copy is written. A closed piece has `rows`
- * lines, and a file with another number of them is not copied. The copy of one is gone when somebody took it away.
+ * lines, and a file with fewer is not copied; up to 0.13.1 a row whose copy failed was not among those counted. The copy
+ * of a closed piece is gone when somebody took it away, and one as long as its file is not read at every start.
+ *
+ * What kept the copy from being read is returned: it may say something of its own, and the ledger opens without it.
  */
-function mendCopy(path: string, copy: string, owned: () => void, rows?: number): void {
-  const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
-  const short = (): boolean => (statSync(copy, { throwIfNoEntry: false })?.size ?? (rows === undefined ? 0 : size)) < size;
-  if (!short()) return;
-  settleTail(copy, owned, "keep");
-  if (!short()) return;
-  const whole = readFileSync(path);
-  if (rows !== undefined && rowsIn(whole) !== rows) return;
+function mendCopy(path: string, copy: string, owned: () => void, rows?: number): unknown {
+  const sizeOf = (file: string): number | undefined => statSync(file, { throwIfNoEntry: false })?.size;
+  const size = sizeOf(path);
   let had = Buffer.alloc(0);
   try {
-    had = whenLetGo(`read ${copy}`, () => readFileSync(copy));
+    const there = sizeOf(copy);
+    if (rows === undefined ? sameBytes(path, copy) : there === undefined || there === size) return null;
+    if (there !== undefined) had = whenLetGo(`read ${copy}`, () => readFileSync(copy));
   } catch (err) {
-    // What cannot be read may say something of its own.
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+    return err;
   }
+  const whole = size === undefined ? Buffer.alloc(0) : readFileSync(path);
+  if (rows !== undefined && rowsIn(whole) < rows) return null;
   const known = inFile(had, whole);
-  if (known === null) return;
+  if (known === null) return null;
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
   if (known.torn.length > 0) {
@@ -395,7 +396,8 @@ function mendCopy(path: string, copy: string, owned: () => void, rows?: number):
   // A stop between the two leaves a copy that is the beginning of its file, and the next start adds the rest.
   if (known.same < had.length) whenLetGo(`cut ${copy}`, () => truncateSync(copy, known.same));
   appendBytes(copy, whole.subarray(known.same));
-  process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${known.lacks} line(s) of ${basename(path)}; they were added\n`);
+  if (known.lacks > 0) process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${known.lacks} line(s) of ${basename(path)}; they were added\n`);
+  return null;
 }
 
 /**
@@ -407,13 +409,15 @@ function inFile(copy: Buffer, file: Buffer): { same: number; torn: Buffer[]; lac
   const torn: Buffer[] = [];
   let [same, next, found, begins] = [0, 0, 0, true];
   for (const line of linesOf(copy)) {
-    begins &&= next < rows.length && line.equals(rows[next]!);
+    // The last one can lack its line end alone, and is a row of the file all the same.
+    const full = line.at(-1) === 0x0a ? line : Buffer.concat([line, Buffer.from("\n")]);
+    begins &&= next < rows.length && full.equals(rows[next]!);
     if (begins) same += line.length;
     else if (!isJsonObject(line)) {
-      torn.push(line);
+      torn.push(full);
       continue;
     }
-    while (next < rows.length && !line.equals(rows[next]!)) next += 1;
+    while (next < rows.length && !full.equals(rows[next]!)) next += 1;
     if (next === rows.length) return null;
     next += 1;
     found += 1;
@@ -1355,7 +1359,7 @@ export class FileLedger implements Ledger {
     this.applyActivePaths();
     const owned = () => this.assertLockHeld();
     // The body's start rows stand beside the ledger, and only the holder of its lock writes them.
-    for (const path of [...this.logs(), join(this.dir, "starts.jsonl"), this.copyDecisionsPath, this.copyEffectsPath]) settleTail(path, owned, "keep");
+    for (const path of [...this.logs(), join(this.dir, "starts.jsonl")]) settleTail(path, owned, "keep");
     let activeDecisions: SignedDecisionRecord[] = [];
     try {
       activeDecisions = readJsonlSync<SignedDecisionRecord>(this.dir, this.decisionsPath);
@@ -1450,7 +1454,8 @@ export class FileLedger implements Ledger {
       this.appendIndexEffectIfMissing(effect.row.ref, this.activeId);
       this.effectRefs.add(effect.row.ref);
     }
-    // Decisions that could not be read are not copied: doctor names the file first.
+    // Decisions that could not be read are not copied: doctor names the file first. A copy that could not be read is
+    // named below, where it is compared.
     if (this.countsReadable) mendCopy(this.decisionsPath, this.copyDecisionsPath, owned);
     mendCopy(this.effectsPath, this.copyEffectsPath, owned);
     // A piece can close before the copy of its last row is written.
@@ -1460,7 +1465,8 @@ export class FileLedger implements Ledger {
       for (const [path, name, rows] of [[decisions, "decisions.jsonl", n], [effects, "effects.jsonl", effectN]] as const) {
         const copy = this.pieceFile(copyRel(id, name));
         try {
-          mendCopy(this.pieceFile(path), copy, owned, rows);
+          const unread = mendCopy(this.pieceFile(path), copy, owned, rows);
+          if (unread !== null) warnLedger("copy not completed", copy, unread);
         } catch (err) {
           // No row goes into this piece again, so the ledger opens without it.
           owned();

@@ -33,6 +33,18 @@ function envFor(dir: string): NodeJS.ProcessEnv {
   };
 }
 
+/** A process that does not run, found the way doctor.test.ts finds one. */
+function deadPid(): number {
+  for (let pid = 1_000_000; pid < 1_000_200; pid += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return pid;
+    }
+  }
+  throw new Error("no-dead-pid");
+}
+
 async function putOnce(dir: string, ref: string) {
   const keys = testKeys();
   const services = createBodyServices({
@@ -176,6 +188,7 @@ describe("evidence copy and heartbeat", () => {
         level: mirror(dir)?.level,
         whole: FILES.map((file) => read(copyOf(file)) === readFileSync(join(dir, file), "utf8")),
         asLeft: FILES.map((file, i) => read(copyOf(file)) === left[i]),
+        kept: FILES.map((file) => read(`${copyOf(file)}.torn`) ?? ""),
         said: said.filter((line) => line.includes("evidence-copy")),
       };
     }
@@ -190,9 +203,9 @@ describe("evidence copy and heartbeat", () => {
       ] as const) {
         const { level, whole, said } = await reopened(change);
         assert.deepEqual([level, whole], ["ok", [true, true]], String(change));
-        const told = said.map((line) => /evidence-copy.(\w+)\.jsonl (was never finished|lacked \d+ line)/.exec(line)?.slice(1).join(" "));
-        const ends = half ? ["decisions was never finished", "effects was never finished"] : [];
-        assert.deepEqual(told, [...ends, `decisions lacked ${lines} line`, `effects lacked ${lines} line`], said.join(""));
+        const told = said.map((line) => /evidence-copy.(\w+)\.jsonl (are no rows|lacked \d+ line)/.exec(line)?.slice(1).join(" "));
+        const each = (name: string) => [...(half ? [`${name} are no rows`] : []), `${name} lacked ${lines} line`];
+        assert.deepEqual(told, [...each("decisions"), ...each("effects")], said.join(""));
       }
     });
 
@@ -222,15 +235,42 @@ describe("evidence copy and heartbeat", () => {
       assert.deepEqual([whole, asLeft], [[false, true], [true, false]]);
     });
 
-    it("gets them also when its piece is closed, unless the file has not the rows that it was closed with", async () => {
+    it("has a last line that only lost its end, and keeps the bytes that a power cut left behind its rows", async () => {
+      const lastRow = (copy: string) => copy.lastIndexOf("\n", copy.length - 2) + 1;
+      for (const [change, torn, told] of [
+        [(copy: string) => copy.slice(0, -1), /^$/, []],
+        [(copy: string) => copy.split("\n").slice(1).join("\n").slice(0, -1), /^$/, ["lacked 1 line"]],
+        [(copy: string) => `${copy}${"\0".repeat(30)}`, /^\0{30}\n$/, ["are no rows"]],
+        // As long as its file, and still not the same.
+        [(copy: string) => copy.slice(0, lastRow(copy)).padEnd(copy.length, "\0"), /^\0+\n$/, ["are no rows", "lacked 1 line"]],
+      ] as const) {
+        const cut: string[] = [];
+        const { truncateSync } = fs;
+        fs.truncateSync = ((path: string, size: number) => (cut.push(path), truncateSync(path, size))) as typeof fs.truncateSync;
+        syncBuiltinESMExports();
+        const { level, whole, kept, said } = await reopened(change).finally(() => {
+          Object.assign(fs, { truncateSync });
+          syncBuiltinESMExports();
+        });
+        assert.deepEqual([level, whole], ["ok", [true, true]], String(change));
+        // A row that lacks nothing but its end stays where it is.
+        if (told.length === 0) assert.deepEqual(cut, []);
+        for (const text of kept) assert.match(text, torn, String(change));
+        assert.deepEqual(said.map((line) => /are no rows|lacked \d+ line/.exec(line)?.[0]), [...told, ...told], said.join(""));
+      }
+    });
+
+    it("gets them also when its piece is closed, unless the file lacks rows that it was closed with", async () => {
       const same = (text: string) => text;
       const cut = (text: string) => text.slice(0, text.lastIndexOf("\n", text.length - 2) + 1);
       for (const [change, source, whole] of [
         [cut, same, true],
         [(text: string) => text.slice(0, text.length - 40), same, true],
-        [cut, (text: string) => `${text}${text.split("\n")[0]}\n`, false],
+        // Up to 0.13.1 a row whose copy failed was not counted, and its piece was closed with a number too low.
+        [cut, (text: string) => `${text}${text.split("\n")[0]}\n`, true],
         // A reader passes over an empty line, so it is no row too many.
         [cut, (text: string) => `${text}\n`, true],
+        [(text: string) => cut(cut(text)), cut, false],
         [() => null, same, false],
       ] as const) {
         const dir = mkdtempSync(join(tmpdir(), "verax-copy-closed-"));
@@ -284,7 +324,7 @@ describe("evidence copy and heartbeat", () => {
 
     it("is not written to when nothing is missing", async () => {
       const same = await reopened((copy) => copy);
-      assert.deepEqual(same, { level: "ok", whole: [true, true], asLeft: [true, true], said: [] });
+      assert.deepEqual(same, { level: "ok", whole: [true, true], asLeft: [true, true], kept: ["", ""], said: [] });
     });
   });
 
@@ -298,7 +338,7 @@ describe("evidence copy and heartbeat", () => {
     };
 
     /** The files of a ledger after every step on the disk that it takes, and after every whole call. */
-    async function frames(refs: readonly string[], pieceMaxRows: number): Promise<{ steps: Frame[]; calls: Frame[] }> {
+    async function frames(refs: readonly string[], pieceMaxRows: number, fromItsStart = false): Promise<{ steps: Frame[]; calls: Frame[] }> {
       const dir = mkdtempSync(join(tmpdir(), "verax-doctor-frames-"));
       const seen: Frame[] = [];
       const calls: Frame[] = [];
@@ -311,9 +351,7 @@ describe("evidence copy and heartbeat", () => {
         if (frame.has("ledger.lock")) frame.set("ledger.lock", JSON.stringify({ pid: process.ppid, startedAt: 1 }));
         seen.push(frame);
       };
-      const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows });
-      try {
-        await putOn(ledger, "before");
+      const watch = (): void => {
         for (const name of steps) {
           Object.assign(fs, { [name]: (...all: unknown[]) => {
             const done = (real[name] as (...all: unknown[]) => unknown)(...all);
@@ -322,6 +360,17 @@ describe("evidence copy and heartbeat", () => {
           } });
         }
         syncBuiltinESMExports();
+      };
+      if (fromItsStart) {
+        look();
+        watch();
+      }
+      const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows });
+      try {
+        if (!fromItsStart) {
+          await putOn(ledger, "before");
+          watch();
+        }
         for (const ref of refs) {
           await putOn(ledger, ref);
           calls.push(seen.at(-1)!);
@@ -353,7 +402,7 @@ describe("evidence copy and heartbeat", () => {
         try {
           return real.readFileSync(path, how);
         } finally {
-          if (path === join(dir, "index.jsonl")) looks += 1;
+          if (path === join(dir, "heartbeat.json")) looks += 1;
           if (`${path}`.startsWith(dir) && at + 1 < all.length) lay(all[at + 1]!, all[at++]!);
         }
       }) as typeof fs.readFileSync;
@@ -378,12 +427,33 @@ describe("evidence copy and heartbeat", () => {
       assert.ok(Math.max(...needed) <= 3, `looks needed: ${needed.join(" ")}`);
     });
 
+    it("a body that starts while doctor looks is no fault", async () => {
+      const { steps: all } = await frames(["one"], 3, true);
+      assert.equal(all[0]!.size, 0);
+      // One that was killed left its lock.
+      const killed = JSON.stringify({ pid: deadPid(), startedAt: 1 });
+      for (const nothing of [new Map(), new Map([["ledger.lock", killed]])]) {
+        // It is there after one read of nothing, or after some, and by then anywhere in its first call.
+        for (const reads of [1, 2, 3, 4, 5, 6, 7]) {
+          for (let at = 1; at < all.length; at += 1) {
+            const { checks } = doctorFrom([...Array<Frame>(reads).fill(nothing), ...all.slice(at)], 0);
+            assert.deepEqual(checks.filter(({ level }) => level !== "ok"), [], `${reads} reads of ${nothing.size} file(s), then from step ${at} of ${all.length}`);
+          }
+        }
+      }
+    });
+
     it("one look is enough when whole rows come between any two reads", async () => {
       // A body that never rests leaves no quiet moment to wait for.
       const { calls } = await frames(Array.from({ length: 24 }, (_, n) => `row-${n}`), 50);
       for (let start = 0; start < 6; start += 1) {
         const { checks, looks } = doctorFrom(calls, start);
         assert.deepEqual([...checks.map(({ level }) => level), looks], ["ok", "ok", "ok", 1], JSON.stringify(checks));
+      }
+      // Nor is there one in a body that has only just begun, and has no index yet.
+      for (const reads of [1, 2, 3]) {
+        const { checks, looks } = doctorFrom([...Array<Frame>(reads).fill(new Map()), ...calls], 0);
+        assert.deepEqual([...checks.map(({ level }) => level), looks], ["ok", "ok", "ok", 1], `${reads}: ${JSON.stringify(checks)}`);
       }
     });
 
@@ -401,6 +471,38 @@ describe("evidence copy and heartbeat", () => {
         assert.match(one?.detail ?? "", said);
       });
     }
+
+    it("a piece that cannot be read at one of the two looks is told as that, and not as one without lines", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-doctor-unread-once-"));
+      const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 2 });
+      for (const ref of ["one", "two", "three"]) await putOn(ledger, ref);
+      ledger.close();
+      const copy = join(dir, "evidence-copy", "decisions.jsonl");
+      const whole = readFileSync(copy, "utf8");
+      // The copy lacks a line. Whatever cannot be read, that must not come out as well.
+      writeFileSync(copy, whole.slice(0, whole.indexOf("\n") + 1));
+      const known = Object.fromEntries(runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]).map(({ id, detail }) => [id, detail]));
+      assert.match(known["evidence-copy"] ?? "", /is stale on piece legacy: it has 1 of 2 decision line/);
+      for (const nth of [[1], [2], [1, 2]]) {
+        let n = 0;
+        fs.readFileSync = ((path: string, how: BufferEncoding) => {
+          if (path === join(dir, "decisions.jsonl") && nth.includes((n += 1))) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+          return real.readFileSync(path, how);
+        }) as typeof fs.readFileSync;
+        syncBuiltinESMExports();
+        let checks: ReturnType<typeof runDoctor>;
+        try {
+          checks = runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]);
+        } finally {
+          restore();
+        }
+        assert.ok(n >= nth[0]!, `read ${n} times`);
+        for (const id of ["ledger-index", "evidence-copy"]) {
+          const { level, detail } = checks.find((check) => check.id === id)!;
+          assert.deepEqual([level, detail], ["fail", "source decisions.jsonl on piece legacy could not be read (EBUSY)"], `${id}, look ${nth}`);
+        }
+      }
+    });
 
     it("a file that cannot be read is told as that, and the other checks are made", async () => {
       const dir = mkdtempSync(join(tmpdir(), "verax-doctor-unread-"));

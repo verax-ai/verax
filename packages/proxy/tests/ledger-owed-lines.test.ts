@@ -463,8 +463,8 @@ describe("a disk that refuses what follows a row", () => {
     }
   });
 
-  /** While the ledger opens, `step` fails `times` times on the first piece's copy of the decisions, opened with `flag`. Tells how many files stay open. */
-  function whileItsCopy(step: "openSync" | "readSync", code: string, times: number, open: () => void, flag = "r"): number {
+  /** While the ledger opens, `step` fails `times` times on the first piece's copy of the decisions, opened in the way of `how`. Tells how many files stay open. */
+  function whileItsCopy(step: "openSync" | "readSync", code: string, times: number, open: () => void, how = /^r/): number {
     const real = { openSync: fs.openSync, readSync: fs.readSync, closeSync: fs.closeSync };
     const held = new Map<number, string>();
     const meets = (at: string, path = ""): void => {
@@ -473,7 +473,7 @@ describe("a disk that refuses what follows a row", () => {
       throw Object.assign(new Error(`${code}: ${at}`), { code });
     };
     fs.openSync = ((path: string, flags: string, mode?: number) => {
-      if (flags !== flag) return real.openSync(path, flags, mode);
+      if (!how.test(flags)) return real.openSync(path, flags, mode);
       meets("openSync", path);
       const fd = real.openSync(path, flags, mode);
       held.set(fd, path);
@@ -553,7 +553,7 @@ describe("a disk that refuses what follows a row", () => {
     writeFileSync(join(before.dir, copy), left);
     let w!: ReturnType<typeof world>;
     const lines = await said(async () => {
-      assert.equal(whileItsCopy("openSync", "EIO", Infinity, () => (w = world(2, undefined, undefined, before.dir)), "r+"), 0, "a file stays open");
+      assert.equal(whileItsCopy("openSync", "EIO", Infinity, () => (w = world(2, undefined, undefined, before.dir)), /^a$/), 0, "a file stays open");
       assert.equal(await w.get("fourth"), "done");
       await w.ledger.close();
     });
@@ -566,9 +566,23 @@ describe("a disk that refuses what follows a row", () => {
     await w.sound();
   });
 
+  it("opens when the copy of a closed piece lacks a line and cannot be read, and names it", async () => {
+    const before = world(2);
+    for (const ref of ["first", "second", "third"]) await before.get(ref);
+    await before.ledger.close();
+    const copy = "evidence-copy/decisions.jsonl";
+    const left = before.rows(copy).slice(0, before.rows(copy).indexOf("\n") + 1);
+    writeFileSync(join(before.dir, copy), left);
+    const lines = await said(async () => {
+      assert.equal(whileItsCopy("readSync", "EIO", Infinity, () => void world(2, undefined, undefined, before.dir).ledger.close()), 0, "a file stays open");
+    });
+    assert.deepEqual(lines.map((line) => /^verax-ledger: copy not completed .*evidence-copy.decisions\.jsonl: EIO\n$/.test(line)), [true], lines.join(""));
+    assert.equal(before.rows(copy), left);
+  });
+
   for (const [when, max, at, how, garbage] of [
     ["an old copy is read", 2, /evidence-copy.decisions\.jsonl$/, "r", ""],
-    ["an old copy cannot be written", 2, /evidence-copy.decisions\.jsonl$/, "r+", ""],
+    ["an old copy cannot be written", 2, /evidence-copy.decisions\.jsonl$/, "a", ""],
     ["lines that are no rows are put aside", 100, /evidence-copy.decisions\.jsonl\.torn$/, "", "no row\n"],
   ] as const) {
     it(`does not open when the lock becomes another's while ${when}, and leaves the copy as it is`, async () => {
@@ -583,7 +597,7 @@ describe("a disk that refuses what follows a row", () => {
       fs.openSync = ((path: string, flags: string, mode?: number) => {
         if (at.test(path) && (how === "" || flags === how)) {
           writeFileSync(lock, JSON.stringify({ ...(JSON.parse(readFileSync(lock, "utf8")) as object), token: "another" }));
-          if (how === "r+") throw eio();
+          if (how === "a") throw eio();
         }
         return openSync(path, flags, mode);
       }) as typeof fs.openSync;

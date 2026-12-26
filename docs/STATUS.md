@@ -3432,11 +3432,11 @@ A body that ended between a row and its copy leaves the copy short. Since
 stderr says so. Up to 0.13.1 the next rows went behind such a gap, and it stayed;
 the first start of 0.14.0 fills it. Lines are added only when nothing that the
 copy says is lost by that: each of its rows stands in the piece's file, in the same
-order. For a closed piece that file must also have as many lines as the piece was
-closed with, and the copy must still be there. A last line of a copy that was
-never finished goes to `<file>.torn` beside it first, whatever comes of the rest, and
-so do lines that are no rows when the copy is completed. A copy of a closed piece
-that cannot be completed does not keep the body from starting; stderr names it.
+order. For a closed piece that file must also have at least as many lines as the piece
+was closed with, and the copy must still be there. What stands in the copy and is no row,
+such as a last line that was never finished, goes to `<file>.torn` beside it first. A copy
+that cannot be read does not keep the body from starting, nor does one of a closed piece
+that cannot be completed; stderr names it.
 Any other copy gets no line, and `verax doctor` names it. One that is longer than
 its source, or holds a line that the source does not, is evidence. Keep it: move it
 away while the body is stopped, and the next start makes the copy of the open piece

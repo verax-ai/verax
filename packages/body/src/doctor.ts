@@ -183,9 +183,11 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
     // Every ledger line doctor left out, once each however often it was read.
     const leftOut: LeftOut = new Map();
     let evidence = evidenceChecks(stateDir, env, leftOut);
-    // What a body at work has half done is done at another look. What is wrong stays wrong.
+    // What a body at work has half done is done at another look. What is wrong stays wrong. It may have started since the
+    // lock was looked at, and then the lock is its own.
     const until = Date.now() + LOOK_AGAIN_MS;
-    while (atWork && evidence.some(({ level }) => level === "fail") && Date.now() < until) {
+    const lockOfOther = (): boolean => existsSync(lockPath) && readLockFile(lockPath)?.pid !== process.pid;
+    while ((atWork || lockOfOther()) && evidence.some(({ level }) => level === "fail") && Date.now() < until) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       evidence = evidenceChecks(stateDir, env, leftOut);
     }
@@ -743,7 +745,8 @@ function leftOutChecks(stateDir: string, headPath: string, leftOut: LeftOut): Do
   ];
 }
 
-type Counted = { lines: number; fault: string; digest: string };
+/** `unread`: the file could not be read, and how many lines it has is not known. */
+type Counted = { lines: number; fault: string; digest: string; unread?: true };
 
 const unreadFault = (err: unknown): string => `could not be read (${(err as NodeJS.ErrnoException).code ?? "error"})`;
 
@@ -758,7 +761,7 @@ function countJsonl(path: string, leftOut: LeftOut, upTo = Infinity): Counted {
   try {
     text = readFileSync(path, "utf8");
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return { lines: 0, fault: unreadFault(err), digest: "" };
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return { lines: 0, fault: unreadFault(err), digest: "", unread: true };
   }
   const digest = createHash("sha256");
   let lines = 0;
@@ -904,7 +907,8 @@ const LOOK_AGAIN_MS = 2_000;
  * piece first, and then to the copy and to the index. So the pieces are read
  * before those two and again after them: a copy or an index is short when it
  * has less than its piece had before, and says too much when it has more than
- * its piece has after.
+ * its piece has after. A piece that could not be read at one of the two looks
+ * is told as that: nothing is compared with it.
  */
 function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
@@ -916,7 +920,7 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
     return checks;
   }
   const count = (path: string, upTo?: number): Counted => countJsonl(path, leftOut, upTo);
-  const before = pieces.map((piece) => ({ decisions: count(piece.decisions).lines, effects: count(piece.effects).lines }));
+  const before = pieces.map((piece) => ({ decisions: count(piece.decisions), effects: count(piece.effects) }));
   let cov: ReturnType<typeof indexCoverage> = null;
   let indexFault = "";
   try {
@@ -925,14 +929,16 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
     indexFault = unreadFault(err);
   }
   const copies = pieces.map((piece) => ({ decisions: count(piece.copyDecisions), effects: count(piece.copyEffects) }));
-  const after = pieces.map((piece, at) => ({
-    decisions: count(piece.decisions, copies[at]!.decisions.lines),
-    effects: count(piece.effects, copies[at]!.effects.lines),
-  }));
-  const least = pieces.reduce((sum, piece, at) => sum + (piece.closed ? piece.n : before[at]!.decisions), 0);
+  const again = (at: number, kind: "decisions" | "effects"): Counted =>
+    before[at]![kind].unread ? before[at]![kind] : count(pieces[at]![kind], copies[at]![kind].lines);
+  const after = pieces.map((_, at) => ({ decisions: again(at, "decisions"), effects: again(at, "effects") }));
+  const least = pieces.reduce((sum, piece, at) => sum + (piece.closed ? piece.n : before[at]!.decisions.lines), 0);
   const most = pieces.reduce((sum, piece, at) => sum + (piece.closed ? piece.n : after[at]!.decisions.lines), 0);
+  const unread = after.findIndex(({ decisions }) => decisions.unread);
   const off = pieces.findIndex((piece, at) => piece.closed && after[at]!.decisions.lines !== piece.n);
-  if (off !== -1) {
+  if (unread !== -1) {
+    checks.push({ id: "ledger-index", level: "fail", detail: `source decisions.jsonl on piece ${pieces[unread]!.id} ${after[unread]!.decisions.fault}` });
+  } else if (off !== -1) {
     checks.push({
       id: "ledger-index",
       level: "fail",
@@ -943,37 +949,33 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
     for (const n of cov?.unreadAt ?? []) noteLeftOut(leftOut, join(stateDir, "index.jsonl"), n);
     if (indexFault !== "") {
       checks.push({ id: "ledger-index", level: "fail", detail: `index.jsonl ${indexFault}` });
-    } else if (cov === null) {
-      checks.push({
-        id: "ledger-index",
-        level: "fail",
-        detail: `index names 0 of ${most} decisions; the next open rebuilds it, a running body holds them in memory`,
-      });
     } else {
-      const ghost = [...cov.pieces].find((id) => !known.has(id));
+      // Without a file it names none.
+      const refs = cov?.refs ?? 0;
+      const ghost = [...(cov?.pieces ?? [])].find((id) => !known.has(id));
       if (ghost !== undefined) {
         checks.push({
           id: "ledger-index",
           level: "fail",
           detail: `index names piece ${ghost} that the manifest does not`,
         });
-      } else if (cov.refs < least) {
+      } else if (refs < least) {
         checks.push({
           id: "ledger-index",
           level: "fail",
-          detail: `index names ${cov.refs} of ${least} decisions; the next open rebuilds it, a running body holds them in memory`,
+          detail: `index names ${refs} of ${least} decisions; the next open rebuilds it, a running body holds them in memory`,
         });
-      } else if (cov.refs > most) {
+      } else if (refs > most) {
         checks.push({
           id: "ledger-index",
           level: "fail",
-          detail: `index names ${cov.refs} of ${most} decisions; the next open does not rebuild an index that names more than the pieces hold`,
+          detail: `index names ${refs} of ${most} decisions; the next open does not rebuild an index that names more than the pieces hold`,
         });
       } else {
         checks.push({
           id: "ledger-index",
           level: "ok",
-          detail: `index names ${cov.refs} of ${cov.refs} decisions`,
+          detail: `index names ${refs} of ${refs} decisions`,
         });
       }
     }
@@ -1040,10 +1042,10 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
     let detail = "";
     if (faulty) {
       detail = `${faulty[1]} ${faulty[0].fault}`;
-    } else if (copy.decisions.lines < before[at]!.decisions) {
-      detail = `evidence copy is stale on piece ${piece.id}: it has ${copy.decisions.lines} of ${before[at]!.decisions} decision line(s)`;
-    } else if (copy.effects.lines < before[at]!.effects) {
-      detail = `evidence copy is stale on piece ${piece.id}: it has ${copy.effects.lines} of ${before[at]!.effects} effect line(s)`;
+    } else if (copy.decisions.lines < before[at]!.decisions.lines) {
+      detail = `evidence copy is stale on piece ${piece.id}: it has ${copy.decisions.lines} of ${before[at]!.decisions.lines} decision line(s)`;
+    } else if (copy.effects.lines < before[at]!.effects.lines) {
+      detail = `evidence copy is stale on piece ${piece.id}: it has ${copy.effects.lines} of ${before[at]!.effects.lines} effect line(s)`;
     } else if (copy.decisions.lines > src.decisions.lines || copy.effects.lines > src.effects.lines) {
       detail = `source is shorter than its evidence copy on piece ${piece.id}`;
     } else if (copy.decisions.digest !== src.decisions.digest || copy.effects.digest !== src.effects.digest) {
