@@ -342,7 +342,10 @@ export function runResume(
     return 1;
   }
   if (at === "absent" && !isProcessHalted(stateDir)) {
-    writeErr("not halted\n");
+    writeErr(
+      "not halted: no switch in this directory\n" +
+        "note: a running body that could not write its switch keeps the halt in memory; GET /api/halt on it tells, POST /api/resume lifts it\n",
+    );
     return 0;
   }
   const kept = actAsOwner(stateDir);

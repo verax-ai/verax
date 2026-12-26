@@ -52,6 +52,18 @@ export class WitnessRepeatedMemberError extends Error {
   }
 }
 
+/** No checkpoint is signed. `file` is the one to look at; `why` is the code of its failed read, `gone` or `last-row`. */
+class CheckpointUnreadableError extends Error {
+  readonly file: string;
+  readonly why: string;
+  constructor(file: string, why: string) {
+    super("checkpoint-unreadable");
+    this.name = "CheckpointUnreadableError";
+    this.file = file;
+    this.why = why;
+  }
+}
+
 /** `POST /checkpoint` or `POST /sign` sent a body that repeats a member name. Nothing is signed. */
 class RequestRepeatedMemberError extends Error {
   constructor() {
@@ -476,12 +488,15 @@ function refuseRepeatedLine(dir: string, path: string, text: string, kind: strin
   throw new WitnessRepeatedMemberError(`${kind}:${memberFileName(dir, path)}:${line}`);
 }
 
-/** Null for a missing file, undefined for one this read cannot open. Neither is a repeated member. */
-function readOptionalText(path: string): string | null | undefined {
+/** `text` is null for a missing file and for one that cannot be read; `fault` is the code of the second. */
+type OptionalText = { text: string | null; fault?: string };
+
+function readOptionalText(path: string): OptionalText {
   try {
-    return witnessFileRead.readFileSync(path, "utf8");
+    return { text: witnessFileRead.readFileSync(path, "utf8") };
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
+    const code = (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
+    return code === "ENOENT" ? { text: null } : { text: null, fault: code };
   }
 }
 
@@ -506,33 +521,27 @@ function recordedFromStatus(text: string | null): string | null {
  * was none yet. A last row whose epoch is not a safe non-negative integer
  * is `checkpoint-unreadable`, like a row that does not parse.
  */
-function lastFromCheckpointText(
-  text: string | null,
-  statusText: string | null | undefined,
-): { hash: string; epoch: number } | null {
+function lastFromCheckpointText(text: string | null, status: OptionalText): { hash: string; epoch: number } | null {
   const trimmed = (text ?? "").trim();
   if (trimmed === "") {
     // Before the first checkpoint there is no file, and one that a crash or a full disk cut short leaves an empty
     // file. So does somebody who takes it away or empties it. The hash of every checkpoint that was signed is in the
     // status file.
-    if (statusText === undefined || recordedFromStatus(statusText) !== null) throw new Error("checkpoint-unreadable");
+    if (status.fault !== undefined) throw new CheckpointUnreadableError("witness-status.jsonl", status.fault);
+    if (recordedFromStatus(status.text) !== null) throw new CheckpointUnreadableError("checkpoints.jsonl", "gone");
     return null;
   }
   const lines = trimmed.split("\n").filter((line) => line !== "");
   try {
     const last = JSON.parse(lines[lines.length - 1] ?? "") as SignedCheckpoint;
-    if (!last || typeof last !== "object" || typeof last.coseHex !== "string" || !last.claims) {
-      throw new Error("checkpoint-unreadable");
-    }
     const epoch: unknown = last.claims.epoch;
-    if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) {
-      throw new Error("checkpoint-unreadable");
+    if (typeof last.coseHex === "string" && typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0) {
+      return { hash: checkpointHash(last), epoch };
     }
-    return { hash: checkpointHash(last), epoch };
-  } catch (err) {
-    if (err instanceof Error && err.message === "checkpoint-unreadable") throw err;
-    throw new Error("checkpoint-unreadable");
+  } catch {
+    // No checkpoint either.
   }
+  throw new CheckpointUnreadableError("checkpoints.jsonl", "last-row");
 }
 
 /**
@@ -570,27 +579,14 @@ function readCheckpointWindow(stateDir: string): {
     refuseRepeatedLine(stateDir, piece.decisions, text, "ledger-line-repeated-member");
     kept.push(text);
   }
-  const checkpointFile = checkpointsPath(stateDir);
-  let checkpointText: string | null = null;
-  let checkpointUnreadable = false;
-  try {
-    checkpointText = witnessFileRead.readFileSync(checkpointFile, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") checkpointUnreadable = true;
-  }
-  if (checkpointText !== null) {
-    refuseRepeatedLine(stateDir, checkpointFile, checkpointText, "checkpoint-line-repeated-member");
-  }
-  const statusFile = statusPath(stateDir);
-  const statusText = readOptionalText(statusFile);
-  if (typeof statusText === "string") {
-    refuseRepeatedLine(stateDir, statusFile, statusText, "witness-status-line-repeated-member");
-  }
-  const anchorFile = anchorsPath(stateDir);
-  const anchorText = readOptionalText(anchorFile);
-  if (typeof anchorText === "string") {
-    refuseRepeatedLine(stateDir, anchorFile, anchorText, "anchor-line-repeated-member");
-  }
+  const readOnce = (path: string, kind: string): OptionalText => {
+    const found = readOptionalText(path);
+    if (found.text !== null) refuseRepeatedLine(stateDir, path, found.text, kind);
+    return found;
+  };
+  const checkpoints = readOnce(checkpointsPath(stateDir), "checkpoint-line-repeated-member");
+  const status = readOnce(statusPath(stateDir), "witness-status-line-repeated-member");
+  readOnce(anchorsPath(stateDir), "anchor-line-repeated-member");
   if (ioError) throw ioError;
   const decisions: SignedDecisionRecord[] = [];
   for (const text of kept) {
@@ -599,8 +595,8 @@ function readCheckpointWindow(stateDir: string): {
       decisions.push(JSON.parse(line) as SignedDecisionRecord);
     }
   }
-  if (checkpointUnreadable) throw new Error("checkpoint-unreadable");
-  return { decisions, last: lastFromCheckpointText(checkpointText, statusText) };
+  if (checkpoints.fault !== undefined) throw new CheckpointUnreadableError("checkpoints.jsonl", checkpoints.fault);
+  return { decisions, last: lastFromCheckpointText(checkpoints.text, status) };
 }
 
 /**
@@ -965,10 +961,11 @@ export async function startWitnessServer(stateDir: string): Promise<WitnessServe
           send(res, 409, { error: err.message });
           return;
         }
-        const reason = err instanceof Error ? err.message : "";
-        if (reason === "checkpoint-unreadable") {
-          appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-refused", reason });
-          send(res, 409, { error: reason });
+        if (err instanceof CheckpointUnreadableError) {
+          const { message: reason, file, why } = err;
+          process.stderr.write(`verax-witness: no checkpoint was signed: ${file}: ${why}\n`);
+          appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-refused", reason, file, why });
+          send(res, 409, { error: reason, file, why });
           return;
         }
         send(res, 400, { error: "bad-request" });

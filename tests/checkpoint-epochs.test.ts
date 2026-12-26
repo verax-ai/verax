@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -334,6 +334,51 @@ describe("checkpoint epochs: the witness counts them", () => {
     } finally {
       await stopWitness(witness);
     }
+  });
+
+  it("names the file and the reason when it signs no checkpoint", async (t: TestContext) => {
+    if (skipIfElevated(t)) return;
+    const dir = mkdtempSync(join(tmpdir(), "verax-epoch-why-"));
+    const witness = await startWitness(dir);
+    if (!witness) return;
+    let said = "";
+    witness.stderr?.on("data", (buf: Buffer) => {
+      said += String(buf);
+    });
+    const [checkpoints, note] = [join(dir, "checkpoints.jsonl"), join(dir, "witness-status.jsonl")];
+    const listen = readWitnessListen(dir)!;
+    const ask = async (): Promise<unknown[]> => {
+      const res = await fetch(`http://127.0.0.1:${listen.port}/checkpoint`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: listen.token, startMs: 1000, endMs: 2000 }),
+      });
+      return [res.status, await res.json()];
+    };
+    const refused = (file: string, why: string) => [409, { error: "checkpoint-unreadable", file, why }];
+    try {
+      // A directory in the place of a file fails the read on every system, and for root too.
+      mkdirSync(note);
+      assert.deepEqual(await ask(), refused("witness-status.jsonl", "EISDIR"));
+      rmdirSync(note);
+      mkdirSync(checkpoints);
+      assert.deepEqual(await ask(), refused("checkpoints.jsonl", "EISDIR"));
+      rmdirSync(checkpoints);
+      assert.equal((await ask())[0], 200);
+      writeFileSync(checkpoints, "");
+      assert.deepEqual(await ask(), refused("checkpoints.jsonl", "gone"));
+      writeFileSync(checkpoints, "{\n");
+      assert.deepEqual(await ask(), refused("checkpoints.jsonl", "last-row"));
+    } finally {
+      await stopWitness(witness);
+    }
+    const rows = readFileSync(note, "utf8").split("\n").filter((line) => line.includes("checkpoint-refused"));
+    assert.deepEqual(
+      rows.map((line) => JSON.parse(line) as Record<string, unknown>).map(({ reason, file, why }) => [reason, file, why]),
+      ["EISDIR", "gone", "last-row"].map((why) => ["checkpoint-unreadable", "checkpoints.jsonl", why]),
+    );
+    // The first refusal could not be noted in the file it was about.
+    assert.match(said, /no checkpoint was signed: witness-status\.jsonl: EISDIR/);
   });
 
   it("a witness down at one piece close and up at the next leaves no epoch gap and the base's tail", async (t: TestContext) => {
