@@ -336,8 +336,8 @@ describe("signing observe capture", () => {
 
   it("parses Windows-style and POSIX-style stacks with path.win32 and path.posix", () => {
     const winStack =
-      "Error: probe\n    at signedEffectFields (C:\\repo\\packages\\proxy\\src\\ledger.ts:416:19)";
-    const posixStack = "Error: probe\n    at signedEffectFields (/repo/packages/proxy/src/ledger.ts:416:19)";
+      "Error: probe\n    at signedEffectFields (C:\\repo\\packages\\proxy\\src\\ledger.ts:436:19)";
+    const posixStack = "Error: probe\n    at signedEffectFields (/repo/packages/proxy/src/ledger.ts:436:19)";
     for (const stack of [winStack, posixStack]) {
       const owner = resolveOwner(root, stack);
       assert.equal(owner.owner?.path, "packages/proxy/src/ledger.ts");

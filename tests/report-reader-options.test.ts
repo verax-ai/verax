@@ -620,6 +620,8 @@ describe("verax verify legacy epoch note", () => {
     assert.equal(plain.code, 1, plain.text);
     assert.ok(plain.text.includes(NOTE), plain.text);
     assert.equal(plain.text.split("\n").at(-1), "NOT VERIFIED");
+    // Each of the two counted one record, and the second covers both.
+    assert.match(plain.text, /^checkpoint {4}newest covers 2 record\(s\), head /m);
 
     const json = await verifyRaw([fixture, "--json"]);
     assert.equal(json.code, 1, json.text);

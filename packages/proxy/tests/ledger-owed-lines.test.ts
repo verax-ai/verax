@@ -411,6 +411,23 @@ describe("a disk that refuses what follows a row", () => {
     }
   }
 
+  it("compares a long copy to its end", async () => {
+    const before = world();
+    let n = 0;
+    do await before.get(`row-${(n += 1)}`);
+    while (before.rows("decisions.jsonl").length < 70_000);
+    await before.ledger.close();
+    const copy = join(before.dir, "evidence-copy/decisions.jsonl");
+    const whole = readFileSync(copy, "utf8");
+    const at = whole.lastIndexOf("row-");
+    assert.ok(at > 65_536, `${at}`);
+    for (const [text, told] of [[whole, 0], [`${whole.slice(0, at)}R${whole.slice(at + 1)}`, 1]] as const) {
+      writeFileSync(copy, text);
+      const lines = await said(async () => world(1_000, undefined, undefined, before.dir).ledger.close());
+      assert.equal(lines.filter((line) => line.includes("is not a copy of decisions.jsonl")).length, told, lines.join(""));
+    }
+  });
+
   it("adds nothing to the copy of decisions that could not be read at the start, and makes up what it lacks once they can", async () => {
     const before = world();
     for (const ref of ["first", "second", "third"]) await before.get(ref);

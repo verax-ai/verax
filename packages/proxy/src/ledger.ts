@@ -403,7 +403,7 @@ function sameBytes(one: string, other: string): boolean {
     closeSync(second);
   }
 }
-const COMPARED_AT_ONCE = 1024 * 1024;
+const COMPARED_AT_ONCE = 64 * 1024;
 
 /** Counted as the readers do, who pass over an empty line. */
 const rowsIn = (bytes: Buffer): number => bytes.reduce((n, byte, i) => n + Number(byte === 0x0a && i > 0 && bytes[i - 1] !== 0x0a), 0);
@@ -1494,7 +1494,7 @@ export class FileLedger implements Ledger {
     if (this.effectRefs.has(ref)) return;
     const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
-    appendLine(indexPath(this.dir), canonical(line), { exact: true });
+    appendLine(indexPath(this.dir), canonical(line));
     this.effectRefs.add(ref);
   }
 

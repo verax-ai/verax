@@ -370,5 +370,9 @@ describe("a line that is added to a file", () => {
       faulty("closeSync", 1, () => assert.throws(() => appendLine(other, "a longer line", { exact: true }), { code: "ENOSPC" })),
     );
     assert.equal(readFileSync(other, "utf8"), `old\n${BLANK}`);
+    // Nor that of its own.
+    const third = file("old\n");
+    disk(fiveBytes(() => undefined), () => faulty("closeSync", 1, () => assert.throws(() => appendLine(third, "a longer line"), { code: "ENOSPC" })));
+    assert.equal(readFileSync(third, "utf8"), "old\na lon");
   });
 });

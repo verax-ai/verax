@@ -1,12 +1,15 @@
 import { strict as assert } from "node:assert";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { verifyLedger, verifyReceipt } from "@verax-ai/proxy";
+import { checkpointHash, type SignedCheckpoint } from "@cedulon/checkpoint";
+import { anchorEntryHash, appendAnchor, verifyLedger, verifyReceipt } from "@verax-ai/proxy";
+import { MerkleLog } from "../packages/anchor-service/src/merkle.ts";
+import { issueReceipt } from "../packages/anchor-service/src/receipt.ts";
 import {
   CborTag,
   decodeCborItem,
@@ -103,6 +106,36 @@ describe("anchors in verify", () => {
       assert.match(result.anchors.line, /verify under the key you supplied; the newest anchored checkpoint covers 8 record/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("names what the furthest anchored checkpoint covers, in whatever order the receipts came", async () => {
+    const service = generateKeyPairSync("ed25519");
+    const key = service.privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+    const anchorPublicKeyPem = service.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const kept = join(root, "tests", "fixtures", "v0.13.1-two-checkpoints");
+    const rows = readFileSync(join(kept, "checkpoints.jsonl"), "utf8").trim().split("\n");
+    const [first, second] = rows.map((line) => checkpointHash(JSON.parse(line) as SignedCheckpoint));
+    for (const [order, covers] of [[[first!], 1], [[first!, second!], 2], [[second!, first!], 2]] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-anchor-two-"));
+      try {
+        cpSync(kept, dir, { recursive: true });
+        const log = new MerkleLog();
+        for (const hash of order) {
+          const entryHash = anchorEntryHash(hash, "register");
+          const leaf = log.append({ ownerId: "owner", entry: Buffer.from(entryHash, "hex"), atMs: 1 });
+          const { receipt, treeSize, leafIndex } = issueReceipt(log, leaf, key);
+          appendAnchor(dir, {
+            v: 1, checkpointHash: hash, service: "https://anchor.example", route: "register", entryHash, leafIndex, treeSize,
+            receiptB64: receipt.toString("base64"), atMs: 1,
+          });
+        }
+        const { anchors } = await verifyLedger(dir, { anchorPublicKeyPem });
+        assert.equal(anchors.verified, order.length, anchors.line);
+        assert.ok(anchors.line.endsWith(`; the newest anchored checkpoint covers ${covers} record(s)`), anchors.line);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 
