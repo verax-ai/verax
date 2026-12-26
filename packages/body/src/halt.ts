@@ -200,8 +200,8 @@ export function haltShown(stateDir: string): HaltState {
 }
 
 /**
- * Halting twice is one halt: the first line keeps saying who stopped it. When this throws, the body is halted and only
- * that line is missing.
+ * Halting twice is one halt: the first line keeps saying who stopped it. When this throws, the body is halted, and only
+ * that line is missing or not safe on the disk.
  */
 export function haltBody(
   stateDir: string,
@@ -304,7 +304,7 @@ export function runHalt(
     state = haltBody(stateDir, invokedBy(), "cli");
   } catch (err) {
     // The switch comes first, the line in the history after it: a full disk can keep the second out.
-    writeErr(`halted, but ${HISTORY} has no line for it: ${oneLine(err)}\n`);
+    writeErr(`halted, but ${HISTORY} may have no line for it: ${oneLine(err)}\n`);
     return 1;
   }
   if (state.switch !== undefined) {

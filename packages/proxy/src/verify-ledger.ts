@@ -339,6 +339,12 @@ export type VerifyTail = {
   line: string;
   /** Newest signed checkpoint, or null when the file has none. */
   checkpoint: {
+    /**
+     * The records up to and including the last one that a checkpoint names, by its place in the chain: each record
+     * holds the hash of the one before it. Null when the ledger does not hold that record.
+     */
+    covers: number | null;
+    /** The records it counted in its own window. */
     receiptCount: number | null;
     chainHeadHash: string | null;
     /** True when some decision's hash is the checkpoint head. Null when the checkpoint carries no head. */
@@ -1616,6 +1622,13 @@ function tailStatement(
   const verified: VerifiedCheckpoint[] = [];
   const attestedRows: SignedCheckpoint[] = [];
   const attestedAt: number[] = [];
+  const places = rows.length === 0 ? new Map<string, number>() : placesOf(records);
+  // One of an empty window names no record. What the ones before it covered stays covered.
+  let reaches: number | null = 0;
+  const covers = rows.map(({ claims: { chainHeadHash } }) => {
+    if (typeof chainHeadHash === "string") reaches = places.has(chainHeadHash) ? places.get(chainHeadHash)! + 1 : null;
+    return reaches;
+  });
   noteEd25519(key, problems);
   for (let i = 0; i < rows.length; i += 1) {
     if (!checkpointRowVerifies(rows[i]!, key)) {
@@ -1625,18 +1638,17 @@ function tailStatement(
     attestedRows.push(rows[i]!);
     attestedAt.push(i);
     try {
-      const count = rows[i]!.claims.receiptCount;
       const endMs = rows[i]!.claims.endMs;
       verified.push({
         hash: checkpointHash(rows[i]!),
-        receiptCount: typeof count === "number" ? count : null,
+        covers: covers[i]!,
         endMs: typeof endMs === "number" ? endMs : null,
         keyPem: key ?? "",
       });
     } catch {
       // A row that verified but cannot be hashed cannot be anchored either.
     }
-    for (const problem of checkpointCountProblems(rows[i]!, records, attested)) {
+    for (const problem of checkpointCountProblems(rows[i]!, records, attested, places)) {
       problems.push(`${problem}: checkpoint ${i}`);
     }
   }
@@ -1664,16 +1676,7 @@ function tailStatement(
   const claims = newest.claims;
   const receiptCount = typeof claims.receiptCount === "number" ? claims.receiptCount : null;
   const chainHeadHash = typeof claims.chainHeadHash === "string" ? claims.chainHeadHash : null;
-  let ledgerHoldsRecord: boolean | null = null;
-  if (chainHeadHash) {
-    ledgerHoldsRecord = records.some((rec) => {
-      try {
-        return decisionRecordHash(rec) === chainHeadHash;
-      } catch {
-        return false;
-      }
-    });
-  }
+  const ledgerHoldsRecord = chainHeadHash === null ? null : places.has(chainHeadHash);
   if (receiptCount !== null && records.length < receiptCount) {
     problems.push(
       `checkpoint covers ${receiptCount} record(s); the ledger holds ${records.length}`,
@@ -1682,19 +1685,33 @@ function tailStatement(
   if (ledgerHoldsRecord === false) {
     problems.push("newest checkpoint names a record the ledger no longer holds");
   }
-  const after = receiptCount === null ? null : records.length - receiptCount;
+  const upTo = covers[covered.length - 1]!;
   const line =
-    after === null
-      ? "tail: newest checkpoint carries no record count to compare"
-      : `tail: ${after < 0 ? 0 : after} record(s) after the newest checkpoint are not covered`;
+    upTo === null
+      ? "tail: the ledger does not hold the record that the newest checkpoint names last"
+      : `tail: ${records.length - upTo} record(s) after the newest checkpoint are not covered`;
   return {
-    tail: { line, checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord } },
+    tail: { line, checkpoint: { covers: upTo, receiptCount, chainHeadHash, ledgerHoldsRecord } },
     checkpointTrust,
     problems,
     conditions,
     verified,
     attestedRows,
   };
+}
+
+/** Where each record stands in the chain, by its hash. */
+function placesOf(records: readonly SignedDecisionRecord[]): Map<string, number> {
+  const places = new Map<string, number>();
+  for (const [at, record] of records.entries()) {
+    try {
+      const hash = decisionRecordHash(record);
+      if (!places.has(hash)) places.set(hash, at);
+    } catch {
+      // What cannot be hashed is the head of no checkpoint.
+    }
+  }
+  return places;
 }
 
 /**
@@ -1770,7 +1787,7 @@ function linksTo(row: SignedCheckpoint, prev: SignedCheckpoint): boolean {
 }
 
 /** `keyPem` is the key the checkpoint verified under, which also signs its Signed Statement. */
-type VerifiedCheckpoint = { hash: string; receiptCount: number | null; endMs: number | null; keyPem: string };
+type VerifiedCheckpoint = { hash: string; covers: number | null; endMs: number | null; keyPem: string };
 
 /**
  * How long after its window ends a checkpoint may be unanchored. The witness
@@ -1842,7 +1859,7 @@ function anchorStatement(
   const byHash = new Map(checkpoints.map((c) => [c.hash, c]));
   const anchoredHashes = new Set<string>();
   let verified = 0;
-  let newestCount: number | null = null;
+  let reaches: number | null = null;
   for (const row of read.rows) {
     const short = row.checkpointHash.slice(0, 12);
     const checkpoint = byHash.get(row.checkpointHash);
@@ -1890,12 +1907,10 @@ function anchorStatement(
     }
     verified += 1;
     anchoredHashes.add(row.checkpointHash);
-    if (checkpoint.receiptCount !== null && (newestCount === null || checkpoint.receiptCount > newestCount)) {
-      newestCount = checkpoint.receiptCount;
-    }
+    if (checkpoint.covers !== null) reaches = Math.max(reaches ?? 0, checkpoint.covers);
   }
   problems.push(...requireAnchoredProblems(checkpoints, anchoredHashes, required));
-  const covers = newestCount === null ? "" : `; the newest anchored checkpoint covers ${newestCount} record(s)`;
+  const covers = reaches === null ? "" : `; the newest anchored checkpoint covers ${reaches} record(s)`;
   return {
     line:
       verified === receipts
@@ -2024,6 +2039,7 @@ function checkpointCountProblems(
   row: SignedCheckpoint,
   records: readonly SignedDecisionRecord[],
   attested: readonly SignedDecisionRecord[],
+  places: ReadonlyMap<string, number>,
 ): string[] {
   const claims = row.claims;
   const { startMs, endMs, receiptCount } = claims;
@@ -2032,14 +2048,8 @@ function checkpointCountProblems(
   let counted: SignedDecisionRecord[] = [];
   let headRecord: SignedDecisionRecord | null = null;
   if (typeof claims.chainHeadHash === "string") {
-    const at = records.findIndex((r) => {
-      try {
-        return decisionRecordHash(r) === claims.chainHeadHash;
-      } catch {
-        return false;
-      }
-    });
-    if (at < 0) return ["checkpoint names a head the ledger does not hold"];
+    const at = places.get(claims.chainHeadHash);
+    if (at === undefined) return ["checkpoint names a head the ledger does not hold"];
     headRecord = records[at]!;
     const upTo = new Set(records.slice(0, at + 1));
     counted = attested.filter((r) => upTo.has(r) && inWindow(r));

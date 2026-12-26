@@ -212,10 +212,8 @@ function unverifiedPart(
   if (fromFiles || r.trust.source !== "pinned") return "internal consistency only";
   const { checkpoint } = r.tail;
   if (!checkpoint) return "tail not covered: no checkpoint";
-  if (checkpoint.receiptCount === null || checkpoint.ledgerHoldsRecord !== true) {
-    return "tail not covered: the newest checkpoint does not reach a known record";
-  }
-  const after = r.decisions - checkpoint.receiptCount;
+  if (checkpoint.covers === null) return "tail not covered: the newest checkpoint does not reach a known record";
+  const after = r.decisions - checkpoint.covers;
   if (after > 0) return `tail not covered: ${after} record(s) after the newest checkpoint`;
   if (r.anchors.verified === 0) {
     return r.anchors.receipts > 0 && !r.anchors.checked
@@ -492,10 +490,7 @@ export function renderVerify(
         : r.tail.checkpoint.ledgerHoldsRecord
           ? "ledger holds that record"
           : "ledger does not hold that record";
-    const covered =
-      r.tail.checkpoint.receiptCount === null
-        ? "no record count"
-        : `${r.tail.checkpoint.receiptCount} record(s)`;
+    const covered = r.tail.checkpoint.covers === null ? "no known record" : `${r.tail.checkpoint.covers} record(s)`;
     lines.push(`checkpoint    newest covers ${covered}, head ${head}, ${holds}`);
   }
   lines.push(r.tail.line);

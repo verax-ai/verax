@@ -407,9 +407,8 @@ describe("checkpoint epochs: the witness counts them", () => {
       publicKeyPem: writer.body.publicKeyPem,
       checkpointPublicKeyPem: loadOrCreateWitnessKeys(dir).publicKeyPem,
     });
-    // The piece left without a checkpoint is not named on its own: the tail is
-    // computed from the newest checkpoint's own count, as before epochs were read.
-    // The values are what the base gives for this ledger (its epochs there were 0, 0).
+    // The piece left without a checkpoint is not named on its own. The records are chained,
+    // so the newest checkpoint covers it too: its head is the last record.
     assert.deepEqual(
       {
         ok: result.ok,
@@ -420,7 +419,7 @@ describe("checkpoint epochs: the witness counts them", () => {
       {
         ok: true,
         problems: [],
-        tail: "tail: 3 record(s) after the newest checkpoint are not covered",
+        tail: "tail: 0 record(s) after the newest checkpoint are not covered",
         // The witness signs effect rows under its extract key, not the
         // checkpoint key, so extract-root-shares-decider-key is gone.
         conditions: [

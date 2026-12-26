@@ -47,14 +47,15 @@ function complete(r: VerifyResult, fields: Record<string, unknown> = {}): Verify
     anchors: anchored,
     tail: {
       ...r.tail,
-      checkpoint: { receiptCount: r.decisions, chainHeadHash: "head", ledgerHoldsRecord: true },
+      // Its own window counted one record. What it covers is every record up to its head.
+      checkpoint: { covers: r.decisions, receiptCount: 1, chainHeadHash: "head", ledgerHoldsRecord: true },
     },
     ...fields,
   });
 }
 
-function checkpointOf(r: VerifyResult, receiptCount: number | null, holds: boolean | null): unknown {
-  return { ...r.tail, checkpoint: { receiptCount, chainHeadHash: "head", ledgerHoldsRecord: holds } };
+function checkpointOf(r: VerifyResult, covers: number | null, holds: boolean | null): unknown {
+  return { ...r.tail, checkpoint: { covers, receiptCount: 1, chainHeadHash: "head", ledgerHoldsRecord: holds } };
 }
 
 describe("the last line of verify says what the run could show", () => {
@@ -110,8 +111,9 @@ describe("the last line of verify says what the run could show", () => {
   it("a checkpoint with no record count, or no head in the ledger, does not cover the tail", async () => {
     const r = await verifyLedger(golden);
     const unknown = `VERIFIED (tail not covered: the newest checkpoint does not reach a known record; ${goldenCondition})`;
-    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, null, true) })), unknown);
-    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, r.decisions, null) })), unknown);
+    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, null, false) })), unknown);
+    // The newest checkpoint is of an empty window and names no record. One before it reaches the newest record.
+    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, r.decisions, null) })), `VERIFIED (${notAsked}; ${goldenCondition})`);
   });
 
   it("no receipt that verified: rollback is not checked", async () => {

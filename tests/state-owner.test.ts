@@ -182,7 +182,7 @@ describe("a stop whose history line cannot be written", () => {
     const dir = blocked();
     let said = "";
     assert.equal(runHalt(dir, (s) => (said += s)), 1);
-    assert.match(said, /^halted, but halt-history\.jsonl has no line for it: E/);
+    assert.match(said, /^halted, but halt-history\.jsonl may have no line for it: E/);
     assert.equal(existsSync(join(dir, "halted")), true);
   });
 

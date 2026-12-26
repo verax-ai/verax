@@ -1639,7 +1639,11 @@ Every `VERIFIED` line names something that was not checked. When every key was
 pinned, the newest checkpoint covers the newest record and its receipt
 verifies, that is the rollback: `verify` does not ask the anchor service for a
 newer checkpoint. Up to 0.13.1 such a run ended in a bare `VERIFIED`, also for
-files set back to an older anchored checkpoint. `verax report`
+files set back to an older anchored checkpoint. The records are chained, so the
+newest checkpoint covers every record up to the one that it names last, and the
+records after that one are the tail (`tail.checkpoint.covers` with `--json`). Up
+to 0.13.1 only the records of its own window were counted, and for a ledger of
+several pieces `tail:` named records that a checkpoint covers. `verax report`
 carries the same verdict. `--require-unconditional` turns a conditional
 guarantee into the problem `guarantee-conditional: <codes>`, so the run fails.
 Three refusals are new: `third-party key equals checkpoint key; not accepted
@@ -1951,8 +1955,9 @@ service's account had put at such a name also took root's write to the file it l
 upgrade with `verax install` gives the files back to the service. In a directory you set
 up yourself, give them back with `sudo chown -R <account> <stateDir>`.
 
-`verax halt` now says `halted, but halt-history.jsonl has no line for it` with exit 1 when
-the stop holds and only its line could not be written, for example on a full disk.
+`verax halt` now says `halted, but halt-history.jsonl may have no line for it` with exit 1
+when the stop holds and only its line could not be written or made safe, for example on a
+full disk.
 
 ## Files of the state directory that nothing signs
 
@@ -2122,7 +2127,9 @@ moment went with what the upgrade had made, the ledger and the keys in it.
 
 A `verax init --local --force` that fails puts back what it had written over: the keys,
 the key set, the token and the settings. A `verax install` that fails puts back the
-settings, `install.json` and the service file. What every install makes anew for the
+settings, `install.json` and the service file. Settings that it wrote where there were
+none go again, unless somebody has changed them since: the next install would take its
+flags for yours. What every install makes anew for the
 service it sets up is not put back: the keys and the key set of the local issuer, the agent
 token, the key of the panel and the nonce of the health check. The service they belonged to
 is gone by then, and the next install makes its own. A file comes back with its bytes and
@@ -2135,20 +2142,28 @@ the command ends with that error. What did not come back is named on stderr. Up 
 stopped halfway could leave a new key beside the old key set, and a failed install its
 own service file in place of the one before.
 
-The other files in the state directory that grow by a line (the checkpoints, the
-anchors, the halt history, the unlocks, the approval commands, the inbox) are
-written in one way. A line begins on a line of its own, also behind one that was
-cut short, and is handed to the system whole. When the disk takes only a part of
-it, or cannot make it safe, the call fails and what stands in the file is
-overwritten with line ends: empty lines, which every reader passes over. It is not
-cut off, since another process may have added its own line behind it by then. On Linux
-and macOS the rest of a part is sent by the library below Node, which does not say so.
-When a line of another process went between the two, the call fails and both parts stay
-where they are, for what lies between them is not ours to overwrite. A
-disk that refuses the line ends too keeps what it took, and a line that is whole counts for
-its readers, although the call failed. Up to 0.13.1 the next line went right behind
-a part, and neither could be read. A witness
-that starts moves a last line of `checkpoints.jsonl` or `checkpoint-anchors.jsonl`
+The other files in the state directory that grow by a line are written in one
+way. A line begins on a line of its own, also behind one that was cut short, and is
+handed to the system whole. Up to 0.13.1 the next line went right behind a part, and
+neither could be read. When the disk takes only a part of a line, the call fails.
+
+Half a line does harm among the checkpoints, the anchors, the starts and the messages of
+an outbox. There, what the disk took of a line that was not written, or not made safe, is
+overwritten with line ends: empty lines, which every reader passes over. It is not cut
+off, since another process may have added its own line behind it by then. That is done only
+when the file grew by these bytes and by no others. When another process wrote at the same
+moment, the call fails and nothing in the file is changed. A disk that refuses the
+line ends too keeps what it took.
+
+In the histories of halts and of alarms, the unlocks, the approval commands, the cleared
+taints, the findings on a model and the status of the witness, nothing is changed again
+once it stands there. A line that could not be made safe can stand whole although the
+call failed, and it counts for its readers. On Linux and macOS the library below Node
+sends the rest of a line that the disk took a part of, and does not say so; the line of
+another process can stand between the two. When another process wrote at the same moment,
+the call fails unless its line is found whole.
+
+A witness that starts moves a last line of `checkpoints.jsonl` or `checkpoint-anchors.jsonl`
 that was never finished to `<file>.torn`. Up to 0.13.1 it signed no checkpoint, or
 anchored none, after such a line until the file was repaired by hand. When that
 line was the first checkpoint, nothing is left in `checkpoints.jsonl`, and the
@@ -2169,10 +2184,13 @@ What the ledger writes after a row that is safe is a row's line in
 The row is recorded whatever becomes of these, so an append does not fail for
 them. What could not be written is tried again, in order, before the next
 decision and before a tool starts. When the disk took a part of a line of the
-copy or the index, the rest is added then. A copy or an index that no longer ends as the
-ledger left it was changed by another program. It gets no more lines until the next start,
-and stderr says so. That start makes the index again, and adds what the copy lacks when the
-copy is still the beginning of its file; `verax doctor` names it until then.
+copy or the index, the rest is added then. A copy or an index that does not end as the
+ledger left it, before a line or after it, was changed by another program. It gets no more
+lines until the next start, and stderr says so. That start makes the index again, and adds
+what the copy lacks when the copy is still the beginning of its file. The two copies of
+the open piece are then compared with their files byte for byte, and one that is not the
+same gets no line. `verax doctor` names a copy that does not say what its file says, and
+an index that lacks a decision.
 While a write fails, no new call is recorded and
 no tool runs, and a call whose allow was recorded by then gets the signed row
 that says it did not run (`<tool>:halted`), if the disk takes that one. In 0.13.1
@@ -3391,8 +3409,9 @@ onto `checkpoints.jsonl`; `explain` then evaluates window-coverage
 instead of listing it as notApplicable. FileLedger also appends each
 decision/effect line to `evidence-copy/` and writes `heartbeat.json`
 (`alive` + last row n). `verax doctor` is the speaker: a stale
-heartbeat is `heartbeat` / silent; a short or corrupt copy is
-`evidence-copy`. The panel is a session UI and is not watching this.
+heartbeat is `heartbeat` / silent; a copy that is short, corrupt or, since
+0.14.0, says something else is `evidence-copy`. The panel is a session UI and is not
+watching this.
 A body that ended between a row and its copy leaves the copy short. Since
 0.14.0 the lines that a copy lacks are added when the
 ledger is opened again, and stderr says so. A last line of such a copy that was never
