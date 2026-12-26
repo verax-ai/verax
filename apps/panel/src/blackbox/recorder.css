@@ -32,8 +32,8 @@ p{margin:0}
 .tape{background:var(--ground);border:1px solid var(--line-2);border-radius:var(--round);padding:18px 20px 16px}
 .tape.empty p{margin-top:10px;color:var(--muted)}
 .tape-top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
-.legend{list-style:none;margin:0;padding:0;display:flex;gap:16px;font-size:12px;color:var(--muted)}
-.legend li{display:flex;align-items:center;gap:6px}
+.legend{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:6px 16px;font-size:12px;color:var(--muted)}
+.legend li{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .legend li::before{content:"";width:3px;height:12px;border-radius:2px;background:currentColor}
 .legend .allow::before{background:var(--allow)}
 .legend .deny::before{background:var(--deny)}
@@ -128,7 +128,7 @@ p{margin:0}
   .reel{--pad:0px}
   .lane{flex-direction:column;align-items:stretch;height:auto;padding-top:6px}
   .lane-name{position:static;width:auto}
-  .track{height:48px}
+  .track{flex:none;height:48px}
   .axis{margin-left:0}
   .health dl{grid-template-columns:1fr}
   .ghost{min-height:44px}
