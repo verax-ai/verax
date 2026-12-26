@@ -10,6 +10,7 @@ import {
   fchmodSync,
   fchownSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -17,6 +18,7 @@ import {
   readFileSync,
   readSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   rmSync,
   statSync,
@@ -32,7 +34,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { terminalLines, terminalText, whenLetGo } from "@verax-ai/proxy";
-import { asBefore, putBackAtomic, renameWhenLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
+import { asBefore, onceLetGo, putBackAtomic, renameWhenLetGo, writeFileAtomic, type Before } from "./atomic-write.ts";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
 import { connectText, psQuoted, shQuoted } from "./connect-text.ts";
 import { DEFAULT_PANEL_PORT, doorListener, keptSettingsRefusal, type Listener, mainListener, prepareSettings, readEnvFile, settingsThere } from "./env-upgrade.ts";
@@ -5451,23 +5453,62 @@ function windowsTaskRemovalUnconfirmed(): string {
 
 const changedMeanwhile = (path: string): string => `${path} was changed while this install ran, and is left as it is`;
 
-/** Throws when the settings are not `text` any more, or are there where none were (`null`). For a file that somebody holds it throws what is worth another try. */
-function sameSettings(file: string, text: string | null): void {
-  const there = settingsThere(file) ? readEnvFile(file) : null;
+/**
+ * Throws when the settings are not `text` any more, or are there where none were (`null`). For a file that somebody
+ * holds it throws what is worth another try. `at`: where they stand by now.
+ */
+function sameSettings(file: string, text: string | null, at = file): void {
+  const there = settingsThere(at) ? readEnvFile(at) : null;
   if (there !== null && !there.ok && there.held) throw Object.assign(new Error(there.reason), { code: "EBUSY" });
   if (there === null ? text !== null : !there.ok || there.text !== text) throw new Error(changedMeanwhile(file));
 }
 
 /**
+ * Takes away the settings that this install wrote, or puts `next` in their place. Somebody can save theirs between a
+ * look and that step, so what was taken is looked at once more, and goes back when it is theirs. `next` takes the place
+ * in one step, so that a stop never leaves it empty: only a file that comes under the same name in the moment before
+ * that step is lost.
+ */
+function replaceSettings(file: string, text: string | null, next: string | null): void {
+  const taken = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    whenLetGo(`put back ${file}`, () => {
+      // Of a try that was held up.
+      rmSync(taken, { force: true });
+      sameSettings(file, text);
+      if (next === null) return renameSync(file, taken);
+      try {
+        linkSync(file, taken);
+      } catch {
+        // Some file systems have no links. There the look before has to do.
+      }
+      renameSync(next, file);
+    });
+  } catch (err) {
+    // The settings still stand under their name.
+    onceLetGo(() => rmSync(taken, { force: true }));
+    throw err;
+  }
+  if (!settingsThere(taken)) return;
+  try {
+    whenLetGo(`read ${taken}`, () => sameSettings(file, text, taken));
+  } catch (err) {
+    renameWhenLetGo(taken, file);
+    throw err;
+  }
+  onceLetGo(() => rmSync(taken, { force: true }));
+}
+
+/**
  * The state goes with what this run made. Settings in it that this run did not write are somebody's: they are set
  * beside `made` first, the outermost directory of this run, which the next install wants gone. The state stays when
- * they cannot be.
+ * they cannot be. What somebody saves while the state goes, goes with it.
  */
 function removeMadeState(stateDir: string, made: string, wrote: string | null, io: InstallIo): void {
   const file = path.join(stateDir, "verax.env");
   if (settingsThere(file)) {
     try {
-      whenLetGo(`read ${file}`, () => sameSettings(file, wrote));
+      replaceSettings(file, wrote, null);
     } catch {
       const kept = `${made}-verax.env.${randomBytes(4).toString("hex")}`;
       try {
@@ -5493,13 +5534,7 @@ function putBackSettings(saved: CreatedThisRun["settings"], io: InstallIo): void
   const { path: file, text, was, stood } = saved;
   const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
-    if (was === null) {
-      whenLetGo(`remove ${file}`, () => {
-        sameSettings(file, text);
-        unlinkSync(file);
-      });
-      return;
-    }
+    if (was === null) return replaceSettings(file, text, null);
     const { uid, gid, mode } = stood ?? lstatSync(file);
     const fd = openSync(tmp, "wx", 0o600);
     try {
@@ -5511,7 +5546,7 @@ function putBackSettings(saved: CreatedThisRun["settings"], io: InstallIo): void
     } finally {
       closeSync(fd);
     }
-    renameWhenLetGo(tmp, file, () => sameSettings(file, text));
+    replaceSettings(file, text, tmp);
   } catch (err) {
     try {
       unlinkSync(tmp);

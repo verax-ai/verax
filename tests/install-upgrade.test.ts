@@ -354,6 +354,27 @@ function unreadable(file: string, times = Infinity): () => void {
   };
 }
 
+/** `save` comes right before the first step, once `now()`, that takes one of `paths` away or its name. The answer ends that, and says whether it came. */
+function rightBefore(paths: readonly string[], now: () => boolean, save: () => void): () => boolean {
+  const real = { renameSync: fs.renameSync, unlinkSync: fs.unlinkSync, rmSync: fs.rmSync };
+  let saved = false;
+  for (const name of Object.keys(real) as (keyof typeof real)[]) {
+    (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      if (now() && !saved && args.some((at) => paths.includes(String(at).replaceAll("\\", "/")))) {
+        saved = true;
+        save();
+      }
+      return (real[name] as (...all: unknown[]) => unknown)(...args);
+    };
+  }
+  syncBuiltinESMExports();
+  return () => {
+    Object.assign(fs, real);
+    syncBuiltinESMExports();
+    return saved;
+  };
+}
+
 /** Every name under `dir` with its bytes. */
 function treeDigest(dir: string): string {
   const names = readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
@@ -1212,41 +1233,59 @@ for (const platform of ["linux", "darwin"] as const) {
         await meanwhile((step) => step === "ask for panel", { status: 1 });
         await meanwhile((step) => step.startsWith("take "), null);
         await meanwhile((step) => /^renameSync .*\/agent\.token$/.test(step), null);
-        // Something still reads the file when it is put back.
-        kept();
-        let over = false;
-        let busy = 3;
-        on.before((step) => {
-          if (step === "ask for panel") over = true;
-          if (over && /^renameSync .*\/verax\.env$/.test(step) && busy-- > 0) return { status: 1, stderr: "EPERM" };
-          return step === "ask for panel" ? { status: 1 } : null;
-        });
-        on.wait(2_000);
-        const read = await on.run("install", "--force", "--panel-port", String(await freePort(on.port, on.panelPort)));
-        on.wait(0);
-        on.before();
-        assert.equal(read.code, 1, read.err);
-        assert.ok(busy <= 0, "the way back was never held up");
+        const beside = () => readdirSync(on.state).filter((name) => name.startsWith("verax.env."));
+        // Something still reads the file, so many times, when it is put back.
+        const heldUp = async (times: number, onceSaved?: string): Promise<string> => {
+          kept();
+          let over = false;
+          let met = 0;
+          on.before((step) => {
+            if (step === "ask for panel") over = true;
+            if (over && /^renameSync .*\/verax\.env$/.test(step) && met < times) {
+              met += 1;
+              if (met === times && onceSaved !== undefined) writeFileSync(`${on.state}/verax.env`, onceSaved);
+              return { status: 1, stderr: "EPERM" };
+            }
+            return step === "ask for panel" ? { status: 1 } : null;
+          });
+          on.wait(2_000);
+          const ran = await on.run("install", "--force", "--panel-port", String(await freePort(on.port, on.panelPort)));
+          on.wait(0);
+          on.before();
+          assert.equal(ran.code, 1, ran.err);
+          assert.ok(met >= 3, "the way back was never held up");
+          assert.deepEqual(beside(), []);
+          return ran.err;
+        };
+        await heldUp(3);
         assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings);
         await again("the settings were still read");
         // And the one who had it open saves it before letting go.
-        kept();
-        over = false;
-        busy = 3;
-        on.before((step) => {
-          if (step === "ask for panel") over = true;
-          if (over && /^renameSync .*\/verax\.env$/.test(step) && busy-- > 0) {
-            if (busy === 0) writeFileSync(`${on.state}/verax.env`, EDITED);
-            return { status: 1, stderr: "EPERM" };
-          }
-          return step === "ask for panel" ? { status: 1 } : null;
-        });
-        on.wait(2_000);
-        const saved = await on.run("install", "--force", "--panel-port", String(await freePort(on.port, on.panelPort)));
-        on.wait(0);
-        on.before();
-        assert.match(saved.err, /verax\.env was changed while this install ran/);
+        assert.match(await heldUp(3, EDITED), /verax\.env was changed while this install ran/);
         assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), EDITED);
+        // Or never lets go.
+        assert.match(await heldUp(Infinity), /the settings from before this install were not put back: EPERM/);
+        // Saved in the moment between the look at them and the step that takes their place, or takes them away.
+        for (const had of [true, false]) {
+          kept();
+          if (!had) rmSync(`${on.state}/verax.env`);
+          const other = String(await freePort(on.port, on.panelPort));
+          let back = false;
+          let saved = false;
+          on.before((step) => (step === "ask for panel" ? ((back = true), { status: 1 }) : null));
+          const done = rightBefore([`${on.state}/verax.env`], () => back, () => writeFileSync(`${on.state}/verax.env`, EDITED));
+          on.wait(2_000);
+          const quick = await on.run("install", "--force", ...(had ? [] : ["--port", String(on.port)]), "--panel-port", other).finally(() => {
+            saved = done();
+            on.wait(0);
+            on.before();
+          });
+          assert.equal(quick.code, 1, quick.err);
+          assert.ok(saved, quick.err);
+          assert.match(quick.err, /verax\.env was changed while this install ran/);
+          assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), EDITED);
+          assert.deepEqual(beside(), []);
+        }
         // Settings that were not there when it began, and are now, are somebody's too.
         kept();
         rmSync(`${on.state}/verax.env`);
@@ -1396,6 +1435,21 @@ for (const platform of ["linux", "darwin"] as const) {
           assert.equal(readFileSync(aside, "utf8"), text);
           await on.ok(...install);
         }
+        // Nor what comes in the moment between the look at them and the step that takes them away.
+        bare();
+        let back = false;
+        let saved = false;
+        on.before((step) => (step === "ask for panel" ? ((back = true), { status: 1 }) : null));
+        const done = rightBefore([`${on.state}/verax.env`, on.state], () => back, () => writeFileSync(`${on.state}/verax.env`, "# mine\n"));
+        const failed = await on.run(...install).finally(() => {
+          saved = done();
+          on.before();
+        });
+        assert.notEqual(failed.code, 0);
+        assert.ok(saved, failed.err);
+        const [, aside] = /It is kept as (.+)/.exec(failed.err) ?? [];
+        assert.ok(aside, failed.err);
+        assert.equal(readFileSync(aside, "utf8"), "# mine\n");
         on.wait(0);
       } finally {
         on.close();
