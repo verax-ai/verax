@@ -598,6 +598,9 @@ function readVerifiedHead(
  * under either: a commit is only made for an object that is safe, and says which one it is. Up to 0.13.1 a body that
  * ended before the commit left an object under its own name.
  */
+/** What a look at the name of an object says when no file that memory wrote stands there: one that is too large to be read is none either. */
+const NO_OBJECT = new Set<unknown>(["EISDIR", "ENOTDIR", "ELOOP", "ERR_FS_FILE_TOO_LARGE", "ERR_STRING_TOO_LONG"]);
+
 const waitingName = (path: string): string => `${path}.tmp`;
 const namesOf = (path: string): string[] => [path, waitingName(path)];
 
@@ -890,6 +893,7 @@ export class MemoryStore {
       const path = resolveObjectPath(this.stateDir, committed.objectPath);
       if (path === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
       let seen = false;
+      let unread: unknown = null;
       // Its own name twice: it may get it between the first two looks.
       for (const name of [...namesOf(path), path]) {
         let raw: string;
@@ -897,16 +901,18 @@ export class MemoryStore {
           raw = whenLetGo(`read ${name}`, () => readFileSync(name, "utf8"));
         } catch (err) {
           const { code } = err as NodeJS.ErrnoException;
-          // A process that can open no more files has seen nothing of the item.
-          if (code === "EMFILE" || code === "ENFILE") throw err;
-          seen ||= code !== "ENOENT";
+          if (NO_OBJECT.has(code)) seen = true;
+          else if (code !== "ENOENT") unread ??= err;
           continue;
         }
         seen = true;
         const object = parseMemoryObject(raw);
         if (object !== null && isCommitted(object, tenantKey, id, committed)) return { kind: "ok", object, versionHash: committed.versionHash };
       }
-      return { kind: "integrity", reason: seen ? "memory-integrity-mismatch" : "memory-integrity-missing" };
+      if (seen) return { kind: "integrity", reason: "memory-integrity-mismatch" };
+      // A file that cannot be read may well be the object: nothing is said of the item.
+      if (unread !== null) throw unread;
+      return { kind: "integrity", reason: "memory-integrity-missing" };
     }
     if (this.objectPresent(tenantKey, id)) {
       return { kind: "integrity", reason: "memory-integrity-unattested" };

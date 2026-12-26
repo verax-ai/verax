@@ -148,16 +148,48 @@ describe("a file that another program has open for a moment", () => {
   });
 });
 
-describe("a body that can open no more files", () => {
-  it("fails the call, and says of no item that it was changed", async () => {
+describe("an object of the memory that cannot be read", () => {
+  const { tenantKey } = item("n1");
+  /** An item, and the two names its object can have. */
+  async function kept() {
     const dir = stateDir();
-    const { tenantKey } = item("n1");
     const store = memory(dir);
     await store.put(item("n1"));
     const path = join(dir, store.lookup(tenantKey, "n1")!.objectPath);
-    for (const code of ["EMFILE", "ENFILE"]) {
-      await assert.rejects(whileHeld(Infinity, () => store.verifiedRead(tenantKey, "n1"), path, [code]), { code });
+    return { store, path, get: () => store.verifiedRead(tenantKey, "n1") };
+  }
+
+  it("fails the call, and nothing says of the item that it was changed or is gone", async () => {
+    const { path, get } = await kept();
+    for (const code of ["EMFILE", "ENFILE", "EIO", "EACCES", "EPERM", "EBUSY", "UNKNOWN"]) {
+      await assert.rejects(whileHeld(Infinity, get, path, [code]), { code });
+      assert.equal(get().kind, "ok", code);
     }
+  });
+
+  it("does so also while the object waits for its name", async () => {
+    const { path, get } = await kept();
+    fs.renameSync(path, `${path}.tmp`);
+    await assert.rejects(whileHeld(Infinity, get, `${path}.tmp`, ["EIO"]), { code: "EIO" });
+    assert.equal(get().kind, "ok");
+  });
+
+  it("does not hide what was read and is not the object, nor what stands in its place", async () => {
+    const { path, get } = await kept();
+    for (const code of ["ERR_FS_FILE_TOO_LARGE", "ERR_STRING_TOO_LONG"]) {
+      assert.deepEqual(await whileHeld(Infinity, get, path, [code]), { kind: "integrity", reason: "memory-integrity-mismatch" });
+    }
+    writeFileSync(path, "{}");
+    // Nobody silences the alarm with a second file that cannot be read.
+    assert.deepEqual(await whileHeld(Infinity, get, `${path}.tmp`, ["EACCES"]), { kind: "integrity", reason: "memory-integrity-mismatch" });
+    assert.deepEqual(get(), { kind: "integrity", reason: "memory-integrity-mismatch" });
+    rmSync(path);
+    assert.deepEqual(get(), { kind: "integrity", reason: "memory-integrity-missing" });
+    mkdirSync(path);
+    assert.deepEqual(get(), { kind: "integrity", reason: "memory-integrity-mismatch" });
+    rmSync(join(path, ".."), { recursive: true });
+    writeFileSync(join(path, ".."), "");
+    assert.equal(get().kind, "integrity");
   });
 });
 

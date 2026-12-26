@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -305,6 +305,35 @@ describe("checkpoint epochs: the witness counts them", () => {
     }
     const status = readFileSync(join(dir, "witness-status.jsonl"), "utf8");
     assert.equal(status.split("\n").filter((line) => line.includes('"reason":"checkpoint-unreadable"')).length, 5);
+  });
+
+  it("begins no second chain where the file of the first one is gone, unless what tells of that one is gone too", async (t: TestContext) => {
+    if (skipIfElevated(t)) return;
+    const dir = mkdtempSync(join(tmpdir(), "verax-epoch-gone-"));
+    const witness = await startWitness(dir);
+    if (!witness) return;
+    const aside = join(dir, "aside");
+    mkdirSync(aside);
+    const [checkpoints, note] = ["checkpoints.jsonl", "witness-status.jsonl"] as const;
+    const move = (name: string, from: string, to: string): void => renameSync(join(from, name), join(to, name));
+    const next = async () => (await requestWitnessCheckpoint(dir, { epoch: 0, startMs: 1000, endMs: 2000 }))?.claims;
+    try {
+      const first = await next();
+      assert.deepEqual([first?.epoch, first?.prevCheckpointHash], [0, null]);
+      move(checkpoints, dir, aside);
+      assert.equal(await next(), undefined);
+      assert.equal(existsSync(join(dir, checkpoints)), false);
+      assert.match(readFileSync(join(dir, note), "utf8"), /"reason":"checkpoint-unreadable"/);
+      // With the file back the chain goes on.
+      move(checkpoints, aside, dir);
+      const second = await next();
+      assert.deepEqual([second?.epoch, second?.prevCheckpointHash], [1, checkpointHash(readCheckpoints(dir)[0]!)]);
+      for (const name of [checkpoints, note]) move(name, dir, aside);
+      const other = await next();
+      assert.deepEqual([other?.epoch, other?.prevCheckpointHash], [0, null]);
+    } finally {
+      await stopWitness(witness);
+    }
   });
 
   it("a witness down at one piece close and up at the next leaves no epoch gap and the base's tail", async (t: TestContext) => {

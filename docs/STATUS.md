@@ -493,7 +493,10 @@ receiver accepts it.
 returns that integrity code. Decision-input resolution (`readMemoryMeta`
 on `_inputs`) that sees the same failure also opens the halt, but that
 call is answered `denied:halted:<ref>` — the integrity code is not
-returned on the `_inputs` path. When a webhook is configured, one signed
+returned on the `_inputs` path. An object that cannot be read, because the
+disk fails or another program holds it for longer than a call waits, says nothing of
+the item: the call fails with `storage-fault:<code>`, and nothing is halted. Up to
+0.13.1 it was taken for `memory-integrity-mismatch`. When a webhook is configured, one signed
 incident is written. A body that is already halted does not open a
 second incident. Later gateway calls are `denied:halted:<ref>`.
 
@@ -1679,9 +1682,15 @@ ledger with two pieces held two epoch-0 checkpoints.
 
 The witness now sets the epoch itself, from the same read of
 `checkpoints.jsonl` that gives `prevCheckpointHash`: the last row's epoch plus
-one, or 0 when the file is missing. It ignores the `epoch` a caller sends and
+one, or 0 when there is no file or an empty one. It ignores the `epoch` a caller sends and
 accepts a request without one. A last row whose epoch is not a safe
-non-negative integer is `checkpoint-unreadable`, as an unreadable file is.
+non-negative integer is `checkpoint-unreadable`, as an unreadable file is. So is a
+file that is missing or empty although `witness-status.jsonl` names a checkpoint that
+was signed before, or cannot be read. Up to 0.13.1 the witness began a second chain
+where the file was gone. Put the file back from a copy. To begin a new chain on
+purpose, stop the body and the witness and move `checkpoints.jsonl`,
+`checkpoint-anchors.jsonl` and `witness-status.jsonl` out of the state directory
+together.
 Rows already in the file are not rewritten, re-signed or renumbered: after a
 run of epoch-0 rows the next checkpoint is epoch 1.
 
@@ -2106,7 +2115,7 @@ anchored none, after such a line until the file was repaired by hand. When that
 line was the first checkpoint, nothing is left in `checkpoints.jsonl`, and the
 witness begins its chain there. It does not when `witness-status.jsonl` names a
 checkpoint that was signed before, or cannot be read: a file that somebody emptied
-is still `checkpoint-unreadable`. A checkpoint is on the disk before the witness
+or took away is `checkpoint-unreadable`. A checkpoint is on the disk before the witness
 answers with it.
 `message.read` answers a line of the inbox that is not JSON with
 `{"error":"unreadable-line","line":<n>}` in its place and reads the others; up to

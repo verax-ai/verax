@@ -510,11 +510,11 @@ function lastFromCheckpointText(
   text: string | null,
   statusText: string | null | undefined,
 ): { hash: string; epoch: number } | null {
-  if (text === null) return null;
-  const trimmed = text.trim();
+  const trimmed = (text ?? "").trim();
   if (trimmed === "") {
-    // A first checkpoint that a crash or a full disk cut short leaves an empty file. So does somebody who
-    // empties it. The hash of every checkpoint that was signed is in the status file.
+    // Before the first checkpoint there is no file, and one that a crash or a full disk cut short leaves an empty
+    // file. So does somebody who takes it away or empties it. The hash of every checkpoint that was signed is in the
+    // status file.
     if (statusText === undefined || recordedFromStatus(statusText) !== null) throw new Error("checkpoint-unreadable");
     return null;
   }
