@@ -10,7 +10,7 @@ import { join, resolve } from "node:path";
 import { appendLine } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { currentBootId, lockHolderAlive } from "./ledger.ts";
-import { clearProcessHalted, isHaltedSwitchFile, markProcessHalted } from "./process-halt.ts";
+import { clearProcessHalted, makeHaltSwitch, markProcessHalted } from "./process-halt.ts";
 
 /**
  * A canary is a credential-shaped value nothing legitimate uses. The gate
@@ -755,17 +755,9 @@ export function writeCanaryIncident(
  * the actor and does not name the value.
  */
 export function haltForCanary(stateDir: string, atMs: number): void {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const switchPath = join(stateDir, "halted");
-  let had = false;
-  try {
-    had = statSync(switchPath).isFile();
-  } catch {
-    had = false;
-  }
-  if (!had) writeFileSync(switchPath, "", { encoding: "utf8", mode: 0o600 });
-  if (isHaltedSwitchFile(stateDir)) clearProcessHalted(stateDir);
-  if (had || !isHaltedSwitchFile(stateDir)) return;
+  const made = makeHaltSwitch(stateDir);
+  clearProcessHalted(stateDir);
+  if (!made) return;
   const event = { action: "halt", atMs, by: "verax:canary", via: "cli" };
   appendLine(join(stateDir, "halt-history.jsonl"), JSON.stringify(event), { sync: true });
 }

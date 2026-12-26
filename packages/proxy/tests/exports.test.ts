@@ -134,12 +134,14 @@ const ALLOWED = new Set([
   "operatorRemovalMark",
   // The body halts, and the proxy refuses calls, through one in-process flag
   // for a halt whose switch file could not be written; both packages have
-  // to read the same flag.
+  // to read the same flag. Both make the switch and look at it in one way too.
   "clearProcessHalted",
   "isProcessHalted",
   "isProxyHalted",
+  "makeHaltSwitch",
   "markProcessHalted",
   "persistHaltedSwitch",
+  "switchState",
   // The body creates, lists and plants canaries. The proxy compares them
   // before a tool runs and writes the halt switch. The value stays in the
   // state file; these names do not return it to a decision.

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { canonical } from "@cedulon/core";
@@ -7,10 +7,12 @@ import {
   appendLine,
   clearProcessHalted,
   isProcessHalted,
-  isProxyHalted,
   ledgerLineVerdict,
+  makeHaltSwitch,
   markProcessHalted,
   persistHaltedSwitch,
+  switchState,
+  whenLetGo,
   type ControlSignature,
 } from "@verax-ai/proxy";
 import { closeIncidentsOnResume } from "./incidents.ts";
@@ -107,24 +109,6 @@ export function notStateDir(stateDir: string): string | null {
   return "problem" in checked ? `not-a-state-dir: ${oneLine(stateDir)}: ${checked.problem}; nothing was halted` : null;
 }
 
-/** The switch is an empty file. A folder at the path is a blocked write, not a halt. */
-export function isHaltSwitchFile(stateDir: string): boolean {
-  try {
-    return statSync(join(stateDir, SWITCH)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-/** Something occupies the switch path that is not the halt file (a folder, etc.). */
-function isSwitchPathBlocked(stateDir: string): boolean {
-  try {
-    return !statSync(join(stateDir, SWITCH)).isFile();
-  } catch {
-    return false;
-  }
-}
-
 function appendHistory(stateDir: string, event: HaltEvent): void {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   // Neither a link nor a second name of another file: root writes here too where it may not change its account.
@@ -195,20 +179,30 @@ function lastHalt(stateDir: string): HaltEvent | undefined {
   return undefined;
 }
 
-export function readHalt(stateDir: string): HaltState {
-  if (!isHaltSwitchFile(stateDir)) return { halted: false };
+/** The state when the switch is there. */
+function haltedBy(stateDir: string): HaltState {
   const since = lastHalt(stateDir);
   return since ? { halted: true, since } : { halted: true };
 }
 
-/** What the gate does, for whoever asks whether tools run. `readHalt` says whether the switch is there. */
-export function haltShown(stateDir: string): HaltState {
-  const state = readHalt(stateDir);
-  if (state.halted || !isProxyHalted(stateDir)) return state;
-  return { halted: true, switch: isProcessHalted(stateDir) ? "unwritten" : "unreadable" };
+/** Whether the switch is there, and who made it. */
+export function readHalt(stateDir: string): HaltState {
+  return switchState(stateDir) === "there" ? haltedBy(stateDir) : { halted: false };
 }
 
-/** Halting twice is one halt: the first line keeps saying who stopped it. */
+/** What the gate does, for whoever asks whether tools run. One look at the switch, after a halt that waits to be written had its try. */
+export function haltShown(stateDir: string): HaltState {
+  if (isProcessHalted(stateDir)) persistHaltedSwitch(stateDir);
+  const at = switchState(stateDir);
+  if (at === "there") return haltedBy(stateDir);
+  if (isProcessHalted(stateDir)) return { halted: true, switch: "unwritten" };
+  return at === "unreadable" ? { halted: true, switch: at } : { halted: false };
+}
+
+/**
+ * Halting twice is one halt: the first line keeps saying who stopped it. When this throws, the body is halted and only
+ * that line is missing.
+ */
 export function haltBody(
   stateDir: string,
   by: string,
@@ -217,44 +211,36 @@ export function haltBody(
   signature?: ControlSignature,
   incident?: Pick<HaltEvent, "eventId" | "triggerCode" | "memoryHead">,
 ): HaltState {
+  let made: boolean;
   try {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    const hadSwitch = isHaltSwitchFile(stateDir);
-    if (!hadSwitch) {
-      writeFileSync(join(stateDir, SWITCH), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
-    }
-    // The file is the single source of truth once it exists. History is a
-    // separate write: an older flag-only halt must not survive a later
-    // successful switch, even if the history line cannot be appended.
-    if (isHaltSwitchFile(stateDir)) clearProcessHalted(stateDir);
-    if (!hadSwitch && isHaltSwitchFile(stateDir)) {
-      appendHistory(stateDir, {
-        action: "halt",
-        atMs: now,
-        by,
-        via,
-        ...(signature ? { signature } : {}),
-        ...(incident?.eventId ? { eventId: incident.eventId } : {}),
-        ...(incident?.triggerCode ? { triggerCode: incident.triggerCode } : {}),
-        ...(incident?.memoryHead ? { memoryHead: incident.memoryHead } : {}),
-      });
-    }
+    made = makeHaltSwitch(stateDir);
   } catch (err) {
     process.stderr.write(`verax: halt: ${oneLine(err)}\n`);
-    if (isHaltSwitchFile(stateDir)) {
-      clearProcessHalted(stateDir);
-      throw err;
-    }
     markProcessHalted(stateDir);
-    persistHaltedSwitch(stateDir);
-    if (!isHaltSwitchFile(stateDir)) {
+    try {
+      made = makeHaltSwitch(stateDir);
+    } catch {
       markHistoryUnavailable(stateDir);
-    } else {
-      clearProcessHalted(stateDir);
-      throw err;
+      return { halted: true, switch: "unwritten" };
     }
   }
-  return readHalt(stateDir);
+  // The file is the single source of truth once it exists. History is a
+  // separate write: an older flag-only halt must not survive a later
+  // successful switch, even if the history line cannot be appended.
+  clearProcessHalted(stateDir);
+  if (made) {
+    appendHistory(stateDir, {
+      action: "halt",
+      atMs: now,
+      by,
+      via,
+      ...(signature ? { signature } : {}),
+      ...(incident?.eventId ? { eventId: incident.eventId } : {}),
+      ...(incident?.triggerCode ? { triggerCode: incident.triggerCode } : {}),
+      ...(incident?.memoryHead ? { memoryHead: incident.memoryHead } : {}),
+    });
+  }
+  return haltedBy(stateDir);
 }
 
 /**
@@ -265,6 +251,7 @@ export function haltBody(
  * appended after the mark: if the append throws, the body stays halted
  * rather than running again with no record of who let it. Then the switch
  * is removed. A later integrity halt is a new event. Pending outbox files stay.
+ * While the disk cannot say whether the switch is there, nothing is done.
  */
 export function resumeBody(
   stateDir: string,
@@ -274,13 +261,26 @@ export function resumeBody(
   signature?: ControlSignature,
   keysDir?: string | null,
 ): HaltState {
-  if (isHaltSwitchFile(stateDir) || isProcessHalted(stateDir)) {
-    closeIncidentsOnResume(stateDir, keysDir);
+  const at = switchState(stateDir);
+  if (at === "unreadable") return { halted: true, switch: at };
+  if (at === "there" || isProcessHalted(stateDir)) {
+    closeIncidentsOnResume(stateDir, at === "there" ? haltedBy(stateDir) : { halted: true }, keysDir);
     appendHistory(stateDir, { action: "resume", atMs: now, by, via, ...(signature ? { signature } : {}) });
-    if (isHaltSwitchFile(stateDir)) rmSync(join(stateDir, SWITCH), { force: true });
+    if (at === "there") removeSwitch(join(stateDir, SWITCH));
     clearProcessHalted(stateDir);
   }
-  return haltShown(stateDir);
+  return { halted: false };
+}
+
+/** Without the look that `rmSync` takes first: one that fails would leave the switch, and the line that it is gone. */
+function removeSwitch(path: string): void {
+  whenLetGo(`remove ${path}`, () => {
+    try {
+      unlinkSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+  });
 }
 
 export function runHalt(
@@ -299,14 +299,15 @@ export function runHalt(
   // A stop is written also when this fails: whose file it is matters less.
   const kept = actAsOwner(stateDir);
   if (kept) writeErr(`note: ${kept}; written as ${invokedBy()}\n`);
+  let state: HaltState;
   try {
-    haltBody(stateDir, invokedBy(), "cli");
+    state = haltBody(stateDir, invokedBy(), "cli");
   } catch (err) {
     // The switch comes first, the line in the history after it: a full disk can keep the second out.
-    writeErr(readHalt(stateDir).halted ? `halted, but ${HISTORY} has no line for it: ${oneLine(err)}\n` : `halt-failed: ${oneLine(err)}\n`);
+    writeErr(`halted, but ${HISTORY} has no line for it: ${oneLine(err)}\n`);
     return 1;
   }
-  if (!readHalt(stateDir).halted) {
+  if (state.switch !== undefined) {
     writeErr("halt-failed: switch-unwritable\n");
     return 1;
   }
@@ -328,18 +329,19 @@ export function runResume(
     writeErr(`resume-failed: not-a-state-dir: ${oneLine(stateDir)}: ${checked.problem}; nothing was resumed\n`);
     return 1;
   }
-  if (isSwitchPathBlocked(stateDir)) {
+  const at = switchState(stateDir);
+  if (at === "blocked") {
     writeErr(
       "resume-failed: switch-path-blocked; a running body may hold the halt in memory; clear the path and use POST /api/resume\n",
     );
     return 1;
   }
-  const shown = haltShown(stateDir);
-  if (shown.switch === "unreadable") {
-    writeErr("resume-failed: switch-unreadable; the disk cannot say whether the body is halted\n");
+  const unreadable = "resume-failed: switch-unreadable; the disk cannot say whether the body is halted\n";
+  if (at === "unreadable") {
+    writeErr(unreadable);
     return 1;
   }
-  if (!shown.halted) {
+  if (at === "absent" && !isProcessHalted(stateDir)) {
     writeErr("not halted\n");
     return 0;
   }
@@ -348,10 +350,15 @@ export function runResume(
     writeErr(`resume-failed: ${kept}\n`);
     return 1;
   }
+  let state: HaltState;
   try {
-    resumeBody(stateDir, invokedBy(), "cli", Date.now(), undefined, process.env.VERAX_KEYS_DIR);
+    state = resumeBody(stateDir, invokedBy(), "cli", Date.now(), undefined, process.env.VERAX_KEYS_DIR);
   } catch (err) {
     writeErr(`resume-failed: ${oneLine(err)}\n`);
+    return 1;
+  }
+  if (state.halted) {
+    writeErr(unreadable);
     return 1;
   }
   writeErr("resumed\n");

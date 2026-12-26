@@ -1,5 +1,5 @@
 export { ARGUMENTS_TOO_DEEP, CALL_UNRECORDABLE, createProxy, LedgerDenyUnrecorded, MAX_NESTING, MAX_TOOL_NAME_BYTES, NotRun, TOOL_NAME_TOO_LONG } from "./proxy.ts";
-export { clearProcessHalted, isProcessHalted, isProxyHalted, markProcessHalted, persistHaltedSwitch } from "./process-halt.ts";
+export { clearProcessHalted, isProcessHalted, isProxyHalted, makeHaltSwitch, markProcessHalted, persistHaltedSwitch, switchState } from "./process-halt.ts";
 export { CANONICAL_HASH, effectDescriptor, sha256Canonical } from "./hash.ts";
 export { CLASSIC_PROFILE, fitsProfile, policyHashUnder } from "./signing-profile.ts";
 export type {

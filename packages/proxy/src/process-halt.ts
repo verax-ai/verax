@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import { terminalText } from "./policy.ts";
@@ -32,17 +32,32 @@ export function haltSwitchPath(stateDir: string): string {
   return join(stateDir, HALT_SWITCH);
 }
 
-/** Throws when the disk cannot say whether the switch is there. */
-function switchIsThere(stateDir: string): boolean {
-  return statSync(haltSwitchPath(stateDir), { throwIfNoEntry: false })?.isFile() ?? false;
+/** What stands at the path of the switch: the switch, nothing, something that is no file, or what the disk cannot say. */
+export type SwitchState = "there" | "absent" | "blocked" | "unreadable";
+
+function look(stateDir: string): { at: SwitchState; fault?: string } {
+  try {
+    const found = statSync(haltSwitchPath(stateDir), { throwIfNoEntry: false });
+    return { at: found === undefined ? "absent" : found.isFile() ? "there" : "blocked" };
+  } catch (err) {
+    return { at: "unreadable", fault: (err as NodeJS.ErrnoException).code ?? "UNKNOWN" };
+  }
 }
 
-/** The switch is seen to be there. */
-export function isHaltedSwitchFile(stateDir: string): boolean {
+/** One look. Two of them can differ, so who acts on the answer and tells about it keeps the answer. */
+export function switchState(stateDir: string): SwitchState {
+  return look(stateDir).at;
+}
+
+/** Writes the switch. True when this call made it, false when it was there. Throws when it can be neither. */
+export function makeHaltSwitch(stateDir: string): boolean {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   try {
-    return switchIsThere(stateDir);
-  } catch {
-    return false;
+    writeFileSync(haltSwitchPath(stateDir), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return true;
+  } catch (err) {
+    if (switchState(stateDir) === "there") return false;
+    throw err;
   }
 }
 
@@ -60,16 +75,9 @@ export function clearProcessHalted(stateDir: string): void {
 
 /** If the process flag is set and the switch path is free, write the empty file. A written file owns the halt; the flag is then dropped. */
 export function persistHaltedSwitch(stateDir: string): boolean {
-  if (isHaltedSwitchFile(stateDir)) {
-    clearProcessHalted(stateDir);
-    return true;
-  }
-  if (!isProcessHalted(stateDir)) return false;
-  const path = haltSwitchPath(stateDir);
+  if (!isProcessHalted(stateDir)) return switchState(stateDir) === "there";
   try {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    if (existsSync(path)) return false;
-    writeFileSync(path, "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    makeHaltSwitch(stateDir);
     clearProcessHalted(stateDir);
     return true;
   } catch {
@@ -82,19 +90,16 @@ const unseen = new Set<string>();
 
 /** A switch that cannot be looked at may be there, and stops the proxy until it can. */
 export function isProxyHalted(stateDir: string): boolean {
-  persistHaltedSwitch(stateDir);
-  if (isProcessHalted(stateDir)) return true;
+  if (isProcessHalted(stateDir) && !persistHaltedSwitch(stateDir)) return true;
   const key = keyOf(stateDir);
-  try {
-    const there = switchIsThere(stateDir);
+  const { at, fault } = look(stateDir);
+  if (at !== "unreadable") {
     unseen.delete(key);
-    return there;
-  } catch (err) {
-    if (!unseen.has(key)) {
-      const code = (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
-      process.stderr.write(`verax-proxy: ${terminalText(haltSwitchPath(stateDir))} cannot be looked at (${terminalText(code)}): no tool runs until it can\n`);
-    }
-    unseen.add(key);
-    return true;
+    return at === "there";
   }
+  if (!unseen.has(key)) {
+    process.stderr.write(`verax-proxy: ${terminalText(haltSwitchPath(stateDir))} cannot be looked at (${terminalText(fault ?? "")}): no tool runs until it can\n`);
+  }
+  unseen.add(key);
+  return true;
 }

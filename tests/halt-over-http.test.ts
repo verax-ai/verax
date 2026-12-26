@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { haltBody, resumeBody } from "../packages/body/src/halt.ts";
+import { isProxyHalted } from "@verax-ai/proxy";
 import { listen } from "../packages/body/src/server.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 
@@ -138,17 +139,52 @@ describe("halt and resume over HTTP", () => {
         syncBuiltinESMExports();
       }
 
+      // One look that fails, whichever it is: the answer is what the gate does, or says that nothing was done.
+      const history = (): string[] =>
+        readFileSync(join(stateDir, "halt-history.jsonl"), "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { action: string }).action);
+      const once = async (path: string, failing: number): Promise<{ status: number; said: { halted?: boolean; error?: string } }> => {
+        let looks = 0;
+        Object.assign(fs, {
+          statSync: (at: string, how?: fs.StatSyncOptions) => {
+            if (at === join(stateDir, "halted") && ++looks === failing) throw Object.assign(new Error("EIO: i/o error, stat"), { code: "EIO" });
+            return statSync(at, how);
+          },
+        });
+        syncBuiltinESMExports();
+        try {
+          const answer = await call(path, operator);
+          return { status: answer.status, said: (await answer.json()) as { halted?: boolean; error?: string } };
+        } finally {
+          Object.assign(fs, { statSync });
+          syncBuiltinESMExports();
+        }
+      };
+      for (let failing = 1; failing <= 10; failing += 1) {
+        const before = history();
+        const up = await once("/api/resume", failing);
+        const gone = up.status === 200;
+        assert.equal(isProxyHalted(stateDir), !gone, `resume, look ${failing}: ${JSON.stringify(up)}`);
+        if (gone) assert.ok(up.said.halted === false || (up.said as { switch?: string }).switch === "unreadable", `resume, look ${failing}: ${JSON.stringify(up)}`);
+        assert.deepEqual(history(), gone ? [...before, "resume"] : before, `resume, look ${failing}`);
+        if (!gone) resumeBody(stateDir, "operator-7", "http");
+        const down = await once("/api/halt", failing);
+        assert.deepEqual([down.status, down.said.halted, isProxyHalted(stateDir)], [200, true, true], `halt, look ${failing}: ${JSON.stringify(down)}`);
+      }
+      resumeBody(stateDir, "operator-7", "http");
+      rmSync(join(stateDir, "halt-history.jsonl"));
+      haltBody(stateDir, "reader-3", "http");
+
       const resumed = await call("/api/resume", operator);
       assert.equal(resumed.status, 200);
       assert.equal(((await resumed.json()) as HaltState).halted, false);
       assert.doesNotMatch(await put(base, agent, "after"), /halted/);
 
-      const history = readFileSync(join(stateDir, "halt-history.jsonl"), "utf8")
+      const written = readFileSync(join(stateDir, "halt-history.jsonl"), "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as { action: string; by: string });
       assert.deepEqual(
-        history.map((row) => [row.action, row.by]),
+        written.map((row) => [row.action, row.by]),
         [
           ["halt", "reader-3"],
           ["resume", "operator-7"],

@@ -31,7 +31,8 @@ import { revocationRefusal } from "../packages/body/src/revoke.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "../packages/proxy/src/in-flight-log.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
-import { clearProcessHalted, markProcessHalted } from "../packages/proxy/src/process-halt.ts";
+import { clearProcessHalted, isProxyHalted, markProcessHalted } from "../packages/proxy/src/process-halt.ts";
+import { verifyLedger } from "../packages/proxy/src/verify-ledger.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
@@ -45,16 +46,16 @@ after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
-/** While `run` runs, the disk fails the first `times` looks at `path`. */
-async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", times = Infinity): Promise<T> {
+/** While `run` runs, the disk fails `times` looks at `path`, from look number `first` on. */
+async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", times = Infinity, first = 1): Promise<T> {
   const open = fs as unknown as Record<string, (path: unknown, ...rest: unknown[]) => unknown>;
   const real = { existsSync: open.existsSync!, lstatSync: open.lstatSync!, readFileSync: open.readFileSync!, statSync: open.statSync! };
   let looks = 0;
   const failing = (look: (path: unknown, ...rest: unknown[]) => unknown) => (at: unknown, ...rest: unknown[]) => {
-    if (at === path && ++looks <= times) throw Object.assign(new Error(`${code}: '${path}'`), { code });
+    if (at === path && ++looks >= first && looks < first + times) throw Object.assign(new Error(`${code}: '${path}'`), { code });
     return look(at, ...rest);
   };
-  open.existsSync = (at) => !(at === path && looks < times) && real.existsSync(at);
+  open.existsSync = (at) => !(at === path && looks + 1 >= first && looks + 1 < first + times) && real.existsSync(at);
   open.lstatSync = failing(real.lstatSync);
   open.readFileSync = failing(real.readFileSync);
   open.statSync = failing(real.statSync);
@@ -88,6 +89,14 @@ function proxyOn(dir: string, pieceMaxRows = 100) {
   return { call, ledger, ran };
 }
 
+/** What the signed records say about halts and resumes, in their order. */
+const signedControls = (dir: string): string[] =>
+  readFileSync(join(dir, "decisions.jsonl"), "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => (JSON.parse(line) as { claims: { subject: string } }).claims.subject)
+    .filter((subject) => subject.startsWith("verax."));
+
 describe("whoever asks whether the body is halted", () => {
   it("is told what the gate does, and why when no switch is seen", async () => {
     const dir = newDir();
@@ -111,6 +120,63 @@ describe("whoever asks whether the body is halted", () => {
     }
     writeFileSync(file, "");
     assert.deepEqual(haltShown(dir), { halted: true });
+  });
+
+  it("is told of a switch that the question itself wrote", () => {
+    const dir = newDir();
+    // The disk was full when the halt came, and is not any more.
+    markProcessHalted(dir);
+    assert.deepEqual(haltShown(dir), { halted: true });
+    assert.deepEqual(readdirSync(dir), ["halted"]);
+  });
+
+  it("is told the truth by a halt and by a resume, whichever look at the switch fails", async () => {
+    for (let first = 1; first <= 8; first += 1) {
+      const dir = newDir();
+      const file = join(dir, "halted");
+      writeFileSync(join(dir, "decisions.jsonl"), "");
+      const lines = (): string[] =>
+        readFileSync(join(dir, "halt-history.jsonl"), "utf8").split("\n").filter((line) => line !== "").map((line) => (JSON.parse(line) as { action: string }).action);
+      const halted = await unseen(file, () => haltBody(dir, "op", "cli"), "EIO", 1, first);
+      assert.equal(halted.halted, true, `halt, look ${first}`);
+      assert.equal(isProxyHalted(dir), true, `halt, look ${first}`);
+      assert.deepEqual(lines(), ["halt"], `halt, look ${first}`);
+      const said: string[] = [];
+      const code = await unseen(file, () => runResume(dir, (text) => said.push(text)), "EIO", 1, first);
+      const open = !isProxyHalted(dir);
+      assert.equal(code, open ? 0 : 1, `resume, look ${first}: ${said.join("")}`);
+      assert.match(said.join(""), open ? /^resumed\n$/ : /^resume-failed: switch-unreadable/, `resume, look ${first}`);
+      assert.deepEqual(lines(), open ? ["halt", "resume"] : ["halt"], `resume, look ${first}`);
+    }
+  });
+
+  it("is told by a resume that cannot remove the switch that it failed, and the signed records end with the halt", async () => {
+    const dir = newDir();
+    const { call, ledger } = proxyOn(dir);
+    haltBody(dir, "op", "cli");
+    const { unlinkSync } = fs;
+    const said: string[] = [];
+    Object.assign(fs, {
+      unlinkSync: (path: string) => {
+        if (path === join(dir, "halted")) throw Object.assign(new Error("EROFS: read-only file system, unlink"), { code: "EROFS" });
+        unlinkSync(path);
+      },
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(runResume(dir, (text) => said.push(text)), 1);
+    } finally {
+      Object.assign(fs, { unlinkSync });
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(said, ["resume-failed: EROFS: read-only file system, unlink\n"]);
+    assert.match(await call(), /^denied:halted:/);
+    assert.deepEqual(signedControls(dir), ["verax.halt", "verax.resume", "verax.halt"]);
+    assert.equal(runResume(dir, (text) => said.push(text)), 0);
+    assert.deepEqual([await call(), signedControls(dir).at(-1)], ["ok", "verax.resume"]);
+    await ledger.close();
+    const { ok, problems } = await verifyLedger(dir);
+    assert.deepEqual([ok, problems], [true, []]);
   });
 });
 
@@ -143,12 +209,7 @@ describe("a file that closes something and cannot be looked at", () => {
     const dir = newDir();
     const { call, ledger } = proxyOn(dir);
     const halted = join(dir, "halted");
-    const signed = (): string[] =>
-      readFileSync(join(dir, "decisions.jsonl"), "utf8")
-        .split("\n")
-        .filter((line) => line !== "")
-        .map((line) => (JSON.parse(line) as { claims: { subject: string } }).claims.subject)
-        .filter((subject) => subject.startsWith("verax."));
+    const signed = () => signedControls(dir);
     assert.match(await unseen(halted, call), /^denied:halted:/);
     assert.deepEqual([await call(), signed()], ["ok", []]);
     haltBody(dir, "operator", "cli");
@@ -158,7 +219,20 @@ describe("a file that closes something and cannot be looked at", () => {
     }
     rmSync(halted);
     assert.deepEqual([await call(), signed()], ["ok", ["verax.halt", "verax.resume"]]);
+    // The switch comes back, and nobody wrote a line for it: the last signed word is again what the gate does.
+    writeFileSync(halted, "");
+    for (const _ of [1, 2]) {
+      assert.match(await call(), /^denied:halted:/);
+      assert.deepEqual(signed(), ["verax.halt", "verax.resume", "verax.halt"]);
+    }
+    // A folder in its place is no switch, for the gate and for the record.
+    rmSync(halted);
+    mkdirSync(halted);
+    assert.deepEqual([await call(), signed()], ["ok", ["verax.halt", "verax.resume", "verax.halt", "verax.resume"]]);
+    assert.deepEqual([await call(), signed().length], ["ok", 4]);
     await ledger.close();
+    const { ok, problems } = await verifyLedger(dir);
+    assert.deepEqual([ok, problems], [true, []]);
   });
 
   it("is a revocation of every token", async () => {
