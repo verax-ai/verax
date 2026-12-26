@@ -143,15 +143,17 @@ export async function syncHaltControl(opts: {
   // switch already existed; reading the switch first let a halt that landed
   // in between look like a hand-removed switch and wrote a resume while the
   // body was halted. If the history changed while it was read, read again.
+  // The stamp that is kept is older than the lines: what came behind them is
+  // seen as a change by the next sync, however often this one was overtaken.
   let stamp = historyStamp(opts.stateDir);
-  let history: string[] = [];
-  let haltedPresent: boolean | null = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  let history: string[];
+  let haltedPresent: boolean | null;
+  for (let attempt = 1; ; attempt += 1) {
     opts.beforeHistoryRead?.();
     history = readHistory(opts.stateDir);
     haltedPresent = switchSeen(opts.stateDir);
     const after = historyStamp(opts.stateDir);
-    if (sameStamp(stamp, after)) break;
+    if (attempt === 3 || sameStamp(stamp, after)) break;
     stamp = after;
   }
   if (!memory.loaded) {
