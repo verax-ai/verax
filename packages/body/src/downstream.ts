@@ -119,13 +119,15 @@ type Overflow = { hit: boolean; detach: () => void };
 type Connection = { close: () => void };
 
 /**
- * One tool call to a child, or the request for its tool list. The client sends that first and may
- * send more for it: an attempt to take a broken event stream up again, the cancellation when its
- * time is up, and answers to what the child asks on the call's stream. All of them run in the
- * call's context, so they are known without asking the child, which chooses its event ids.
+ * One tool call to a child, or the request for its tool list. An attempt to take its broken event
+ * stream up again runs in the call's context, so it is known without asking the child, which
+ * chooses its event ids.
  */
-type ChildCall = { sent: boolean; over: boolean; resumed: number; open: Set<Connection> };
+type ChildCall = { over: boolean; resumed: number; open: Set<Connection> };
 const childCall = new AsyncLocalStorage<ChildCall>();
+
+/** Whether what is being sent is a message nothing waits for: a cancellation, or the answer to what the child asks. */
+const sentAside = new AsyncLocalStorage<boolean>();
 
 /**
  * How many connections to one child may stay open whose call is over. A child may still use one, for
@@ -136,9 +138,9 @@ const MAX_LEFT_OPEN = 64;
 /** How often the stream of a call that is over is taken up again. A child can break it at once, every time. */
 const MAX_LATE_RESUMES = 16;
 /**
- * How many messages may wait for one child to take them that no call waits for: a cancellation, or
- * the answer to a `ping` of the child. Past this many no more are sent. Closing the oldest for the
- * newest would not do here: a child asks as fast as it likes, and every message is a new connection.
+ * How many messages nothing waits for may wait for one child to take them. Past this many no more
+ * are sent. Closing the oldest for the newest would not do here: a child asks as fast as it likes,
+ * and every message is a new connection.
  */
 const MAX_UNTAKEN = 64;
 
@@ -150,7 +152,7 @@ function leaveOpen(left: Set<Connection>, connection: Connection): void {
 }
 
 async function asChildCall<T>(left: Set<Connection>, send: () => Promise<T>): Promise<T> {
-  const call: ChildCall = { sent: false, over: false, resumed: 0, open: new Set() };
+  const call: ChildCall = { over: false, resumed: 0, open: new Set() };
   try {
     return await childCall.run(call, send);
   } finally {
@@ -794,9 +796,17 @@ async function deleteProbeSession(url: string, sessionId: string, timeoutMs: num
   }
 }
 
+/** Requests are waited for, and so is the `initialized` that attaches the child. */
+class ChildHttpTransport extends StreamableHTTPClientTransport {
+  override send(...given: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
+    const aside = [given[0]].flat().every((message) => !("method" in message) || message.method === "notifications/cancelled");
+    return sentAside.run(aside, () => super.send(...given));
+  }
+}
+
 function httpTransport(spec: DownstreamSpec, overflow: Overflow, left: Set<Connection>): StreamableHTTPClientTransport {
   if (spec.url === undefined) throw new Error("downstream-url-invalid");
-  return new StreamableHTTPClientTransport(new URL(spec.url), {
+  return new ChildHttpTransport(new URL(spec.url), {
     fetch: boundedFetch(overflow, left),
     requestInit: {
       // The child's address is the operator's document, not a place the
@@ -823,12 +833,9 @@ function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string |
   const untaken = new Set<Connection>();
   return async (url, init) => {
     const call = childCall.getStore();
-    const posted = init?.method === "POST";
-    // What the client sends first for a call is the call. Whatever it posts else, no call waits for.
-    const message = posted && (call === undefined || call.sent);
-    if (call && posted) call.sent = true;
+    const aside = init?.method === "POST" && sentAside.getStore() === true;
     // 202 is how a server takes a message.
-    if (message && untaken.size >= MAX_UNTAKEN) return new Response(null, { status: 202 });
+    if (aside && untaken.size >= MAX_UNTAKEN) return new Response(null, { status: 202 });
     // 405 is how a server without such a stream answers, and the client then leaves it.
     if (call?.over && init?.method === "GET" && (call.resumed += 1) > MAX_LATE_RESUMES) return new Response(null, { status: 405 });
     const ending = new AbortController();
@@ -845,9 +852,9 @@ function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string |
     };
     const connection: Connection = { close };
     transport?.addEventListener("abort", close);
-    if (message) untaken.add(connection);
+    if (aside) untaken.add(connection);
     else if (call?.over) leaveOpen(left, connection);
-    // Outside a call this is the stream the body listens on. It stays as long as the child is attached.
+    // Outside a call this is what attaches the child, or the stream the body listens on. That one stays as long as the child is attached.
     else call?.open.add(connection);
     if (transport?.aborted) close();
     let res: Response;

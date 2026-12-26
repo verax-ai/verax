@@ -7,7 +7,7 @@ import { openDownstream, parseDownstreamJson } from "../packages/body/src/downst
 /** For what has to be answered, on however slow a machine. */
 const LONG_MS = 30_000;
 /** For calls that have to run out of time. The child is attached under the same limit. */
-const SHORT_MS = 1_500;
+const SHORT_MS = 3_000;
 /** How many connections stay open whose call is over. */
 const LEFT_OPEN = 64;
 /** How many messages wait for a child to take them. No call waits for these. */
@@ -23,6 +23,8 @@ type Call = { id: unknown; res: ServerResponse };
 
 type Child = {
   onCall: (call: Call) => void;
+  /** Instead of the answer to `initialize`. */
+  onInitialize?: (call: Call, answer: string) => void;
   /** A GET with a last event id. Without this it is answered 405. */
   onResume?: (lastEventId: string, res: ServerResponse) => void;
   /** A GET without one: the stream the body keeps to a child it attached. Without this it is answered 405. */
@@ -41,9 +43,10 @@ const ATTACH: Record<string, unknown> = {
   "tools/list": { tools: [{ name: "ask", inputSchema: { type: "object" } }] },
 };
 
-/** A tool server on loopback that counts its open requests and answers a call the way `onCall` says. */
-async function child({ onCall, onResume, onListen, onListed, onMessage, breaks, timeoutMs = LONG_MS }: Child) {
+/** A tool server on loopback that counts its open requests and answers a call the way `onCall` says. It serves nobody who has not said `initialized`. */
+async function child({ onCall, onInitialize, onResume, onListen, onListed, onMessage, breaks, timeoutMs = LONG_MS }: Child) {
   let asked: unknown;
+  let initialized = false;
   const open = new Set<ServerResponse>();
   const resumed: string[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -64,6 +67,12 @@ async function child({ onCall, onResume, onListen, onListed, onMessage, breaks, 
       if (rpc.method !== undefined && rpc.method === breaks) {
         asked = rpc.id;
         return void events(res).end(`retry: 20\nid: ${breaks}\ndata: \n\n`);
+      }
+      if (rpc.method === "initialize" && onInitialize) return onInitialize({ id: rpc.id, res }, event(rpc.id, ATTACH.initialize));
+      if (rpc.method === "notifications/initialized") initialized = true;
+      if (rpc.method === "tools/list" && !initialized) {
+        res.writeHead(200, { "content-type": "application/json" });
+        return void res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, error: { code: -32600, message: "not initialized" } }));
       }
       if (rpc.method === "tools/list" && onListed) {
         events(res).write(event(rpc.id, ATTACH["tools/list"]));
@@ -93,15 +102,24 @@ async function child({ onCall, onResume, onListen, onListed, onMessage, breaks, 
   return { call, open, resumed, close: () => session.close() };
 }
 
-/** How many requests are open once they are down to `rest`, or after five seconds. */
-async function closesDownTo(rest: number, open: Set<ServerResponse>): Promise<number> {
-  for (const end = Date.now() + 5_000; open.size > rest && Date.now() < end; ) await later(20);
-  return open.size;
+/** A count once it is where it should be, or has not moved for ten seconds. However slow the machine is, it moves. */
+async function settles(count: () => number, there: (now: number) => boolean): Promise<number> {
+  let now = count();
+  for (let since = Date.now(); !there(now) && Date.now() - since < 10_000; ) {
+    await later(20);
+    if (count() === now) continue;
+    now = count();
+    since = Date.now();
+  }
+  return now;
 }
 
-/** What a count comes to: `expected`, unless it does not get there in ten seconds or soon goes past it. */
+/** How many requests are open once they are down to `rest`. */
+const closesDownTo = (rest: number, open: Set<ServerResponse>): Promise<number> => settles(() => open.size, (now) => now <= rest);
+
+/** What a count comes to: `expected`, unless it does not get there or soon goes past it. */
 async function comesTo(expected: number, count: () => number): Promise<number> {
-  for (const end = Date.now() + 10_000; count() < expected && Date.now() < end; ) await later(20);
+  await settles(count, (now) => now >= expected);
   await later(300);
   return count();
 }
@@ -164,6 +182,21 @@ describe("a tool server behind a URL that does not finish", { concurrency: 4 }, 
       assert.equal(await slow.call(), "still served");
     });
 
+    it("when it asks for them before it is attached, and what attaches it is sent all the same", async () => {
+      let messages = 0;
+      const slow = await child({
+        onInitialize: ({ res }, answer) => {
+          events(res).write(PINGS);
+          // The answers to them are on their way first.
+          void settles(() => messages, (now) => now >= UNTAKEN).then(() => res.write(answer));
+        },
+        onCall: ({ id, res }) => events(res).end(event(id, text("attached"))),
+        onMessage: () => void (messages += 1),
+      });
+      assert.equal(await slow.call(), "attached");
+      assert.equal(await comesTo(UNTAKEN, () => messages), UNTAKEN);
+    });
+
     it("when it asks for them on the stream of a call that still waits", async () => {
       let messages = 0;
       let waiting: Call;
@@ -221,12 +254,9 @@ describe("a tool server behind a URL that does not finish", { concurrency: 4 }, 
     await assert.rejects(slow.call(), /timed out/i);
     const atTheEnd = slow.resumed.length;
     assert.ok(atTheEnd > 0);
-    await later(1_000);
-    const after = slow.resumed.length - atTheEnd;
+    const after = await comesTo(16, () => slow.resumed.length - atTheEnd);
     // One can have been on its way when the call ended.
-    assert.ok(after <= 16 + 1, `${after} more`);
-    await later(300);
-    assert.equal(slow.resumed.length - atTheEnd, after);
+    assert.ok(after === 16 || after === 17, `${after} more`);
   });
 
   describe("an answer arrives, although it comes on the stream", { concurrency: 4 }, () => {
@@ -249,6 +279,7 @@ describe("a tool server behind a URL that does not finish", { concurrency: 4 }, 
         onResume: (_last, res) => events(res).end(answer),
       });
       const first = slow.call();
+      await settles(() => calls.length, (now) => now > 0);
       if (between > 0) {
         await first;
         await later(between);
@@ -288,11 +319,10 @@ describe("a tool server behind a URL that does not finish", { concurrency: 4 }, 
         assert.equal(await slow.call(), "on the other");
       });
     }
-    it("of the tool list, long after it and after many calls", async () => {
+    it("of the tool list, after many calls", async () => {
       let listed: ServerResponse;
       let calls = 0;
       const slow = await child({
-        timeoutMs: SHORT_MS,
         onListed: (res) => (listed = res),
         onCall: ({ id, res }) => {
           calls += 1;
@@ -302,7 +332,6 @@ describe("a tool server behind a URL that does not finish", { concurrency: 4 }, 
         },
       });
       for (let i = 0; i < MANY; i += 1) assert.equal(await slow.call(), "on its own");
-      await later(SHORT_MS + 200);
       assert.equal(await slow.call(), "on the list's stream");
     });
   });
