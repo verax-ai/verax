@@ -12,6 +12,7 @@ import {
   readFileSync,
   readSync,
   statSync,
+  truncateSync,
   unlinkSync,
   utimesSync,
   writeFileSync,
@@ -143,7 +144,7 @@ function errorCode(err: unknown): string {
   return typeof code === "string" && code !== "" ? code : "UNKNOWN";
 }
 
-function warnLedger(what: "index stamp not written" | "index repair unreadable", path: string, err: unknown): void {
+function warnLedger(what: "index stamp not written" | "index repair unreadable" | "copy not completed", path: string, err: unknown): void {
   process.stderr.write(`verax-ledger: ${what} ${terminalText(path)}: ${terminalText(errorCode(err))}\n`);
 }
 
@@ -361,8 +362,9 @@ export function settleTail(path: string, owned: () => void, keep?: "keep"): void
 }
 
 /**
- * Adds to the evidence copy of a file the lines it lacks. A process that ended between a line and its copy left it
- * short, and no later line fills the gap. A copy that is not the beginning of the file is left for `verax doctor` to name.
+ * Makes the evidence copy of a file whole. A process that ended between a row and its copy left the copy short, and up
+ * to 0.13.1 the rows of the next start went behind that gap. The copy is written when it says nothing that would be lost:
+ * each row it has stands in the file, in the same order. Any other copy is left for `verax doctor` to name.
  *
  * `owned` throws when the lock is another's by now. It is asked before the copy is written. A closed piece has `rows`
  * lines, and a file with another number of them is not copied. The copy of one is gone when somebody took it away.
@@ -375,14 +377,56 @@ function mendCopy(path: string, copy: string, owned: () => void, rows?: number):
   if (!short()) return;
   const whole = readFileSync(path);
   if (rows !== undefined && rowsIn(whole) !== rows) return;
-  const had = statSync(copy, { throwIfNoEntry: false })?.size ?? 0;
-  if (had > 0 && !readFileSync(copy).equals(whole.subarray(0, had))) return;
-  const lacked = whole.subarray(had);
+  let had = Buffer.alloc(0);
+  try {
+    had = whenLetGo(`read ${copy}`, () => readFileSync(copy));
+  } catch (err) {
+    // What cannot be read may say something of its own.
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+  }
+  const known = inFile(had, whole);
+  if (known === null) return;
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
-  appendBytes(copy, lacked);
-  const lines = rowsIn(lacked);
-  process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
+  if (known.torn.length > 0) keepTorn(copy, Buffer.concat(known.torn), known.torn.length);
+  // A stop between the two leaves a copy that is the beginning of its file, and the next start adds the rest.
+  if (known.same < had.length) whenLetGo(`cut ${copy}`, () => truncateSync(copy, known.same));
+  appendBytes(copy, whole.subarray(known.same));
+  process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${known.lacks} line(s) of ${basename(path)}; they were added\n`);
+}
+
+/**
+ * What a copy has of its file: up to which byte it is the beginning of the file, its lines that are no rows, and how many
+ * rows it lacks. Null when a row of it does not stand in the file, or not in this order.
+ */
+function inFile(copy: Buffer, file: Buffer): { same: number; torn: Buffer[]; lacks: number } | null {
+  const rows = linesOf(file);
+  const torn: Buffer[] = [];
+  let [same, next, found, begins] = [0, 0, 0, true];
+  for (const line of linesOf(copy)) {
+    begins &&= next < rows.length && line.equals(rows[next]!);
+    if (begins) same += line.length;
+    else if (!isJsonObject(line)) {
+      torn.push(line);
+      continue;
+    }
+    while (next < rows.length && !line.equals(rows[next]!)) next += 1;
+    if (next === rows.length) return null;
+    next += 1;
+    found += 1;
+  }
+  return { same, torn, lacks: rows.length - found };
+}
+
+/** The lines of a file, each with its line end. */
+function linesOf(bytes: Buffer): Buffer[] {
+  const lines: Buffer[] = [];
+  for (let at = 0; at < bytes.length; ) {
+    const end = bytes.indexOf(0x0a, at) + 1 || bytes.length;
+    lines.push(bytes.subarray(at, end));
+    at = end;
+  }
+  return lines;
 }
 
 /** Whether two files hold the same. One that is not there holds nothing. */
@@ -391,16 +435,21 @@ function sameBytes(one: string, other: string): boolean {
   const size = sizeOf(one);
   if (size !== sizeOf(other)) return false;
   if (size === 0) return true;
-  const [first, second] = [openSync(one, "r"), openSync(other, "r")];
+  const open = (path: string): number => whenLetGo(`open ${path}`, () => openSync(path, "r"));
+  const first = open(one);
   try {
-    for (let at = 0; at < size; at += COMPARED_AT_ONCE) {
-      const length = Math.min(COMPARED_AT_ONCE, size - at);
-      if (!readExact(first, at, length).equals(readExact(second, at, length))) return false;
+    const second = open(other);
+    try {
+      for (let at = 0; at < size; at += COMPARED_AT_ONCE) {
+        const length = Math.min(COMPARED_AT_ONCE, size - at);
+        if (!readExact(first, at, length).equals(readExact(second, at, length))) return false;
+      }
+      return true;
+    } finally {
+      closeSync(second);
     }
-    return true;
   } finally {
     closeSync(first);
-    closeSync(second);
   }
 }
 const COMPARED_AT_ONCE = 64 * 1024;
@@ -419,18 +468,20 @@ function endsInPartOf(path: string, at: number, size: number, line: Buffer): boo
   }
 }
 
-function keepTorn(path: string, tail: Buffer): void {
+/** Puts a last line that was never finished, or `lines` lines that are no rows, into `<path>.torn`. */
+function keepTorn(path: string, torn: Buffer, lines?: number): void {
   // The bytes are whatever stood in the file: never into a file that a link of this name points to. Windows has no
   // such flag, and asks for an administrator before a link is made.
   const fd = openSync(`${path}.torn`, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
   try {
-    writeFileSync(fd, Buffer.concat([tail, Buffer.from("\n")]));
+    writeFileSync(fd, lines === undefined ? Buffer.concat([torn, Buffer.from("\n")]) : torn);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
   syncName(path);
-  process.stderr.write(`verax-ledger: the last line of ${terminalText(path)} was never finished; it was moved to ${terminalText(basename(path))}.torn\n`);
+  const [what, why] = lines === undefined ? ["the last line", "was never finished; it was"] : [`${lines} line(s)`, "are no rows; they were"];
+  process.stderr.write(`verax-ledger: ${what} of ${terminalText(path)} ${why} moved to ${terminalText(basename(path))}.torn\n`);
 }
 
 function findLastNewline(fd: number, size: number): number {
@@ -1403,8 +1454,16 @@ export class FileLedger implements Ledger {
     for (const { id, closed, decisions, effects, n, effectN } of this.pieces) {
       if (!closed) continue;
       this.touchHeldLock();
-      mendCopy(this.pieceFile(decisions), this.pieceFile(copyRel(id, "decisions.jsonl")), owned, n);
-      mendCopy(this.pieceFile(effects), this.pieceFile(copyRel(id, "effects.jsonl")), owned, effectN);
+      for (const [path, name, rows] of [[decisions, "decisions.jsonl", n], [effects, "effects.jsonl", effectN]] as const) {
+        const copy = this.pieceFile(copyRel(id, name));
+        try {
+          mendCopy(this.pieceFile(path), copy, owned, rows);
+        } catch (err) {
+          // No row goes into this piece again, so the ledger opens without it.
+          owned();
+          warnLedger("copy not completed", copy, err);
+        }
+      }
     }
     this.activeEffectN = activeEffects.length;
     const closedEffects = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.effectN, 0);
@@ -1433,7 +1492,13 @@ export class FileLedger implements Ledger {
       this.madeUpTo.set(path, statSync(path, { throwIfNoEntry: false })?.size ?? 0);
     }
     for (const [path, copy] of [[this.decisionsPath, this.copyDecisionsPath], [this.effectsPath, this.copyEffectsPath]] as const) {
-      if (!sameBytes(path, copy)) this.leaves(copy, `is not a copy of ${basename(path)}`);
+      this.touchHeldLock();
+      try {
+        if (!sameBytes(path, copy)) this.leaves(copy, `is not a copy of ${basename(path)}`);
+      } catch (err) {
+        // The rows do not need it, so the ledger opens. No line is added to what may not be a copy.
+        this.leaves(copy, `could not be compared with ${basename(path)} (${terminalText(errorCode(err))})`);
+      }
     }
   }
 
@@ -1648,7 +1713,7 @@ export class FileLedger implements Ledger {
 
   /** The files that are made from the others, with the bytes each has by what this ledger knows. Those of a new piece are empty. */
   private readonly madeUpTo = new Map<string, number>();
-  /** Those that another program changed. */
+  /** Those that another program changed, and copies that could not be compared with their file. */
   private readonly changedByOthers = new Set<string>();
 
   /**

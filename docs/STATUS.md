@@ -2187,10 +2187,10 @@ decision and before a tool starts. When the disk took a part of a line of the
 copy or the index, the rest is added then. A copy or an index that does not end as the
 ledger left it, before a line or after it, was changed by another program. It gets no more
 lines until the next start, and stderr says so. That start makes the index again, and adds
-what the copy lacks when the copy is still the beginning of its file. The two copies of
-the open piece are then compared with their files byte for byte, and one that is not the
-same gets no line. `verax doctor` names a copy that does not say what its file says, and
-an index that lacks a decision.
+what the copy lacks when each row of the copy stands in its file, in the same order. The
+two copies of the open piece are then compared with their files byte for byte, and one that
+is not the same, or cannot be read, gets no line. `verax doctor` names a copy that does not
+say what its file says, and an index that lacks a decision.
 While a write fails, no new call is recorded and
 no tool runs, and a call whose allow was recorded by then gets the signed row
 that says it did not run (`<tool>:halted`), if the disk takes that one. In 0.13.1
@@ -3413,17 +3413,19 @@ heartbeat is `heartbeat` / silent; a copy that is short, corrupt or, since
 0.14.0, says something else is `evidence-copy`. The panel is a session UI and is not
 watching this.
 A body that ended between a row and its copy leaves the copy short. Since
-0.14.0 the lines that a copy lacks are added when the
-ledger is opened again, and stderr says so. A last line of such a copy that was never
-finished goes to `<file>.torn` beside it first, whatever comes of the rest. The lines are
-added only when what is left of the copy is
-the beginning of the piece's file, and for a closed piece only when that file has
-as many lines as the piece was closed with and the copy is still there. Any other
-copy gets no line, and `verax doctor` names it. One with a gap, which a failed write could leave up to
-0.13.1, holds nothing that its source lacks: with the body stopped and
-`verax verify` at `VERIFIED`, copy the piece's file over it. One that is
-longer than its source, or holds a line that the source does not, is evidence.
-Keep it.
+0.14.0 the lines that a copy lacks are added when the ledger is opened again, and
+stderr says so. Up to 0.13.1 the next rows went behind such a gap, and it stayed;
+the first start of 0.14.0 fills it. Lines are added only when nothing that the
+copy says is lost by that: each of its rows stands in the piece's file, in the same
+order. For a closed piece that file must also have as many lines as the piece was
+closed with, and the copy must still be there. A last line of a copy that was
+never finished goes to `<file>.torn` beside it first, whatever comes of the rest, and
+so do lines that are no rows when the copy is completed. A copy of a closed piece
+that cannot be completed does not keep the body from starting; stderr names it.
+Any other copy gets no line, and `verax doctor` names it. One that is longer than
+its source, or holds a line that the source does not, is evidence. Keep it: move it
+away while the body is stopped, and the next start makes the copy of the open piece
+again.
 Seven pilot drills live in `tests/pilot-drills.test.ts` (stolen token,
 hostile tool, cross-tenant record, repeated `_ref`, tampered memory,
 full disk, silenced copy). They are tests, not a live body.

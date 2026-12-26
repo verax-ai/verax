@@ -377,9 +377,44 @@ describe("a disk that refuses what follows a row", () => {
 
   for (const file of ["decisions.jsonl", "effects.jsonl"]) {
     const lines = (text: string): string[] => text.split("\n").slice(0, -1).map((line) => `${line}\n`);
+    for (const [how, change, lacked, torn] of [
+      ["lacks a line in its middle", (text: string) => lines(text).filter((_, at) => at !== 1).join(""), 1, ""],
+      ["lacks its first line and its last", (text: string) => lines(text).slice(1, -1).join(""), 2, ""],
+      // The next line went right behind what the disk took of the one before.
+      ["has half of a line before the next one", (text: string) => text.replace(/(?<=\n.{40}).*\n/, ""), 2, "one"],
+      ["has a line that is no row between two", (text: string) => text.replace("\n", "\n\0\0\0\n").replace(/[^\n]*\n$/, ""), 1, "\0\0\0"],
+    ] as const) {
+      it(`makes up what the copy of ${file} lacks at a start when it ${how}`, async () => {
+        // The piece closes behind a decision, and the effect of that one goes into the next.
+        const full = file === "effects.jsonl" ? 4 : 3;
+        for (const max of [100, full]) {
+          const before = world(max);
+          for (const ref of ["first", "second", "third", "fourth"].slice(0, max === full ? full : 3)) await before.get(ref);
+          await before.ledger.close();
+          const copy = `evidence-copy/${file}`;
+          const [whole, left] = [before.rows(copy), change(before.rows(copy))];
+          assert.equal(lines(whole).length, 3);
+          assert.ok(left.length < whole.length);
+          writeFileSync(join(before.dir, copy), left);
+          let w!: ReturnType<typeof world>;
+          const told = await said(async () => {
+            w = world(max, undefined, undefined, before.dir);
+            assert.equal(await w.get("fifth"), "done");
+          });
+          assert.ok(told.at(-1)!.endsWith(`${file} lacked ${lacked} line(s) of ${file}; they were added\n`), told.join(""));
+          assert.equal(told.length, torn === "" ? 1 : 2, told.join(""));
+          assert.equal(existsSync(join(before.dir, `${copy}.torn`)), torn !== "");
+          if (torn !== "") assert.equal(w.rows(`${copy}.torn`), `${torn === "one" ? lines(left)[1]!.trimEnd() : torn}\n`);
+          assert.ok(w.rows(copy).startsWith(whole));
+          await w.sound();
+        }
+      });
+    }
+
     for (const [how, change] of [
-      ["lacks a line in its middle", (text: string) => lines(text).filter((_, at) => at !== 1).join("")],
       ["has a letter changed", (text: string) => text.replace("first", "First")],
+      ["lacks a line and has a letter changed", (text: string) => lines(text).slice(1).join("").replace("third", "Third")],
+      ["lacks a line and has another twice", (text: string) => lines(text).slice(1, 2).join("").repeat(2)],
       ["has a line more", (text: string) => `${text}{"ref":"more"}\n`],
       ["has its lines in another order", (text: string) => lines(text).reverse().join("")],
     ] as const) {
@@ -426,6 +461,134 @@ describe("a disk that refuses what follows a row", () => {
       const lines = await said(async () => world(1_000, undefined, undefined, before.dir).ledger.close());
       assert.equal(lines.filter((line) => line.includes("is not a copy of decisions.jsonl")).length, told, lines.join(""));
     }
+  });
+
+  /** While the ledger opens, `step` fails `times` times on the first piece's copy of the decisions, opened with `flag`. Tells how many files stay open. */
+  function whileItsCopy(step: "openSync" | "readSync", code: string, times: number, open: () => void, flag = "r"): number {
+    const real = { openSync: fs.openSync, readSync: fs.readSync, closeSync: fs.closeSync };
+    const held = new Map<number, string>();
+    const meets = (at: string, path = ""): void => {
+      if (at !== step || !/evidence-copy.decisions\.jsonl$/.test(path) || times <= 0) return;
+      times -= 1;
+      throw Object.assign(new Error(`${code}: ${at}`), { code });
+    };
+    fs.openSync = ((path: string, flags: string, mode?: number) => {
+      if (flags !== flag) return real.openSync(path, flags, mode);
+      meets("openSync", path);
+      const fd = real.openSync(path, flags, mode);
+      held.set(fd, path);
+      return fd;
+    }) as typeof fs.openSync;
+    fs.readSync = ((fd: number, ...rest: [Buffer, number, number, number]) => {
+      meets("readSync", held.get(fd));
+      return real.readSync(fd, ...rest);
+    }) as typeof fs.readSync;
+    fs.closeSync = (fd) => {
+      held.delete(fd);
+      real.closeSync(fd);
+    };
+    syncBuiltinESMExports();
+    try {
+      open();
+    } finally {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    }
+    return held.size;
+  }
+
+  for (const [step, code, times] of [["openSync", "EIO", Infinity], ["readSync", "EIO", Infinity], ["openSync", "EBUSY", 3]] as const) {
+    it(`opens when its copy answers ${step} with ${code} ${times === Infinity ? "for good, adds nothing to it and says so" : `${times} times, and waits for it`}`, async () => {
+      const before = world();
+      for (const ref of ["first", "second"]) await before.get(ref);
+      await before.ledger.close();
+      const copy = "evidence-copy/decisions.jsonl";
+      const had = before.rows(copy);
+      let w!: ReturnType<typeof world>;
+      const lines = await said(async () => {
+        assert.equal(whileItsCopy(step, code, times, () => (w = world(100, undefined, undefined, before.dir))), 0, "a file stays open");
+        assert.equal(await w.get("third"), "done");
+        await w.ledger.close();
+      });
+      const told = `decisions.jsonl could not be compared with decisions.jsonl (${code}); it gets no more lines until the next start\n`;
+      assert.deepEqual(lines.map((line) => line.endsWith(told)), times === Infinity ? [true] : [], lines.join(""));
+      assert.equal(w.rows(copy) === had, times === Infinity);
+      await said(async () => {
+        w = world(100, undefined, undefined, before.dir);
+        assert.equal(await w.get("fourth"), "done");
+      });
+      await w.sound();
+    });
+  }
+
+  it("opens when a copy that lacks a line cannot be read, and makes up what it lacks once it can", async () => {
+    const before = world();
+    for (const ref of ["first", "second"]) await before.get(ref);
+    await before.ledger.close();
+    const copy = "evidence-copy/decisions.jsonl";
+    const left = before.rows(copy).slice(0, before.rows(copy).trimEnd().lastIndexOf("\n") + 1);
+    writeFileSync(join(before.dir, copy), left);
+    let w!: ReturnType<typeof world>;
+    const lines = await said(async () => {
+      assert.equal(whileItsCopy("readSync", "EIO", Infinity, () => (w = world(100, undefined, undefined, before.dir))), 0, "a file stays open");
+      assert.equal(await w.get("third"), "done");
+      await w.ledger.close();
+    });
+    assert.deepEqual(lines.map((line) => /decisions\.jsonl is not a copy of decisions\.jsonl; /.test(line)), [true], lines.join(""));
+    assert.equal(w.rows(copy), left);
+    await said(async () => {
+      w = world(100, undefined, undefined, before.dir);
+      assert.equal(await w.get("fourth"), "done");
+    });
+    await w.sound();
+  });
+
+  it("opens when the copy of a closed piece lacks a line and cannot be written, and makes it up once it can", async () => {
+    const before = world(2);
+    for (const ref of ["first", "second", "third"]) await before.get(ref);
+    await before.ledger.close();
+    const old = readLedgerManifest(before.dir)!.pieces.find((piece) => piece.closed)!;
+    const copy = copyRel(old.id, "decisions.jsonl");
+    const left = before.rows(copy).slice(0, before.rows(copy).indexOf("\n") + 1);
+    writeFileSync(join(before.dir, copy), left);
+    let w!: ReturnType<typeof world>;
+    const lines = await said(async () => {
+      assert.equal(whileItsCopy("openSync", "EIO", Infinity, () => (w = world(2, undefined, undefined, before.dir)), "r+"), 0, "a file stays open");
+      assert.equal(await w.get("fourth"), "done");
+      await w.ledger.close();
+    });
+    assert.deepEqual(lines.map((line) => /^verax-ledger: copy not completed .*evidence-copy.decisions\.jsonl: EIO\n$/.test(line)), [true], lines.join(""));
+    assert.equal(w.rows(copy), left);
+    await said(async () => {
+      w = world(2, undefined, undefined, before.dir);
+      assert.equal(await w.get("fifth"), "done");
+    });
+    await w.sound();
+  });
+
+  it("does not open when the lock becomes another's while an old copy is made up", async () => {
+    const before = world(2);
+    for (const ref of ["first", "second", "third"]) await before.get(ref);
+    await before.ledger.close();
+    const copy = "evidence-copy/decisions.jsonl";
+    writeFileSync(join(before.dir, copy), before.rows(copy).slice(0, before.rows(copy).indexOf("\n") + 1));
+    const lock = join(before.dir, "ledger.lock");
+    const { openSync } = fs;
+    fs.openSync = ((path: string, flags: string, mode?: number) => {
+      if (flags === "r+" && /evidence-copy.decisions\.jsonl$/.test(path)) {
+        writeFileSync(lock, JSON.stringify({ ...(JSON.parse(readFileSync(lock, "utf8")) as object), token: "another" }));
+        throw eio();
+      }
+      return openSync(path, flags, mode);
+    }) as typeof fs.openSync;
+    syncBuiltinESMExports();
+    try {
+      await said(async () => assert.throws(() => world(2, undefined, undefined, before.dir), /lock/));
+    } finally {
+      fs.openSync = openSync;
+      syncBuiltinESMExports();
+    }
+    assert.match(readFileSync(lock, "utf8"), /"token":"another"/);
   });
 
   it("adds nothing to the copy of decisions that could not be read at the start, and makes up what it lacks once they can", async () => {

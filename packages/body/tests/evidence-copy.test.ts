@@ -196,11 +196,20 @@ describe("evidence copy and heartbeat", () => {
       }
     });
 
-    it("is left as it is when it is no beginning of the file, so that doctor names it", async () => {
-      const other = await reopened((copy) => copy.slice(0, copy.lastIndexOf("\n", copy.length - 2) + 1).replace("c1", "x1"));
-      assert.deepEqual(other, { level: "fail", whole: [false, false], asLeft: [true, true], said: [] });
-      const longer = await reopened((copy) => `${copy}${copy.split("\n")[0]}\n`);
-      assert.deepEqual(longer, { level: "fail", whole: [false, false], asLeft: [true, true], said: [] });
+    it("gets the lines it lacks also behind a gap, as an end of 0.13.1 left it", async () => {
+      const { level, whole, said } = await reopened((copy) => copy.split("\n").filter((_, at) => at !== 1).join("\n"));
+      assert.deepEqual([level, whole, said.length], ["ok", [true, true], 2], said.join(""));
+    });
+
+    it("is left as it is when it has a line that is not in the file, so that doctor names it", async () => {
+      for (const change of [
+        (copy: string) => copy.slice(0, copy.lastIndexOf("\n", copy.length - 2) + 1).replace("c1", "x1"),
+        (copy: string) => `${copy}${copy.split("\n")[0]}\n`,
+      ]) {
+        const { level, whole, asLeft, said } = await reopened(change);
+        assert.deepEqual([level, whole, asLeft], ["fail", [false, false], [true, true]]);
+        assert.deepEqual(said.map((line) => /(\w+)\.jsonl is not a copy of \1\.jsonl; it gets no more lines until the next start\n$/.exec(line)?.[1]), ["decisions", "effects"]);
+      }
     });
 
     it("gets no line of a file that cannot be read", async () => {
