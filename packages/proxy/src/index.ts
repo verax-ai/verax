@@ -10,6 +10,7 @@ export type {
   DecisionEntry,
   SigningProfile,
 } from "./signing-profile.ts";
+export { isTakeUp } from "./take-up.ts";
 export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } from "./third-party.ts";
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";

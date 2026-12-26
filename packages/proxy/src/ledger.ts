@@ -680,9 +680,13 @@ function resolutionKindOf(row: DecisionIndexRow): ResolutionHit["kind"] | null {
   return null;
 }
 
-function noteReauth(map: Map<string, string>, row: DecisionIndexRow): void {
-  if (row.reasonCode !== "spend-reauth-required") return;
-  if (!map.has(row.requestHash)) map.set(row.requestHash, row.ref);
+/** The records that are found again by the digest they are about, not by their ref. */
+const FOUND_BY_REQUEST: ReadonlySet<string> = new Set(["spend-reauth-required", "approval-taken-up"]);
+
+function noteRequest(map: Map<string, string>, row: DecisionIndexRow): void {
+  if (!FOUND_BY_REQUEST.has(row.reasonCode)) return;
+  const key = `${row.reasonCode} ${row.requestHash}`;
+  if (!map.has(key)) map.set(key, row.ref);
 }
 
 function noteCounted(times: number[], row: DecisionIndexRow): void {
@@ -767,7 +771,7 @@ export class MemoryLedger implements Ledger {
   private readonly _effects: LedgerEffect[] = [];
   private readonly byRef = new Map<string, DecisionIndexRow>();
   private readonly resolvedBy = new Map<string, ResolutionHit>();
-  private readonly reauthByHash = new Map<string, string>();
+  private readonly byRequest = new Map<string, string>();
   private readonly countedAt: number[] = [];
   countsReadable = true;
   private readonly q = new SerialQueue();
@@ -798,8 +802,8 @@ export class MemoryLedger implements Ledger {
     this.resolvedBy.set(deferRef, hit);
   }
 
-  lookupReauthByHash(requestHash: string): string | null {
-    return this.reauthByHash.get(requestHash) ?? null;
+  lookupByRequest(reasonCode: string, requestHash: string): string | null {
+    return this.byRequest.get(`${reasonCode} ${requestHash}`) ?? null;
   }
 
   countedTimes(): number[] {
@@ -840,7 +844,7 @@ export class MemoryLedger implements Ledger {
     const row = indexRowOf(signed);
     if (row) {
       this.byRef.set(row.ref, row);
-      noteReauth(this.reauthByHash, row);
+      noteRequest(this.byRequest, row);
       noteCounted(this.countedAt, row);
     }
     return { ref: own.ref, recordHash: profile.identity(signed), profile };
@@ -1106,7 +1110,7 @@ export class FileLedger implements Ledger {
   /** A decision line whose index alias was empty, so its principal was not shown. */
   private readonly emptyTenantRefs = new Set<string>();
   private readonly resolvedBy = new Map<string, ResolutionHit>();
-  private readonly reauthByHash = new Map<string, string>();
+  private readonly byRequest = new Map<string, string>();
   private readonly countedAt: number[] = [];
   countsReadable = true;
   private readonly heartbeatPath: string;
@@ -1209,7 +1213,7 @@ export class FileLedger implements Ledger {
     this.decisionLinesByRef.clear();
     this.emptyTenantRefs.clear();
     this.resolvedBy.clear();
-    this.reauthByHash.clear();
+    this.byRequest.clear();
     this.countedAt.length = 0;
     this.countsReadable = true;
     // Read and check every file this open will use before the first change.
@@ -1450,7 +1454,7 @@ export class FileLedger implements Ledger {
     const seen = (this.decisionLinesByRef.get(line.ref) ?? 0) + 1;
     this.decisionLinesByRef.set(line.ref, seen);
     if (line.tenantRef === "") this.emptyTenantRefs.add(line.ref);
-    noteReauth(this.reauthByHash, row);
+    noteRequest(this.byRequest, row);
     if (line.resolves) {
       const kind = resolutionKindOf(row);
       if (kind) this.resolvedBy.set(line.resolves, { ref: line.ref, kind });
@@ -2330,8 +2334,8 @@ export class FileLedger implements Ledger {
     this.resolvedBy.set(deferRef, hit);
   }
 
-  lookupReauthByHash(requestHash: string): string | null {
-    return this.reauthByHash.get(requestHash) ?? null;
+  lookupByRequest(reasonCode: string, requestHash: string): string | null {
+    return this.byRequest.get(`${reasonCode} ${requestHash}`) ?? null;
   }
 
   countedTimes(): number[] {
@@ -2542,7 +2546,7 @@ type LedgerIndex = {
   hasPrimaryEffect?: (ref: string) => boolean;
   lookupResolvedBy?: (deferRef: string) => ResolutionHit | null;
   noteResolution?: (deferRef: string, hit: ResolutionHit) => void;
-  lookupReauthByHash?: (requestHash: string) => string | null;
+  lookupByRequest?: (reasonCode: string, requestHash: string) => string | null;
   countedTimes?: () => number[];
   countsReadable?: boolean;
 };
@@ -2655,11 +2659,12 @@ export function countedWork(
   return { ok: true, minute, day: dayCount };
 }
 
-export async function lookupReauthByHash(ledger: Ledger, requestHash: string): Promise<string | null> {
+/** The ref of the first record with this reason about this digest, for the reasons in `FOUND_BY_REQUEST`. */
+export async function lookupByRequest(ledger: Ledger, reasonCode: string, requestHash: string): Promise<string | null> {
   const extra = ledger as Ledger & LedgerIndex;
-  if (typeof extra.lookupReauthByHash === "function") return extra.lookupReauthByHash(requestHash);
+  if (typeof extra.lookupByRequest === "function") return extra.lookupByRequest(reasonCode, requestHash);
   for (const d of await ledger.decisions()) {
-    if (d.claims.reasonCode === "spend-reauth-required" && d.claims.requestHash === requestHash && d.claims.ref) {
+    if (d.claims.reasonCode === reasonCode && d.claims.requestHash === requestHash && d.claims.ref) {
       return d.claims.ref;
     }
   }

@@ -136,6 +136,36 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "policy": "operator-approval"
   },
   {
+    "recordType": "approval-taken-up",
+    "sites": [
+      {
+        "path": "packages/proxy/src/signing-profile.ts",
+        "line": 128,
+        "column": 18,
+        "function": "sealDecision"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "explain"
+      },
+      {
+        "module": "packages/proxy/src/explain.ts",
+        "function": "verifyRecordUnderRecordKeys"
+      },
+      {
+        "module": "packages/proxy/src/verify-ledger.ts",
+        "function": "verifyLedgerUnchecked"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519",
+    "status": "classic only",
+    "reason": null,
+    "policy": "operator-approval"
+  },
+  {
     "recordType": "demo-agent-jwt",
     "sites": [
       {
@@ -613,6 +643,10 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     ],
     "verifiers": [
       {
+        "module": "packages/body/src/approve-cli.ts",
+        "function": "<anonymous>"
+      },
+      {
         "module": "packages/proxy/src/explain.ts",
         "function": "explain"
       },
@@ -640,7 +674,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2491,
+        "line": 2527,
         "column": 10,
         "function": "signWindow"
       }

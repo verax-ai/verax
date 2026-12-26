@@ -5,7 +5,7 @@
 // end of the ledger, so the answer costs the window and not the ledger.
 
 import { parseInventory } from "@verax-ai/inventory";
-import { loadApprovalLinesFromDir, type FileLedger } from "@verax-ai/proxy";
+import { isTakeUp, loadApprovalLinesFromDir, type FileLedger } from "@verax-ai/proxy";
 
 import { matchingInputs } from "./inputs-read.ts";
 import { readInventoryFile } from "./inventory-file.ts";
@@ -65,21 +65,19 @@ export async function agentsWindow(opts: {
   let unattributed = 0;
   const totals = { allowed: 0, denied: 0, deferred: 0 };
   for (const d of rows) {
-    if (d.claims.decision === "allow") totals.allowed += 1;
-    else if (d.claims.decision === "deny") totals.denied += 1;
-    else if (d.claims.decision === "defer") totals.deferred += 1;
     const ref = d.claims.ref;
     const brain = typeof ref === "string" ? inputs[ref]?.principal?.brain : undefined;
-    if (typeof brain !== "string" || brain === "") {
-      unattributed += 1;
-      continue;
+    const row = typeof brain === "string" && brain !== "" ? rowFor(brain) : null;
+    if (row && (row.lastMs === null || d.claims.timestampMs > row.lastMs)) row.lastMs = d.claims.timestampMs;
+    // That an approval was taken up decides about no call: it only says when its agent was here.
+    if (isTakeUp(d.claims)) continue;
+    if (row) row.decisions += 1;
+    else unattributed += 1;
+    for (const count of row ? [totals, row] : [totals]) {
+      if (d.claims.decision === "allow") count.allowed += 1;
+      else if (d.claims.decision === "deny") count.denied += 1;
+      else if (d.claims.decision === "defer") count.deferred += 1;
     }
-    const row = rowFor(brain);
-    row.decisions += 1;
-    if (d.claims.decision === "allow") row.allowed += 1;
-    else if (d.claims.decision === "deny") row.denied += 1;
-    else if (d.claims.decision === "defer") row.deferred += 1;
-    if (row.lastMs === null || d.claims.timestampMs > row.lastMs) row.lastMs = d.claims.timestampMs;
   }
   const at = Date.now();
   const approvals = loadApprovalLinesFromDir(opts.stateDir, opts.ledger);

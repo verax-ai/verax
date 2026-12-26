@@ -254,6 +254,7 @@ function markerReason(inputs: Record<string, unknown>): string | null {
   if (inputs.resultOf !== undefined) {
     return "the record is about a tool result, and it keeps counts and a hash, not the result text";
   }
+  if (inputs.takeUp !== undefined) return "the record says that an approval was taken up, not a tool call";
   if (inputs.approver !== undefined) return "an operator approval is not a policy decision";
   return null;
 }

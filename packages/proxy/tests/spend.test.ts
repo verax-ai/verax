@@ -215,7 +215,7 @@ describe("spend policy and authorize-once", () => {
     assert.equal(reauth.claims.requestHash, recs[0]!.claims.requestHash);
   });
 
-  it("q: memory.put still re-runs inner when the effect row is missing", async () => {
+  it("q: memory.put does not run a second time when the effect row is missing", async () => {
     const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     let inner = 0;
@@ -246,7 +246,7 @@ describe("spend policy and authorize-once", () => {
       effectSigner: EFFECT_SIGNER,
       ledger,
       now,
-      nonce: queuedNonce(["gen"]),
+      nonce: queuedNonce(["used", "deny"]),
       inner: async () => {
         inner += 1;
         return { content: [{ type: "text", text: "ok" }], isError: false };
@@ -271,9 +271,10 @@ describe("spend policy and authorize-once", () => {
     const first = await proxy.call(call, { brain: "brain-1", scopes: new Set(["verax:memory"]) });
     assert.equal(first.isError, false);
     assert.equal(inner, 1);
+    // The ledger that lost the row says that the approval was taken up.
     const again = await proxy.call(call, { brain: "brain-1", scopes: new Set(["verax:memory"]) });
-    assert.equal(again.isError, false);
-    assert.equal(inner, 2);
+    assert.match(again.content[0]?.text ?? "", /^denied:outcome-unknown:/);
+    assert.equal(inner, 1);
   });
 
   it("r: FileLedger approve writes a spend effect and retry replays", async () => {

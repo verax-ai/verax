@@ -253,6 +253,9 @@ export type ControlSignature = {
   prev: string | null;
 };
 
+/** The approval a caller came back for: the ref of the operator's allow, and the ref of the held call. */
+export type TakeUpInput = { allow: string; hold: string };
+
 /**
  * One change to `revoked-jti.jsonl` copied into the ledger. `revoke` is a jti
  * that appeared in the file; `unrevoke` is one that was in the ledger's list
@@ -340,7 +343,13 @@ export type DecisionInputs = {
     via: ApprovalChannel | "proxy";
     resolves: string;
     signature?: ApprovalSignature;
+    /**
+     * On the allow of a held call: the proxy signs a `takeUp` record before it
+     * starts the call. With this and without that record the call never started.
+     */
+    takeUp?: "recorded";
   };
+  takeUp?: TakeUpInput;
   control?: ControlInput;
   revoke?: RevokeInput;
   operatorRemoval?: OperatorRemovalInput;

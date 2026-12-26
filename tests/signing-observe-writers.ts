@@ -13,17 +13,17 @@ export type DecisionWriterRule = {
 export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   {
     recordType: "tool-decision",
-    writers: ["packages/proxy/src/proxy.ts:438", "packages/proxy/src/proxy.ts:428"],
+    writers: ["packages/proxy/src/proxy.ts:439", "packages/proxy/src/proxy.ts:429"],
     hasResultOf: false,
   },
   {
     recordType: "result-decision",
-    writers: ["packages/proxy/src/proxy.ts:438"],
+    writers: ["packages/proxy/src/proxy.ts:439"],
     hasResultOf: true,
   },
   {
     recordType: "approval-allow",
-    writers: ["packages/proxy/src/approvals.ts:889"],
+    writers: ["packages/proxy/src/approvals.ts:890"],
     hasResultOf: false,
   },
   {
@@ -34,6 +34,11 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   {
     recordType: "approval-model-refusal",
     writers: ["packages/proxy/src/approvals.ts:831"],
+    hasResultOf: false,
+  },
+  {
+    recordType: "approval-taken-up",
+    writers: ["packages/proxy/src/take-up.ts:46"],
     hasResultOf: false,
   },
   {
@@ -67,7 +72,7 @@ export function defaultDecisionWriterFor(recordType: string | null): DecisionWri
   if (rule) {
     return { kind: "product", writer: rule.writers[0]!, hasResultOf: rule.hasResultOf };
   }
-  return { kind: "product", writer: "packages/proxy/src/proxy.ts:438", hasResultOf: false };
+  return { kind: "product", writer: "packages/proxy/src/proxy.ts:439", hasResultOf: false };
 }
 
 export function matchesDecisionWriterRule(

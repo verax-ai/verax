@@ -532,8 +532,10 @@ A release whose caller is not the tenant on the held inputs and on the
 operator's allow is `principal-mismatch`. A 0.12.0 ledger with two callers
 sharing one unscoped ref no longer releases either of them. If the start
 mark cannot be written, the decision is `in-flight-unwritable` and the
-tool does not run. With no state directory, a release that started and
-never recorded its effect is `outcome-unknown` on the next retry.
+tool does not run. A release that started and never recorded its effect
+is `outcome-unknown` on the next retry. Since 0.14.0 the ledger records
+that an approval is used, before the tool starts, and `verax verify` tells
+an approval nobody used from a call whose effect row is missing.
 
 ## What the body does beyond the gate
 

@@ -29,6 +29,7 @@ import { checkpointHash, type SignedCheckpoint } from "@cedulon/checkpoint";
 import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
 import {
   approvalRowsOf,
+  isTakeUp,
   listPieceFiles,
   readAnchors,
   terminalLines,
@@ -153,6 +154,12 @@ export type PeriodReport = {
      * withoutSubject[kind] === total[kind].
      */
     withoutSubject: DecisionCounts | null;
+    /**
+     * Records that an approval was used. They decide about no call, so no count
+     * above holds them. Absent when there is none, as in every ledger from
+     * before 0.14.0: the report of such a ledger keeps its bytes.
+     */
+    takeUps?: number;
   };
   approvals: {
     approved: number | null;
@@ -256,6 +263,7 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "approval signatures could not be read",
   "approval signatures",
   "approval-signatures-unreadable",
+  "approval-taken-up-twice",
   "approvals-malformed",
   "approvals-unreadable",
   "anchors-not-all-verified",
@@ -287,6 +295,7 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "effect hash does not match its decision",
   "effect is not an effect row",
   "effect with no decision",
+  "effect-without-take-up",
   "halted effect does not match an allowed decision",
   "index could not be read",
   "index line",
@@ -962,12 +971,17 @@ async function periodReportAt(
   const total = emptyCounts();
   const withoutSubject = emptyCounts();
   const byToolMap = new Map<string, DecisionCounts>();
+  let takeUps = 0;
   let firstRecordMs: number | null = null;
   let lastRecordMs: number | null = null;
   for (const row of inWindow) {
     const ts = row.claims.timestampMs as number;
     if (firstRecordMs === null || ts < firstRecordMs) firstRecordMs = ts;
     if (lastRecordMs === null || ts > lastRecordMs) lastRecordMs = ts;
+    if (isTakeUp(row.claims)) {
+      takeUps += 1;
+      continue;
+    }
     const decision = row.claims.decision;
     if (typeof decision !== "string") continue;
     bump(total, decision);
@@ -1060,7 +1074,7 @@ async function periodReportAt(
       verification,
       countsUnavailableReason: null,
       unsignedApprovalsNote,
-      decisions: { total, byTool, withoutSubject },
+      decisions: { total, byTool, withoutSubject, ...(takeUps > 0 ? { takeUps } : {}) },
       approvals,
       checkpoints,
       whatThisReportDoesNotShow: WHAT_NOT_SHOWN,
@@ -1123,6 +1137,7 @@ export function serializePeriodReport(report: PeriodReport): string {
           .map((tool) => `${JSON.stringify(tool)}:${jsonCounts(report.decisions.byTool![tool]!)}`)
           .join(",")}}`;
   const withoutSubjectJson = jsonCounts(report.decisions.withoutSubject);
+  const takeUpsJson = report.decisions.takeUps === undefined ? "" : `,"takeUps":${report.decisions.takeUps}`;
   const problemsJson = `[${report.verification.problems.map((p) => JSON.stringify(p)).join(",")}]`;
   const optionsJson = report.verification.options === undefined ? "" : `,"options":${jsonOptions(report.verification.options)}`;
   const a = report.approvals;
@@ -1139,7 +1154,7 @@ export function serializePeriodReport(report: PeriodReport): string {
       `"verification":{"ok":${report.verification.ok},"verdict":${JSON.stringify(report.verification.verdict)},"problems":${problemsJson}${optionsJson}}`,
       `"countsUnavailableReason":${JSON.stringify(report.countsUnavailableReason)}`,
       `"unsignedApprovalsNote":${JSON.stringify(report.unsignedApprovalsNote)}`,
-      `"decisions":{"total":${jsonCounts(report.decisions.total)},"byTool":${byToolJson},"withoutSubject":${withoutSubjectJson}}`,
+      `"decisions":{"total":${jsonCounts(report.decisions.total)},"byTool":${byToolJson},"withoutSubject":${withoutSubjectJson}${takeUpsJson}}`,
       `"approvals":{"approved":${jsonNum(a.approved)},"withOperatorSignatureFieldPresent":${jsonNum(a.withOperatorSignatureFieldPresent)},"withoutOperatorSignatureField":${jsonNum(a.withoutOperatorSignatureField)},"closedWithoutAllow":${jsonNum(a.closedWithoutAllow)},"stillHeld":${jsonNum(a.stillHeld)},"unmatched":${jsonNum(a.unmatched)},"terminalsWithoutBoundInputs":${jsonNum(a.terminalsWithoutBoundInputs)},"heldWithoutBoundAnswer":${jsonNum(a.heldWithoutBoundAnswer)},"heldPossiblyAnsweredByUnbound":${jsonNum(a.heldPossiblyAnsweredByUnbound)},"unavailableReason":${JSON.stringify(a.unavailableReason)}}`,
       `"checkpoints":{"count":${jsonNum(c.count)},"withAnchorVerified":${jsonNum(c.withAnchorVerified)},"anchorRowsPresentNotChecked":${jsonNum(c.anchorRowsPresentNotChecked)},"anchorUnavailableReason":${JSON.stringify(c.anchorUnavailableReason)}}`,
       `"whatThisReportDoesNotShow":${JSON.stringify(report.whatThisReportDoesNotShow)}`,
@@ -1167,6 +1182,10 @@ function shown(n: number | null): string {
 
 function shownCounts(c: DecisionCounts | null): string {
   return c === null ? "not available" : `allow ${c.allow}, deny ${c.deny}, defer ${c.defer}`;
+}
+
+function takeUpsLine(takeUps: number): string {
+  return `${takeUps} record(s) that an approval was used: the caller came back for the call. They are not counted above`;
 }
 
 function unavailableSentence(report: PeriodReport): string {
@@ -1233,6 +1252,7 @@ export function renderReportHtml(report: PeriodReport, digest: string): string {
     "<table><thead><tr><th>Tool</th><th>Allow</th><th>Deny</th><th>Defer</th></tr></thead>",
     `<tbody>${toolRows}</tbody></table>`,
     `<p>No usable subject: ${shownCounts(report.decisions.withoutSubject)}.</p>`,
+    ...(report.decisions.takeUps === undefined ? [] : [`<p>${esc(takeUpsLine(report.decisions.takeUps))}.</p>`]),
     "<h2>Approvals</h2>",
     `<p>Approved held calls: ${shown(a.approved)} (${shown(a.withOperatorSignatureFieldPresent)} with an operator signature field present, ${shown(a.withoutOperatorSignatureField)} without; signature field present is not a verified signature here). Closed without an allow: ${shown(a.closedWithoutAllow)}. Still held: ${shown(a.stillHeld)}. Unmatched: ${shown(a.unmatched)}. Held, and no bound answer found: ${shown(a.heldWithoutBoundAnswer)}. Terminals without bound inputs: ${shown(a.terminalsWithoutBoundInputs)}. Held record(s) that could have been answered by an unbound record: ${shown(a.heldPossiblyAnsweredByUnbound)}.${approvalsReason}</p>`,
     "<p>Approved means the first signed bound answer after the defer, naming it and agreeing on request hash and tool, is an allow. Closed without an allow means that first answer is a deny (expired or otherwise). Still held means no signed bound answer exists and no later unbound record could have answered the defer; when a held defer could have been answered by an unbound record anywhere after it, still held is not established. Unmatched means the defer has no usable reference, shares it with another defer, or its bound answers disagree on request hash or tool.</p>",
@@ -1275,6 +1295,7 @@ export function renderReportText(report: PeriodReport, digest: string): string {
     }
   }
   lines.push(`no usable subject  ${shownCounts(report.decisions.withoutSubject)}`);
+  if (report.decisions.takeUps !== undefined) lines.push(`approvals used  ${takeUpsLine(report.decisions.takeUps)}`);
   lines.push(
     `approvals     approved ${shown(a.approved)} (signature field present ${shown(a.withOperatorSignatureFieldPresent)}, absent ${shown(a.withoutOperatorSignatureField)}), closed without an allow ${shown(a.closedWithoutAllow)}, still held ${shown(a.stillHeld)}, unmatched ${shown(a.unmatched)}`,
   );

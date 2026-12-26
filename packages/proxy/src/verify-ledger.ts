@@ -107,6 +107,13 @@
  * warning `halted-deny-without-halt-record <ref>` and does not change `ok`.
  * A ledger with no control record says so, and that sentence is not a violation.
  *
+ * An approval is taken up once. The operator's allow of a held call says that
+ * the proxy signs a `verax.approval` record before the call starts. A row
+ * that says the tool ran without that record is `effect-without-take-up <ref>`,
+ * and a second record for one allow is `approval-taken-up-twice <ref>`; either
+ * makes `ok` false. An allow with neither record nor row was not used, and its
+ * call never started: it is in `approvalsUnused` and is not a violation.
+ *
  * And a fourth, which matters most and is the easiest to fudge: **which key**.
  * A ledger checked against the key sitting next to it is internally
  * consistent and nothing more — whatever could write the file could write
@@ -148,6 +155,7 @@ import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 import { sha256Canonical } from "./hash.ts";
 import { CLASSIC_PROFILE, fitsProfile, type SigningProfile } from "./signing-profile.ts";
+import { isTakeUp } from "./take-up.ts";
 import { readCheckpointStatement } from "./signed-statement.ts";
 import { verifyCcfReceipt, verifyReceipt } from "./transparency-receipt.ts";
 import {
@@ -202,6 +210,12 @@ export type VerifyResult = {
    * allow with no row is the problem `decision-without-effect <ref>`.
    */
   effectsDeferred: string[];
+  /**
+   * Refs of an operator's allows that no caller used: the held call never
+   * started, and the chain would say if it had. Not a problem. Absent when
+   * there is none.
+   */
+  approvalsUnused?: string[];
   trust: VerifyTrust;
   /** Which key answered for `self` effect rows. Same honesty rules as `trust`. */
   effectTrust: VerifyTrust;
@@ -1388,19 +1402,27 @@ export const DEFAULT_BOUNDARY_ALLOWANCE_MS = 300_000;
  * the allowance of the newest attested record may still be in flight; that
  * one is `boundary-deferred` and does not change `ok`. An older allow with no
  * row is `decision-without-effect`.
+ *
+ * An operator's allow of a held call lets it start later, when its caller
+ * comes back. The allow says when that is recorded (`approver.takeUp`), and
+ * then its row is expected from the time of the `verax.approval` record on.
+ * While there is none the call has not started: the ref is in `unused`, for as
+ * long as it takes. An older allow does not say so and is held to its own time.
  */
 function allowsWithoutEffect(
   attested: readonly SignedDecisionRecord[],
   rowRefs: ReadonlySet<string>,
   allowanceMs: number,
-  resultRefs: ReadonlySet<string> = new Set(),
-): { findings: string[]; deferred: string[] } {
+  resultRefs: ReadonlySet<string>,
+  takeUps: TakeUps,
+): { findings: string[]; deferred: string[]; unused: string[] } {
   let newest = -Infinity;
   for (const r of attested) {
     if (typeof r.claims.timestampMs === "number" && r.claims.timestampMs > newest) newest = r.claims.timestampMs;
   }
   const findings: string[] = [];
   const deferred: string[] = [];
+  const unused: string[] = [];
   const seen = new Set<string>();
   for (const r of attested) {
     const ref = r.claims.ref;
@@ -1408,11 +1430,46 @@ function allowsWithoutEffect(
     seen.add(ref);
     if (resultRefs.has(ref)) continue;
     if (rowRefs.has(ref)) continue;
-    const t = r.claims.timestampMs;
+    if (takeUps.expected.has(ref) && !takeUps.at.has(ref)) {
+      unused.push(ref);
+      continue;
+    }
+    const t = takeUps.at.get(ref) ?? r.claims.timestampMs;
     if (typeof t === "number" && newest - t <= allowanceMs) deferred.push(ref);
     else findings.push(ref);
   }
-  return { findings, deferred };
+  return { findings, deferred, unused };
+}
+
+/** `expected`: the allows that say their take-up is recorded. `at`: when the approval of an allow was taken up. */
+type TakeUps = { expected: ReadonlySet<string>; at: ReadonlyMap<string, number> };
+
+/**
+ * A record of a take-up is found by the digest it signs, so an inputs row that
+ * is gone cannot make a used approval look unused. One approval lets one call
+ * start: a second record of it is a problem.
+ */
+function takeUpsOf(
+  attested: readonly SignedDecisionRecord[],
+  inputsByRef: ReadonlyMap<string, Record<string, unknown>>,
+  problems: string[],
+): TakeUps {
+  const signedAt = new Map<string, number[]>();
+  for (const { claims } of attested) {
+    if (isTakeUp(claims)) signedAt.set(claims.requestHash, [...(signedAt.get(claims.requestHash) ?? []), claims.timestampMs]);
+  }
+  const expected = new Set<string>();
+  const at = new Map<string, number>();
+  for (const { claims } of attested) {
+    if (claims.decision !== "allow" || typeof claims.ref !== "string") continue;
+    const approver = inputsByRef.get(claims.ref)?.approver as { resolves?: unknown; takeUp?: unknown } | undefined;
+    if (typeof approver?.resolves !== "string") continue;
+    if (approver.takeUp === "recorded") expected.add(claims.ref);
+    const [first, second] = signedAt.get(sha256Canonical({ allow: claims.ref, hold: approver.resolves })) ?? [];
+    if (first !== undefined) at.set(claims.ref, first);
+    if (second !== undefined) problems.push(`approval-taken-up-twice ${claims.ref}`);
+  }
+  return { expected, at };
 }
 
 export type ResultRecordMeta = {
@@ -1451,14 +1508,15 @@ export function resultRecordIsMismatch(
   );
 }
 
-/** Decisions whose inputs say they are about a result, not a new allow. */
-function resultRecordMetaByRef(
+/** The inputs rows `wanted` picks, by ref, each one bound to a record by the `inputsHash` it signs. */
+function boundInputs(
   cut: LedgerMoment,
   paths: readonly string[],
   records: readonly SignedDecisionRecord[],
   problems: string[],
-): Map<string, ResultRecordMeta> {
-  const rowsByRef = new Map<string, { hash: string; resultOf: string; resultClasses: unknown }[]>();
+  wanted: (inputs: Record<string, unknown>) => boolean,
+): Map<string, Record<string, unknown>> {
+  const rowsByRef = new Map<string, { hash: string; inputs: Record<string, unknown> }[]>();
   for (const path of paths) {
     for (const row of readJsonl(cut, path, problems)) {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
@@ -1466,8 +1524,7 @@ function resultRecordMetaByRef(
       if (typeof ref !== "string" || inputs === null || typeof inputs !== "object" || Array.isArray(inputs)) {
         continue;
       }
-      const resultOf = (inputs as { resultOf?: unknown }).resultOf;
-      if (typeof resultOf !== "string") continue;
+      if (!wanted(inputs as Record<string, unknown>)) continue;
       let hash: string;
       try {
         hash = sha256Canonical(inputs);
@@ -1475,11 +1532,11 @@ function resultRecordMetaByRef(
         continue;
       }
       const list = rowsByRef.get(ref) ?? [];
-      list.push({ hash, resultOf, resultClasses: (inputs as { resultClasses?: unknown }).resultClasses });
+      list.push({ hash, inputs: inputs as Record<string, unknown> });
       rowsByRef.set(ref, list);
     }
   }
-  const map = new Map<string, ResultRecordMeta>();
+  const map = new Map<string, Record<string, unknown>>();
   for (const rec of records) {
     const ref = rec.claims.ref;
     const expected = rec.claims.inputsHash;
@@ -1488,7 +1545,7 @@ function resultRecordMetaByRef(
     if (!rows) continue;
     const hit = rows.find((row) => row.hash === expected);
     if (!hit) continue;
-    map.set(ref, { resultOf: hit.resultOf, resultClasses: hit.resultClasses });
+    map.set(ref, hit.inputs);
   }
   return map;
 }
@@ -2433,6 +2490,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
   let effectsOrphaned = 0;
   const boundPrimaryRefs = new Set<string>();
   const primarySeen = new Set<string>();
+  /** Refs whose row says that the tool ran. */
+  const ran = new Set<string>();
   const duplicateSeen = new Set<string>();
   const answered: AnsweredRow[] = [];
   const classOf = (e: EffectOnDisk): AnsweredRow["witnessClass"] =>
@@ -2494,7 +2553,10 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
       problems.push(`ref ${ref} has more than one effect row`);
       continue;
     }
-    if (ref !== null) primarySeen.add(ref);
+    if (ref !== null) {
+      primarySeen.add(ref);
+      if (!effectClass.endsWith(":halted")) ran.add(ref);
+    }
     if (scopeMismatch) {
       effectsOrphaned += 1;
       problems.push(`extract-scope-mismatch: line ${located.line}`);
@@ -2580,14 +2642,31 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
     statements,
   );
 
-  const resultMeta = resultRecordMetaByRef(cut, files.inputs, records, problems);
+  const said = boundInputs(
+    cut,
+    files.inputs,
+    records,
+    problems,
+    ({ approver, resultOf }) => typeof resultOf === "string" || (approver !== null && typeof approver === "object"),
+  );
+  // Decisions whose inputs say they are about a result, not a new allow.
+  const resultMeta = new Map<string, ResultRecordMeta>();
+  for (const [ref, { resultOf, resultClasses }] of said) {
+    if (typeof resultOf === "string") resultMeta.set(ref, { resultOf, resultClasses });
+  }
+  const takeUps = takeUpsOf(attested, said, problems);
   const unbound = allowsWithoutEffect(
     attested,
     primarySeen,
     opts.boundaryAllowanceMs ?? DEFAULT_BOUNDARY_ALLOWANCE_MS,
     new Set(resultMeta.keys()),
+    takeUps,
   );
   problems.push(...unbound.findings.map((ref) => `decision-without-effect ${ref}`));
+  // The record is signed before the tool starts, so it is missing here, not late.
+  for (const ref of takeUps.expected) {
+    if (ran.has(ref) && !takeUps.at.has(ref)) problems.push(`effect-without-take-up ${ref}`);
+  }
   const resultHashByRef = new Map<string, string>();
   const effectClassByRef = new Map<string, string>();
   for (const e of effectRows) {
@@ -2653,7 +2732,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
   );
 
   const allowExpectsRow = attested.some(
-    (rec) => rec.claims.decision === "allow" && typeof rec.claims.ref === "string" && !resultMeta.has(rec.claims.ref),
+    ({ claims: { decision, ref } }) =>
+      decision === "allow" && typeof ref === "string" && !resultMeta.has(ref) && !unbound.unused.includes(ref),
   );
   const complete = completenessOf(allowExpectsRow);
   const scopeMatters = allowExpectsRow || effectRows.some((row) => row.receipt !== undefined);
@@ -2682,6 +2762,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
     effectsBound,
     effectsOrphaned,
     effectsDeferred: unbound.deferred,
+    ...(unbound.unused.length > 0 ? { approvalsUnused: unbound.unused } : {}),
     trust,
     effectTrust,
     witnessTrust,

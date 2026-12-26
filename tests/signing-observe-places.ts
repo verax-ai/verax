@@ -22,6 +22,7 @@ export const PROXY_DECISION_MODULES = {
   proxy: 2,
   "revoke-sync": 1,
   "session-taint": 1,
+  "take-up": 1,
   "signing-profile": 2,
 } as const;
 

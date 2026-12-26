@@ -33,7 +33,7 @@ import {
   indexedHoldAmbiguous,
   FileLedger,
   lookupDecisionByRef,
-  lookupReauthByHash,
+  lookupByRequest,
   lookupResolvedBy,
   noteResolution,
   noteTenantRef,
@@ -55,7 +55,8 @@ import {
 import { spokenReason } from "./spoken-reason.ts";
 import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
-import { isTextContent, type DecisionInputRow, type DecisionInputs, type Ledger, type ModelIdentity, type Principal, type ProxyDeps, type ToolCall, type ToolResult } from "./types.ts";
+import { recordTakeUp, takenUp } from "./take-up.ts";
+import { isTextContent, type DecisionInputRow, type DecisionInputs, type Ledger, type ModelIdentity, type Principal, type ProxyDeps, type TakeUpInput, type ToolCall, type ToolResult } from "./types.ts";
 
 type SessionMark = { session: string; jti: string; readsUntrusted: true };
 
@@ -478,7 +479,7 @@ export function createProxy(deps: ProxyDeps) {
     timestampMs: number,
     subject: string,
   ): Promise<ToolResult> {
-    const existingReauth = await lookupReauthByHash(deps.ledger, requestHash);
+    const existingReauth = await lookupByRequest(deps.ledger, "spend-reauth-required", requestHash);
     if (existingReauth) return denied("spend-reauth-required", existingReauth);
     const ref = deps.nonce();
     await writeRecord({
@@ -799,6 +800,13 @@ export function createProxy(deps: ProxyDeps) {
       }
     | { kind: "wait"; work: Promise<ToolResult>; replayRef: string };
 
+  /** The run with this mark is on record, or it did not start. */
+  function unmark(flightKey: string): void {
+    if (stateDir !== null) markEnded(stateDir, flightKey);
+    else unrecordedRelease.delete(flightKey);
+  }
+
+  /** `takeUp` signs that an approval was taken up. Only the release of a held call has one. */
   async function launchInner(
     profile: SigningProfile,
     dispatchedCall: ToolCall,
@@ -808,10 +816,8 @@ export function createProxy(deps: ProxyDeps) {
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
     credentialRefusal: (() => string | null) | undefined,
-    requireMark = false,
+    takeUp?: () => Promise<void>,
   ): Promise<AdmissionPlan | null> {
-    // An approved call writes no new decision, so nothing else would stop it here.
-    await deps.ledger.assertWritable?.();
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts). An approval release does not
@@ -820,9 +826,24 @@ export function createProxy(deps: ProxyDeps) {
     // dropped only once the effect row lands.
     if (stateDir !== null) {
       const wrote = markStarted(stateDir, flightKey, dispatchedCall.name);
-      if (requireMark && !wrote) return null;
-    } else if (requireMark) {
+      if (takeUp && !wrote) return null;
+    } else if (takeUp) {
       unrecordedRelease.add(flightKey);
+    }
+    try {
+      await takeUp?.();
+    } catch (err) {
+      // No record says that the approval was taken up, so the caller may come back for it.
+      unmark(flightKey);
+      throw err;
+    }
+    try {
+      await deps.ledger.assertWritable?.();
+    } catch (err) {
+      // The ledger takes no more rows, so the tool does not start. If it takes one more, it says so.
+      await recordHaltedAfterAllow(profile, allowRef, dispatchedCall, principal);
+      unmark(flightKey);
+      throw err;
     }
     const effectRecorded = { ok: false };
     const work = runInner(profile, dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark, credentialRefusal);
@@ -1317,14 +1338,16 @@ export function createProxy(deps: ProxyDeps) {
                 snap = await approvals.get(heldRef);
               }
               const rowApproved = snap?.status === "approved" || approvalHasAllow(snap);
+              const takeUpOf = (ref: string): TakeUpInput => ({ allow: ref, hold: heldRef });
               // Before the deadline, an approval or an allow still follows the
               // release rules, and a signed expired already bound to a hold
               // that was never approved is the answer. After the deadline
               // nothing runs. A recorded effect is replayed and the approvals
               // row is left as it is, so an approved spend keeps its day. An
-              // allow with no effect, a still-pending hold, or a signed expired
-              // already bound to this hold is denied:expired. The tool does
-              // not run. A second expired record is written only when none is
+              // allow that was taken up in time and has no effect is
+              // outcome-unknown, as it was before the deadline. An allow nobody
+              // took up, a still-pending hold, or a signed expired already
+              // bound to this hold is denied:expired. The tool does not run. A second expired record is written only when none is
               // already bound. Only a pending row with no allow is marked
               // expired; an approved row stays approved and keeps counting.
               const protectedApproval = Boolean(snap) && (rowApproved || recordedAllow);
@@ -1363,10 +1386,12 @@ export function createProxy(deps: ProxyDeps) {
                 // A recorded effect is what happened: it replays, whatever
                 // expired record another writer bound to the hold. A run that
                 // started in time and is still going is not expired by a retry
-                // that arrives while it runs. Both fall through: the release
-                // path below checks the caller, the arguments, the policy and
-                // the tool, then replays, or hands back a wait plan so this
-                // caller waits outside the admission queue. Nothing past the
+                // that arrives while it runs, and neither is one whose end is
+                // not on record. All fall through: the release path below
+                // checks the caller, the arguments, the policy and the tool,
+                // then replays, hands back a wait plan so this caller waits
+                // outside the admission queue, or says that the outcome is
+                // unknown. Nothing past the
                 // deadline reaches the launch: see the check after the
                 // start-mark below.
                 // The in-flight map is read before the effect: a run that ends
@@ -1377,7 +1402,8 @@ export function createProxy(deps: ProxyDeps) {
                   recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
                 );
                 const flying = !replay && recordedAllow && Boolean(allow?.ref) && flyingAtArrival;
-                const settle = replay || flying;
+                const settle =
+                  replay || flying || (recordedAllow && allow !== null && (await takenUp(deps.ledger, profile, takeUpOf(allow.ref))));
                 // The resolution map names an allow when the expired decision
                 // was appended without going through this proxy's writer. The
                 // signed row is still binding: its inputs name this hold.
@@ -1522,14 +1548,25 @@ export function createProxy(deps: ProxyDeps) {
                 if (policyDeny) return { kind: "done", result: policyDeny };
                 const flying = inFlight.get(heldRef);
                 if (flying) return { kind: "wait", work: flying, replayRef: allow.ref };
+                // One approval, one run. The effect check above can read "no
+                // effect" while a run is still going; that run can land its
+                // effect and leave the in-flight map before the check for a
+                // run in flight. Look at the effect again here, after both: a
+                // run that finished is replayed, not run a second time.
+                if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
+                  return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
+                }
                 // An approved allow means "the operator said yes", not "it ran",
-                // so the first retry after an approval is the first run. A mark
-                // left on disk, or the in-process record kept when there is no
-                // directory, says a run was already started and never finished.
-                // That one cannot be run again.
+                // so the first retry after an approval is the first run. The
+                // chain says when an approval was taken up, and a mark left on
+                // disk, or the in-process record kept when there is no
+                // directory, says it of one whose allow is older than those
+                // records. A run that started and never finished cannot be run
+                // again.
                 if (
                   (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) ||
-                  (stateDir === null && unrecordedRelease.has(heldRef))
+                  (stateDir === null && unrecordedRelease.has(heldRef)) ||
+                  (await takenUp(deps.ledger, profile, takeUpOf(allow.ref)))
                 ) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
@@ -1547,15 +1584,6 @@ export function createProxy(deps: ProxyDeps) {
                     timestampMs,
                   });
                   return { kind: "done", result: denied("outcome-unknown", unknownRef) };
-                }
-                // One approval, one run. The effect check above can read "no
-                // effect" while a run is still going; that run can land its
-                // effect and leave the in-flight map before the check for a
-                // run in flight. Its start mark is gone by then too. Look at
-                // the effect again here, after both: a run that finished is
-                // replayed, not run a second time.
-                if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
-                  return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
                 }
                 // A retry that arrived after the deadline never launches the
                 // tool.
@@ -1703,7 +1731,18 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                const started = await launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, credentialRefusal, true);
+                const started = await launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, credentialRefusal, () =>
+                  recordTakeUp({
+                    ledger: deps.ledger,
+                    inputsLog,
+                    profile,
+                    policyHash: policyHashUnder(deps.policy, profile),
+                    ref: deps.nonce(),
+                    principal: principalInputs(principal),
+                    takeUp: takeUpOf(allow.ref),
+                    timestampMs,
+                  }),
+                );
                 if (!started) {
                   return {
                     kind: "done",
@@ -1963,13 +2002,7 @@ export function createProxy(deps: ProxyDeps) {
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        const started = await launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark, credentialRefusal).catch(
-          async (err: unknown) => {
-            // The ledger takes no more rows, so the tool does not start. If it takes one more, the allow says so.
-            await recordHaltedAfterAllow(profile, ref, forwarded, principal);
-            throw err;
-          },
-        );
+        const started = await launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark, credentialRefusal);
         if (!started) {
           return { kind: "done", result: denied("in-flight-unwritable", ref) };
         }
@@ -1999,10 +2032,7 @@ export function createProxy(deps: ProxyDeps) {
         // instead of running again. A returned tool is not recorded as `:threw`.
         // With no directory the in-process record is that mark: it is dropped
         // only after the effect row lands.
-        if (plan.effectRecorded.ok) {
-          if (stateDir !== null) markEnded(stateDir, plan.key);
-          else unrecordedRelease.delete(plan.key);
-        }
+        if (plan.effectRecorded.ok) unmark(plan.key);
       }
     },
   };

@@ -862,7 +862,8 @@ async function approvePendingUnlocked(opts: {
   const inputs: DecisionInputs = {
     principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
     inputs: prior?.inputs ?? [],
-    approver: approverInputs(opts),
+    // Nobody comes back for a payment: its effect row goes with its allow.
+    approver: { ...approverInputs(opts), ...(defer.subject === "spend" ? {} : { takeUp: "recorded" as const }) },
     ...(signed.inputs?.dataClasses !== undefined ? { dataClasses: signed.inputs.dataClasses } : {}),
     ...(carried ? { model: carried } : {}),
     ...(prior?.session !== undefined ? { session: prior.session } : {}),
@@ -912,7 +913,21 @@ async function approvePendingUnlocked(opts: {
   if (wrote.kind === "done") return wrote.result;
   // The allow is on the ledger. Mark the snapshot approved before the effect
   // row, so a stop during appendEffect still counts this spend.
-  await opts.approvals.updateStatus(opts.ref, "approved", { allowRef, approvedAtMs });
+  const spendEffect = (effectClass: string, resultHash: string): Promise<void> =>
+    opts.ledger.appendEffect(
+      { ref: allowRef, effectHash: wrote.effectHash, effectClass, timestampMs: approvedAtMs, actor: opts.approverId },
+      "self",
+      resultHash,
+    );
+  try {
+    await opts.approvals.updateStatus(opts.ref, "approved", { allowRef, approvedAtMs });
+  } catch (err) {
+    // A payment that the day's sum does not hold is not authorized, and the allow says so.
+    if (snap.subject === "spend") {
+      await spendEffect("spend:halted", wrote.profile.digest({ halted: true })).catch(() => undefined);
+    }
+    throw err;
+  }
   if (snap.subject === "spend") {
     const resultHash = wrote.profile.digest({
       authorized: true,
@@ -922,17 +937,7 @@ async function approvePendingUnlocked(opts: {
       payee: dispatchArgs.payee,
       reference: dispatchArgs.reference,
     });
-    await opts.ledger.appendEffect(
-      {
-        ref: allowRef,
-        effectHash: wrote.effectHash,
-        effectClass: "spend",
-        timestampMs: approvedAtMs,
-        actor: opts.approverId,
-      },
-      "self",
-      resultHash,
-    );
+    await spendEffect("spend", resultHash);
   }
   return { ok: true, allowRef };
 }

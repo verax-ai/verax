@@ -38,6 +38,7 @@ p{margin:0}
 .legend .allow::before{background:var(--allow)}
 .legend .deny::before{background:var(--deny)}
 .legend .defer::before{width:8px;height:8px;border-radius:1px;transform:rotate(45deg);background:none;border:1.5px solid var(--defer)}
+.legend .used::before{width:8px;height:3px;background:var(--muted)}
 .legend .effect::before{width:5px;height:5px;border-radius:50%;background:var(--effect)}
 
 .reel{--pad:124px;position:relative;padding-left:var(--pad)}
@@ -50,6 +51,7 @@ p{margin:0}
 .mark i{display:block;width:3px;height:26px;border-radius:2px;background:var(--allow);box-shadow:0 0 12px #5895ff66}
 .mark.deny i{background:var(--deny);box-shadow:0 0 12px #ff6b6155;height:18px}
 .mark.defer i{width:10px;height:10px;border-radius:2px;transform:rotate(45deg);background:var(--ground);border:2px solid var(--defer);box-shadow:none}
+.mark.used i{width:10px;height:3px;background:var(--muted);box-shadow:none}
 .mark.fx::after{content:"";position:absolute;bottom:4px;left:50%;width:5px;height:5px;margin-left:-2.5px;border-radius:50%;background:var(--effect)}
 .mark:hover i{filter:brightness(1.3)}
 .mark.on{background:#5895ff1f}

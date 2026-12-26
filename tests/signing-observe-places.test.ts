@@ -31,13 +31,14 @@ type PinnedMention = {
 const PINNED_WRITER_SITES = [
   "packages/proxy/src/approvals.ts:752",
   "packages/proxy/src/approvals.ts:831",
-  "packages/proxy/src/approvals.ts:889",
+  "packages/proxy/src/approvals.ts:890",
   "packages/proxy/src/control-sync.ts:502",
   "packages/proxy/src/operator-removal-sync.ts:187",
-  "packages/proxy/src/proxy.ts:428",
-  "packages/proxy/src/proxy.ts:438",
+  "packages/proxy/src/proxy.ts:429",
+  "packages/proxy/src/proxy.ts:439",
   "packages/proxy/src/revoke-sync.ts:214",
   "packages/proxy/src/session-taint.ts:335",
+  "packages/proxy/src/take-up.ts:46",
 ] as const;
 
 const PINNED_MENTIONS: readonly PinnedMention[] = [
@@ -49,22 +50,23 @@ const PINNED_MENTIONS: readonly PinnedMention[] = [
   { file: "packages/proxy/src/approvals.ts", line: 518, enclosing: "withResolutionWrite", kind: "forwarding" },
   { file: "packages/proxy/src/approvals.ts", line: 752, enclosing: "writeExpired", kind: "writer" },
   { file: "packages/proxy/src/approvals.ts", line: 831, enclosing: "approvePendingUnlocked", kind: "writer" },
-  { file: "packages/proxy/src/approvals.ts", line: 889, enclosing: "approvePendingUnlocked", kind: "writer" },
+  { file: "packages/proxy/src/approvals.ts", line: 890, enclosing: "approvePendingUnlocked", kind: "writer" },
   { file: "packages/proxy/src/control-sync.ts", line: 502, enclosing: "writeDecision", kind: "writer" },
   { file: "packages/proxy/src/ledger.ts", line: 127, enclosing: "LedgerWriter", kind: "declaration" },
-  { file: "packages/proxy/src/ledger.ts", line: 752, enclosing: "inOneTurn", kind: "declaration" },
-  { file: "packages/proxy/src/ledger.ts", line: 752, enclosing: "inOneTurn", kind: "forwarding" },
-  { file: "packages/proxy/src/ledger.ts", line: 818, enclosing: "MemoryLedger.appendDecisionChained", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 854, enclosing: "MemoryLedger.exclusive", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 1971, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
-  { file: "packages/proxy/src/ledger.ts", line: 2032, enclosing: "FileLedger.exclusive", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 756, enclosing: "inOneTurn", kind: "declaration" },
+  { file: "packages/proxy/src/ledger.ts", line: 756, enclosing: "inOneTurn", kind: "forwarding" },
+  { file: "packages/proxy/src/ledger.ts", line: 822, enclosing: "MemoryLedger.appendDecisionChained", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 858, enclosing: "MemoryLedger.exclusive", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 1998, enclosing: "FileLedger.appendDecisionChained", kind: "ledger" },
+  { file: "packages/proxy/src/ledger.ts", line: 2064, enclosing: "FileLedger.exclusive", kind: "ledger" },
   { file: "packages/proxy/src/operator-removal-sync.ts", line: 187, enclosing: "writeRemoval", kind: "writer" },
-  { file: "packages/proxy/src/proxy.ts", line: 428, enclosing: "writeRecord", kind: "writer" },
-  { file: "packages/proxy/src/proxy.ts", line: 438, enclosing: "writeRecord", kind: "writer" },
-  { file: "packages/proxy/src/proxy.ts", line: 911, enclosing: "syncControlRecords", kind: "declaration" },
-  { file: "packages/proxy/src/proxy.ts", line: 911, enclosing: "syncControlRecords", kind: "forwarding" },
+  { file: "packages/proxy/src/proxy.ts", line: 429, enclosing: "writeRecord", kind: "writer" },
+  { file: "packages/proxy/src/proxy.ts", line: 439, enclosing: "writeRecord", kind: "writer" },
+  { file: "packages/proxy/src/proxy.ts", line: 932, enclosing: "syncControlRecords", kind: "declaration" },
+  { file: "packages/proxy/src/proxy.ts", line: 932, enclosing: "syncControlRecords", kind: "forwarding" },
   { file: "packages/proxy/src/revoke-sync.ts", line: 214, enclosing: "writeRevoke", kind: "writer" },
   { file: "packages/proxy/src/session-taint.ts", line: 335, enclosing: "applyTaintClearFile", kind: "writer" },
+  { file: "packages/proxy/src/take-up.ts", line: 46, enclosing: "recordTakeUp", kind: "writer" },
   { file: "packages/proxy/src/types.ts", line: 197, enclosing: "Ledger", kind: "declaration" },
 ];
 
@@ -73,10 +75,10 @@ function formatMention(m: PinnedMention): string {
 }
 
 describe("signing observe decision places and pinned mentions", () => {
-  it("finds the nine writer places and sealDecision places in both src and dist", () => {
+  it("finds the ten writer places and sealDecision places in both src and dist", () => {
     ensureObserveMaps(root);
     const computed = computeProxyDecisionPlaces(root);
-    assert.equal(Object.keys(computed.files).length, 14);
+    assert.equal(Object.keys(computed.files).length, 16);
     for (const layer of ["src", "dist"] as const) {
       const writers: string[] = [];
       for (const entry of Object.values(computed.files)) {
@@ -111,7 +113,7 @@ describe("signing observe decision places and pinned mentions", () => {
     const pinnedSet = new Set(PINNED_MENTIONS.map(formatMention));
     const unexpected = found.filter((m) => !pinnedSet.has(formatMention(m))).map(formatMention);
     const missing = PINNED_MENTIONS.filter((m) => !foundSet.has(formatMention(m))).map(formatMention);
-    assert.equal(found.length, 25, `unexpected=${JSON.stringify(unexpected)} missing=${JSON.stringify(missing)}`);
+    assert.equal(found.length, 26, `unexpected=${JSON.stringify(unexpected)} missing=${JSON.stringify(missing)}`);
     assert.deepEqual(unexpected, [], `unexpected mentions: ${unexpected.join(", ")}`);
     assert.deepEqual(missing, [], `missing mentions: ${missing.join(", ")}`);
     assert.deepEqual(found, [...PINNED_MENTIONS]);
@@ -305,7 +307,7 @@ describe("signing observe decision places and pinned mentions", () => {
         assert.equal(signs.length, 2, `${layer}: expected 2 signs, got ${signs.length}`);
         assert.deepEqual(signs[0]?.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:438",
+          writer: "packages/proxy/src/proxy.ts:439",
           hasResultOf: false,
         });
         assert.deepEqual(signs[1]?.decisionWriter, { kind: "fixture" });

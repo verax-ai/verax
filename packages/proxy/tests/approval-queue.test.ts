@@ -198,7 +198,7 @@ describe("approval queue", () => {
     assert.equal(recs[1]!.claims.effectClass, recs[0]!.claims.subject);
   });
 
-  it("e: same _ref + same requestHash does not write a third record", async () => {
+  it("e: same _ref + same requestHash runs once and is answered from the ledger after that", async () => {
     const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, innerCalls } = proxyOf({
@@ -221,11 +221,12 @@ describe("approval queue", () => {
     });
     const again = await proxy.call(call, principal);
     assert.equal(again.isError, false);
-    assert.equal((await ledger.decisions()).length, 2);
+    // The hold, the operator's allow, and that the approval was taken up.
+    assert.equal((await ledger.decisions()).length, 3);
     assert.equal(innerCalls(), 1);
     const replay = await proxy.call(call, principal);
     assert.equal(replay.isError, false);
-    assert.equal((await ledger.decisions()).length, 2);
+    assert.equal((await ledger.decisions()).length, 3);
     assert.equal(innerCalls(), 1);
   });
 

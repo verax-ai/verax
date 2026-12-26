@@ -287,6 +287,18 @@ function classifyDecisionClaims(claims: DecisionClaims): ClassifyResult {
   }
   if (
     claims.decider === "verax-proxy" &&
+    claims.subject === "verax.approval" &&
+    claims.effectClass === "verax.control" &&
+    claims.decision === "deny" &&
+    claims.reasonCode === "approval-taken-up" &&
+    claims.effectHash === null &&
+    nonceEqualsRef(claims) &&
+    claims.inputsHash !== null
+  ) {
+    matches.push({ recordType: "approval-taken-up", how: "bytes", reason: null });
+  }
+  if (
+    claims.decider === "verax-proxy" &&
     claims.effectClass === "verax.control" &&
     nonceEqualsRef(claims) &&
     claims.inputsHash !== null &&

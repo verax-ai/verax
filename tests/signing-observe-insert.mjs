@@ -14,13 +14,14 @@ export const EXPECTED_PLACES = Object.freeze({
   proxy: 2,
   "revoke-sync": 1,
   "session-taint": 1,
+  "take-up": 1,
   "signing-profile": 2,
 });
 
 // A file system that ignores case loads `Proxy.js` as `proxy.js`. Elsewhere such
 // a file is another one, and the hash refuses it.
 const PROXY_MODULE_RE =
-  /(?:^|\/)proxy\/(?:(src)\/(approvals|control-sync|operator-removal-sync|proxy|revoke-sync|session-taint|signing-profile)\.ts|(dist)\/(approvals|control-sync|operator-removal-sync|proxy|revoke-sync|session-taint|signing-profile)\.js)$/i;
+  /(?:^|\/)proxy\/(?:(src)\/(approvals|control-sync|operator-removal-sync|proxy|revoke-sync|session-taint|take-up|signing-profile)\.ts|(dist)\/(approvals|control-sync|operator-removal-sync|proxy|revoke-sync|session-taint|take-up|signing-profile)\.js)$/i;
 
 function slash(p) {
   return String(p).replace(/\\/g, "/");

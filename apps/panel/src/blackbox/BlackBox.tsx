@@ -160,6 +160,7 @@ const DECISION_WORD: Record<TapeMark["decision"], string> = {
   allow: "rec.legend.allow",
   deny: "rec.legend.deny",
   defer: "rec.legend.defer",
+  used: "rec.legend.used",
 };
 
 function TapeView({
@@ -194,6 +195,7 @@ function TapeView({
           <li className="allow">{copy["rec.legend.allow"]}</li>
           <li className="deny">{copy["rec.legend.deny"]}</li>
           <li className="defer">{copy["rec.legend.defer"]}</li>
+          <li className="used">{copy["rec.legend.used"]}</li>
           <li className="effect">{copy["rec.legend.effect"]}</li>
         </ul>
       </div>

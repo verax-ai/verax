@@ -3,6 +3,7 @@ import type { Copy } from "../copy.ts";
 import type { ReconcileCardReport } from "../ReconcileCard.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { lastApprovalByRef } from "./approval-state.ts";
+import { isRefusal } from "./take-up.ts";
 
 export type RecordCounts = {
   decisions: number;
@@ -26,7 +27,7 @@ export function countRecords(
   reconcile: ReconcileCardReport | null,
 ): RecordCounts {
   const decisions = actions.length;
-  const denied = actions.filter((a) => a.record.claims.decision === "deny").length;
+  const denied = actions.filter(isRefusal).length;
   const open = [...lastApprovalByRef(pending).values()].filter((p) => p.status === "pending").length;
   if (reconcile === null) {
     return { decisions, denied, pending: open, unmatched: null };

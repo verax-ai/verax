@@ -1,5 +1,5 @@
 /**
- * Decision-writer observation tests: fixtures, all nine product writers,
+ * Decision-writer observation tests: fixtures, all ten product writers,
  * ledger/build wrappers, in-place/copy/added/removed claim mutations,
  * concurrent appends, state cleanup & nesting, build-outside-seal,
  * unprepared modules, prepared package paths, verification pairing with
@@ -242,9 +242,9 @@ describe("signing observe decision writers", () => {
     });
   });
 
-  it("identifies all nine product writers with their expected writer calls", async () => {
+  it("identifies all ten product writers with their expected writer calls", async () => {
     await withLocalDir(async (dir) => {
-      const stateDir = mkdtempSync(join(tmpdir(), "verax-obs-nine-"));
+      const stateDir = mkdtempSync(join(tmpdir(), "verax-obs-ten-"));
       const ledger = new FileLedger(stateDir, { recordSigner: RECORD_SIGNER });
       try {
         const approvePolicy = loadPolicy({
@@ -270,12 +270,12 @@ describe("signing observe decision writers", () => {
           inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
         });
 
-        // 1. proxy.ts:438 (tool-decision: defer)
+        // 1. proxy.ts:439 (tool-decision: defer)
         await proxy.call(
           { name: "memory.put", arguments: { id: "a", body: { x: 1 }, _ref: "hold-allow" } },
           { brain: "b1", scopes: new Set(["verax:memory"]) },
         );
-        // 2. approvals.ts:886 (approval-allow)
+        // 2. approvals.ts:890 (approval-allow)
         const approved = await approvePending({
           ledger,
           now: () => clock + 10,
@@ -288,7 +288,14 @@ describe("signing observe decision writers", () => {
         });
         assert.equal(approved.ok, true);
 
-        // 3. approvals.ts:828 (approval-model-refusal, including model-unknown)
+        // 3. take-up.ts:46 (approval-taken-up): the held call comes back
+        const ran = await proxy.call(
+          { name: "memory.put", arguments: { id: "a", body: { x: 1 }, _ref: "hold-allow" } },
+          { brain: "b1", scopes: new Set(["verax:memory"]) },
+        );
+        assert.equal(ran.isError, false, JSON.stringify(ran));
+
+        // 4. approvals.ts:831 (approval-model-refusal, including model-unknown)
         await proxy.call(
           { name: "memory.put", arguments: { id: "b", body: { x: 2 }, _ref: "hold-refuse" } },
           { brain: "b1", scopes: new Set(["verax:memory"]) },
@@ -306,7 +313,7 @@ describe("signing observe decision writers", () => {
         });
         assert.equal(refused.ok, false);
 
-        // 4. approvals.ts:749 (approval-expired-deny)
+        // 5. approvals.ts:752 (approval-expired-deny)
         await proxy.call(
           { name: "memory.put", arguments: { id: "c", body: { x: 3 }, _ref: "hold-exp-op" } },
           { brain: "b1", scopes: new Set(["verax:memory"]) },
@@ -323,7 +330,7 @@ describe("signing observe decision writers", () => {
         });
         assert.equal(expiredByOp.ok, false);
 
-        // 5. proxy.ts:428 (expired hold written by proxy)
+        // 6. proxy.ts:429 (expired hold written by proxy)
         await proxy.call(
           { name: "memory.put", arguments: { id: "d", body: { x: 4 }, _ref: "hold-exp-proxy" } },
           { brain: "b1", scopes: new Set(["verax:memory"]) },
@@ -334,13 +341,13 @@ describe("signing observe decision writers", () => {
           { brain: "b1", scopes: new Set(["verax:memory"]) },
         );
 
-        // 6. session-taint.ts:335 (taint-clear-decision) — run before creating the halt switch
+        // 7. session-taint.ts:335 (taint-clear-decision) — run before creating the halt switch
         const reader = { brain: "b1", scopes: new Set(["verax:read", "verax:act"]), jti: "tok-taint" };
         await proxy.call({ name: "message.read", arguments: {} }, reader);
         appendTaintClearLine(stateDir, { session: "tok-taint", by: "op1", atMs: clock + 1 });
         await proxy.call({ name: "message.send", arguments: { to: "a@mail.example", text: "hi" } }, reader);
 
-        // 7. control-sync.ts:502 (halt-resume-control)
+        // 8. control-sync.ts:502 (halt-resume-control)
         writeFileSync(join(stateDir, "halted"), "1\n", "utf8");
         await ledger.exclusive((writer) =>
           syncHaltControl({
@@ -355,7 +362,7 @@ describe("signing observe decision writers", () => {
           }),
         );
 
-        // 8. operator-removal-sync.ts:187 (operator-removal-decision)
+        // 9. operator-removal-sync.ts:187 (operator-removal-decision)
         mkdirSync(join(stateDir, OPERATOR_REMOVED_DIR), { recursive: true });
         writeFileSync(join(stateDir, OPERATOR_REMOVED_DIR, operatorRemovalMark("cred-1")), "", "utf8");
         await ledger.exclusive((writer) =>
@@ -371,7 +378,7 @@ describe("signing observe decision writers", () => {
           }),
         );
 
-        // 9. revoke-sync.ts:211 (revoke-control)
+        // 10. revoke-sync.ts:214 (revoke-control)
         writeFileSync(
           join(stateDir, "revoked-jti.jsonl"),
           `${JSON.stringify({ jti: "jti-1", by: "op1", via: "file", atMs: clock })}\n`,
@@ -402,11 +409,12 @@ describe("signing observe decision writers", () => {
         }
 
         const expected: Array<[string, string]> = [
-          ["packages/proxy/src/proxy.ts:438", "tool-decision"],
-          ["packages/proxy/src/proxy.ts:428", "tool-decision"],
-          ["packages/proxy/src/approvals.ts:889", "approval-allow"],
+          ["packages/proxy/src/proxy.ts:439", "tool-decision"],
+          ["packages/proxy/src/proxy.ts:429", "tool-decision"],
+          ["packages/proxy/src/approvals.ts:890", "approval-allow"],
           ["packages/proxy/src/approvals.ts:752", "approval-expired-deny"],
           ["packages/proxy/src/approvals.ts:831", "approval-model-refusal"],
+          ["packages/proxy/src/take-up.ts:46", "approval-taken-up"],
           ["packages/proxy/src/control-sync.ts:502", "halt-resume-control"],
           ["packages/proxy/src/operator-removal-sync.ts:187", "operator-removal-decision"],
           ["packages/proxy/src/revoke-sync.ts:214", "revoke-control"],
@@ -530,7 +538,7 @@ describe("signing observe decision writers", () => {
         assert.equal(prod.product, true, item.name);
         assert.deepEqual(prod.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:438",
+          writer: "packages/proxy/src/proxy.ts:439",
           hasResultOf: false,
         });
       });
@@ -600,7 +608,7 @@ describe("signing observe decision writers", () => {
         decider: "verax-proxy", subject: "memory.get", requestHash: h, policyHash: h, inputsHash: inputsHash4,
         decision: "deny", reasonCode: "no-rule", ref: "rem1", effectHash: null, effectClass: "memory.get",
         timestampMs: 1, nonce: "rem1", removableExtra: 42,
-      }), "packages/proxy/src/proxy.ts:438");
+      }), "packages/proxy/src/proxy.ts:439");
       await ledger4.appendDecisionChained(p4, { ref: "rem1", inputs: inputs4, inputsHash: inputsHash4 }, (ctx) => {
         const obj = productBuild(ctx);
         delete obj.removableExtra;
@@ -672,7 +680,7 @@ describe("signing observe decision writers", () => {
             nonce: "rem-h",
             removableExtra: 42,
           }) as DecisionClaims & { removableExtra?: number },
-        "packages/proxy/src/proxy.ts:438",
+        "packages/proxy/src/proxy.ts:439",
       );
       await asDecisionFixture(() =>
         ledger4.appendDecisionChained(p4, { ref: "rem-h", inputs: inputs4, inputsHash: inputsHash4 }, (ctx) => {
@@ -818,7 +826,7 @@ describe("signing observe decision writers", () => {
     assert.equal(signs.length, 1);
     assert.deepEqual(signs[0]!.decisionWriter, {
       kind: "product",
-      writer: "packages/proxy/src/proxy.ts:438",
+      writer: "packages/proxy/src/proxy.ts:439",
       hasResultOf: false,
     });
   });
@@ -958,7 +966,7 @@ describe("signing observe decision writers", () => {
       classifyHow: "bytes",
       classifyReason: null,
       distUnmapped: null,
-      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:438", hasResultOf: false },
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:439", hasResultOf: false },
       pid: 4242,
       threadId: 1,
       node: process.version,
@@ -1133,12 +1141,12 @@ describe("signing observe decision writers", () => {
       assert.equal(signs.length, 4);
       assert.deepEqual(signs[0]!.decisionWriter, {
         kind: "product",
-        writer: "packages/proxy/src/proxy.ts:438",
+        writer: "packages/proxy/src/proxy.ts:439",
         hasResultOf: false,
       });
       assert.deepEqual(signs[1]!.decisionWriter, {
         kind: "product",
-        writer: "packages/proxy/src/proxy.ts:438",
+        writer: "packages/proxy/src/proxy.ts:439",
         hasResultOf: true,
       });
       assert.deepEqual(signs[2]!.decisionWriter, { kind: "fixture" });
@@ -1279,7 +1287,7 @@ describe("signing observe decision writers", () => {
       classifyHow: "bytes",
       classifyReason: null,
       distUnmapped: null,
-      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:438", hasResultOf: false },
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:439", hasResultOf: false },
       pid: 999999,
       node: process.version,
     };
@@ -1368,7 +1376,7 @@ describe("signing observe decision writers", () => {
         assert.equal(s.owner?.function, "sealDecision");
         assert.equal(s.product, true);
         assert.equal(s.decisionWriter?.kind, "product");
-        assert.equal(s.decisionWriter.writer, "packages/proxy/src/proxy.ts:438");
+        assert.equal(s.decisionWriter.writer, "packages/proxy/src/proxy.ts:439");
       }
       assert.equal(signs.filter((s) => s.recordType === "tool-decision" && s.decisionWriter?.kind === "product" && !s.decisionWriter.hasResultOf).length, 2);
       assert.equal(signs.filter((s) => s.recordType === "result-decision" && s.decisionWriter?.kind === "product" && s.decisionWriter.hasResultOf).length, 2);
@@ -1408,7 +1416,7 @@ describe("signing observe decision writers", () => {
       classifyHow: "bytes",
       classifyReason: null,
       distUnmapped: null,
-      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:438", hasResultOf: false },
+      decisionWriter: { kind: "product", writer: "packages/proxy/src/proxy.ts:439", hasResultOf: false },
       node: process.version,
     };
     const sharedFixture: Observation = {
@@ -1512,7 +1520,7 @@ describe("signing observe decision writers", () => {
         assert.equal(r.product, true);
         assert.deepEqual(r.decisionWriter, {
           kind: "product",
-          writer: "packages/proxy/src/proxy.ts:438",
+          writer: "packages/proxy/src/proxy.ts:439",
           hasResultOf: true,
         });
       }
@@ -1573,7 +1581,7 @@ describe("signing observe decision writers", () => {
     assert.equal(signs[0]!.product, false);
     assert.deepEqual(signs[1]!.decisionWriter, {
       kind: "product",
-      writer: "packages/proxy/src/proxy.ts:438",
+      writer: "packages/proxy/src/proxy.ts:439",
       hasResultOf: false,
     });
     assert.equal(signs[1]!.recordType, "tool-decision");
@@ -1643,7 +1651,7 @@ describe("signing observe decision writers", () => {
         ["repeated", (places: { kind: string }[]) => places.map(() => places[0]!), "place-repeated"],
         [
           "one site twice",
-          (places: { kind: string }[]) => places.map((place) => ({ ...place, writerSite: "packages/proxy/src/proxy.ts:428" })),
+          (places: { kind: string }[]) => places.map((place) => ({ ...place, writerSite: "packages/proxy/src/proxy.ts:429" })),
           "place-repeated",
         ],
         [
@@ -1688,23 +1696,23 @@ describe("signing observe decision writers", () => {
 
     // Same file (approvals.ts), wrong call (:886 instead of :749)
     const wrongCall = checkObservedCoverage(root, signingCoverageMatrix(), [
-      mk("approval-expired-deny", "packages/proxy/src/approvals.ts:889", false),
+      mk("approval-expired-deny", "packages/proxy/src/approvals.ts:890", false),
     ]);
     assert.ok(
       wrongCall.failures.some((f) => f.reason === "decision-writer-mismatch"),
       JSON.stringify(wrongCall.failures),
     );
 
-    // Same call (proxy.ts:438), wrong hasResultOf (false for result-decision, true for tool-decision)
+    // Same call (proxy.ts:439), wrong hasResultOf (false for result-decision, true for tool-decision)
     const wrongResultOf1 = checkObservedCoverage(root, signingCoverageMatrix(), [
-      mk("result-decision", "packages/proxy/src/proxy.ts:438", false),
+      mk("result-decision", "packages/proxy/src/proxy.ts:439", false),
     ]);
     assert.ok(
       wrongResultOf1.failures.some((f) => f.reason === "decision-writer-mismatch"),
       JSON.stringify(wrongResultOf1.failures),
     );
     const wrongResultOf2 = checkObservedCoverage(root, signingCoverageMatrix(), [
-      mk("tool-decision", "packages/proxy/src/proxy.ts:438", true),
+      mk("tool-decision", "packages/proxy/src/proxy.ts:439", true),
     ]);
     assert.ok(
       wrongResultOf2.failures.some((f) => f.reason === "decision-writer-mismatch"),

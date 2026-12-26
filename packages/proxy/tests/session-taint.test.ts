@@ -160,7 +160,7 @@ describe("session taint", { concurrency: 1 }, () => {
   it("runs a held call the operator approves, and the next egress call stays held", async () => {
     const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
-    const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]), now });
+    const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "used-1"]), now });
     await proxy.call(readCall, reader);
     const held = await proxy.call(sendCall, reader);
     assert.match(held.content[0]?.text ?? "", /deferred:approval-required:send-1/);

@@ -184,6 +184,9 @@ const ALLOWED = new Set([
   // The panel shows what a waiting call is bound to, and only from a hold the
   // ledger signed: the match is the one reconcile makes.
   "signedHoldsFromDir",
+  // A count of decisions leaves out the record that an approval was used: it
+  // decides about no call.
+  "isTakeUp",
 ]);
 
 describe("B1 exports map", () => {

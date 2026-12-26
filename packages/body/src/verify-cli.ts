@@ -418,6 +418,9 @@ export function renderVerify(
       `deferred      ${r.effectsDeferred.length} allow(s) with no effect row yet, within the boundary allowance of the newest record (boundary-deferred, a warning): ${r.effectsDeferred.join(", ")}`,
     );
   }
+  if (r.approvalsUnused !== undefined) {
+    lines.push(`approvals     ${r.approvalsUnused.length} approved call(s) not used, so their tool never started (--json lists them)`);
+  }
   lines.push(`signatures    ${r.signaturesValid} verify, ${r.signaturesInvalid} do not`);
   lines.push(`chain         ${r.chainBreakAt === null ? "unbroken" : `breaks at record ${r.chainBreakAt}`}`);
   lines.push(
