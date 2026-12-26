@@ -5,7 +5,7 @@
 // and `verify` named it for good. The row of a call that ran is owed the same
 // way: the tool cannot be made not to have run.
 import assert from "node:assert/strict";
-import fs, { appendFileSync, existsSync, mkdtempSync, readFileSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, existsSync, mkdtempSync, readFileSync, renameSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -326,6 +326,27 @@ describe("a disk that refuses what follows a row", () => {
       });
     }
 
+    it(`tells at once that another program changed the file of ${what} while a line was added`, async () => {
+      for (const change of [(path: string) => truncateSync(path, 8), (path: string) => renameSync(path, `${path}.away`)]) {
+        const w = world();
+        const path = join(w.dir, file);
+        await w.get("first");
+        failing(AFTER_THE_ROW[what], 1, (fh) => {
+          const write = fh.write.bind(fh) as (row: Buffer) => Promise<unknown>;
+          fh.write = (async (row: Buffer) => {
+            change(path);
+            return write(row);
+          }) as unknown as Handle["write"];
+        });
+        const lines = await said(async () => assert.equal(await w.get("second"), "done"));
+        assert.deepEqual(lines.map((text) => text.includes("is not as it was left") && text.includes(file.split("/").at(-1)!)), [true], lines.join(""));
+        const left = existsSync(path) ? w.rows(file) : "";
+        assert.deepEqual(await said(async () => assert.equal(await w.get("third"), "done")), []);
+        assert.equal(existsSync(path) ? w.rows(file) : "", left);
+        await w.ledger.close();
+      }
+    });
+
     it(`goes on with the file of ${what} after a restart`, async () => {
       const before = world();
       await before.get("first");
@@ -353,6 +374,67 @@ describe("a disk that refuses what follows a row", () => {
       await w.ledger.close();
     });
   }
+
+  for (const file of ["decisions.jsonl", "effects.jsonl"]) {
+    const lines = (text: string): string[] => text.split("\n").slice(0, -1).map((line) => `${line}\n`);
+    for (const [how, change] of [
+      ["lacks a line in its middle", (text: string) => lines(text).filter((_, at) => at !== 1).join("")],
+      ["has a letter changed", (text: string) => text.replace("first", "First")],
+      ["has a line more", (text: string) => `${text}{"ref":"more"}\n`],
+      ["has its lines in another order", (text: string) => lines(text).reverse().join("")],
+    ] as const) {
+      it(`adds nothing to the copy of ${file} that ${how} at a start, and says so`, async () => {
+        const before = world();
+        for (const ref of ["first", "second", "third"]) await before.get(ref);
+        await before.ledger.close();
+        const copy = `evidence-copy/${file}`;
+        const left = change(before.rows(copy));
+        assert.notEqual(left, before.rows(copy));
+        writeFileSync(join(before.dir, copy), left);
+        let w!: ReturnType<typeof world>;
+        const told = await said(async () => {
+          w = world(100, undefined, undefined, before.dir);
+          assert.equal(await w.get("fourth"), "done");
+        });
+        assert.equal(w.rows(copy), left);
+        assert.deepEqual(told.map((text) => text.includes(`is not a copy of ${file}`) && text.includes("evidence-copy")), [true], told.join(""));
+        assert.equal(lines(w.rows(file)).length, 4);
+        await w.ledger.close();
+        // Without that copy the next start makes it again.
+        unlinkSync(join(before.dir, copy));
+        await said(async () => {
+          w = world(100, undefined, undefined, before.dir);
+          assert.equal(await w.get("fifth"), "done");
+        });
+        await w.sound();
+      });
+    }
+  }
+
+  it("adds nothing to the copy of decisions that could not be read at the start, and makes up what it lacks once they can", async () => {
+    const before = world();
+    for (const ref of ["first", "second", "third"]) await before.get(ref);
+    await before.ledger.close();
+    const [file, copy] = ["decisions.jsonl", "evidence-copy/decisions.jsonl"];
+    const whole = before.rows(file);
+    // The copy is a line behind, and a line of the file cannot be read.
+    writeFileSync(join(before.dir, copy), whole.slice(0, whole.trimEnd().lastIndexOf("\n") + 1));
+    writeFileSync(join(before.dir, file), whole.replace("{", "<"));
+    const left = before.rows(copy);
+    let w!: ReturnType<typeof world>;
+    const told = await said(async () => {
+      w = world(100, undefined, undefined, before.dir);
+      await w.ledger.close();
+    });
+    assert.equal(w.rows(copy), left);
+    assert.equal(told.filter((text) => text.includes(`is not a copy of ${file}`)).length, 1, told.join(""));
+    writeFileSync(join(before.dir, file), whole);
+    await said(async () => {
+      w = world(100, undefined, undefined, before.dir);
+      assert.equal(await w.get("fourth"), "done");
+    });
+    await w.sound();
+  });
 
   it("keeps each row's copy in the piece the row is in when a full piece closes late", async () => {
     const w = world(2);

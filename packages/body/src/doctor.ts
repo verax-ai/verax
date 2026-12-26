@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -737,8 +738,9 @@ function leftOutChecks(stateDir: string, headPath: string, leftOut: LeftOut): Do
  * member name is still a line of the file, so the counts that compare files
  * keep it, but it is not parsed: it goes into `leftOut`.
  */
-function countJsonl(path: string, leftOut: LeftOut): { lines: number; corrupt: boolean } {
-  if (!existsSync(path)) return { lines: 0, corrupt: false };
+function countJsonl(path: string, leftOut: LeftOut): { lines: number; corrupt: boolean; digest: string } {
+  const digest = createHash("sha256");
+  if (!existsSync(path)) return { lines: 0, corrupt: false, digest: digest.digest("hex") };
   try {
     const text = readFileSync(path, "utf8");
     let lines = 0;
@@ -747,6 +749,7 @@ function countJsonl(path: string, leftOut: LeftOut): { lines: number; corrupt: b
       const line = all[i]!;
       if (line === "") continue;
       lines += 1;
+      digest.update(`${line}\n`);
       if (ledgerLineVerdict(line) === "leave-out") {
         noteLeftOut(leftOut, path, i + 1);
         continue;
@@ -754,12 +757,12 @@ function countJsonl(path: string, leftOut: LeftOut): { lines: number; corrupt: b
       try {
         JSON.parse(line);
       } catch {
-        return { lines, corrupt: true };
+        return { lines, corrupt: true, digest: "" };
       }
     }
-    return { lines, corrupt: false };
+    return { lines, corrupt: false, digest: digest.digest("hex") };
   } catch {
-    return { lines: 0, corrupt: true };
+    return { lines: 0, corrupt: true, digest: "" };
   }
 }
 
@@ -1034,6 +1037,12 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
         id: "evidence-copy",
         level: "fail",
         detail: `source is shorter than its evidence copy on piece ${piece.id}`,
+      };
+    } else if (copy.digest !== src.digest || copyEffects.digest !== srcEffects.digest) {
+      fail = {
+        id: "evidence-copy",
+        level: "fail",
+        detail: `evidence copy on piece ${piece.id} has as many ${copy.digest !== src.digest ? "decision" : "effect"} lines as its source, and they do not say the same`,
       };
     }
   }

@@ -385,6 +385,26 @@ function mendCopy(path: string, copy: string, owned: () => void, rows?: number):
   process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
 }
 
+/** Whether two files hold the same. One that is not there holds nothing. */
+function sameBytes(one: string, other: string): boolean {
+  const sizeOf = (path: string): number => statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+  const size = sizeOf(one);
+  if (size !== sizeOf(other)) return false;
+  if (size === 0) return true;
+  const [first, second] = [openSync(one, "r"), openSync(other, "r")];
+  try {
+    for (let at = 0; at < size; at += COMPARED_AT_ONCE) {
+      const length = Math.min(COMPARED_AT_ONCE, size - at);
+      if (!readExact(first, at, length).equals(readExact(second, at, length))) return false;
+    }
+    return true;
+  } finally {
+    closeSync(first);
+    closeSync(second);
+  }
+}
+const COMPARED_AT_ONCE = 1024 * 1024;
+
 /** Counted as the readers do, who pass over an empty line. */
 const rowsIn = (bytes: Buffer): number => bytes.reduce((n, byte, i) => n + Number(byte === 0x0a && i > 0 && bytes[i - 1] !== 0x0a), 0);
 
@@ -482,6 +502,8 @@ export const isUnsettled = (path: string): boolean => unsettledFiles.has(path);
 export function requireSettled(path: string): void {
   if (isUnsettled(path)) throw new Error(LEDGER_UNSETTLED);
 }
+
+const CHANGED = "is not as it was left";
 
 /** Something this ledger has to write, and what has to be written after it. */
 type Step = () => Promise<Step[] | void> | Step[] | void;
@@ -1410,6 +1432,9 @@ export class FileLedger implements Ledger {
     for (const path of [this.copyDecisionsPath, this.copyEffectsPath, indexFile]) {
       this.madeUpTo.set(path, statSync(path, { throwIfNoEntry: false })?.size ?? 0);
     }
+    for (const [path, copy] of [[this.decisionsPath, this.copyDecisionsPath], [this.effectsPath, this.copyEffectsPath]] as const) {
+      if (!sameBytes(path, copy)) this.leaves(copy, `is not a copy of ${basename(path)}`);
+    }
   }
 
   /** Closed pieces strictly after `pieceId`. Null when that id is not a closed piece. Null id means every closed piece. */
@@ -1631,7 +1656,7 @@ export class FileLedger implements Ledger {
    * what such a file lacks. When the disk took a part of the line, the next try adds the rest. Nothing has to be cut then.
    *
    * A file that another program changed gets no line more. Behind a gap, a line would keep the next start from making up
-   * what the file lacks. `verax doctor` names such a file, for it stays shorter than the one that it is made from.
+   * what the file lacks.
    */
   private adds(path: string, text: string): Step {
     const line = Buffer.from(text);
@@ -1643,18 +1668,23 @@ export class FileLedger implements Ledger {
       try {
         const begins = this.madeUpTo.get(path) ?? 0;
         const { size } = statSync(path);
-        if (!endsInPartOf(path, begins, size, line)) {
-          this.changedByOthers.add(path);
-          process.stderr.write(`verax-ledger: ${terminalText(path)} is not as it was left; it gets no more lines until the next start\n`);
-          return;
-        }
+        if (!endsInPartOf(path, begins, size, line)) return this.leaves(path, CHANGED);
         const rest = line.subarray(size - begins);
         requireTaken((await fh.write(rest)).bytesWritten, rest.length);
-        this.madeUpTo.set(path, begins + line.length);
+        // It can be changed at this very moment, and no other line may follow that would find it so.
+        const ends = begins + line.length;
+        if (statSync(path, { throwIfNoEntry: false })?.size !== ends) return this.leaves(path, CHANGED);
+        this.madeUpTo.set(path, ends);
       } finally {
         await fh.close().catch(() => undefined);
       }
     };
+  }
+
+  /** Adds nothing more to a file that is made from the others, and says why. */
+  private leaves(path: string, why: string): void {
+    this.changedByOthers.add(path);
+    process.stderr.write(`verax-ledger: ${terminalText(path)} ${why}; it gets no more lines until the next start\n`);
   }
 
   private noteActiveStamp(ts: number): void {
