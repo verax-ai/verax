@@ -71,6 +71,25 @@ describe("a line that is added to a file", () => {
     assert.equal(readFileSync(path, "utf8"), `old\n${line}\n`);
   });
 
+  it("is safe before the call comes back when that is asked for", () => {
+    const path = file("old\n");
+    const real = fs.fsyncSync;
+    const safe: string[] = [];
+    fs.fsyncSync = (fd) => {
+      real(fd);
+      safe.push(readFileSync(path, "utf8"));
+    };
+    syncBuiltinESMExports();
+    try {
+      appendLine(path, "one");
+      appendLine(path, "two", { sync: true });
+    } finally {
+      fs.fsyncSync = real;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(safe, ["old\none\ntwo\n"]);
+  });
+
   it("leaves no half of itself when the disk is full", () => {
     for (const before of ["old\n", "", '{"half":']) {
       const path = file(before);

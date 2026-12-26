@@ -5,6 +5,7 @@ import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
+import { inputsMatchingHash } from "./inputs.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
 import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
@@ -146,6 +147,7 @@ export async function syncHaltControl(opts: {
     stamp = after;
   }
   if (!memory.loaded) {
+    await finishRecorded(opts);
     memory.recorded = await readRecorded(opts, history);
     memory.loaded = true;
   } else {
@@ -462,14 +464,35 @@ async function writeControlAllow(
     timestampMs: event.atMs,
     control: { ...body, lineHash },
   });
-  const row: EffectRow = {
-    ref,
-    effectHash: bound,
-    effectClass: CONTROL_EFFECT,
-    timestampMs: event.atMs,
-    actor: event.by,
-  };
-  await opts.writer.appendEffect(row, "self", bound);
+  await writeControlRow(opts.writer, ref, bound, event.atMs, event.by);
+}
+
+async function writeControlRow(writer: LedgerWriter, ref: string, bound: string, timestampMs: number, actor: string): Promise<void> {
+  const row: EffectRow = { ref, effectHash: bound, effectClass: CONTROL_EFFECT, timestampMs, actor };
+  await writer.appendEffect(row, "self", bound);
+}
+
+/**
+ * A process that ended between the two rows of a halt or a resume left an allow without an effect, and no caller comes
+ * back for it: `verify` would name it for good. The row is written here, word for word as it would have been, for the
+ * signed allow and its inputs say all that is in it. One that somebody took out comes back the same way.
+ *
+ * Every other allow without an effect stays as it is. Whether a tool did its work is not known here. A row that says
+ * that a payment was not authorized could stand in for one that said that it was. One that clears a taint would lift a
+ * taint that came after it.
+ */
+async function finishRecorded(opts: {
+  decisions: () => Promise<SignedDecisionRecord[]>;
+  inputsLog: InputsLog;
+  writer: LedgerWriter;
+}): Promise<void> {
+  for (const { claims } of await opts.decisions()) {
+    const { ref, effectHash, inputsHash, subject } = claims;
+    if (claims.decision !== "allow" || (subject !== "verax.halt" && subject !== "verax.resume")) continue;
+    if (!ref || !effectHash || !inputsHash || opts.writer.hasEffect?.(ref) !== false) continue;
+    const control = (await inputsMatchingHash(opts.inputsLog, ref, inputsHash))?.control;
+    if (control) await writeControlRow(opts.writer, ref, effectHash, claims.timestampMs, control.by);
+  }
 }
 
 async function writeDecision(

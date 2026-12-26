@@ -191,6 +191,31 @@ describe("a witness whose last line was cut short", () => {
   });
 });
 
+describe("an outbox", () => {
+  it("takes messages up to the last byte of its room, also when they come together", async () => {
+    const dir = stateDir();
+    const send = async (): Promise<unknown> => {
+      const { content } = await messageSend({ name: "message.send", arguments: { to: "a@b.example", text: "ş" } }, dir, "r-1", who);
+      return JSON.parse((content[0] as { text: string }).text);
+    };
+    const size = (): number => readFileSync(join(dir, "tenants", tenantKey(who), "outbox.jsonl")).length;
+    const before = process.env.VERAX_MESSAGE_QUOTA_BYTES;
+    try {
+      await send();
+      const one = size();
+      for (const [room, fit] of [[2 * one - 1, 1], [2 * one, 2], [4 * one, 4]] as const) {
+        process.env.VERAX_MESSAGE_QUOTA_BYTES = String(room);
+        const answers = await Promise.all([send(), send(), send()]);
+        assert.equal(size(), fit * one);
+        assert.ok(answers.some((answer) => JSON.stringify(answer) === '{"error":"message-quota"}'));
+      }
+    } finally {
+      if (before === undefined) delete process.env.VERAX_MESSAGE_QUOTA_BYTES;
+      else process.env.VERAX_MESSAGE_QUOTA_BYTES = before;
+    }
+  });
+});
+
 describe("an inbox", () => {
   const inbox = (text: string): [dir: string, file: string] => {
     const dir = stateDir();

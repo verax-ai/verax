@@ -4,7 +4,7 @@
  * for that. Every step is made to fail here, once and for good.
  */
 import assert from "node:assert/strict";
-import fs, { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
@@ -86,6 +86,8 @@ async function heard<T>(run: () => T | Promise<T>): Promise<{ got: T; said: stri
   }
 }
 
+const objects = (dir: string): string => join(dir, "tenants", TENANT, "memory", "n1");
+
 type Fault = { step: string; dir: string; store: Store; before: string; answer: number | string; said: string };
 /** A put for every step it takes, with a disk that fails at that step. */
 async function* faults(broken: number, before: "nothing" | "an item"): AsyncGenerator<Fault> {
@@ -105,10 +107,13 @@ const revision = { "not-found": 1, old: 2 } as Record<string, number>;
 for (const before of ["nothing", "an item"] as const) {
   describe(`a put over ${before} on a disk that fails`, () => {
     it("at one step is made, or refused and not there", async () => {
-      for await (const { step, store, before: was, answer } of faults(1, before)) {
+      for await (const { step, dir, store, before: was, answer } of faults(1, before)) {
         const done = answer === revision[was];
         assert.ok(done || answer === "EIO", `${step}: ${answer}`);
         assert.equal(held(store), done ? "new" : was, step);
+        // What was refused is not kept.
+        const files = existsSync(objects(dir)) ? readdirSync(objects(dir)) : [];
+        assert.ok(done || files.every((name) => name === "1.json" && was === "old"), `${step}: ${files.join()}`);
         assert.equal(await put(store, "next"), revision[was]! + (done ? 1 : 0), step);
         assert.equal(held(store), "next", step);
       }
@@ -129,7 +134,8 @@ for (const before of ["nothing", "an item"] as const) {
     });
 
     it("leaves a body that starts later nothing to take for tampering", async () => {
-      for (const broken of [1, Infinity]) {
+      // With two or three faults the disk refuses the commit and will not have its line taken out, and then goes on.
+      for (const broken of [1, 2, 3, Infinity]) {
         for await (const { step, dir, before: was, answer } of faults(broken, before)) {
           const { got: later } = await heard(() => open(dir));
           const there = held(later);
@@ -168,8 +174,6 @@ describe("the memory head", () => {
 });
 
 describe("an object that waits for its commit", () => {
-  const objects = (dir: string): string => join(dir, "tenants", TENANT, "memory", "n1");
-
   it("is read under its waiting name when the body ended right behind the commit, and goes with its revision", async () => {
     const dir = stateDir();
     assert.equal(await put(open(dir), "one"), 1);
@@ -181,6 +185,27 @@ describe("an object that waits for its commit", () => {
     assert.deepEqual(await store.put({ ...item("other", "n2"), quotaBytes: size + 10 }), { ok: false, error: "memory-quota" });
     assert.equal(await put(store, "two"), 2);
     assert.deepEqual(readdirSync(objects(dir)), ["2.json"]);
+  });
+
+  it("is not written into a file that somebody puts under its name in between", async () => {
+    const dir = stateDir();
+    const store = open(dir);
+    const other = join(dir, "other.txt");
+    writeFileSync(other, "theirs");
+    const real = fs.promises.rm;
+    fs.promises.rm = async (path, how) => {
+      await real(path, how);
+      if (!existsSync(String(path)) && readFileSync(other, "utf8") === "theirs") linkSync(other, String(path));
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.equal(await put(store, "new"), "EEXIST");
+    } finally {
+      fs.promises.rm = real;
+      syncBuiltinESMExports();
+    }
+    assert.equal(readFileSync(other, "utf8"), "theirs");
+    assert.equal(held(store), "not-found");
   });
 
   it("is no way in: what stands there has to be what was signed", async () => {

@@ -1486,7 +1486,10 @@ same ledger.
 **Going back to 0.13.1.** It opens the directory. It verifies with one witness
 key, so it cannot verify a ledger with rows under both; its witness writes
 epoch 0 again; and it does not pick up an `approval-commands.drain-*` file that
-an interrupted run of this version left. Restoring the copy from before the
+an interrupted run of this version left. It does not know a memory object that
+still has the name `<revision>.json.tmp`, and a `memory.get` of that item halts
+it with `memory-integrity-missing`: put the item once more under this version, or
+rename the file to `<revision>.json`. Restoring the copy from before the
 upgrade loses every record written since.
 
 0.13.1 does not read the `for` mark on a panel pairing code or a panel passkey,
@@ -2016,12 +2019,32 @@ that text, which names the file by its full path.
 
 On Windows a program that opens a file and does not share it for writing keeps
 all others from writing to it. `copy`, a zip of the state directory and .NET's
-`File.ReadAllText` read files that way. The ledger waits up to about two seconds
-for a file of its own that is held like this, and only then does the write fail.
-In 0.13.1 it failed at once, so copying the state directory of a running body
-could leave a call that ran without its effect row. `witness-status.jsonl` is a
-note for whoever watches the witness. When it cannot be written, a line on
-stderr says so and the call goes on; up to 0.13.1 that too cost the effect row.
+`File.ReadAllText` read files that way. A write waits two to three seconds for a
+file that is held like this, and only then does it fail. A read waits the same
+way for a file that nobody else may read. Some of these waits hold up every
+other call. Those are not repeated for a file that stays blocked: each later try
+fails at once, until one goes through. In 0.13.1 a write failed at once, so
+copying the state directory of a running body could leave a call that ran
+without its effect row. `witness-status.jsonl` is a note for whoever watches the
+witness. When it cannot be written, a line on stderr says so and the call goes
+on; up to 0.13.1 that too cost the effect row.
+
+The other files in the state directory that grow by a line (the checkpoints, the
+anchors, the halt history, the unlocks, the approval commands, the inbox) are
+written in one way. A line begins on a line of its own, also behind one that was
+cut short, and what the disk took of a line that it then refused is taken off
+again. Up to 0.13.1 the next line went right behind such a part, and neither
+could be read. A witness that starts moves a last line of `checkpoints.jsonl` or
+`checkpoint-anchors.jsonl` that was never finished to `<file>.torn`. Up to 0.13.1
+it signed no checkpoint, or anchored none, after such a line until the file was
+repaired by hand.
+`message.read` answers a line of the inbox that is not JSON with
+`{"error":"unreadable-line","line":<n>}` in its place and reads the others; up to
+0.13.1 one such line failed the call.
+
+A call that carries a canary is refused also when the finding cannot be
+recorded. It fails with `canary-unrecorded` then, and stderr says what could not
+be written.
 
 What the ledger writes after a row that is safe is a row's line in
 `evidence-copy/`, the heartbeat, its index line and the close of a full piece.
@@ -2049,6 +2072,32 @@ The same holds for `memory-commits.jsonl`, when the signed memory head confirms
 every line before the last one. Up to 0.13.1 a line that was cut there closed
 memory until the file was repaired by hand, and a line that lacked only its
 newline got the next commit behind it, which closed memory at the start after.
+
+An item is in memory once its signed commit is on the disk. Its object is
+written before that, as `<revision>.json.tmp`, a name that memory does not take
+for an object, and gets its own name after it; it is read under either. A body
+that ends in between leaves nothing that looks planted. Up to 0.13.1 it left an
+object without a commit there, and the next `memory.get` of that id halted the
+body with `memory-integrity-unattested`. A put that fails before its commit is
+safe changes nothing, and memory stays open. When only the signed head cannot be
+written, the put is done, stderr says so, and no further item is put before the
+head is written, so the head is one commit behind at most. Up to 0.13.1 such a
+failure closed memory, and the next `memory.get` halted the body with
+`memory-integrity-history-unavailable`. A commit that the disk refused and that
+cannot be taken off the file again stops every further put with
+`ledger-unsettled` until the body is started again; what is in memory is still
+read.
+
+Both rows of a halt and of a resume are written by the gate itself. When a body
+ends between the two, the next start writes the second one, as it would have
+been, before it serves a call. Up to 0.13.1 that allow stayed without an effect
+row. No other allow is closed like this. A body that ends while a tool runs
+leaves the allow of that call without its row: whether the tool did its work is
+not known. One that ends between the approval of a payment and its row leaves
+the payment unauthorized, and one that ends between the two rows of a cleared
+taint leaves the session tainted until the operator clears it again. `verax
+verify` names such an allow as `decision-without-effect` once the newest record
+is more than five minutes younger, and goes on naming it.
 
 A held call has a signed decision and a row in `approvals.jsonl`, and the
 decision is written first. When the disk takes the decision and not the row,
@@ -2246,7 +2295,7 @@ verified those bytes, matched by message and signature digests. When
 one digest belongs to two or more record types, the type is taken from
 the verification's own classified bytes, not from the signer's frames
 and not from a type copied off the matching signatures. The
-real start-row call is inside `signedVerifies` at `heartbeat.ts:253`.
+real start-row call is inside `signedVerifies` in `heartbeat.ts`.
 Five rows keep an `N/A` verifier reason:
 `inventory-synthetic-checkpoint`, `inventory-synthetic-decision`, and
 `inventory-synthetic-outcome-attestation`
@@ -2271,7 +2320,7 @@ only in a process without the preload.
 
 After the unit files finish, `tests/signing-observe-final.ts` compares
 the matrix with the observations both ways. Node 22 stops the ML-DSA
-probe at key generation, so `crypto-inventory.ts:314` is not observed
+probe at key generation, so `probeSign` in `crypto-inventory.ts` is not observed
 there; that difference is listed in `tests/signing-observe-runtime.ts`.
 On an elevated runner the CLI refuses this checkout's code, so the tests
 that reach the `witness-checkpoint` and `init-local-agent-jwt` verifiers
@@ -2358,7 +2407,14 @@ and is not applied. When that poison write succeeds, the next valid
 command is applied. When writing the poison file fails, the drain stops.
 The bad line and the commands after it stay in the work file; those
 commands are not applied and are not written to the poison file
-(`approvals.ts:1297-1335`).
+(`drainApprovalCommands`).
+
+A command that fails in any other way goes to that file too, and stderr says
+`verax-drain: <ref> was not applied and is kept in
+approval-commands.poison.jsonl: <error>`. One that was applied, and whose line in
+`approval-commands.applied.jsonl` could not be written, does not. Stderr says
+`verax-drain: <ref> is done, but approval-commands.applied.jsonl could not be
+written: <error>`.
 
 `verax approve` exits 1. On the first read it prints
 `approve-failed:approvals-line-repeated-member:approvals.jsonl:<line>`
@@ -2436,7 +2492,7 @@ with that error and does not apply it. When that poison write succeeds,
 a later call still runs. When writing the poison file fails, the drain
 stops. The bad line and the commands after it stay in the work file;
 those commands are not applied and are not written to the poison file
-(`approvals.ts:1297-1335`).
+(`drainApprovalCommands`).
 
 `FileLedger.decisionsWindow` and `FileLedger.effectsWindow` leave a
 decision or effect line that repeats a member name out of the window.
@@ -2474,10 +2530,10 @@ What this change does not cover yet: `halt-history.jsonl`,
 `alarm-history.jsonl` and `taint-clear.jsonl` are covered in the next
 section. `loadSignedForwardedHashesFromDir`, `loadDecisionRefsFromDir`,
 `loadDecisionRequestHashesFromDir` and `loadEffectsFromDir` leave a line
-that repeats a member name out (`reconcile.ts:698-721`).
+that repeats a member name out.
 `loadReconcileLedgerFromDir` already leaves such a line out and counts
 it. `approvalDiskBinding` runs separately and throws on such a line in
-a decision or inputs file (`reconcile.ts:499-557`). It does not read
+a decision or inputs file. It does not read
 `effects.jsonl`, so a line there that repeats a member name is only
 left out.
 
@@ -2499,7 +2555,7 @@ control record; `verax verify` counts that signature as `signed-failed`.
 When the sync takes the history-mismatch path first and sets its cursor
 to the end of the history, it still writes
 `verax-proxy: halt-history skipped halt-history.jsonl:<line>` once for
-each left-out line (`control-sync.ts:159-169`).
+each left-out line (`syncHaltControl`).
 
 A JSON line in `revoked-jti.jsonl` that repeats a member name, or since
 0.14.0 one that has no `jti` with a text in it, is left out of the revoke
@@ -2560,11 +2616,11 @@ named-error check and the disk binding on every approval path,
 including `--from-script`, a queued command and a direct
 `approvePending` call.
 `approvalDiskBinding` reads each decision file and each inputs file
-once (`reconcile.ts:499-557`). Each of those reads is one
+once. Each of those reads is one
 `fs.promises.readFile`. The lines of the returned text are walked in
 batches of 256 KiB of UTF-8, counting the bytes of the text walked,
 line ends and empty lines included, and the walk returns to the event
-loop between batches (`reconcile.ts:30-36,397-470`). A line longer than a
+loop between batches. A line longer than a
 batch is still walked in one step. The processor cost of that walk
 still grows with the ledger. A repeated member name anywhere in those
 files throws `ledger-line-repeated-member:<file>:<line>` or
@@ -2574,34 +2630,31 @@ files throws `ledger-line-repeated-member:<file>:<line>` or
 `loadSignedForwardedHashesFromDir`. Only `approvalDiskBinding` keeps
 one read per file. `loadDecisionRefsFromDir` and
 `loadEffectsFromDir` still read synchronously. Those four loaders leave
-such a line out (`reconcile.ts:698-721`). A list that reads those loaders
+such a line out. A list that reads those loaders
 still answers. The operator door's waiting list leaves a row unbound
 by that left-out line out. `/api/ledger` still lists the approval row
 and marks it unbound. The HTTP approval pre-check and `verax approve`
 await `assertApprovalBindingLines` and `boundOnDisk`. After the binding
-returns, `approvePending` checks halt, the row and a resolution again
-(`approvals.ts:678-705`). The last check that the row is still pending,
+returns, `approvePending` checks halt, the row and a resolution again.
+The last check that the row is still pending,
 not resolved and not halted, the inputs append and the decision append
-run together in one turn of the ledger queue
-(`approvals.ts:763-775,799-841,865-903`). The allow write reads the
-deadline again before it signs (`approvals.ts:874-875`). The expired
+run together in one turn of the ledger queue. The allow write reads the
+deadline again before it signs. The expired
 write and the model refusal write do not read the deadline again:
-`approvalWriteBlocked` checks halt, the row and a resolution
-(`approvals.ts:511-538`). A retry that writes `deny`/`expired` looks
-the hold up again in that same turn before it appends
-(`proxy.ts:344-378`). When that lookup returns an expired record, the
+`approvalWriteBlocked` checks halt, the row and a resolution. A retry that writes `deny`/`expired` looks
+the hold up again in that same turn before it appends. When that lookup returns an expired record, the
 retry appends no inputs row and no decision record. It still marks a
 pending approval row `expired`, and it answers with the bound ref after
-that update; an update that fails fails the call (`proxy.ts:1234-1237`).
+that update; an update that fails fails the call.
 `MemoryLedger` and `FileLedger` have both `lookupResolvedBy` and
 `noteResolution`. On a ledger object of another class the lookup can
 miss a bound expired record, and a second one is written. That happens
 without `lookupResolvedBy` when the two sides use different inputs logs
 or when the approver's ref equals the held ref, and with
-`lookupResolvedBy` but no `noteResolution` (`approvals.ts:454-475`). An
+`lookupResolvedBy` but no `noteResolution` (`lookupHoldResolution`). An
 allow bound in between does not stop that expired write. A ledger with
 no `exclusive` method uses one serial queue kept per ledger object for
-those writes (`approvals.ts:495-504`).
+those writes (`withResolutionWrite`).
 
 The approval cost was measured on this change as it stood before its
 last round, which reorders the ledger's in-memory updates after a
@@ -2627,52 +2680,46 @@ at most 1.1, so that target held on the means of those two runs per tree in one
 session, with that spread between runs. The
 event-loop test does not measure elapsed time: it asserts that the event
 loop turns between two consecutive batches of one binding walk
-(`tests/approval-event-loop.test.ts:122,168,221`). The 20 ms figure is
+(`tests/approval-event-loop.test.ts`). The 20 ms figure is
 the measured target above, not that assertion.
 
 Synchronous work still on the approval path: `FileInputsLog.get`,
-`getMatching` and `readIndex` walk the inputs text after `readFile`
-(`inputs.ts:98-150`); `FileLedger.decisions` walks every decision line
-after `readFile` (`ledger.ts:2012-2018`); `FileApprovalsLog.read`,
-`loadApprovalsFromDir` and `loadApprovalLinesFromDir` read
-`approvals.jsonl` with `readFileSync` (`approvals.ts:275-313`);
-`readDecisionLines` uses `readFileSync` (`reconcile.ts:347-362`);
-`loadDecisionRefsFromDir`, `loadEffectsFromDir` and
-`loadReconcileLedgerFromDir` still read synchronously
-(`reconcile.ts:702-761`), including the `readFileSync` at
-`reconcile.ts:756`; the binding counts the whole returned text in
-UTF-8 before the batches (`reconcile.ts:397-400`);
-`loadReconcileLedgerFromDir` walks the inputs text a second time
-(`reconcile.ts:761-763`).
+`getMatching` and `readIndex` walk the inputs text after `readFile`;
+`FileLedger.decisions` walks every decision line after `readFile`;
+`FileApprovalsLog.read`, `loadApprovalsFromDir` and
+`loadApprovalLinesFromDir` read `approvals.jsonl` with `readFileSync`;
+`readDecisionLines` uses `readFileSync`; `loadDecisionRefsFromDir`,
+`loadEffectsFromDir` and `loadReconcileLedgerFromDir` still read
+synchronously; the binding counts the whole returned text in UTF-8
+before the batches; `loadReconcileLedgerFromDir` walks the inputs text a
+second time.
 
 The command drain runs only while this `FileLedger` holds the ledger
 lock. It claims a work file under a name that carries a digest of the
-ledger lock token (`ledger.ts:1549-1551`). A drain file of an earlier
+ledger lock token (`lockOwnerDigest`). A drain file of an earlier
 lock holder is taken back. A drain file of this process that is not
 being drained is taken back. A drain file in the earlier
 `approval-commands.drain-<pid>-<suffix>` form is taken back only when
 that process is gone. While it runs, the file is left and
-`verax-drain: left <name>` is written on stderr once
-(`approvals.ts:1109-1114,1160-1167`). Only names the code creates are work
+`verax-drain: left <name>` is written on stderr once. Only names the code creates are work
 files. A lost lock stops the drain without consuming a command.
 Put-back names carry 64 random bits. Before each rename the drain
 checks that the target does not exist and draws a new name if it does.
 When no free name turns up after repeated draws it stops with
-`drain-name-exhausted` (`approvals.ts:1064-1098`). Right before the
+`drain-name-exhausted` (`unusedPath`). Right before the
 rename it checks once more. A target that appears between the two
 checks stops that rename with `drain-name-exists`. When that happens
 on a put-back, the work file keeps its drain name and
 `verax-drain: put-back failed <file>: drain-name-exists` is written on
-stderr (`approvals.ts:1207-1222`). The code does not use an atomic
+stderr. The code does not use an atomic
 no-replace rename. Only the process that holds the ledger lock writes
 these names.
 
 `enqueueApprovalCommand` adds an `id` of 32 lowercase hex characters to
 a command that has no `id` member. It writes an `id` the caller gives
-unchanged (`approvals.ts:962-964,987-989`). The drain gives a new id of
+unchanged. The drain gives a new id of
 that form to a queued line that has no `id` member. A present but
-invalid id stops the command with `command-id-invalid`
-(`approvals.ts:1276-1283`). The decision
+invalid id stops the command with `command-id-invalid`. The decision
 ref of a queued approval is derived from the id. A second application
 is skipped only when the record's signed inputs resolve the same
 pending ref for the same subject and request. Otherwise
@@ -2680,12 +2727,10 @@ pending ref for the same subject and request. Otherwise
 
 A `hash-mismatch`, `unknown-ref`, `command-id-invalid` or
 `command-ref-conflict` result is recorded in
-`approval-commands.applied.jsonl` with its result and named on stderr
-(`approvals.ts:1285-1296`).
+`approval-commands.applied.jsonl` with its result and named on stderr.
 
 The single read per file covers the disk binding. A command for an
-already resolved ref can return before that check
-(`approvals.ts:624-673`). A queued command whose derived ref already
+already resolved ref can return before that check. A queued command whose derived ref already
 names a record can also return before that check. The drain checks the
 lock again after `apply` returns. When that check finds the lock lost,
 the drain stops. The command is not written to

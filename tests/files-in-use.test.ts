@@ -28,16 +28,16 @@ function stateDir(): string {
 
 /**
  * While `run` runs, a file goes to its place only after `times` refusals, as Windows words them. With `read`
- * it is that file that cannot be read as often.
+ * it is that file that cannot be read as often. "every other" refuses each second try from the first one on.
  */
-async function whileHeld<T>(times: number, run: () => T | Promise<T>, read?: string, codes = ["EPERM", "EBUSY", "EACCES"]): Promise<T> {
+async function whileHeld<T>(times: number | "every other", run: () => T | Promise<T>, read?: string, codes = ["EPERM", "EBUSY", "EACCES"]): Promise<T> {
   const real = { sync: fs.renameSync, later: fs.promises.rename, read: fs.readFileSync, open: fs.openSync };
   const tries = new Map<string, number>();
   const refuse = (path: fs.PathOrFileDescriptor): void => {
     const n = tries.get(String(path)) ?? 0;
     tries.set(String(path), n + 1);
     const code = codes[n % codes.length]!;
-    if (n < times) throw Object.assign(new Error(`${code}: rename '${String(path)}'`), { code });
+    if (times === "every other" ? n % 2 === 0 : n < times) throw Object.assign(new Error(`${code}: rename '${String(path)}'`), { code });
   };
   fs.readFileSync = ((path: fs.PathOrFileDescriptor, options?: null) => {
     if (path === read) refuse(path);
@@ -111,6 +111,9 @@ describe("a file that another program has open for a moment", () => {
     for (const file of [memoryHeadPath(dir, join(dir, "keys")), join(dir, "memory-commits.jsonl")]) {
       const again = await whileHeld(4, () => memory(dir), file);
       assert.equal(again.verifiedRead(tenantKey, "n1").kind, "ok", file);
+      // Each time the file is opened, and not at the first time alone.
+      const often = await whileHeld("every other", () => memory(dir), file);
+      assert.equal(often.verifiedRead(tenantKey, "n1").kind, "ok", file);
     }
   });
 
@@ -202,17 +205,19 @@ describe("a file that is never let go", () => {
 describe("a path that is blocked for good", () => {
   it("holds the body up once and not at every retry, until it was free again", async () => {
     const dir = stateDir();
-    const write = () => writeAlarmOutbox(dir, { payload: { eventId: "e1" }, sig: "s" });
+    const write = (to = dir) => writeAlarmOutbox(to, { payload: { eventId: "e1" }, sig: "s" });
     const blocked = async (): Promise<number> => {
       const from = performance.now();
-      await assert.rejects(whileHeld(Infinity, write), /^Error: E[A-Z]+: rename/);
+      await assert.rejects(whileHeld(Infinity, () => write()), /^Error: E[A-Z]+: rename/);
       return performance.now() - from;
     };
     const first = await blocked();
     for (const again of [await blocked(), await blocked()]) assert.ok(again < first / 4, `${again} ms after ${first} ms`);
+    // Another file is waited for all the same.
+    await whileHeld(5, () => write(stateDir()));
     write();
     // Somebody who only reads it is waited for as before.
-    await whileHeld(5, write);
+    await whileHeld(5, () => write());
     assert.deepEqual(listAlarmOutbox(dir).map((row) => row.payload.eventId), ["e1"]);
   });
 });

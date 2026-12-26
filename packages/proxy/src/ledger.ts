@@ -127,6 +127,8 @@ export type LedgerWriter = {
   signingProfile(): SigningProfile;
   appendDecisionChained(profile: SigningProfile, entry: DecisionEntry, build: DecisionBuild): Promise<AppendedDecision>;
   appendEffect(row: EffectRow, witnessClass: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
+  /** True when this call has its one effect row, or one that waits for the disk. */
+  hasEffect?(ref: string): boolean;
 };
 
 const DEFAULT_WITNESS: WitnessClass = "self";
@@ -790,6 +792,7 @@ async function inOneTurn<T>(fn: (writer: LedgerWriter) => Promise<T>, writer: Le
       appendDecisionChained: (profile, entry, build) => one(() => writer.appendDecisionChained(profile, entry, build)),
       appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
         one(() => writer.appendEffect(row, witnessClass, resultHash, externalReceipt)),
+      hasEffect: (ref) => writer.hasEffect!(ref),
     });
   } finally {
     over = true;
@@ -891,6 +894,7 @@ export class MemoryLedger implements Ledger {
         signingProfile: () => this.signingProfile(),
         appendDecisionChained: (profile, entry, build) => this.appendDecisionChainedUnlocked(profile, entry, build),
         appendEffect: (row, witnessClass, resultHash, externalReceipt) => this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
+        hasEffect: (ref) => this.hasPrimaryEffect(ref),
       }),
     );
   }
@@ -2109,6 +2113,7 @@ export class FileLedger implements Ledger {
           appendDecisionChained: (profile, entry, build) => this.appendDecisionChainedUnlocked(profile, entry, build),
           appendEffect: (row, witnessClass, resultHash, externalReceipt) =>
             this.appendEffectUnlocked(row, witnessClass, resultHash, externalReceipt),
+          hasEffect: (ref) => this.hasEffect(ref),
         }),
       ),
     );
@@ -2274,7 +2279,7 @@ export class FileLedger implements Ledger {
   ): Promise<void> {
     this.assertOwned();
     const isPrimary = row.effectClass !== "duplicate-effect";
-    if (isPrimary && (this.effectRefs.has(row.ref) || this.owedEffects.has(row.ref))) {
+    if (isPrimary && this.hasEffect(row.ref)) {
       const dup = lineOf(
         asStoredEffect(
           {
@@ -2294,6 +2299,10 @@ export class FileLedger implements Ledger {
     }
     const stored = await this.storeEffect(row, witnessClass, resultHash, externalReceipt);
     await this.landEffect(lineOf(stored), stored.row.timestampMs, isPrimary ? row.ref : null);
+  }
+
+  private hasEffect(ref: string): boolean {
+    return this.effectRefs.has(ref) || this.owedEffects.has(ref);
   }
 
   /** One effect line and what goes with it. `ref` is the call whose one effect it is. */
