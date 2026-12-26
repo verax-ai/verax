@@ -1925,7 +1925,7 @@ after the lock is gone, and the write can still land when the check came
 first. A `writer` kept from an earlier turn is refused with
 `ledger-turn-over` once that turn has ended, before close and after it.
 
-A decision, effect, inputs, approval or index line that does not reach the disk
+A decision, effect, inputs or approval line that does not reach the disk
 (a disk that is full, a write or an `fsync` that fails) fails its call, and the
 ledger cuts what there is of the line off the file again. 0.13.1 left it there:
 the next line then stood behind half a line, and the counts did not know of a
@@ -1937,6 +1937,16 @@ The panel says so. `/api/health` answers its signed-in operator 503 with
 `ok: false` and `ledgerUnsettled: true`, and so does `/healthz` for a token
 with `verax:audit` when the issuer is remote. In local mode `/healthz` says
 only that the body is alive.
+
+What the ledger writes after a row that is safe is a row's line in
+`evidence-copy/`, the heartbeat, its index line and the close of a full piece.
+The row is recorded whatever becomes of these, so an append does not fail for
+them. What could not be written is tried again, in order, before the next
+decision and before a tool starts. While that fails, no new call is recorded and
+no tool runs, and a call whose allow was recorded by then gets the signed row
+that says it did not run (`<tool>:halted`), if the disk takes that one. In 0.13.1
+one such write that failed left the allow without an effect row, that of a call or
+of a halt, and five minutes later `verax verify` named it for good.
 
 A start, also the one after a crash or a power cut, looks at the end of these
 files first. A last line that was never finished goes to `<file>.torn` beside

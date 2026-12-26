@@ -314,19 +314,22 @@ describe("a disk that fails under the ledger", () => {
         };
         await add("r-0");
         failNext(file, FAULTS["half a line, and only the count says so"]!, stuck);
-        await assert.rejects(add("r-1"), { code: "ENOSPC", message: /^ledger-short-write:/ });
+        // An index line follows its record, which is safe by then. It is written again before the next one.
+        if (file === "index.jsonl") await add("r-1");
+        else await assert.rejects(add("r-1"), { code: "ENOSPC", message: /^ledger-short-write:/ });
         ledgerFs.open = realOpen;
         const whole = () => readFileSync(path, "utf8").endsWith("\n");
         assert.deepEqual([ledger.unsettled, whole()], [stuck, !stuck]);
         if (stuck) await assert.rejects(add("r-2"), /^Error: ledger-unsettled:/);
         else await add("r-2");
-        ledger.close();
+        await ledger.close();
         const again = open(dir).ledger;
         try {
           assert.deepEqual([again.unsettled, whole()], [false, true]);
           await appendTestRecord(again, record("r-3", 3));
           for (const line of readFileSync(path, "utf8").trimEnd().split("\n")) JSON.parse(line);
           assert.ok(again.lookupByRef("r-0") && again.lookupByRef("r-3"));
+          assert.equal(again.lookupByRef("r-1") !== null, file !== "inputs.jsonl");
         } finally {
           again.close();
         }
@@ -619,16 +622,17 @@ describe("a disk that fails under the ledger", () => {
     try {
       await appendTestRecord(ledger, record("r-0", 0));
       mkdirSync(manifest);
-      // The row is safe. What fails is the close that comes after it.
-      await assert.rejects(appendTestRecord(ledger, record("r-1", 1)));
+      // The row is safe. What fails is the close that comes after it, and no row goes into the full piece.
+      await appendTestRecord(ledger, record("r-1", 1));
       const { newer } = (await ledger.page({ limit: 5 }))!;
-      assert.equal(ledger.counts()!.pieces, 1);
+      await assert.rejects(appendTestRecord(ledger, record("r-2", 2)));
+      assert.deepEqual([ledger.counts()!.pieces, ledger.counts()!.decisions], [1, 2]);
       rmdirSync(manifest);
       await appendTestRecord(ledger, record("r-2", 2));
       await appendTestRecord(ledger, record("r-3", 3));
       const since = (await ledger.page({ limit: 5, after: newer! }))!;
       assert.deepEqual([since.gap, since.decisions.map((d) => d.claims.ref)], [undefined, ["r-2", "r-3"]]);
-      assert.equal(ledger.counts()!.pieces, 2);
+      assert.equal(ledger.counts()!.pieces, 3);
     } finally {
       ledger.close();
     }

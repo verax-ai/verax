@@ -645,7 +645,7 @@ describe("FileLedger close waits for accepted writes", () => {
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: tickingNow(),
-      nonce: queuedNonce(["idx-lost-nonce"]),
+      nonce: queuedNonce(["idx-lost-nonce", "idx-next-nonce"]),
       inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
     });
     const principal = { brain: "brain-1", scopes: new Set<string>(), iss: "https://issuer-a.example" };
@@ -663,9 +663,12 @@ describe("FileLedger close waits for accepted writes", () => {
       }
     };
     try {
+      // The record was safe before the lock went, so its call is answered. The next one is not.
+      const said = await proxy.call({ name: "lookup", arguments: { _ref: "idx-lost" } }, principal);
+      assert.match(JSON.stringify(said), /denied:/);
       let idxErr = "";
       try {
-        await proxy.call({ name: "lookup", arguments: { _ref: "idx-lost" } }, principal);
+        await proxy.call({ name: "lookup", arguments: { _ref: "idx-next" } }, principal);
       } catch (err) {
         idxErr = err instanceof Error ? err.message : "unknown";
       }

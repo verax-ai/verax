@@ -1583,10 +1583,10 @@ export class FileLedger implements Ledger {
    * that was running can still land its effect when that file is a sound one.
    */
   get unsettled(): boolean {
-    return [...this.logs(), indexPath(this.dir)].some((path) => unsettledFiles.has(path));
+    return [...this.logs(), indexPath(this.dir), this.copyDecisionsPath, this.copyEffectsPath].some((path) => unsettledFiles.has(path));
   }
 
-  /** The files this ledger adds lines to, without the index. */
+  /** The files this ledger adds lines to, without the index and the copy. */
   private logs(): string[] {
     return [this.decisionsPath, this.effectsPath, this.inputsPath, join(this.dir, "approvals.jsonl")];
   }
@@ -1613,10 +1613,32 @@ export class FileLedger implements Ledger {
     if (this.unsettled) throw new Error(LEDGER_UNSETTLED);
   }
 
-  /** Throws when this ledger can take no more rows. Asked before a tool runs, whose effect would else have no row. */
-  assertWritable(): void {
+  /** Fails when this ledger can take no more rows. Asked before a tool runs, whose effect would else have no row. */
+  async assertWritable(): Promise<void> {
     this.assertOwned();
     this.assertSettled();
+    if (this.owed.length > 0) await this.q.enqueue(() => this.payOwed());
+  }
+
+  /**
+   * What goes with rows that are safe and is not written yet: a row's line in the copy, the
+   * heartbeat, its index line, the close of a full piece. A row on the chain is recorded whatever
+   * becomes of these, so its append does not fail for them. They are written in order, each once,
+   * and before the next decision or the start of a tool.
+   */
+  private readonly owed: (() => Promise<void> | void)[] = [];
+
+  private async payOwed(): Promise<void> {
+    for (let next = this.owed[0]; next !== undefined; next = this.owed[0]) {
+      await next();
+      this.owed.shift();
+    }
+  }
+
+  /** After a row is safe. What cannot be written now stays owed. */
+  private async follow(steps: (() => Promise<void> | void)[]): Promise<void> {
+    this.owed.push(...steps);
+    await this.payOwed().catch(() => undefined);
   }
 
   private openFile(file: LedgerFile): string {
@@ -1857,8 +1879,8 @@ export class FileLedger implements Ledger {
 
   /**
    * Stop accepting new writes, wait for work already accepted, then drop the
-   * lock. When nothing is queued the lock is gone before this returns, so a
-   * caller can open the directory again on the next line. A second call waits
+   * lock. When nothing is queued or owed the lock is gone before this returns, so
+   * a caller can open the directory again on the next line. A second call waits
    * for the first. The lock is removed only when this process still owns it.
    */
   close(): Promise<void> {
@@ -1903,7 +1925,7 @@ export class FileLedger implements Ledger {
   }
 
   private writersIdle(): boolean {
-    if (this.q.pending !== 0) return false;
+    if (this.q.pending !== 0 || this.owed.length > 0) return false;
     const approvals = this.approvalQueue();
     if (approvals && approvals.pending !== 0) return false;
     const inputs = this.inputsWriter();
@@ -1920,7 +1942,8 @@ export class FileLedger implements Ledger {
         this.drainInputsNow(),
         this.quiesce ? this.quiesce.drain() : Promise.resolve(),
       ]);
-      await this.q.drain();
+      // Last in the queue, so it also waits for every row already accepted.
+      await this.q.enqueue(() => this.payOwed()).catch(() => undefined);
     } finally {
       try {
         // A log created while the drain was already running was not in the set above.
@@ -1983,7 +2006,9 @@ export class FileLedger implements Ledger {
     build: DecisionBuild,
   ): Promise<AppendedDecision> {
     // Before the inputs row, which would else name a record that never comes.
-    this.assertWritable();
+    this.assertOwned();
+    this.assertSettled();
+    await this.payOwed();
     if (profile !== this.signingProfile()) throw new Error(PROFILE_CHANGED);
     const signer = this.#recordSigner;
     if (!signer) throw new Error(RECORD_SIGNER_MISSING);
@@ -2016,9 +2041,12 @@ export class FileLedger implements Ledger {
         this.applyIndexLine(built.line);
       }
     });
-    await this.pulse("decisions.jsonl", line);
-    if (built) await this.writeIndexLine(built.text);
-    await this.maybeRotate();
+    await this.follow([
+      () => this.copyLine(this.copyDecisionsPath, line),
+      () => this.pulseHeartbeat("row"),
+      () => (built ? this.writeIndexLine(built.text) : undefined),
+      () => this.maybeRotate(),
+    ]);
     return { ref: own.ref, recordHash, profile };
   }
 
@@ -2217,7 +2245,8 @@ export class FileLedger implements Ledger {
         this.activeEffectN += 1;
         this.effectCount += 1;
       });
-      await this.pulse("effects.jsonl", dup);
+      const copy = this.copyEffectsPath;
+      await this.follow([() => this.copyLine(copy, dup), () => this.pulseHeartbeat("row")]);
       throw new Error(`duplicate-effect:${row.ref}`);
     }
     const stored = await this.storeEffect(row, witnessClass, resultHash, externalReceipt);
@@ -2232,8 +2261,13 @@ export class FileLedger implements Ledger {
       this.effectCount += 1;
       if (isPrimary) this.effectRefs.add(row.ref);
     });
-    await this.pulse("effects.jsonl", line);
-    if (effectIndexText !== null) await this.writeIndexLine(effectIndexText);
+    // Named now: a full piece whose close is owed closes before this line is written.
+    const copy = this.copyEffectsPath;
+    await this.follow([
+      () => this.copyLine(copy, line),
+      () => this.pulseHeartbeat("row"),
+      () => (effectIndexText !== null ? this.writeIndexLine(effectIndexText) : undefined),
+    ]);
   }
 
   async decisions(): Promise<SignedDecisionRecord[]> {
@@ -2309,12 +2343,10 @@ export class FileLedger implements Ledger {
     return this.effectRefs.has(ref);
   }
 
-  private async pulse(name: "decisions.jsonl" | "effects.jsonl", line: string): Promise<void> {
+  private async copyLine(copy: string, line: string): Promise<void> {
     this.assertOwned();
-    const dest = name === "decisions.jsonl" ? this.copyDecisionsPath : this.copyEffectsPath;
-    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-    appendFileSync(dest, line, { encoding: "utf8" });
-    this.pulseHeartbeat("row");
+    mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
+    await appendDurable(copy, line, { unsynced: true, owned: () => this.assertLockHeld() });
   }
 
   /** A running body pulses even when no decision or effect is appended. */

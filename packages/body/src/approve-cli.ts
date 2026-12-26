@@ -431,6 +431,6 @@ export async function runApprove(
     writeErr(`approve-failed:${err instanceof Error ? err.message : "unknown"}\n`);
     return 1;
   } finally {
-    ledger.close();
+    await ledger.close();
   }
 }

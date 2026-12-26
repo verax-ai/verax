@@ -121,6 +121,6 @@ export async function runMemoryReattest(
     stderr.write(`memory-reattest-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
     return 1;
   } finally {
-    ledger.close();
+    await ledger.close();
   }
 }

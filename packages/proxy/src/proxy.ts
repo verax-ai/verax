@@ -799,7 +799,7 @@ export function createProxy(deps: ProxyDeps) {
       }
     | { kind: "wait"; work: Promise<ToolResult>; replayRef: string };
 
-  function launchInner(
+  async function launchInner(
     profile: SigningProfile,
     dispatchedCall: ToolCall,
     principal: Principal,
@@ -809,9 +809,9 @@ export function createProxy(deps: ProxyDeps) {
     taintMark: SessionMark | null,
     credentialRefusal: (() => string | null) | undefined,
     requireMark = false,
-  ): AdmissionPlan | null {
+  ): Promise<AdmissionPlan | null> {
     // An approved call writes no new decision, so nothing else would stop it here.
-    deps.ledger.assertWritable?.();
+    await deps.ledger.assertWritable?.();
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts). An approval release does not
@@ -1703,7 +1703,7 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                const started = launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, credentialRefusal, true);
+                const started = await launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, credentialRefusal, true);
                 if (!started) {
                   return {
                     kind: "done",
@@ -1963,7 +1963,13 @@ export function createProxy(deps: ProxyDeps) {
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        const started = launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark, credentialRefusal);
+        const started = await launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark, credentialRefusal).catch(
+          async (err: unknown) => {
+            // The ledger takes no more rows, so the tool does not start. If it takes one more, the allow says so.
+            await recordHaltedAfterAllow(profile, ref, forwarded, principal);
+            throw err;
+          },
+        );
         if (!started) {
           return { kind: "done", result: denied("in-flight-unwritable", ref) };
         }

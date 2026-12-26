@@ -74,6 +74,6 @@ export async function runMemoryRehead(
     stderr.write(`memory-rehead-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
     return 1;
   } finally {
-    ledger.close();
+    await ledger.close();
   }
 }
