@@ -3410,7 +3410,10 @@ instead of listing it as notApplicable. FileLedger also appends each
 decision/effect line to `evidence-copy/` and writes `heartbeat.json`
 (`alive` + last row n). `verax doctor` is the speaker: a stale
 heartbeat is `heartbeat` / silent; a copy that is short, corrupt or, since
-0.14.0, says something else is `evidence-copy`. The panel is a session UI and is not
+0.14.0, says something else is `evidence-copy`. Beside a running body doctor reads
+the pieces before the copy and the index and once more after them, and looks again
+for up to two seconds, so a row that is being written is not named (up to 0.13.1 it
+could be, as a source that is shorter than its copy). The panel is a session UI and is not
 watching this.
 A body that ended between a row and its copy leaves the copy short. Since
 0.14.0 the lines that a copy lacks are added when the ledger is opened again, and

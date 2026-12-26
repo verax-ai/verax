@@ -566,9 +566,10 @@ describe("a disk that refuses what follows a row", () => {
     await w.sound();
   });
 
-  for (const [when, max, at, garbage] of [
-    ["an old copy cannot be written", 2, /evidence-copy.decisions\.jsonl$/, ""],
-    ["lines that are no rows are put aside", 100, /evidence-copy.decisions\.jsonl\.torn$/, "no row\n"],
+  for (const [when, max, at, how, garbage] of [
+    ["an old copy is read", 2, /evidence-copy.decisions\.jsonl$/, "r", ""],
+    ["an old copy cannot be written", 2, /evidence-copy.decisions\.jsonl$/, "r+", ""],
+    ["lines that are no rows are put aside", 100, /evidence-copy.decisions\.jsonl\.torn$/, "", "no row\n"],
   ] as const) {
     it(`does not open when the lock becomes another's while ${when}, and leaves the copy as it is`, async () => {
       const before = world(max);
@@ -580,9 +581,9 @@ describe("a disk that refuses what follows a row", () => {
       const lock = join(before.dir, "ledger.lock");
       const { openSync } = fs;
       fs.openSync = ((path: string, flags: string, mode?: number) => {
-        if (flags !== "a" && at.test(path)) {
+        if (at.test(path) && (how === "" || flags === how)) {
           writeFileSync(lock, JSON.stringify({ ...(JSON.parse(readFileSync(lock, "utf8")) as object), token: "another" }));
-          if (garbage === "") throw eio();
+          if (how === "r+") throw eio();
         }
         return openSync(path, flags, mode);
       }) as typeof fs.openSync;

@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
-import fs, { existsSync, mkdtempSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -285,6 +285,146 @@ describe("evidence copy and heartbeat", () => {
     it("is not written to when nothing is missing", async () => {
       const same = await reopened((copy) => copy);
       assert.deepEqual(same, { level: "ok", whole: [true, true], asLeft: [true, true], said: [] });
+    });
+  });
+
+  describe("beside a body at work", () => {
+    type Frame = Map<string, string>;
+    const steps = ["writeSync", "writeFileSync", "appendFileSync", "renameSync", "truncateSync", "ftruncateSync", "unlinkSync", "mkdirSync"] as const;
+    const real = { readFileSync, ...Object.fromEntries(steps.map((name) => [name, fs[name]])) } as Pick<typeof fs, "readFileSync" | (typeof steps)[number]>;
+    const restore = (): void => {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    };
+
+    /** The files of a ledger after every step on the disk that it takes, and after every whole call. */
+    async function frames(refs: readonly string[], pieceMaxRows: number): Promise<{ steps: Frame[]; calls: Frame[] }> {
+      const dir = mkdtempSync(join(tmpdir(), "verax-doctor-frames-"));
+      const seen: Frame[] = [];
+      const calls: Frame[] = [];
+      const look = (): void => {
+        const frame: Frame = new Map();
+        for (const one of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+          if (one.isFile()) frame.set(join(one.parentPath, one.name).slice(dir.length + 1), real.readFileSync(join(one.parentPath, one.name), "utf8"));
+        }
+        // Another process holds it: this one is doctor.
+        if (frame.has("ledger.lock")) frame.set("ledger.lock", JSON.stringify({ pid: process.ppid, startedAt: 1 }));
+        seen.push(frame);
+      };
+      const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows });
+      try {
+        await putOn(ledger, "before");
+        for (const name of steps) {
+          Object.assign(fs, { [name]: (...all: unknown[]) => {
+            const done = (real[name] as (...all: unknown[]) => unknown)(...all);
+            look();
+            return done;
+          } });
+        }
+        syncBuiltinESMExports();
+        for (const ref of refs) {
+          await putOn(ledger, ref);
+          calls.push(seen.at(-1)!);
+        }
+      } finally {
+        restore();
+        ledger.close();
+      }
+      return { steps: seen, calls };
+    }
+    // Two pieces, and the change from one to the other.
+    const twoPieces = () => frames(["one", "two", "three", "four"], 3);
+
+    /** Doctor, started at one of the frames: with every file that it reads the body goes on by one. */
+    function doctorFrom(all: readonly Frame[], start: number, broken: (path: string, text: string) => string = (_, text) => text) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-doctor-at-work-"));
+      let at = start;
+      let looks = 0;
+      const lay = (frame: Frame, before: Frame): void => {
+        for (const path of before.keys()) if (!frame.has(path)) real.unlinkSync(join(dir, path));
+        for (const [path, text] of frame) {
+          if (before.get(path) === text) continue;
+          real.mkdirSync(dirname(join(dir, path)), { recursive: true });
+          real.writeFileSync(join(dir, path), broken(path, text));
+        }
+      };
+      lay(all[at]!, new Map());
+      fs.readFileSync = ((path: string, how: BufferEncoding) => {
+        try {
+          return real.readFileSync(path, how);
+        } finally {
+          if (path === join(dir, "index.jsonl")) looks += 1;
+          if (`${path}`.startsWith(dir) && at + 1 < all.length) lay(all[at + 1]!, all[at++]!);
+        }
+      }) as typeof fs.readFileSync;
+      syncBuiltinESMExports();
+      try {
+        const checks = runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]).filter(({ id }) => ["ledger-manifest", "ledger-index", "evidence-copy", "heartbeat"].includes(id));
+        return { checks, looks };
+      } finally {
+        restore();
+      }
+    }
+
+    it("a row that is being written is no fault, whenever doctor looks", async () => {
+      const { steps: all } = await twoPieces();
+      assert.ok(all.length > 40, `${all.length} steps`);
+      const needed: number[] = [];
+      for (let start = 0; start < all.length; start += 1) {
+        const { checks, looks } = doctorFrom(all, start);
+        assert.deepEqual(checks.map(({ id, level }) => [id, level]), [["ledger-index", "ok"], ["heartbeat", "ok"], ["evidence-copy", "ok"]], `from step ${start} of ${all.length}`);
+        needed.push(looks);
+      }
+      assert.ok(Math.max(...needed) <= 3, `looks needed: ${needed.join(" ")}`);
+    });
+
+    it("one look is enough when whole rows come between any two reads", async () => {
+      // A body that never rests leaves no quiet moment to wait for.
+      const { calls } = await frames(Array.from({ length: 24 }, (_, n) => `row-${n}`), 50);
+      for (let start = 0; start < 6; start += 1) {
+        const { checks, looks } = doctorFrom(calls, start);
+        assert.deepEqual([...checks.map(({ level }) => level), looks], ["ok", "ok", "ok", 1], JSON.stringify(checks));
+      }
+    });
+
+    for (const [what, file, broken, id, said] of [
+      ["a copy that lacks a line", "evidence-copy/decisions.jsonl", (text: string) => text.slice(text.indexOf("\n") + 1), "evidence-copy", /evidence copy is stale on piece legacy: it has 2 of 3 decision line/],
+      ["a copy with another row", "evidence-copy/decisions.jsonl", (text: string) => text.replace('"allow"', '"deny"'), "evidence-copy", /piece legacy has as many decision lines as its source, and they do not say the same/],
+      ["a piece that lacks a line", "decisions.jsonl", (text: string) => text.slice(text.indexOf("\n") + 1), "evidence-copy", /source is shorter than its evidence copy on piece legacy/],
+      ["an index that lacks a line", "index.jsonl", (text: string) => text.slice(text.indexOf("\n") + 1), "ledger-index", /index names 4 of 5 decisions/],
+    ] as const) {
+      it(`${what} is told`, async () => {
+        const { steps: all } = await twoPieces();
+        const { checks } = doctorFrom(all, all.length - 12, (path, text) => (path.replaceAll("\\", "/") === file ? broken(text) : text));
+        const one = checks.find((check) => check.id === id);
+        assert.equal(one?.level, "fail", JSON.stringify(checks));
+        assert.match(one?.detail ?? "", said);
+      });
+    }
+
+    it("a file that cannot be read is told as that, and the other checks are made", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-doctor-unread-"));
+      await putOnce(dir, "unread");
+      for (const [file, id, said] of [
+        ["index.jsonl", "ledger-index", /index\.jsonl could not be read \(EACCES\)/],
+        ["decisions.jsonl", "evidence-copy", /source decisions\.jsonl on piece legacy could not be read \(EACCES\)/],
+        [join("evidence-copy", "effects.jsonl"), "evidence-copy", /evidence-copy piece legacy effects\.jsonl could not be read \(EACCES\)/],
+      ] as const) {
+        fs.readFileSync = ((path: string, how: BufferEncoding) => {
+          if (path === join(dir, file)) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          return real.readFileSync(path, how);
+        }) as typeof fs.readFileSync;
+        syncBuiltinESMExports();
+        try {
+          const checks = runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]);
+          const one = checks.find((check) => check.id === id);
+          assert.equal(one?.level, "fail", JSON.stringify(checks));
+          assert.match(one?.detail ?? "", said);
+          assert.equal(checks.find((check) => check.id === "heartbeat")?.level, "ok");
+        } finally {
+          restore();
+        }
+      }
     });
   });
 
