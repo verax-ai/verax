@@ -89,6 +89,104 @@ describe("a line that is added to a file", () => {
     assert.equal(readFileSync(path, "utf8"), `old\n${BLANK}\nother\n`);
   });
 
+  it("is not told as written when a line of another process stands in the middle of it, and that one is left alone", () => {
+    // Counted back from its end, the line would begin at an "o", or behind the "x" of the other process.
+    for (const [sync, other] of [[false, "other\n"], [true, "other\n"], [true, "x\nabcd\n"]] as const) {
+      const path = file("old\n");
+      // On Linux and macOS Node sends the rest of a short write itself, and answers with the whole length.
+      const inTwo = (real: Write): Write => (fd, bytes, offset, length, position) => {
+        if (typeof position === "number") return real(fd, bytes, offset, length, position);
+        real(fd, bytes, 0, 5);
+        another(path, other);
+        return 5 + real(fd, bytes, 5, bytes.length - 5);
+      };
+      assert.throws(() => disk(inTwo, () => appendLine(path, "a longer line", { sync })), { code: "ENOSPC" });
+      assert.equal(readFileSync(path, "utf8"), `old\na lon${other}ger line\n`);
+    }
+  });
+
+  it("is not told as written behind the half of a line that another process left meanwhile", () => {
+    const path = file("old\n");
+    const late = (real: Write): Write => (fd, bytes, offset, length, position) => {
+      if (typeof position !== "number") another(path, "hal");
+      return real(fd, bytes, offset, length, position);
+    };
+    assert.throws(() => disk(late, () => appendLine(path, "new")), { code: "ENOSPC" });
+    // The next line of anybody stands on a line of its own again.
+    assert.equal(readFileSync(path, "utf8"), "old\nhal\n\n\n\n");
+    assert.equal(appendLine(path, "new"), true);
+    assert.equal(readFileSync(path, "utf8"), "old\nhal\n\n\n\nnew\n");
+    // A line that brings its own line end stands alone behind such a half.
+    const torn = file("old\nha");
+    disk((real) => (fd, bytes, offset, length, position) => {
+      if (typeof position !== "number") another(torn, "l");
+      return real(fd, bytes, offset, length, position);
+    }, () => assert.equal(appendLine(torn, "new"), true));
+    assert.equal(readFileSync(torn, "utf8"), "old\nhal\nnew\n");
+  });
+
+  it("is written when other processes add lines before and behind it", () => {
+    const path = file("old\n");
+    const between = (real: Write): Write => (fd, bytes, offset, length, position) => {
+      another(path, "before\n");
+      const n = real(fd, bytes, offset, length, position);
+      another(path, "behind\n");
+      return n;
+    };
+    disk(between, () => assert.equal(appendLine(path, "new", { sync: true }), true));
+    assert.equal(readFileSync(path, "utf8"), "old\nbefore\nnew\nbehind\n");
+    // The first line of a file has nothing before it.
+    const first = file();
+    const behind = (real: Write): Write => (fd, bytes, offset, length, position) => {
+      const n = real(fd, bytes, offset, length, position);
+      another(first, "behind\n");
+      return n;
+    };
+    disk(behind, () => assert.equal(appendLine(first, "new"), true));
+    assert.equal(readFileSync(first, "utf8"), "new\nbehind\n");
+  });
+
+  it("is taken back when it is not safe on the disk, also when others added lines before and behind it", () => {
+    const real = fs.fsyncSync;
+    const path = file("old\n");
+    const between = (write: Write): Write => (fd, bytes, offset, length, position) => {
+      if (typeof position === "number") return write(fd, bytes, offset, length, position);
+      another(path, "before\n");
+      const n = write(fd, bytes, offset, length, position);
+      another(path, "behind\n");
+      return n;
+    };
+    fs.fsyncSync = () => {
+      another(path, "last\n");
+      throw Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
+    };
+    try {
+      disk(between, () => assert.throws(() => appendLine(path, "new", { sync: true }), { code: "EIO" }));
+    } finally {
+      fs.fsyncSync = real;
+      syncBuiltinESMExports();
+    }
+    assert.equal(readFileSync(path, "utf8"), "old\nbefore\n\n\n\n\nbehind\nlast\n");
+  });
+
+  it("is on the disk when only the close fails after a sync, and in doubt when nothing was synced", () => {
+    const real = fs.closeSync;
+    const path = file("old\n");
+    fs.closeSync = (fd) => {
+      real(fd);
+      throw Object.assign(new Error("EIO: i/o error, close"), { code: "EIO" });
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.equal(appendLine(path, "new", { sync: true }), true);
+      assert.throws(() => appendLine(path, "more"), { code: "EIO" });
+    } finally {
+      fs.closeSync = real;
+      syncBuiltinESMExports();
+    }
+    assert.equal(readFileSync(path, "utf8"), "old\nnew\nmore\n");
+  });
+
   it("is safe before the call comes back when that is asked for", () => {
     const path = file("old\n");
     const real = fs.fsyncSync;
