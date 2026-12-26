@@ -125,7 +125,7 @@ export function recordBodyStart(
     const sig = sign(START_ROW_SIGN_ALG, startSigningBytes(unsigned), createPrivateKey(signer.privateKeyPem)).toString("base64");
     row = { ...unsigned, sig };
   }
-  appendLine(path, JSON.stringify(row));
+  appendLine(path, JSON.stringify(row), { exact: true });
 }
 
 export function startHeartbeat(ledger: FileLedger): () => void {

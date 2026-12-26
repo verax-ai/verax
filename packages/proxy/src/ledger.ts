@@ -1469,7 +1469,7 @@ export class FileLedger implements Ledger {
     if (this.effectRefs.has(ref)) return;
     const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
-    appendLine(indexPath(this.dir), canonical(line));
+    appendLine(indexPath(this.dir), canonical(line), { exact: true });
     this.effectRefs.add(ref);
   }
 

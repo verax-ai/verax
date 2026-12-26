@@ -628,7 +628,7 @@ function signWindowCheckpoint(
     (row) => decisionRecordHash(row),
   );
   const signed = witnessSigners.signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
-  appendLine(checkpointsPath(stateDir), JSON.stringify(signed), { sync: true, mode: 0o666 });
+  appendLine(checkpointsPath(stateDir), JSON.stringify(signed), { exact: true, sync: true, mode: 0o666 });
   appendStatus(stateDir, {
     atMs: Date.now(),
     result: "checkpoint",

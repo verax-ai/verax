@@ -146,5 +146,5 @@ export function readAnchors(
 
 export function appendAnchor(dir: string, row: AnchorRow): void {
   // An operator's command writes here too, and the body reads what it wrote.
-  appendLine(anchorsPath(dir), JSON.stringify(row), { mode: 0o666 });
+  appendLine(anchorsPath(dir), JSON.stringify(row), { exact: true, mode: 0o666 });
 }

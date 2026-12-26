@@ -63,7 +63,7 @@ export async function messageSend(
   const line = JSON.stringify(row);
   return withMessageQuotaLock(dir, async () => {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!appendLine(file, line, { most: messageQuotaBytes() })) {
+    if (!appendLine(file, line, { exact: true, most: messageQuotaBytes() })) {
       return {
         content: [{ type: "text", text: JSON.stringify({ error: "message-quota" }) }],
         isError: true,

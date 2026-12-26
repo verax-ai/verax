@@ -1,7 +1,7 @@
 /**
  * Beside its ledger the body keeps files of lines: who halted it, what an operator approved, what the witness signed.
  * Behind half a line and in a file that another program has open, a line still goes in whole. Of one that the disk
- * takes only a part of, nothing stays.
+ * takes only a part of, nothing stays where `verax verify` or a program that takes the messages would stumble over it.
  */
 import assert from "node:assert/strict";
 import fs, { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -34,16 +34,16 @@ function stateDir(): string {
 
 const who: Principal = { brain: "brain-1", scopes: new Set() };
 const anchor = { v: 1, checkpointHash: "ab", service: "s", route: "register", entryHash: "cd", leafIndex: 0, treeSize: 1, receiptB64: "", atMs: 1 } as const;
-const SITES: [what: string, file: string, mode: number, add: (dir: string) => unknown][] = [
-  ["a halt", "halt-history.jsonl", 0o600, (dir) => haltBody(dir, "op", "cli")],
-  ["a halt for a canary", "halt-history.jsonl", 0o600, (dir) => haltForCanary(dir, 1)],
-  ["an approval", "approval-commands.jsonl", 0o600, (dir) => enqueueApprovalCommand(dir, { ref: "r-1", approverId: "op", atMs: 1 })],
-  ["a taint clear", "taint-clear.jsonl", 0o600, (dir) => appendTaintClearLine(dir, { session: "s-1", by: "op", atMs: 1 })],
-  ["an anchor", "checkpoint-anchors.jsonl", 0o666, (dir) => appendAnchor(dir, anchor)],
-  ["a start", "starts.jsonl", 0o600, (dir) => recordBodyStart(dir, 1)],
-  ["a delivered alarm", "alarm-history.jsonl", 0o600, (dir) => markAlarmDelivered(dir, { payload: { eventId: "e1" }, sig: "s" })],
-  ["a message", join("tenants", tenantKey(who), "outbox.jsonl"), 0o600, (dir) => messageSend({ name: "message.send", arguments: { to: "a@b.example", text: "hi" } }, dir, "r-1", who)],
-  ["an unlock", "unlocks.jsonl", 0o666, (dir) => {
+const SITES: [what: string, file: string, mode: number, half: "kept" | "taken back", add: (dir: string) => unknown][] = [
+  ["a halt", "halt-history.jsonl", 0o600, "kept", (dir) => haltBody(dir, "op", "cli")],
+  ["a halt for a canary", "halt-history.jsonl", 0o600, "kept", (dir) => haltForCanary(dir, 1)],
+  ["an approval", "approval-commands.jsonl", 0o600, "kept", (dir) => enqueueApprovalCommand(dir, { ref: "r-1", approverId: "op", atMs: 1 })],
+  ["a taint clear", "taint-clear.jsonl", 0o600, "kept", (dir) => appendTaintClearLine(dir, { session: "s-1", by: "op", atMs: 1 })],
+  ["an anchor", "checkpoint-anchors.jsonl", 0o666, "taken back", (dir) => appendAnchor(dir, anchor)],
+  ["a start", "starts.jsonl", 0o600, "taken back", (dir) => recordBodyStart(dir, 1)],
+  ["a delivered alarm", "alarm-history.jsonl", 0o600, "kept", (dir) => markAlarmDelivered(dir, { payload: { eventId: "e1" }, sig: "s" })],
+  ["a message", join("tenants", tenantKey(who), "outbox.jsonl"), 0o600, "taken back", (dir) => messageSend({ name: "message.send", arguments: { to: "a@b.example", text: "hi" } }, dir, "r-1", who)],
+  ["an unlock", "unlocks.jsonl", 0o666, "kept", (dir) => {
     writeFileSync(join(dir, "ledger.lock"), JSON.stringify({ pid: 999_999_999, startedAt: 1 }));
     assert.equal(runUnlock(dir, () => undefined), 0);
   }],
@@ -97,7 +97,7 @@ async function modesOf(run: () => unknown): Promise<Map<string, number>> {
 }
 
 const HALF = '{"half":';
-for (const [what, name, mode, add] of SITES) {
+for (const [what, name, mode, half, add] of SITES) {
   describe(`the line of ${what}`, () => {
     const place = (before?: string): [dir: string, file: string] => {
       const dir = stateDir();
@@ -122,11 +122,12 @@ for (const [what, name, mode, add] of SITES) {
       whole(rest);
     });
 
-    it("leaves nothing of itself when the disk takes only a part, and the call fails", async () => {
+    it(`fails when the disk takes only a part, which is ${half}`, async () => {
       const [dir, file] = place();
       await assert.rejects(inPieces(async () => add(dir)));
-      assert.ok(lines(file).length > 1);
-      assert.equal(lines(file).join(""), "");
+      const now = readFileSync(file, "utf8");
+      if (half === "kept") assert.match(now, /^\{"[^\n]{3}$/);
+      else assert.equal(now, "\n".repeat(5));
     });
 
     it("goes into a new file that the same accounts can read as up to 0.13.1", async () => {
