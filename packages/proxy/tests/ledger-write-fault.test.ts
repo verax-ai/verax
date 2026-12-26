@@ -304,7 +304,7 @@ describe("a disk that fails under the ledger", () => {
     }
   });
 
-  for (const file of ["inputs.jsonl", "index.jsonl", "approvals.jsonl"]) {
+  for (const file of ["inputs.jsonl", "approvals.jsonl"]) {
     for (const stuck of [false, true]) {
       it(`${stuck ? "takes no new call behind" : "takes out"} half a line of ${file}${stuck ? " that it could not take out" : ""}`, async () => {
         const { dir, ledger } = open();
@@ -316,9 +316,7 @@ describe("a disk that fails under the ledger", () => {
         };
         await add("r-0");
         failNext(file, FAULTS["half a line, and only the count says so"]!, stuck);
-        // An index line follows its record, which is safe by then. It is written again before the next one.
-        if (file === "index.jsonl") await add("r-1");
-        else await assert.rejects(add("r-1"), { code: "ENOSPC", message: /^ledger-short-write:/ });
+        await assert.rejects(add("r-1"), { code: "ENOSPC", message: /^ledger-short-write:/ });
         ledgerFs.open = realOpen;
         const whole = () => readFileSync(path, "utf8").endsWith("\n");
         assert.deepEqual([ledger.unsettled, whole()], [stuck, !stuck]);

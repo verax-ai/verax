@@ -2120,7 +2120,8 @@ What the ledger writes after a row that is safe is a row's line in
 `evidence-copy/`, the heartbeat, its index line and the close of a full piece.
 The row is recorded whatever becomes of these, so an append does not fail for
 them. What could not be written is tried again, in order, before the next
-decision and before a tool starts. While that fails, no new call is recorded and
+decision and before a tool starts. When the disk took a part of a line of the
+copy or the index, the rest is added then. While that fails, no new call is recorded and
 no tool runs, and a call whose allow was recorded by then gets the signed row
 that says it did not run (`<tool>:halted`), if the disk takes that one. In 0.13.1
 one such write that failed left the allow without an effect row, that of a call or
@@ -3341,11 +3342,12 @@ decision/effect line to `evidence-copy/` and writes `heartbeat.json`
 heartbeat is `heartbeat` / silent; a short or corrupt copy is
 `evidence-copy`. The panel is a session UI and is not watching this.
 A body that ended between a row and its copy leaves the copy short. Since
-0.14.0 the lines that the copy of the open piece lacks are added when the
+0.14.0 the lines that a copy lacks are added when the
 ledger is opened again, and stderr says so. A last line of the copy that was never
 finished goes to `<file>.torn` beside it first. That is done only when the copy is
-the beginning of the piece's file. Any other copy is left as it is, for
-`verax doctor` to name. One with a gap, which a failed write could leave up to
+the beginning of the piece's file, and for a closed piece only when that file has
+as many lines as the piece was closed with and the copy is still there. Any other
+copy is left as it is, for `verax doctor` to name. One with a gap, which a failed write could leave up to
 0.13.1, holds nothing that its source lacks: with the body stopped and
 `verax verify` at `VERIFIED`, copy the piece's file over it. One that is
 longer than its source, or holds a line that the source does not, is evidence.

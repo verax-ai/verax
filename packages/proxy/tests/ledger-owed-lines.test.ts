@@ -5,7 +5,7 @@
 // and `verify` named it for good. The row of a call that ran is owed the same
 // way: the tool cannot be made not to have run.
 import assert from "node:assert/strict";
-import fs, { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,6 +129,20 @@ function world(pieceMaxRows = 100, inner?: () => unknown, pieceMaxBytes?: number
   };
 }
 
+/** Half of the line reaches the file, and from then on nothing can be cut in it. */
+function half(fh: Handle): void {
+  const write = fh.write.bind(fh) as (text: string) => Promise<unknown>;
+  fh.write = (async (line: string) => {
+    await write(line.slice(0, line.length / 2));
+    const open = ledgerFs.open;
+    ledgerFs.open = (async (file: string, flags: string) => {
+      if (flags === "r+") throw eio();
+      return open(file, flags);
+    }) as typeof realOpen;
+    throw eio();
+  }) as unknown as Handle["write"];
+}
+
 const EFFECTS = /\/verax-owed-[^/]+\/effects\.jsonl$/;
 
 const AFTER_THE_ROW = {
@@ -211,48 +225,47 @@ describe("a disk that refuses what follows a row", () => {
     await w.ledger.close();
   });
 
-  it("takes half a line out of the copy again", async () => {
-    const w = world();
-    const fault = failing(AFTER_THE_ROW["its line in the copy"], 1, (fh) => {
-      const write = fh.write.bind(fh) as (text: string) => Promise<unknown>;
-      fh.write = (async (line: string) => {
-        await write(line.slice(0, line.length / 2));
-        throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
-      }) as unknown as Handle["write"];
-    });
-    assert.equal(await w.get("first"), "done");
-    assert.equal(fault.met, 1);
-    await w.sound();
-  });
-
   for (const what of ["its line in the copy", "its index line"] as const) {
-    it(`takes no new call behind half of ${what} that it cannot take out, and the allow says it did not run`, async () => {
+    const file = { "its line in the copy": "evidence-copy/decisions.jsonl", "its index line": "index.jsonl" }[what];
+    /** The refs that whole lines of the file name. */
+    const refs = (text: string): string[] =>
+      text.trimEnd().split("\n").map((line) => JSON.parse(line) as { ref?: string; kind?: string; claims?: { ref: string } }).filter((row) => row.kind !== "effect").map((row) => row.claims?.ref ?? row.ref!);
+
+    it(`adds the rest of ${what} when the disk took half of it, and has to cut nothing for that`, async () => {
+      const w = world();
+      await w.get("first");
+      const fault = failing(AFTER_THE_ROW[what], 1, half);
+      assert.equal(await w.get("second"), "done");
+      assert.deepEqual([fault.met, w.ledger.unsettled, refs(w.rows(file))], [1, false, ["first", "second"]]);
+      await w.sound();
+    });
+
+    it(`adds the rest of ${what} when only the count tells of a full disk`, async () => {
+      const w = world();
+      await w.get("first");
+      const fault = failing(AFTER_THE_ROW[what], 1, (fh) => {
+        const write = fh.write.bind(fh) as (part: Buffer) => Promise<unknown>;
+        fh.write = (async (part: Buffer) => write(part.subarray(0, 10))) as unknown as Handle["write"];
+      });
+      assert.equal(await w.get("second"), "done");
+      assert.deepEqual([fault.met, refs(w.rows(file))], [1, ["first", "second"]]);
+      await w.sound();
+    });
+
+    it(`writes ${what} whole when the file with half of it was taken away`, async () => {
       const w = world();
       await w.get("first");
       failing(AFTER_THE_ROW[what], 1, (fh) => {
-        const write = fh.write.bind(fh) as (text: string) => Promise<unknown>;
-        fh.write = (async (line: string) => {
-          await write(line.slice(0, line.length / 2));
-          const open = ledgerFs.open;
-          ledgerFs.open = (async (file: string, flags: string) => {
-            if (flags === "r+") throw eio();
-            return open(file, flags);
-          }) as typeof realOpen;
-          throw eio();
-        }) as unknown as Handle["write"];
+        half(fh);
+        const close = fh.close.bind(fh);
+        fh.close = async () => {
+          await close();
+          unlinkSync(join(w.dir, file));
+        };
       });
-      await assert.rejects(w.get("second"), /ledger-unsettled/);
-      assert.deepEqual([w.ran, await w.effectOf("second"), w.ledger.unsettled], [["first"], ["memory.get:halted"], true]);
-      const before = [w.rows("decisions.jsonl"), w.rows("inputs.jsonl")];
-      await assert.rejects(w.get("third"), /ledger-unsettled/);
-      assert.deepEqual([w.rows("decisions.jsonl"), w.rows("inputs.jsonl")], before);
-      healed();
+      assert.equal(await w.get("second"), "done");
+      assert.deepEqual(refs(w.rows(file)), ["second"]);
       await w.ledger.close();
-      const again = new FileLedger(w.dir, { recordSigner: RECORD_SIGNER });
-      assert.equal(again.unsettled, false);
-      await again.close();
-      const { ok, problems } = await verifyLedger(w.dir, { boundaryAllowanceMs: 0 });
-      assert.deepEqual([ok, problems], [true, []]);
     });
   }
 
@@ -271,6 +284,53 @@ describe("a disk that refuses what follows a row", () => {
     assert.equal(await w.get("third"), "done");
     assert.equal(w.ledger.counts()!.pieces, 2);
     await w.sound();
+  });
+});
+
+describe("a full piece that closes late", () => {
+  /** The next row fills the piece, and what a close needs is refused until `healed`. */
+  async function full() {
+    const w = world(2);
+    assert.equal(await w.get("first"), "done");
+    ledgerFs.open = (async (file: string, flags: string) => {
+      if (flags === "r+") throw eio();
+      return realOpen(file, flags);
+    }) as typeof realOpen;
+    return w;
+  }
+
+  it("gets the rest of a line that its copy has half of", async () => {
+    const w = await full();
+    const refused = ledgerFs.open;
+    // The row of the call that was not let through lands in the full piece. Then the piece closes, and the copy of that row follows.
+    ledgerFs.open = (async (file: string, flags: string) => {
+      const fh = await refused(file, flags);
+      if (flags === "a" && EFFECTS.test(file.replaceAll("\\", "/"))) {
+        healed();
+        failing(/\/evidence-copy\/effects\.jsonl$/, 1, half);
+      }
+      return fh;
+    }) as typeof realOpen;
+    await assert.rejects(w.get("second"), /EIO/);
+    assert.equal(w.ledger.counts()!.pieces, 2);
+    assert.equal(await w.get("third"), "done");
+    await w.sound();
+  });
+
+  it("stays open while half a row stands in one of its files", async () => {
+    const w = await full();
+    const refused = ledgerFs.open;
+    ledgerFs.open = (async (file: string, flags: string) => {
+      const fh = await refused(file, flags);
+      if (flags === "a" && EFFECTS.test(file.replaceAll("\\", "/"))) half(fh);
+      return fh;
+    }) as typeof realOpen;
+    await assert.rejects(w.get("second"));
+    assert.equal(w.ledger.unsettled, true);
+    healed();
+    await w.ledger.close();
+    assert.equal(readLedgerManifest(w.dir), null);
+    assert.ok(!w.rows("effects.jsonl").endsWith("\n"));
   });
 });
 

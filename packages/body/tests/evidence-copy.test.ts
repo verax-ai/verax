@@ -212,6 +212,33 @@ describe("evidence copy and heartbeat", () => {
       assert.deepEqual([whole, asLeft], [[false, true], [true, false]]);
     });
 
+    it("gets them also when its piece is closed, unless the file has not the rows that it was closed with", async () => {
+      const same = (text: string) => text;
+      const cut = (text: string) => text.slice(0, text.lastIndexOf("\n", text.length - 2) + 1);
+      for (const [change, source, whole] of [
+        [cut, same, true],
+        [(text: string) => text.slice(0, text.length - 40), same, true],
+        [cut, (text: string) => `${text}${text.split("\n")[0]}\n`, false],
+        [() => null, same, false],
+      ] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "verax-copy-closed-"));
+        const opts = { recordSigner: testKeys(), pieceMaxRows: 2 };
+        const ledger = new FileLedger(dir, opts);
+        for (const ref of ["c1", "c2", "c3"]) await putOn(ledger, ref);
+        await ledger.close();
+        const { decisions, effects, copyDecisions, copyEffects } = listPieceFiles(dir)[0]!;
+        const left = [copyDecisions, copyEffects].map((path) => {
+          const text = change(readFileSync(path, "utf8"));
+          if (text === null) unlinkSync(path);
+          else writeFileSync(path, text);
+          return text;
+        });
+        for (const path of [decisions, effects]) writeFileSync(path, source(readFileSync(path, "utf8")));
+        await new FileLedger(dir, opts).close();
+        assert.deepEqual([copyDecisions, copyEffects].map(read), whole ? [decisions, effects].map(read) : left, `${change} ${source}`);
+      }
+    });
+
     it("is not written to when nothing is missing", async () => {
       const same = await reopened((copy) => copy);
       assert.deepEqual(same, { level: "ok", whole: [true, true], asLeft: [true, true], said: [] });

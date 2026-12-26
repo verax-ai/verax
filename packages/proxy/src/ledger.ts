@@ -364,20 +364,28 @@ export function settleTail(path: string, owned: () => void, keep?: "keep"): void
  * Adds to the evidence copy of a file the lines it lacks. A process that ended between a line and its copy left it
  * short, and no later line fills the gap. A copy that is not the beginning of the file is left for `verax doctor` to name.
  *
- * `owned` throws when the lock is another's by now. It is asked before the copy is written.
+ * `owned` throws when the lock is another's by now. It is asked before the copy is written. A closed piece has `rows`
+ * lines, and a file with another number of them is not copied. The copy of one is gone when somebody took it away.
  */
-function mendCopy(path: string, copy: string, owned: () => void): void {
-  const had = statSync(copy, { throwIfNoEntry: false })?.size ?? 0;
-  if (had >= (statSync(path, { throwIfNoEntry: false })?.size ?? 0)) return;
+function mendCopy(path: string, copy: string, owned: () => void, rows?: number): void {
+  const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+  const short = (): boolean => (statSync(copy, { throwIfNoEntry: false })?.size ?? (rows === undefined ? 0 : size)) < size;
+  if (!short()) return;
+  settleTail(copy, owned, "keep");
+  if (!short()) return;
   const whole = readFileSync(path);
+  if (rows !== undefined && linesIn(whole) !== rows) return;
+  const had = statSync(copy, { throwIfNoEntry: false })?.size ?? 0;
   if (had > 0 && !readFileSync(copy).equals(whole.subarray(0, had))) return;
   const lacked = whole.subarray(had);
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
   appendBytes(copy, lacked);
-  const lines = lacked.reduce((n, byte) => n + Number(byte === 0x0a), 0);
+  const lines = linesIn(lacked);
   process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
 }
+
+const linesIn = (bytes: Buffer): number => bytes.reduce((n, byte) => n + Number(byte === 0x0a), 0);
 
 function keepTorn(path: string, tail: Buffer): void {
   // The bytes are whatever stood in the file: never into a file that a link of this name points to. Windows has no
@@ -473,9 +481,12 @@ export type AppendOpts = {
   begins?: (at: number) => void;
   /** Throws when the file is no longer this writer's to cut. */
   owned?: (() => void) | undefined;
-  /** Without fsync. For the ref index only: it is derived from the pieces, and the decision's own fsync stays the one per append. */
-  unsynced?: true;
 };
+
+/** A full disk can take a part of a line and report no fault but the count. */
+function requireTaken(bytesWritten: number, of: number): void {
+  if (bytesWritten !== of) throw Object.assign(new Error(`ledger-short-write:${bytesWritten}/${of}`), { code: "ENOSPC" });
+}
 
 /**
  * One line at the end of a log: safe on the disk, or not in the file. A full
@@ -495,12 +506,8 @@ export async function appendDurable(path: string, line: string, opts: AppendOpts
     const end = size + Buffer.byteLength(line);
     opts.begins?.(size);
     try {
-      const { bytesWritten } = await fh.write(line);
-      // A full disk can take a part of a line and report no fault but the count.
-      if (bytesWritten !== end - size) {
-        throw Object.assign(new Error(`ledger-short-write:${bytesWritten}/${end - size}`), { code: "ENOSPC" });
-      }
-      if (!opts.unsynced) await fh.sync();
+      requireTaken((await fh.write(line)).bytesWritten, end - size);
+      await fh.sync();
     } catch (err) {
       if (!(await takeBack(path, size, end, opts.owned))) unsettledFiles.add(path);
       throw err;
@@ -1358,6 +1365,12 @@ export class FileLedger implements Ledger {
     // Decisions that could not be read are not copied: doctor names the file first.
     if (this.countsReadable) mendCopy(this.decisionsPath, this.copyDecisionsPath, owned);
     mendCopy(this.effectsPath, this.copyEffectsPath, owned);
+    // A piece can close before the copy of its last row is written.
+    for (const { id, closed, decisions, effects, n, effectN } of this.pieces) {
+      if (!closed) continue;
+      mendCopy(this.pieceFile(decisions), this.pieceFile(copyRel(id, "decisions.jsonl")), owned, n);
+      mendCopy(this.pieceFile(effects), this.pieceFile(copyRel(id, "effects.jsonl")), owned, effectN);
+    }
     this.activeEffectN = activeEffects.length;
     const closedEffects = this.pieces.filter((p) => p.closed).reduce((s, p) => s + p.effectN, 0);
     this.effectCount = closedEffects + activeEffects.length;
@@ -1592,9 +1605,27 @@ export class FileLedger implements Ledger {
     return { line, text: lineOf(line), ...(recentKey !== undefined ? { recentKey } : {}) };
   }
 
-  private async writeIndexLine(text: string): Promise<void> {
-    this.assertOwned();
-    await appendDurable(indexPath(this.dir), text, { unsynced: true, owned: () => this.assertLockHeld() });
+  /**
+   * Adds a line to a file that is made from the others: the copy, or the index. It is not synced, for a start makes up
+   * what such a file lacks. When the disk took a part of the line, the next try adds the rest. Nothing has to be cut then.
+   */
+  private adds(path: string, text: string): Step {
+    const line = Buffer.from(text);
+    let from = Infinity;
+    return async () => {
+      this.assertOwned();
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      const fh = await laterWhenLetGo(() => ledgerFs.open(path, "a"));
+      try {
+        const { size } = statSync(path);
+        // The first try, or somebody changed the file since the last one: the line is written whole.
+        if (size < from || size > from + line.length) from = size;
+        const rest = line.subarray(size - from);
+        requireTaken((await fh.write(rest)).bytesWritten, rest.length);
+      } finally {
+        await fh.close().catch(() => undefined);
+      }
+    };
   }
 
   private noteActiveStamp(ts: number): void {
@@ -1619,10 +1650,10 @@ export class FileLedger implements Ledger {
    * that was running can still land its effect when that file is a sound one.
    */
   get unsettled(): boolean {
-    return [...this.logs(), indexPath(this.dir), this.copyDecisionsPath, this.copyEffectsPath].some((path) => unsettledFiles.has(path));
+    return this.logs().some(isUnsettled);
   }
 
-  /** The files this ledger adds lines to, without the index and the copy. */
+  /** The files this ledger adds lines to, without the index and the copy, which are made from them. */
   private logs(): string[] {
     return [this.decisionsPath, this.effectsPath, this.inputsPath, join(this.dir, "approvals.jsonl")];
   }
@@ -1734,6 +1765,8 @@ export class FileLedger implements Ledger {
   private async closeActivePiece(): Promise<void> {
     this.assertOwned();
     const closing = this.activePiece();
+    // Opening the ledger settles the files of the open piece only.
+    for (const path of [this.decisionsPath, this.effectsPath, this.inputsPath]) requireSettled(path);
     await this.fsyncPath(this.decisionsPath);
     await this.fsyncPath(this.effectsPath);
     await this.fsyncPath(this.inputsPath);
@@ -2110,9 +2143,9 @@ export class FileLedger implements Ledger {
       }
     });
     await this.follow([
-      () => this.copyLine(this.copyDecisionsPath, line),
+      this.adds(this.copyDecisionsPath, line),
       () => this.pulseHeartbeat("row"),
-      () => (built ? this.writeIndexLine(built.text) : undefined),
+      ...(built ? [this.adds(indexPath(this.dir), built.text)] : []),
       () => this.maybeRotate(),
     ]);
     return { ref: own.ref, recordHash, profile };
@@ -2333,12 +2366,11 @@ export class FileLedger implements Ledger {
           this.owedEffects.delete(ref);
         }
       });
-      // Named now: a full piece whose close is owed closes before this line is written.
-      const copy = this.copyEffectsPath;
       return [
-        () => this.copyLine(copy, line),
+        // The path is taken now: a full piece whose close is owed closes before this line is written.
+        this.adds(this.copyEffectsPath, line),
         () => this.pulseHeartbeat("row"),
-        () => (indexLine ? this.writeIndexLine(lineOf(indexLine)) : undefined),
+        ...(indexLine ? [this.adds(indexPath(this.dir), lineOf(indexLine))] : []),
       ];
     };
     let then: Step[];
@@ -2426,12 +2458,6 @@ export class FileLedger implements Ledger {
   hasPrimaryEffect(ref: string): boolean {
     this.assertLoaded();
     return this.effectRefs.has(ref);
-  }
-
-  private async copyLine(copy: string, line: string): Promise<void> {
-    this.assertOwned();
-    mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
-    await appendDurable(copy, line, { unsynced: true, owned: () => this.assertLockHeld() });
   }
 
   /** A running body pulses even when no decision or effect is appended. */
