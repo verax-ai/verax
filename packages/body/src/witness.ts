@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, relative, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -39,7 +39,7 @@ import {
   type StatementIssuer,
 } from "./anchor-cli.ts";
 import { assertEd25519PublicKey, assertKeyPair, writeNewKeys } from "./keys.ts";
-import { lockHolderAlive, whenLetGo } from "@verax-ai/proxy";
+import { appendLine, lockHolderAlive, settleTail } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
 const WITNESS_CLASS = "same-org" as const;
@@ -401,8 +401,7 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
  */
 function appendStatus(stateDir: string, row: Record<string, unknown>): void {
   try {
-    const path = statusPath(stateDir);
-    whenLetGo(`append ${path}`, () => appendFileSync(path, `${JSON.stringify(row)}\n`, { encoding: "utf8" }), 25);
+    appendLine(statusPath(stateDir), JSON.stringify(row), { tries: 25 });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code ?? "unknown";
     process.stderr.write(`verax-witness: a note was not written to witness-status.jsonl: ${code}\n`);
@@ -633,7 +632,7 @@ function signWindowCheckpoint(
     (row) => decisionRecordHash(row),
   );
   const signed = witnessSigners.signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
-  appendFileSync(checkpointsPath(stateDir), `${JSON.stringify(signed)}\n`, { encoding: "utf8" });
+  appendLine(checkpointsPath(stateDir), JSON.stringify(signed));
   appendStatus(stateDir, {
     atMs: Date.now(),
     result: "checkpoint",
@@ -901,6 +900,9 @@ export async function startWitnessServer(stateDir: string): Promise<WitnessServe
       process.exit(64);
     }
   }
+  // No other witness runs, so a last line that is not whole will never be finished. Behind one no checkpoint is
+  // signed and none is anchored.
+  for (const path of [checkpointsPath(stateDir), anchorsPath(stateDir)]) settleTail(path, () => undefined, "keep");
   const token = randomBytes(16).toString("hex");
   const server = createServer((req, res) => {
     void (async () => {

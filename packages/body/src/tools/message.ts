@@ -1,7 +1,7 @@
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
+import { appendLine, laterWhenLetGo, tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
 import { messageQuotaBytes } from "../config.ts";
 
 /** One in-process chain per tenant directory. The body is one process per state dir. */
@@ -24,13 +24,10 @@ function tenantDir(stateDir: string, principal: Principal): string {
 
 export async function messageRead(_call: ToolCall, stateDir: string, principal: Principal): Promise<ToolResult> {
   const path = join(tenantDir(stateDir, principal), "inbox.jsonl");
-  let rows: unknown[] = [];
+  const rows: unknown[] = [];
   try {
-    const text = await readFile(path, "utf8");
-    rows = text
-      .split("\n")
-      .filter((line) => line !== "")
-      .map((line) => JSON.parse(line) as unknown);
+    const text = await laterWhenLetGo(() => readFile(path, "utf8"));
+    for (const [at, line] of text.split("\n").entries()) if (line !== "") rows.push(messageOf(line, at + 1));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
@@ -38,6 +35,15 @@ export async function messageRead(_call: ToolCall, stateDir: string, principal: 
     content: [{ type: "text", text: JSON.stringify(rows) }],
     isError: false,
   };
+}
+
+/** A line that is no JSON is named in its place. It keeps none of the other messages from being read. */
+function messageOf(line: string, at: number): unknown {
+  try {
+    return JSON.parse(line);
+  } catch {
+    return { error: "unreadable-line", line: at };
+  }
 }
 
 /** No-network stub: appends to the tenant outbox. Mail/WA reuse the same egress list. */
@@ -54,7 +60,7 @@ export async function messageSend(
   };
   const dir = tenantDir(stateDir, principal);
   const file = join(dir, "outbox.jsonl");
-  const payload = `${JSON.stringify(row)}\n`;
+  const line = JSON.stringify(row);
   return withMessageQuotaLock(dir, async () => {
     let used = 0;
     try {
@@ -62,14 +68,14 @@ export async function messageSend(
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
-    if (used + Buffer.byteLength(payload) > messageQuotaBytes()) {
+    if (used + Buffer.byteLength(line) + 1 > messageQuotaBytes()) {
       return {
         content: [{ type: "text", text: JSON.stringify({ error: "message-quota" }) }],
         isError: true,
       };
     }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    appendFileSync(file, payload, { encoding: "utf8", mode: 0o600 });
+    appendLine(file, line);
     return {
       content: [{ type: "text", text: JSON.stringify({ queued: true, ref }) }],
       isError: false,

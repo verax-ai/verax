@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { canonical } from "@cedulon/core";
 import {
+  appendLine,
   clearProcessHalted,
   isProcessHalted,
   ledgerLineVerdict,
@@ -125,14 +126,13 @@ function isSwitchPathBlocked(stateDir: string): boolean {
 function appendHistory(stateDir: string, event: HaltEvent): void {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   // Neither a link nor a second name of another file: root writes here too where it may not change its account.
-  const fd = openSync(join(stateDir, HISTORY), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
-  try {
-    if (process.platform !== "win32" && fstatSync(fd).nlink !== 1) throw new Error(`${HISTORY} has a second name`);
-    writeSync(fd, `${JSON.stringify(event)}\n`, null, "utf8");
-    fsyncSync(fd);
-  } finally {
+  const open = (path: string): number => {
+    const fd = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
+    if (process.platform === "win32" || fstatSync(fd).nlink === 1) return fd;
     closeSync(fd);
-  }
+    throw new Error(`${HISTORY} has a second name`);
+  };
+  appendLine(join(stateDir, HISTORY), JSON.stringify(event), { sync: true, open });
 }
 
 /**

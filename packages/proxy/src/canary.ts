@@ -1,16 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  closeSync,
-  fsyncSync,
   mkdirSync,
-  openSync,
   readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { appendLine } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { currentBootId, lockHolderAlive } from "./ledger.ts";
 import { clearProcessHalted, isHaltedSwitchFile, markProcessHalted } from "./process-halt.ts";
@@ -770,13 +767,7 @@ export function haltForCanary(stateDir: string, atMs: number): void {
   if (isHaltedSwitchFile(stateDir)) clearProcessHalted(stateDir);
   if (had || !isHaltedSwitchFile(stateDir)) return;
   const event = { action: "halt", atMs, by: "verax:canary", via: "cli" };
-  const fd = openSync(join(stateDir, "halt-history.jsonl"), "a", 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(event)}\n`, null, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
+  appendLine(join(stateDir, "halt-history.jsonl"), JSON.stringify(event), { sync: true });
 }
 
 /** Used when the switch file could not be written. Same flag the proxy already honours. */

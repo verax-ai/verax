@@ -1,0 +1,236 @@
+/**
+ * Beside its ledger the body keeps files of lines: who halted it, what an operator approved, what the witness signed.
+ * Behind half a line, on a disk that takes a few bytes at a time and in a file that another program has open, a line
+ * still goes in whole.
+ */
+import assert from "node:assert/strict";
+import fs, { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { after, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { appendAnchor, appendTaintClearLine, enqueueApprovalCommand, haltForCanary, tenantKey, type Principal } from "@verax-ai/proxy";
+import { listAlarmOutbox, markAlarmDelivered, writeAlarmOutbox } from "../packages/body/src/alarm-outbox.ts";
+import { haltBody } from "../packages/body/src/halt.ts";
+import { recordBodyStart } from "../packages/body/src/heartbeat.ts";
+import { raiseMemoryIntegrityIncident } from "../packages/body/src/incidents.ts";
+import { memoryHeadPath, openMemoryStoreSync } from "../packages/body/src/memory-store.ts";
+import { messageRead, messageSend } from "../packages/body/src/tools/message.ts";
+import { runUnlock } from "../packages/body/src/unlock.ts";
+import { requestWitnessCheckpoint, startWitnessServer } from "../packages/body/src/witness.ts";
+import { RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
+import { privateTempDir } from "./private-temp.ts";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const home = privateTempDir("verax-lines-");
+after(() => rmSync(home, { recursive: true, force: true }));
+let made = 0;
+function stateDir(): string {
+  const dir = join(home, String((made += 1)));
+  mkdirSync(join(dir, "keys"), { recursive: true });
+  return dir;
+}
+
+const who: Principal = { brain: "brain-1", scopes: new Set() };
+const anchor = { v: 1, checkpointHash: "ab", service: "s", route: "register", entryHash: "cd", leafIndex: 0, treeSize: 1, receiptB64: "", atMs: 1 } as const;
+const SITES: [what: string, file: string, add: (dir: string) => unknown][] = [
+  ["a halt", "halt-history.jsonl", (dir) => haltBody(dir, "op", "cli")],
+  ["a halt for a canary", "halt-history.jsonl", (dir) => haltForCanary(dir, 1)],
+  ["an approval", "approval-commands.jsonl", (dir) => enqueueApprovalCommand(dir, { ref: "r-1", approverId: "op", atMs: 1 })],
+  ["a taint clear", "taint-clear.jsonl", (dir) => appendTaintClearLine(dir, { session: "s-1", by: "op", atMs: 1 })],
+  ["an anchor", "checkpoint-anchors.jsonl", (dir) => appendAnchor(dir, anchor)],
+  ["a start", "starts.jsonl", (dir) => recordBodyStart(dir, 1)],
+  ["a delivered alarm", "alarm-history.jsonl", (dir) => markAlarmDelivered(dir, { payload: { eventId: "e1" }, sig: "s" })],
+  ["a message", join("tenants", tenantKey(who), "outbox.jsonl"), (dir) => messageSend({ name: "message.send", arguments: { to: "a@b.example", text: "hi" } }, dir, "r-1", who)],
+  ["an unlock", "unlocks.jsonl", (dir) => {
+    writeFileSync(join(dir, "ledger.lock"), JSON.stringify({ pid: 999_999_999, startedAt: 1 }));
+    assert.equal(runUnlock(dir, () => undefined), 0);
+  }],
+];
+
+/** `fs`, or a part of it, with these functions in it, for as long as `run` runs. */
+async function withFs<T>(fakes: Record<string, unknown>, run: () => T | Promise<T>, on: object = fs): Promise<T> {
+  const real = Object.fromEntries(Object.keys(fakes).map((name) => [name, (on as Record<string, unknown>)[name]]));
+  Object.assign(on, fakes);
+  syncBuiltinESMExports();
+  try {
+    return await run();
+  } finally {
+    Object.assign(on, real);
+    syncBuiltinESMExports();
+  }
+}
+
+/** The disk takes five bytes at a time, of what is written by hand and of what `writeFileSync` writes. */
+const inPieces = <T>(run: () => T | Promise<T>): Promise<T> => {
+  const write = fs.writeSync as (...args: unknown[]) => number;
+  return withFs({
+    writeSync: (fd: number, what: Buffer | string, ...rest: unknown[]) =>
+      typeof what === "string" ? write(fd, what.slice(0, 5), ...rest) : write(fd, what, rest[0], Math.min(5, Number(rest[1] ?? what.length)), rest[2]),
+  }, run);
+};
+
+/** The file cannot be opened at the first three tries, as when a scanner has it. */
+const inUse = <T>(file: string, run: () => T | Promise<T>): Promise<T> => {
+  let left = 3;
+  const guard = (name: "openSync" | "appendFileSync") => {
+    const real = fs[name] as (...args: unknown[]) => unknown;
+    return (path: unknown, ...rest: unknown[]) => {
+      if (path === file && (left -= 1) >= 0) throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), { code: "EBUSY" });
+      return real(path, ...rest);
+    };
+  };
+  return withFs({ openSync: guard("openSync"), appendFileSync: guard("appendFileSync") }, run);
+};
+
+const HALF = '{"half":';
+for (const [what, name, add] of SITES) {
+  describe(`the line of ${what}`, () => {
+    const place = (before?: string): [dir: string, file: string] => {
+      const dir = stateDir();
+      const file = join(dir, name);
+      mkdirSync(dirname(file), { recursive: true });
+      if (before !== undefined) writeFileSync(file, before);
+      return [dir, file];
+    };
+    /** An unlock is two lines, the try and what came of it. The others are one. */
+    const whole = (lines: string[]): void => {
+      assert.equal(lines.pop(), "");
+      assert.ok(lines.length > 0);
+      for (const line of lines) assert.equal(typeof JSON.parse(line), "object");
+    };
+    const lines = (file: string): string[] => readFileSync(file, "utf8").split("\n");
+
+    it("stands on a line of its own behind half a line", async () => {
+      const [dir, file] = place(HALF);
+      await add(dir);
+      const [half, ...rest] = lines(file);
+      assert.equal(half, HALF);
+      whole(rest);
+    });
+
+    it("is whole on a disk that takes a few bytes at a time", async () => {
+      const [dir, file] = place();
+      await inPieces(() => add(dir));
+      whole(lines(file));
+    });
+
+    it("waits for a program that has the file open", async () => {
+      const [dir, file] = place("");
+      await inUse(file, () => add(dir));
+      whole(lines(file));
+    });
+  });
+}
+
+describe("a file that is replaced on a disk that takes a few bytes at a time", () => {
+  it("is whole: an alarm, an incident and the memory head", async () => {
+    const dir = stateDir();
+    const store = openMemoryStoreSync({ stateDir: dir, headDir: join(dir, "keys"), ...RECORD_SIGNER });
+    await inPieces(async () => {
+      writeAlarmOutbox(dir, { payload: { eventId: "e1" }, sig: "s" });
+      await store.put({
+        tenantKey: "a".repeat(64),
+        id: "n1",
+        body: { text: "n1" },
+        source: { uri: "note://a", retrievedAtMs: 1 },
+        validFromMs: 0,
+        validUntilMs: 9_000_000_000_000,
+        putRef: "r-1",
+        quotaBytes: 1_000_000,
+      });
+    });
+    assert.deepEqual(listAlarmOutbox(dir).map((row) => row.payload.eventId), ["e1"]);
+    JSON.parse(readFileSync(memoryHeadPath(dir, join(dir, "keys")), "utf8"));
+    const other = stateDir();
+    const incident = { stateDir: other, ...RECORD_SIGNER, alarmWebhookUrl: "https://alarm.example/hook" };
+    const raised = await inPieces(() => raiseMemoryIntegrityIncident({ ...incident, reason: "memory-integrity-mismatch" }));
+    const kept = readFileSync(join(other, "incidents", `${String(raised!.payload.eventId)}.json`), "utf8");
+    assert.equal(JSON.parse(kept).eventId, raised!.payload.eventId);
+  });
+});
+
+describe("a witness whose last line was cut short", () => {
+  /** The epochs of the checkpoints that a witness of this directory signs for windows that begin at `from`. */
+  const epochs = async (dir: string, from: number[], during = <T>(sign: () => Promise<T>, _at: number): Promise<T> => sign()) => {
+    const witness = await startWitnessServer(dir);
+    try {
+      const got: (number | null)[] = [];
+      for (const [at, startMs] of from.entries()) {
+        const signed = await during(() => requestWitnessCheckpoint(dir, { epoch: 0, startMs, endMs: startMs + 1 }), at);
+        got.push(signed?.claims.epoch ?? null);
+      }
+      return got;
+    } finally {
+      await witness.close();
+    }
+  };
+
+  it("signs on after a start, and keeps what was cut", async () => {
+    for (const name of ["checkpoints.jsonl", "checkpoint-anchors.jsonl"]) {
+      const dir = stateDir();
+      assert.deepEqual(await epochs(dir, [1]), [0]);
+      fs.appendFileSync(join(dir, name), HALF);
+      assert.deepEqual(await epochs(dir, [2, 3]), [1, 2], name);
+      assert.equal(readFileSync(join(dir, `${name}.torn`), "utf8"), `${HALF}\n`);
+      assert.ok(!readFileSync(join(dir, name), "utf8").includes(HALF));
+    }
+  });
+
+  it("signs on at once when a full disk had cut it", async () => {
+    const real = fs.writeSync as (...args: unknown[]) => number;
+    let taken = 0;
+    const writeSync = (fd: number, what: Buffer, ...rest: unknown[]) => {
+      if (!Buffer.isBuffer(what) || !what.includes("coseHex")) return real(fd, what, ...rest);
+      if ((taken += 1) > 1) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      return real(fd, what, 0, 5);
+    };
+    const signed = await epochs(stateDir(), [1, 2, 2], (sign, at) => (at === 1 ? withFs({ writeSync }, sign) : sign()));
+    assert.deepEqual([signed, taken], [[0, null, 1], 2]);
+  });
+});
+
+describe("an inbox", () => {
+  const inbox = (text: string): [dir: string, file: string] => {
+    const dir = stateDir();
+    const file = join(dir, "tenants", tenantKey(who), "inbox.jsonl");
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, text);
+    return [dir, file];
+  };
+  const read = async (dir: string): Promise<unknown> => {
+    const { content, isError } = await messageRead({ name: "message.read", arguments: {} }, dir, who);
+    assert.equal(isError, false);
+    return JSON.parse((content[0] as { text: string }).text);
+  };
+
+  it("is read around a line that is no JSON, which is named", async () => {
+    const [dir] = inbox('{"text":"1"}\n{"te\n\n{"text":"4"}\n{"te');
+    assert.deepEqual(await read(dir), [{ text: "1" }, { error: "unreadable-line", line: 2 }, { text: "4" }, { error: "unreadable-line", line: 5 }]);
+  });
+
+  it("is read once the program that has it open lets go", async () => {
+    const [dir, file] = inbox('{"text":"1"}\n');
+    const real = fs.promises.readFile as (...args: unknown[]) => Promise<unknown>;
+    let left = 3;
+    const readFile = async (path: unknown, ...rest: unknown[]) => {
+      if (path === file && (left -= 1) >= 0) throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), { code: "EBUSY" });
+      return real(path, ...rest);
+    };
+    assert.deepEqual(await withFs({ readFile }, () => read(dir), fs.promises), [{ text: "1" }]);
+    assert.equal(left, -1);
+  });
+});
+
+describe("a line that is added by hand", () => {
+  it("is found in the source nowhere but where a line is mended, or where no line is meant", () => {
+    const found: string[] = [];
+    for (const dir of ["packages/proxy/src", "packages/body/src"]) {
+      for (const name of readdirSync(join(root, dir), { recursive: true }).map(String)) {
+        if (name.endsWith(".ts") && /\bappendFile(Sync)?\(|\bwriteSync\(/.test(readFileSync(join(root, dir, name), "utf8"))) found.push(name);
+      }
+    }
+    assert.deepEqual(found.sort(), ["body-log.ts", "ledger.ts", "memory-store.ts"]);
+  });
+});

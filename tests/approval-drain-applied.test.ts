@@ -4,7 +4,7 @@
  * the result. An unreadable work file names the found, taken, and kept paths.
  */
 import { strict as assert } from "node:assert";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -126,6 +126,50 @@ describe("drain applied results", { concurrency: 1 }, () => {
       assert.equal(applied[0]?.ref, "no-such-hold");
       assert.equal(applied[0]?.result, "unknown-ref");
       assert.match(cap.text(), /verax-drain: no-such-hold unknown-ref/);
+    } finally {
+      cap.restore();
+      await ledger.close();
+    }
+  });
+
+  it("a command that fails is named on stderr with where it is kept, and the next one is applied", async () => {
+    const dir = tempDir("failed");
+    const ledger = new FileLedger(dir);
+    const cap = captureStderr();
+    try {
+      for (const ref of ["r-1", "r-2"]) enqueueApprovalCommand(dir, { ref, approverId: "op", atMs: 1 });
+      appendFileSync(join(dir, "approval-commands.jsonl"), '{"ref":"r-3"');
+      const applied: string[] = [];
+      await drainApprovalCommands(dir, async ({ ref }) => {
+        if (ref === "r-1") throw new Error("EIO: i/o error, write");
+        applied.push(ref);
+      }, ledger);
+      assert.deepEqual(applied, ["r-2"]);
+      assert.equal(jsonl(join(dir, "approval-commands.poison.jsonl")).length, 2);
+      const [first, last, ...rest] = cap.text().split("\n");
+      assert.equal(first, "verax-drain: r-1 was not applied and is kept in approval-commands.poison.jsonl: EIO: i/o error, write");
+      assert.match(last!, /^verax-drain: line 3 was not applied and is kept in approval-commands\.poison\.jsonl: ./);
+      assert.deepEqual(rest, [""]);
+    } finally {
+      cap.restore();
+      await ledger.close();
+    }
+  });
+
+  it("a command that was applied is not kept as a failed one when its line cannot be written", async () => {
+    const dir = tempDir("unnoted");
+    mkdirSync(join(dir, "approval-commands.applied.jsonl"));
+    const ledger = new FileLedger(dir);
+    const cap = captureStderr();
+    try {
+      for (const ref of ["r-1", "r-2"]) enqueueApprovalCommand(dir, { ref, approverId: "op", atMs: 1 });
+      const applied: string[] = [];
+      const drain = () => drainApprovalCommands(dir, async ({ ref }) => void applied.push(ref), ledger);
+      await drain();
+      await drain();
+      assert.deepEqual(applied, ["r-1", "r-2"]);
+      assert.equal(existsSync(join(dir, "approval-commands.poison.jsonl")), false);
+      assert.match(cap.text(), /^verax-drain: r-1 is done, but approval-commands\.applied\.jsonl could not be written: .+\nverax-drain: r-2 is done/);
     } finally {
       cap.restore();
       await ledger.close();

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { lockBeatOf, lockState } from "@verax-ai/proxy";
+import { appendLine, lockBeatOf, lockState } from "@verax-ai/proxy";
 import { invokedBy } from "./state-owner.ts";
 
 export function pidAlive(pid: number): boolean {
@@ -49,9 +49,7 @@ function errnoCode(err: unknown): string {
 }
 
 function appendUnlockRow(stateDir: string, row: Record<string, unknown>): void {
-  appendFileSync(join(stateDir, "unlocks.jsonl"), `${JSON.stringify(row)}\n`, {
-    encoding: "utf8",
-  });
+  appendLine(join(stateDir, "unlocks.jsonl"), JSON.stringify(row));
 }
 
 function lockText(path: string): string | null {

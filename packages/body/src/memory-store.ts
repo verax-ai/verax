@@ -9,9 +9,9 @@ import {
   ftruncateSync,
   mkdirSync,
   openSync,
-  readSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -534,7 +534,7 @@ function writeFileDurableSync(finalPath: string, payload: string): void {
   const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   const fd = openSync(tmp, "w", 0o600);
   try {
-    writeSync(fd, payload, 0, "utf8");
+    writeFileSync(fd, Buffer.from(payload));
     fsyncSync(fd);
   } finally {
     closeSync(fd);

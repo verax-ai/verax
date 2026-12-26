@@ -3,20 +3,18 @@ import {
   chmodSync,
   closeSync,
   existsSync,
-  fstatSync,
   fsyncSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
-  readSync,
   statSync,
   unlinkSync,
-  writeSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { ledgerLineVerdict, repeatedMemberDocument } from "@verax-ai/proxy";
+import { appendLine, ledgerLineVerdict, repeatedMemberDocument } from "@verax-ai/proxy";
 import { renameWhenLetGo } from "./atomic-write.ts";
 
 export const ALARM_OUTBOX_DIR = "alarm-outbox";
@@ -81,7 +79,7 @@ function writeFileDurable(finalPath: string, payload: string): void {
   const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   const fd = openSync(tmp, "w", 0o600);
   try {
-    writeSync(fd, payload, 0, "utf8");
+    writeFileSync(fd, Buffer.from(payload));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -146,26 +144,6 @@ export function hasAlarmDelivery(stateDir: string, eventId: string): boolean {
   return deliveredAlarmIds(stateDir).has(eventId);
 }
 
-function appendFileDurable(path: string, line: string): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fd = openSync(path, "a+", 0o600);
-  try {
-    const size = fstatSync(fd).size;
-    if (size > 0) {
-      const last = Buffer.alloc(1);
-      if (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) {
-        writeSync(fd, "\n", null, "utf8");
-      }
-    }
-    writeSync(fd, line, null, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  fsyncDir(dir);
-}
-
 export function writeAlarmOutbox(stateDir: string, envelope: AlarmEnvelope): void {
   const eventId = envelope.payload.eventId;
   if (typeof eventId !== "string" || eventId === "") throw new Error("alarm-event-id-missing");
@@ -199,7 +177,9 @@ export function markAlarmDelivered(stateDir: string, envelope: AlarmEnvelope, no
     deliveredAtMs: now,
     triggerCode: envelope.payload.triggerCode,
   };
-  appendFileDurable(join(stateDir, ALARM_HISTORY), `${JSON.stringify(line)}\n`);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  appendLine(join(stateDir, ALARM_HISTORY), JSON.stringify(line), { sync: true });
+  fsyncDir(stateDir);
   for (const path of [outboxPath(stateDir, eventId), outboxRecordPath(stateDir)]) {
     try {
       unlinkSync(path);

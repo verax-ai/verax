@@ -23,17 +23,17 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "approval-allow",
-    writers: ["packages/proxy/src/approvals.ts:890"],
+    writers: ["packages/proxy/src/approvals.ts:889"],
     hasResultOf: false,
   },
   {
     recordType: "approval-expired-deny",
-    writers: ["packages/proxy/src/approvals.ts:752"],
+    writers: ["packages/proxy/src/approvals.ts:751"],
     hasResultOf: false,
   },
   {
     recordType: "approval-model-refusal",
-    writers: ["packages/proxy/src/approvals.ts:831"],
+    writers: ["packages/proxy/src/approvals.ts:830"],
     hasResultOf: false,
   },
   {
@@ -58,7 +58,7 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "taint-clear-decision",
-    writers: ["packages/proxy/src/session-taint.ts:335"],
+    writers: ["packages/proxy/src/session-taint.ts:336"],
     hasResultOf: false,
   },
 ];

@@ -331,7 +331,7 @@ const INDEX_TAIL_CHUNK = 64 * 1024;
  * Not done on append. The last bytes may be another append, still in flight,
  * and cutting them would drop a line that was about to finish.
  */
-function settleTail(path: string, owned: () => void, keep?: "keep"): void {
+export function settleTail(path: string, owned: () => void, keep?: "keep"): void {
   let fd: number;
   try {
     fd = whenLetGo(`open ${path}`, () => openSync(path, "r+"));
@@ -1437,7 +1437,7 @@ export class FileLedger implements Ledger {
     const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
     const path = indexPath(this.dir);
-    appendFileSync(path, lineOf(line), { encoding: "utf8" });
+    whenLetGo(`append ${path}`, () => appendFileSync(path, lineOf(line), { encoding: "utf8" }));
     this.effectRefs.add(ref);
   }
 

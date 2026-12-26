@@ -29,16 +29,16 @@ const notes = (dir: string) =>
 
 /** While `run` runs, a note is refused `times` times with `code`. What standard error says meanwhile comes back too. */
 async function refused<T>(code: string, times: number, run: () => Promise<T>): Promise<{ got: T; met: number; said: string }> {
-  const real = { append: fs.appendFileSync, write: process.stderr.write };
+  const real = { open: fs.openSync, write: process.stderr.write };
   let met = 0;
   let said = "";
-  fs.appendFileSync = ((path: string, ...rest: [string]) => {
-    if (path.endsWith("witness-status.jsonl") && met < times) {
+  fs.openSync = (path, ...how) => {
+    if (String(path).endsWith("witness-status.jsonl") && met < times) {
       met += 1;
-      throw Object.assign(new Error(`${code}: open '${path}'`), { code });
+      throw Object.assign(new Error(`${code}: open '${String(path)}'`), { code });
     }
-    real.append(path, ...rest);
-  }) as typeof fs.appendFileSync;
+    return real.open(path, ...how);
+  };
   syncBuiltinESMExports();
   process.stderr.write = ((text: string) => {
     said += text;
@@ -47,7 +47,7 @@ async function refused<T>(code: string, times: number, run: () => Promise<T>): P
   try {
     return { got: await run(), met, said };
   } finally {
-    fs.appendFileSync = real.append;
+    fs.openSync = real.open;
     process.stderr.write = real.write;
     syncBuiltinESMExports();
   }

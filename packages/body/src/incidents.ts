@@ -10,7 +10,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  writeSync,
+  writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
@@ -195,7 +195,7 @@ function writeJsonDurable(path: string, value: unknown): void {
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   const fd = openSync(tmp, "w", 0o600);
   try {
-    writeSync(fd, `${JSON.stringify(value)}\n`, 0, "utf8");
+    writeFileSync(fd, Buffer.from(`${JSON.stringify(value)}\n`));
     fsyncSync(fd);
   } finally {
     closeSync(fd);

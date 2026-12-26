@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { decisionRecordHash } from "@cedulon/core";
 import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
+import { appendLine } from "./append-line.ts";
 import { inputsMatchingHash, readInputsIndex } from "./inputs.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
@@ -136,7 +137,7 @@ export function appendTaintClearLine(stateDir: string, line: { session: string; 
   const atMs = clearAtMs(line.atMs);
   if (atMs === null) throw new Error("taint-clear-time");
   const row: ClearLine = { session, by, via: "cli", atMs };
-  appendFileSync(join(stateDir, TAINT_CLEAR_FILE), `${JSON.stringify(row)}\n`, { encoding: "utf8", mode: 0o600 });
+  appendLine(join(stateDir, TAINT_CLEAR_FILE), JSON.stringify(row));
 }
 
 function readClearLines(stateDir: string, warned: Set<string>): ParsedClearLine[] {

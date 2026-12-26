@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, type Stats } from "node:fs";
+import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
-import { sha256Canonical } from "@verax-ai/proxy";
+import { appendLine, sha256Canonical } from "@verax-ai/proxy";
 import { renameWhenLetGo } from "./atomic-write.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { raiseModelIncident } from "./model-incident.ts";
@@ -462,10 +462,7 @@ export function createModelGate(opts: {
     const atMs = now();
     try {
       mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
-      appendFileSync(join(opts.stateDir, "model-findings.jsonl"), `${JSON.stringify({ code, brain, atMs })}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
+      appendLine(join(opts.stateDir, "model-findings.jsonl"), JSON.stringify({ code, brain, atMs }));
     } catch (err) {
       const text = err instanceof Error && err.message !== "" ? err.message : "model-finding-failed";
       process.stderr.write(`verax: model-incident: ${text.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`);

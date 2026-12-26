@@ -1,6 +1,5 @@
 import { randomBytes } from "node:crypto";
 import {
-  appendFileSync,
   closeSync,
   constants,
   existsSync,
@@ -12,7 +11,6 @@ import {
   readFileSync,
   renameSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
 
 /** I/O seam so drain-busy tests can inject rename failures. */
@@ -29,6 +27,7 @@ export const drainNames = {
   randomHex: (): string => randomBytes(8).toString("hex"),
 };
 import { join } from "node:path";
+import { appendLine } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { appendDurable, FileLedger, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution, type LedgerWriter, type ResolutionHit } from "./ledger.ts";
 import { effectDescriptor } from "./hash.ts";
@@ -999,7 +998,7 @@ function assignCommandIds(text: string): { text: string; changed: boolean } {
 
 export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void {
   const file = join(dir, "approval-commands.jsonl");
-  const payload = Buffer.from(`${JSON.stringify(commandWithId(cmd))}\n`, "utf8");
+  const line = JSON.stringify(commandWithId(cmd));
   const dirStat = lstatSync(dir);
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new Error(`refusing: ${dir} is a link`);
@@ -1016,24 +1015,28 @@ export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void 
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   const chownToDir = process.platform !== "win32" && uid !== undefined && uid !== dirStat.uid;
   if (process.platform === "win32") {
-    appendFileSync(file, payload, { mode: 0o600 });
+    appendLine(file, line);
     return;
   }
   const nofollow = constants.O_NOFOLLOW ?? 0;
   const flags =
     (existing
-      ? constants.O_WRONLY | constants.O_APPEND
-      : constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL) | nofollow;
-  const fd = openSync(file, flags, 0o600);
-  try {
-    // A hard link would carry the chown to another file; only a single-link regular file is written.
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.nlink !== 1) throw new Error(`refusing: ${file} is not a single-link file`);
-    if (chownToDir) fchownSync(fd, dirStat.uid, dirStat.gid);
-    writeSync(fd, payload);
-  } finally {
-    closeSync(fd);
-  }
+      ? constants.O_RDWR | constants.O_APPEND
+      : constants.O_RDWR | constants.O_CREAT | constants.O_EXCL) | nofollow;
+  const open = (): number => {
+    const fd = openSync(file, flags, 0o600);
+    try {
+      // A hard link would carry the chown to another file; only a single-link regular file is written.
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1) throw new Error(`refusing: ${file} is not a single-link file`);
+      if (chownToDir) fchownSync(fd, dirStat.uid, dirStat.gid);
+      return fd;
+    } catch (err) {
+      closeSync(fd);
+      throw err;
+    }
+  };
+  appendLine(file, line, { open });
 }
 
 function pidAlive(pid: number): boolean {
@@ -1117,6 +1120,10 @@ function dropLegacyOwner(file: string): void {
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
+}
+
+function reasonOf(err: unknown): string {
+  return terminalText(err instanceof Error ? err.message : String(err));
 }
 
 function noteLegacyLiveDrain(dir: string, name: string): void {
@@ -1230,8 +1237,7 @@ export async function drainApprovalCommands(
           });
         } catch (err) {
           if (err instanceof DrainLockLost) return;
-          const message = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(message)}\n`);
+          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${reasonOf(err)}\n`);
         }
       };
       let text: string;
@@ -1253,9 +1259,8 @@ export async function drainApprovalCommands(
           putBack();
           keptAt = existsSync(file) ? file : listed;
         }
-        const message = err instanceof Error ? err.message : String(err);
         process.stderr.write(
-          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(message)}\n`,
+          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${reasonOf(err)}\n`,
         );
         continue;
       }
@@ -1278,6 +1283,7 @@ export async function drainApprovalCommands(
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i]!;
         if (line === "") continue;
+        let name = `line ${i + 1}`;
         try {
           if (ledgerLineVerdict(line) === "leave-out") {
             throw new LedgerRepeatedMemberError(
@@ -1285,6 +1291,7 @@ export async function drainApprovalCommands(
             );
           }
           const cmd = JSON.parse(line) as ApprovalCommand;
+          if (typeof cmd?.ref === "string") name = terminalText(cmd.ref);
           requireDrainLock(ledger, dir);
           const outcome =
             cmd !== null &&
@@ -1303,7 +1310,12 @@ export async function drainApprovalCommands(
               outcome.reason === "command-id-invalid" ||
               outcome.reason === "command-ref-conflict");
           const recorded = refused ? JSON.stringify({ ...cmd, result: outcome.reason }) : line;
-          appendFileSync(donePath, `${recorded}\n`, { encoding: "utf8", mode: 0o600 });
+          try {
+            appendLine(donePath, recorded);
+          } catch (err) {
+            // The command has had its effect. Kept among the failed ones it would be given once more.
+            process.stderr.write(`verax-drain: ${name} is done, but approval-commands.applied.jsonl could not be written: ${reasonOf(err)}\n`);
+          }
           if (refused) {
             process.stderr.write(`verax-drain: ${terminalText(cmd.ref)} ${terminalText(outcome.reason)}\n`);
           }
@@ -1315,11 +1327,8 @@ export async function drainApprovalCommands(
           const error = err instanceof Error ? err.message : String(err);
           try {
             requireDrainLock(ledger, dir);
-            appendFileSync(
-              poisonPath,
-              `${JSON.stringify({ line, error, atMs: Date.now() })}\n`,
-              { encoding: "utf8", mode: 0o600 },
-            );
+            appendLine(poisonPath, JSON.stringify({ line, error, atMs: Date.now() }));
+            process.stderr.write(`verax-drain: ${name} was not applied and is kept in approval-commands.poison.jsonl: ${reasonOf(err)}\n`);
           } catch (poisonErr) {
             if (isLostLockError(poisonErr) || !drainHoldsLock(ledger, dir)) {
               stopped = true;
