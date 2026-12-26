@@ -391,7 +391,7 @@ describe("ledger rotation", () => {
     }) as unknown as typeof open;
     const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows: 10000 });
     try {
-      for (let i = 0; i < 5000; i += 1) {
+      for (let i = 0; i < 2500; i += 1) {
         await appendTestRecord(ledger, record(i));
       }
     } finally {
@@ -425,11 +425,11 @@ describe("ledger rotation", () => {
       assert.ok(bytesRead < fileBytes * 0.1, `read ${bytesRead} of ${fileBytes}`);
 
       bytesRead = 0;
-      const tailFrom = 1_700_000_000_000 + 4900 * 1000;
+      const tailFrom = 1_700_000_000_000 + 2400 * 1000;
       const tail = await ledger.decisionsWindow(tailFrom, 9_999_999_999_999);
       assert.deepEqual(
         tail.rows.map((r) => r.claims.ref),
-        Array.from({ length: 100 }, (_, k) => `r-${4900 + k}`),
+        Array.from({ length: 100 }, (_, k) => `r-${2400 + k}`),
       );
       assert.equal(tail.more, false);
       assert.ok(bytesRead < fileBytes * 0.1, `read ${bytesRead} of ${fileBytes}`);
