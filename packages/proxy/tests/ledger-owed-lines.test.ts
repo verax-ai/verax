@@ -566,30 +566,37 @@ describe("a disk that refuses what follows a row", () => {
     await w.sound();
   });
 
-  it("does not open when the lock becomes another's while an old copy is made up", async () => {
-    const before = world(2);
-    for (const ref of ["first", "second", "third"]) await before.get(ref);
-    await before.ledger.close();
-    const copy = "evidence-copy/decisions.jsonl";
-    writeFileSync(join(before.dir, copy), before.rows(copy).slice(0, before.rows(copy).indexOf("\n") + 1));
-    const lock = join(before.dir, "ledger.lock");
-    const { openSync } = fs;
-    fs.openSync = ((path: string, flags: string, mode?: number) => {
-      if (flags === "r+" && /evidence-copy.decisions\.jsonl$/.test(path)) {
-        writeFileSync(lock, JSON.stringify({ ...(JSON.parse(readFileSync(lock, "utf8")) as object), token: "another" }));
-        throw eio();
-      }
-      return openSync(path, flags, mode);
-    }) as typeof fs.openSync;
-    syncBuiltinESMExports();
-    try {
-      await said(async () => assert.throws(() => world(2, undefined, undefined, before.dir), /lock/));
-    } finally {
-      fs.openSync = openSync;
+  for (const [when, max, at, garbage] of [
+    ["an old copy cannot be written", 2, /evidence-copy.decisions\.jsonl$/, ""],
+    ["lines that are no rows are put aside", 100, /evidence-copy.decisions\.jsonl\.torn$/, "no row\n"],
+  ] as const) {
+    it(`does not open when the lock becomes another's while ${when}, and leaves the copy as it is`, async () => {
+      const before = world(max);
+      for (const ref of ["first", "second", "third"]) await before.get(ref);
+      await before.ledger.close();
+      const copy = "evidence-copy/decisions.jsonl";
+      const left = before.rows(copy).slice(0, before.rows(copy).indexOf("\n") + 1) + garbage;
+      writeFileSync(join(before.dir, copy), left);
+      const lock = join(before.dir, "ledger.lock");
+      const { openSync } = fs;
+      fs.openSync = ((path: string, flags: string, mode?: number) => {
+        if (flags !== "a" && at.test(path)) {
+          writeFileSync(lock, JSON.stringify({ ...(JSON.parse(readFileSync(lock, "utf8")) as object), token: "another" }));
+          if (garbage === "") throw eio();
+        }
+        return openSync(path, flags, mode);
+      }) as typeof fs.openSync;
       syncBuiltinESMExports();
-    }
-    assert.match(readFileSync(lock, "utf8"), /"token":"another"/);
-  });
+      try {
+        await said(async () => assert.throws(() => world(max, undefined, undefined, before.dir), /lock/));
+      } finally {
+        fs.openSync = openSync;
+        syncBuiltinESMExports();
+      }
+      assert.match(readFileSync(lock, "utf8"), /"token":"another"/);
+      assert.equal(before.rows(copy), left);
+    });
+  }
 
   it("adds nothing to the copy of decisions that could not be read at the start, and makes up what it lacks once they can", async () => {
     const before = world();

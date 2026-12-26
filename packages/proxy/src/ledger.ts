@@ -388,7 +388,10 @@ function mendCopy(path: string, copy: string, owned: () => void, rows?: number):
   if (known === null) return;
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
-  if (known.torn.length > 0) keepTorn(copy, Buffer.concat(known.torn), known.torn.length);
+  if (known.torn.length > 0) {
+    keepTorn(copy, Buffer.concat(known.torn), known.torn.length);
+    owned();
+  }
   // A stop between the two leaves a copy that is the beginning of its file, and the next start adds the rest.
   if (known.same < had.length) whenLetGo(`cut ${copy}`, () => truncateSync(copy, known.same));
   appendBytes(copy, whole.subarray(known.same));
