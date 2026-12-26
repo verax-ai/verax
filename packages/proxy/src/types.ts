@@ -195,6 +195,10 @@ export type Ledger = {
    * inputs row and then the record. There is no other way to append a decision.
    */
   appendDecisionChained(profile: SigningProfile, entry: DecisionEntry, build: DecisionBuild): Promise<AppendedDecision>;
+  /**
+   * A file ledger keeps a row that its disk refused and writes it before the next decision, though this
+   * fails: what the row tells has happened. Appending it again would say that the effect repeated.
+   */
   appendEffect(row: EffectRow, witnessClass?: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
   /** Fails when no more rows can be written. A ledger that cannot come to that state leaves it out. */
   assertWritable?(): void | Promise<void>;

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { onceLetGo, whenLetGo, writeFileAtomic } from "./atomic-write.ts";
+import { whenLetGo } from "@verax-ai/proxy";
+import { onceLetGo, writeFileAtomic } from "./atomic-write.ts";
 import { parseEnvLines } from "./env-upgrade.ts";
 import { beginWinOwnerRun, endWinOwnerRun, ensureTokenParent, mkdirLeaf, restrictToOwnerWin32, SystemToolError } from "./install.ts";
 import {
@@ -333,7 +334,7 @@ async function runInitLocalBody(
   // --force keeps the existing issuer directory and rewrites what is in it.
   makeDir(issuerDir, parsed.force === true);
   opts.beforeWrite?.();
-  if (opts.beforeSettings) whenLetGo(opts.beforeSettings);
+  if (opts.beforeSettings) whenLetGo(`settings in ${stateDir}`, opts.beforeSettings);
   const keyPath = join(issuerDir, "key.pem");
   const jwksPath = join(issuerDir, "jwks.json");
   const insideToken = join(issuerDir, "agent.token");

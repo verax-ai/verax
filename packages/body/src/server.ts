@@ -45,6 +45,7 @@ import { copyDefinition } from "./definitions.ts";
 import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
 import { createModelGate, type ModelGate } from "./model-pin.ts";
+import { withoutPath } from "./storage-fault.ts";
 import { createBodyServices, loadBodyPolicy, TOOL_NAMES } from "./wiring.ts";
 import {
   httpCredentialFinding,
@@ -729,7 +730,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
           }
           throw err;
         }
-        throw err;
+        throw withoutPath(err);
       }
     });
   };

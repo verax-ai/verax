@@ -192,7 +192,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 575,
+        "line": 581,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -304,7 +304,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 575,
+        "line": 581,
         "column": 19,
         "function": "signedEffectFields"
       }
@@ -326,7 +326,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 597,
+        "line": 603,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -343,7 +343,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/memory-store.ts",
-        "line": 302,
+        "line": 303,
         "column": 10,
         "function": "rawSign"
       }
@@ -365,7 +365,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/memory-store.ts",
-        "line": 302,
+        "line": 303,
         "column": 10,
         "function": "rawSign"
       }
@@ -409,7 +409,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/model-incident.ts",
-        "line": 129,
+        "line": 130,
         "column": 15,
         "function": "raiseModelIncident"
       }
@@ -453,7 +453,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 597,
+        "line": 603,
         "column": 24,
         "function": "signedEffectFields"
       }
@@ -674,7 +674,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/ledger.ts",
-        "line": 2549,
+        "line": 2576,
         "column": 10,
         "function": "signWindow"
       }
@@ -691,7 +691,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/witness.ts",
-        "line": 625,
+        "line": 634,
         "column": 33,
         "function": "signWindowCheckpoint"
       }

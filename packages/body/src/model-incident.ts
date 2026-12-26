@@ -1,9 +1,10 @@
 import { createPrivateKey, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { isAlarmEventId, markAlarmDelivered, writeAlarmOutbox } from "./alarm-outbox.ts";
 import { pokeAlarmDelivery, postAlarmWebhook } from "./alarm-webhook.ts";
+import { renameWhenLetGo } from "./atomic-write.ts";
 import { isAllowedAlarmWebhookUrl } from "./config.ts";
 import { recordKeyId, tryLoadRecordKeys } from "./incidents.ts";
 import { resolveKeysDir } from "./keys.ts";
@@ -57,7 +58,7 @@ function writeDurable(path: string, body: string): void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, path);
+  renameWhenLetGo(tmp, path);
   try {
     chmodSync(path, 0o600);
   } catch {

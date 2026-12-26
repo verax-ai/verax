@@ -268,9 +268,12 @@ describe("an approval and the call it is for", () => {
     await w.approve();
     refuse(/\/effects\.jsonl$/);
     assert.equal(await w.put(), "effect-unrecorded:allow-held");
-    healed();
-    // The mark beside the ledger is gone. The chain still says that the call was started.
-    await w.restart(w.forgetStart);
+    // The body ended before the disk took the row, and the mark beside the ledger is gone. The chain still says that
+    // the call was started.
+    await w.restart(() => {
+      healed();
+      w.forgetStart();
+    });
     for (const wait of [0, 30 * MINUTE, 2 * DAY]) {
       w.later(wait);
       assert.match(await w.put(), /^denied:outcome-unknown:/);

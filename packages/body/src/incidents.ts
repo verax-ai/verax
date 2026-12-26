@@ -8,7 +8,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   writeSync,
@@ -22,6 +21,7 @@ import {
   writeAlarmOutbox,
   type AlarmEnvelope,
 } from "./alarm-outbox.ts";
+import { renameWhenLetGo } from "./atomic-write.ts";
 import { haltBody, isHaltSwitchFile, readHalt } from "./halt.ts";
 import { assertRecordKeyTrust, resolveKeysDir } from "./keys.ts";
 import { markHistoryUnavailable, type IntegrityReason } from "./memory-store.ts";
@@ -200,7 +200,7 @@ function writeJsonDurable(path: string, value: unknown): void {
   } finally {
     closeSync(fd);
   }
-  renameSync(tmp, path);
+  renameWhenLetGo(tmp, path);
   try {
     chmodSync(path, 0o600);
   } catch {

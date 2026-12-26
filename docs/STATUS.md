@@ -2000,6 +2000,29 @@ The panel says so. `/api/health` answers its signed-in operator 503 with
 with `verax:audit` when the issuer is remote. In local mode `/healthz` says
 only that the body is alive.
 
+An effect row tells of a call that ran, or of one that was allowed and did not,
+and that cannot be called back. When its line does not reach the disk, the
+ledger keeps it and writes it before the next decision and before a tool
+starts. While that fails, no new call is recorded and no tool runs. The call is
+answered `effect-unrecorded:<ref>`, without its result. Made again with the same
+`_ref` it does not run a second time, and is answered once the row is there: a
+payment that was approved is then allowed and is not to be authorized again. A
+body that ends before the row is written loses it, and `verax verify` names the
+allow. Up to 0.13.1 one such failure was enough for that.
+
+A call that fails on a system error is answered with the code alone, as
+`storage-fault:EIO`, and stderr has the whole text. Up to 0.13.1 the agent got
+that text, which names the file by its full path.
+
+On Windows a program that opens a file and does not share it for writing keeps
+all others from writing to it. `copy`, a zip of the state directory and .NET's
+`File.ReadAllText` read files that way. The ledger waits up to about two seconds
+for a file of its own that is held like this, and only then does the write fail.
+In 0.13.1 it failed at once, so copying the state directory of a running body
+could leave a call that ran without its effect row. `witness-status.jsonl` is a
+note for whoever watches the witness. When it cannot be written, a line on
+stderr says so and the call goes on; up to 0.13.1 that too cost the effect row.
+
 What the ledger writes after a row that is safe is a row's line in
 `evidence-copy/`, the heartbeat, its index line and the close of a full piece.
 The row is recorded whatever becomes of these, so an append does not fail for

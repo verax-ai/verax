@@ -32,8 +32,8 @@ import { userInfo as osUserInfo } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { terminalLines, terminalText } from "@verax-ai/proxy";
-import { renameWhenLetGo, writeFileAtomic, whenLetGo } from "./atomic-write.ts";
+import { terminalLines, terminalText, whenLetGo } from "@verax-ai/proxy";
+import { renameWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
 import { EX_CONFIG, type OperatorDoorConfig } from "./config.ts";
 import { connectText, psQuoted, shQuoted } from "./connect-text.ts";
 import { DEFAULT_PANEL_PORT, doorListener, keptSettingsRefusal, type Listener, mainListener, prepareSettings, readEnvFile, settingsThere } from "./env-upgrade.ts";
@@ -5460,7 +5460,7 @@ function removeMadeState(stateDir: string, made: string, wrote: string | null, i
   const file = path.join(stateDir, "verax.env");
   if (settingsThere(file)) {
     try {
-      whenLetGo(() => sameSettings(file, wrote));
+      whenLetGo(`read ${file}`, () => sameSettings(file, wrote));
     } catch {
       const kept = `${made}-verax.env.${randomBytes(4).toString("hex")}`;
       try {

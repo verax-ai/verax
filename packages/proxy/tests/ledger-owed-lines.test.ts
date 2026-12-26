@@ -2,7 +2,8 @@
 // the heartbeat, its index line, the close of a full piece. A disk that refuses
 // one of them does not unsay the row, so an append that fails for it would tell
 // its caller that nothing was recorded. An allow stood without an effect then,
-// and `verify` named it for good.
+// and `verify` named it for good. The row of a call that ran is owed the same
+// way: the tool cannot be made not to have run.
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -68,7 +69,7 @@ const POLICY = loadPolicy({
 });
 const PAYMENT = { amountMinor: 1_000, currency: "TRY", payee: "shop", reference: "r", _ref: "pay" };
 
-function world(pieceMaxRows = 100) {
+function world(pieceMaxRows = 100, inner?: () => never) {
   const dir = mkdtempSync(join(tmpdir(), "verax-owed-"));
   const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER, pieceMaxRows });
   let at = 1_700_000_000_000;
@@ -83,6 +84,7 @@ function world(pieceMaxRows = 100) {
     nonce: () => `n-${(nonce += 1)}`,
     inner: async (call) => {
       ran.push(call.arguments.id);
+      inner?.();
       return { content: [{ type: "text", text: "done" }], isError: false };
     },
   });
@@ -125,6 +127,8 @@ function world(pieceMaxRows = 100) {
     },
   };
 }
+
+const EFFECTS = /\/verax-owed-[^/]+\/effects\.jsonl$/;
 
 const AFTER_THE_ROW = {
   "its line in the copy": /\/evidence-copy\/decisions\.jsonl$/,
@@ -265,6 +269,179 @@ describe("a disk that refuses what follows a row", () => {
     healed();
     assert.equal(await w.get("third"), "done");
     assert.equal(w.ledger.counts()!.pieces, 2);
+    await w.sound();
+  });
+});
+
+describe("a disk that refuses the row of a call that ran", () => {
+  it("has the row before anything else is recorded, and runs no other tool until then", async () => {
+    const w = world();
+    await w.get("first");
+    const fault = failing(EFFECTS);
+    assert.equal(await w.get("second"), "effect-unrecorded:second");
+    const before = [w.rows("decisions.jsonl"), w.rows("inputs.jsonl")];
+    await assert.rejects(w.get("third"), /EIO/);
+    assert.ok(fault.met > 1);
+    assert.deepEqual([w.rows("decisions.jsonl"), w.rows("inputs.jsonl")], before);
+    assert.deepEqual([w.ran, await w.effectOf("second")], [["first", "second"], []]);
+    healed();
+    assert.equal(await w.get("third"), "done");
+    assert.deepEqual((await w.ledger.effects()).map((e) => e.row.ref), ["first", "second", "third"]);
+    // It is on record by now, so the caller hears of it and the tool does not run again.
+    assert.equal(await w.get("second"), "allowed:second");
+    assert.deepEqual(w.ran, ["first", "second", "third"]);
+    await w.sound();
+  });
+
+  it("has the row when the ledger closes", async () => {
+    const w = world();
+    const fault = failing(EFFECTS);
+    assert.equal(await w.get("first"), "effect-unrecorded:first");
+    assert.equal(fault.met, 1, "a fault of the disk is no file in use, and is not waited for");
+    await w.sound();
+  });
+
+  it("holds up no other answer with a row that is owed", async () => {
+    const w = world();
+    assert.equal(await w.get("first"), "done");
+    failing(EFFECTS, 1);
+    assert.equal(await w.get("second"), "effect-unrecorded:second");
+    assert.equal(await w.get("second"), "allowed:second");
+    failing(EFFECTS);
+    assert.equal(await w.get("third"), "effect-unrecorded:third");
+    assert.deepEqual([await w.get("first"), await w.get("second")], ["allowed:first", "allowed:second"]);
+    await assert.rejects(w.get("third"), /EIO/);
+    assert.deepEqual(w.ran, ["first", "second", "third"]);
+    await w.sound();
+  });
+
+  it("takes half of the row out again, and has it whole later", async () => {
+    const w = world();
+    const fault = failing(EFFECTS, 1, (fh) => {
+      const write = fh.write.bind(fh) as (text: string) => Promise<unknown>;
+      fh.write = (async (line: string) => write(line.slice(0, line.length / 2))) as unknown as Handle["write"];
+    });
+    assert.equal(await w.get("first"), "effect-unrecorded:first");
+    assert.deepEqual([fault.met, w.rows("effects.jsonl")], [1, ""]);
+    assert.equal(await w.get("second"), "done");
+    assert.deepEqual((await w.ledger.effects()).map((e) => e.row.ref), ["first", "second"]);
+    await w.sound();
+  });
+
+  it("has the row of a call whose tool threw", async () => {
+    const w = world(100, () => {
+      throw new Error("the tool gave up");
+    });
+    failing(EFFECTS);
+    await assert.rejects(w.get("first"), /EIO/);
+    healed();
+    await assert.rejects(w.get("second"), /the tool gave up/);
+    assert.deepEqual([await w.effectOf("first"), await w.effectOf("second")], [["memory.get:threw"], ["memory.get:threw"]]);
+    await w.sound();
+  });
+
+  it("has the row that says a call did not run", async () => {
+    const w = world();
+    await w.get("first");
+    failing(/\/(evidence-copy\/decisions|effects)\.jsonl$/);
+    await assert.rejects(w.get("second"), /EIO/);
+    assert.deepEqual(await w.effectOf("second"), []);
+    healed();
+    assert.equal(await w.get("third"), "done");
+    assert.deepEqual([w.ran, await w.effectOf("second")], [["first", "third"], ["memory.get:halted"]]);
+    await w.sound();
+  });
+
+  it("has the row of a payment that was approved", async () => {
+    const w = world();
+    assert.equal(await w.call("spend", PAYMENT), "deferred:approval-required:pay");
+    failing(EFFECTS);
+    await assert.rejects(w.approve("pay"), /EIO/);
+    healed();
+    assert.equal(await w.call("spend", PAYMENT), "allowed:allow-pay");
+    assert.deepEqual(await w.effectOf("allow-pay"), ["spend"]);
+    await w.sound();
+  });
+
+  it("does not ask for an approved payment to be authorized again while its row is owed", async () => {
+    const w = world();
+    assert.equal(await w.call("spend", PAYMENT), "deferred:approval-required:pay");
+    const fault = failing(EFFECTS, 2);
+    await assert.rejects(w.approve("pay"), /EIO/);
+    // Nothing else is wrong with the disk: the answer that the row is missing could be recorded.
+    await assert.rejects(w.call("spend", PAYMENT), /EIO/);
+    assert.equal(fault.met, 2);
+    assert.equal(await w.call("spend", PAYMENT), "allowed:allow-pay");
+    assert.deepEqual((await w.ledger.decisions()).map((d) => d.claims.reasonCode), ["approval-required", "approved-by-operator"]);
+    await w.sound();
+  });
+
+  it("approves a payment once when the operator approves it again", async () => {
+    const w = world();
+    assert.equal(await w.call("spend", PAYMENT), "deferred:approval-required:pay");
+    failing(EFFECTS);
+    await assert.rejects(w.approve("pay"), /EIO/);
+    assert.equal((await w.approve("pay")).ok, false);
+    healed();
+    assert.equal((await w.approve("pay")).ok, false);
+    assert.equal(await w.call("spend", PAYMENT), "allowed:allow-pay");
+    assert.deepEqual(await w.effectOf("allow-pay"), ["spend"]);
+    await w.sound();
+  });
+
+  it("knows an effect that repeats while the first row is owed", async () => {
+    const w = world();
+    const effect = (ref: string) => ({ ref, effectHash: "22".repeat(32), effectClass: "memory.get", timestampMs: 1_700_000_000_500 });
+    const fault = failing(EFFECTS, 1);
+    await assert.rejects(w.ledger.appendEffect(effect("a")), /EIO/);
+    await assert.rejects(w.ledger.appendEffect(effect("a")), /^Error: duplicate-effect:a$/);
+    assert.equal(fault.met, 1);
+    assert.deepEqual((await w.effectOf("a")).sort(), ["duplicate-effect", "memory.get"]);
+    // It is on record now, and repeats all the same.
+    await assert.rejects(w.ledger.appendEffect(effect("a")), /^Error: duplicate-effect:a$/);
+    assert.deepEqual((await w.effectOf("a")).sort(), ["duplicate-effect", "duplicate-effect", "memory.get"]);
+    await w.ledger.close();
+  });
+
+  it("has the row of a halt", async () => {
+    const w = world();
+    await w.get("first");
+    const line = (action: string) => `${JSON.stringify({ action, atMs: 1_700_000_000_000, by: "op", via: "cli" })}\n`;
+    writeFileSync(join(w.dir, "halt-history.jsonl"), line("halt") + line("resume"));
+    const fault = failing(EFFECTS, 1);
+    await w.get("second").catch(() => undefined);
+    assert.equal(fault.met, 1);
+    assert.equal(await w.get("third"), "done");
+    await w.sound();
+  });
+
+  it("has the row that says an effect repeats", async () => {
+    const w = world();
+    assert.equal(await w.get("first"), "done");
+    const [{ row }] = (await w.ledger.effects()) as [LedgerEffect];
+    failing(EFFECTS, 1);
+    await assert.rejects(w.ledger.appendEffect(row), /EIO/);
+    assert.equal(await w.get("second"), "done");
+    assert.deepEqual((await w.ledger.effects()).map((e) => e.row.effectClass), ["memory.get", "duplicate-effect", "memory.get"]);
+    await w.ledger.close();
+  });
+
+  it("has the row and its copy in one piece when a full piece closes in between", async () => {
+    const w = world(2);
+    assert.equal(await w.get("first"), "done");
+    failing(EFFECTS);
+    const refused = ledgerFs.open;
+    // A full piece is closed once its files are synced, and they are opened for that.
+    ledgerFs.open = (async (file: string, flags: string) => {
+      if (flags === "r+") throw eio();
+      return refused(file, flags);
+    }) as typeof realOpen;
+    await assert.rejects(w.get("second"), /EIO/);
+    assert.equal(w.ledger.counts()!.pieces, 1);
+    healed();
+    assert.equal(await w.get("third"), "done");
+    const [, second] = readLedgerManifest(w.dir)!.pieces;
+    assert.deepEqual(w.rows(second!.effects).trimEnd().split("\n").map((text) => (JSON.parse(text) as LedgerEffect).row.ref), ["second", "third"]);
     await w.sound();
   });
 });

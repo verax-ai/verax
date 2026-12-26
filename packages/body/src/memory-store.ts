@@ -12,15 +12,16 @@ import {
   readSync,
   readdirSync,
   readFileSync,
-  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { chmod, mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
-import { repeatedMemberDocument, repeatedMemberLine } from "@verax-ai/proxy";
+import { repeatedMemberDocument, repeatedMemberLine, whenLetGo } from "@verax-ai/proxy";
+import { onceLetGo, renameLaterWhenLetGo, renameWhenLetGo } from "./atomic-write.ts";
 import { canonicalizeDirPath, resolveHeadDir } from "./keys.ts";
 
 class UncertainAppendError extends Error {
@@ -464,14 +465,19 @@ async function writeFileDurable(finalPath: string, payload: string): Promise<voi
   const dir = dirname(finalPath);
   await mkdirDurable(dir);
   const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fh = await open(tmp, "w", 0o600);
   try {
-    await fh.writeFile(payload, "utf8");
-    await fh.sync();
-  } finally {
-    await fh.close();
+    const fh = await open(tmp, "w", 0o600);
+    try {
+      await fh.writeFile(payload, "utf8");
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await renameLaterWhenLetGo(tmp, finalPath);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
   }
-  await rename(tmp, finalPath);
   try {
     await chmod(finalPath, 0o600);
   } catch {
@@ -533,7 +539,7 @@ function writeFileDurableSync(finalPath: string, payload: string): void {
   } finally {
     closeSync(fd);
   }
-  renameSync(tmp, finalPath);
+  renameWhenLetGo(tmp, finalPath);
   try {
     chmodSync(finalPath, 0o600);
   } catch {
@@ -571,7 +577,7 @@ function readVerifiedHead(
   if (!existsSync(path)) return { kind: "missing" };
   try {
     if (!statSync(path).isFile()) return { kind: "invalid" };
-    const text = readFileSync(path, "utf8");
+    const text = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
     if (repeatedMemberDocument(text)) {
       throw new MemoryRepeatedMemberError(`memory-file-repeated-member:head:${basename(path)}`);
     }
@@ -625,7 +631,7 @@ type CommitTail = { at: number; bytes: Buffer; whole: boolean };
 function commitTail(path: string): CommitTail | null {
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = whenLetGo(`read ${path}`, () => openSync(path, "r"));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
@@ -706,7 +712,7 @@ function settleCommitTail(path: string, tail: CommitTail): boolean {
 
 /** The lines of the commits file, up to the byte `end` when it is given. */
 function* readCommitLines(path: string, end = Number.POSITIVE_INFINITY): Generator<string> {
-  const fd = openSync(path, "r");
+  const fd = whenLetGo(`read ${path}`, () => openSync(path, "r"));
   try {
     const buf = Buffer.alloc(64 * 1024);
     let acc = "";
@@ -879,11 +885,12 @@ export class MemoryStore {
       if (path === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
       let raw: string;
       try {
-        raw = readFileSync(path, "utf8");
+        raw = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
       } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return { kind: "integrity", reason: "memory-integrity-missing" };
-        }
+        const { code } = err as NodeJS.ErrnoException;
+        if (code === "ENOENT") return { kind: "integrity", reason: "memory-integrity-missing" };
+        // A process that can open no more files has seen nothing of the item.
+        if (code === "EMFILE" || code === "ENFILE") throw err;
         return { kind: "integrity", reason: "memory-integrity-mismatch" };
       }
       const object = parseMemoryObject(raw);
@@ -1008,12 +1015,9 @@ export class MemoryStore {
       }
       if (current) {
         const old = resolveObjectPath(this.stateDir, current.objectPath);
-        if (old !== null && old !== abs) {
-          try {
-            await unlink(old);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-          }
+        // The new revision is safe by now: what cannot be removed does not make the call a failure.
+        if (old !== null && old !== abs && !onceLetGo(() => rmSync(old, { force: true }))) {
+          process.stderr.write(`verax: ${old} holds an older revision of a memory item and could not be removed\n`);
         }
       }
       return { ok: true as const, id: opts.id, revision, versionHash };
@@ -1211,7 +1215,6 @@ function loadCommitChain(
   headCommit: MemoryCommitPayload | null;
 } {
   const path = join(stateDir, MEMORY_COMMITS_FILE);
-  assertMemoryJsonl(stateDir, path);
   const unavailable = {
     historyUnavailable: true,
     index: new Map<string, MemoryIndexEntry>(),
@@ -1226,8 +1229,12 @@ function loadCommitChain(
     let lastSeq = 0;
     let previous: MemoryCommitPayload | null = null;
     let headCommit: MemoryCommitPayload | null = null;
+    let at = 0;
     for (const line of readCommitLines(path, end)) {
+      at += 1;
       if (line.trim() === "") continue;
+      // The look before an open goes on without a file that it cannot read, so the lines that count are asked here.
+      if (repeatedMemberDocument(line)) throw repeatedOnLine(stateDir, path, at);
       let parsed: unknown;
       try {
         parsed = JSON.parse(line) as unknown;
@@ -1307,9 +1314,11 @@ function assertMemoryJsonl(stateDir: string, path: string): void {
   const text = readText(path);
   if (text === undefined) return;
   const line = repeatedMemberLine(text);
-  if (line !== null) {
-    throw new MemoryRepeatedMemberError(`memory-line-repeated-member:${memoryDisplay(stateDir, path)}:${line}`);
-  }
+  if (line !== null) throw repeatedOnLine(stateDir, path, line);
+}
+
+function repeatedOnLine(stateDir: string, path: string, line: number): MemoryRepeatedMemberError {
+  return new MemoryRepeatedMemberError(`memory-line-repeated-member:${memoryDisplay(stateDir, path)}:${line}`);
 }
 
 function assertMemoryNamedDocument(display: string, path: string): void {

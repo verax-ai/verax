@@ -67,7 +67,7 @@ const FAULTS: Record<string, (fh: Handle) => void> = {
 function failNext(file: string, fault: (fh: Handle) => void, stuck = false): void {
   let met = false;
   ledgerFs.open = (async (path: string, flags: string) => {
-    if (basename(path) === file && flags === "r+" && met && stuck) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    if (basename(path) === file && flags === "r+" && met && stuck) throw Object.assign(new Error("input/output error"), { code: "EIO" });
     const fh = await realOpen(path, flags);
     if (basename(path) === file && flags === "a" && !met) {
       met = true;
@@ -98,19 +98,20 @@ describe("a disk that fails under the ledger", () => {
       assert.deepEqual({ counts: ledger.counts(), decisions: bytes("decisions.jsonl"), effects: bytes("effects.jsonl") }, before);
       assert.equal(ledger.unsettled, false);
 
-      // The disk is well again. The call can be made anew, and its rows follow the last good ones.
+      // The disk is well again. The call can be made anew, and its rows follow the last good ones. What an effect
+      // tells has happened, so that row was owed and stands before them.
       ledgerFs.open = realOpen;
       await appendTestRecord(ledger, record("r-1", 20));
       await ledger.appendEffect(effect("r-1", 21));
       const since = (await ledger.page({ limit: 5, after: place }))!;
-      assert.deepEqual([since.gap, since.decisions.map((d) => d.claims.ref), since.effects.map((e) => e.row.ref)], [undefined, ["r-1"], ["r-1"]]);
+      assert.deepEqual([since.gap, since.decisions.map((d) => d.claims.ref), since.effects.map((e) => e.row.ref)], [undefined, ["r-1"], ["r-9", "r-1"]]);
       ledger.close();
       const again = open(dir).ledger;
       try {
-        assert.deepEqual(again.counts(), { ...before.counts, decisions: 2, effects: 2, activeDecisions: 2, lastDecisionMs: BASE + 20 });
+        assert.deepEqual(again.counts(), { ...before.counts, decisions: 2, effects: 3, activeDecisions: 2, lastDecisionMs: BASE + 20 });
         const [first, second] = await again.decisions();
         assert.ok(second!.claims.prevRecordHash && second!.claims.prevRecordHash !== first!.claims.prevRecordHash);
-        assert.equal((await again.effects()).length, 2);
+        assert.equal((await again.effects()).length, 3);
       } finally {
         again.close();
       }

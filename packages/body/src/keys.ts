@@ -1,7 +1,8 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { onceLetGo, whenLetGo } from "./atomic-write.ts";
+import { whenLetGo } from "@verax-ai/proxy";
+import { onceLetGo } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
 
 export type KeyPair = { privateKeyPem: string; publicKeyPem: string };
@@ -95,7 +96,7 @@ export function writeNewKeys(files: readonly (readonly [path: string, pem: strin
 function giveName(from: string, path: string): boolean {
   const taken = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === "EEXIST";
   try {
-    whenLetGo(() => {
+    whenLetGo(`name ${path}`, () => {
       try {
         linkSync(from, path);
       } catch (err) {

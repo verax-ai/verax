@@ -39,7 +39,7 @@ import {
   type StatementIssuer,
 } from "./anchor-cli.ts";
 import { assertEd25519PublicKey, assertKeyPair, writeNewKeys } from "./keys.ts";
-import { lockHolderAlive } from "@verax-ai/proxy";
+import { lockHolderAlive, whenLetGo } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
 const WITNESS_CLASS = "same-org" as const;
@@ -395,8 +395,18 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
   }
 }
 
+/**
+ * A note for whoever watches the witness. What it tells of has happened with or without it, so nothing
+ * fails for it: a call would lose its effect row. A file in use is waited for no longer than a moment.
+ */
 function appendStatus(stateDir: string, row: Record<string, unknown>): void {
-  appendFileSync(statusPath(stateDir), `${JSON.stringify(row)}\n`, { encoding: "utf8" });
+  try {
+    const path = statusPath(stateDir);
+    whenLetGo(`append ${path}`, () => appendFileSync(path, `${JSON.stringify(row)}\n`, { encoding: "utf8" }), 25);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+    process.stderr.write(`verax-witness: a note was not written to witness-status.jsonl: ${code}\n`);
+  }
 }
 
 function asRow(raw: unknown): EffectRowWire | null {

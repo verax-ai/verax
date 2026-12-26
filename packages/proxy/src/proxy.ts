@@ -1151,10 +1151,10 @@ export function createProxy(deps: ProxyDeps) {
             persistHaltedSwitch(stateDir);
           }
         }
-        const failures: string[] = [];
+        let recorded = true;
         const reportWrite = (note: string): void => {
           process.stderr.write(`verax-proxy: ${terminalText(note)}\n`);
-          failures.push(note);
+          recorded = false;
         };
         try {
           writeCanaryIncident(stateDir, {
@@ -1188,7 +1188,8 @@ export function createProxy(deps: ProxyDeps) {
           const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
           reportWrite(`canary decision record write failed: ${message}`);
         }
-        if (failures.length > 0) throw new Error(failures.join("; "));
+        // The notes name files of the operator. They stay on stderr.
+        if (!recorded) throw new Error("canary-unrecorded");
         return denied(CANARY_FINDING, ref);
       }
       {

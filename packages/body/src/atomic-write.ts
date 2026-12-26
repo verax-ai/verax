@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { rename } from "node:fs/promises";
 import { dirname } from "node:path";
+
+import { laterWhenLetGo, whenLetGo } from "@verax-ai/proxy";
 
 /**
  * Replace a file's contents in one step, so a reader sees the old bytes or the
@@ -51,29 +54,17 @@ export function onceLetGo(remove: () => void): boolean {
   }
 }
 
-/**
- * Two seconds of patience for a file that is in somebody's hands. A reader holds it for
- * microseconds when the machine is idle; the budget is for the machine that is not.
- */
-export function whenLetGo(step: () => void): void {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      step();
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (attempt >= 100 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw err;
-      napSync(20);
-    }
-  }
-}
-
 /** `before` is asked ahead of every try, and what it throws ends them unless it says that the file is held. */
 export function renameWhenLetGo(from: string, to: string, before?: () => void): void {
-  whenLetGo(() => {
+  whenLetGo(`rename ${to}`, () => {
     before?.();
     renameSync(from, to);
   });
+}
+
+/** The same for a body that has other calls to go on with while it waits. */
+export async function renameLaterWhenLetGo(from: string, to: string, tries?: number): Promise<void> {
+  await laterWhenLetGo(() => rename(from, to), tries);
 }
 
 export function writeFileAtomic(path: string, text: string | Uint8Array, prepare?: (tmp: string) => void, mode = 0o600, before?: () => void): void {

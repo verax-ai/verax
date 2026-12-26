@@ -1111,8 +1111,7 @@ describe("canary credentials", () => {
           proxy.call({ name: "message.send", arguments: { to: "ops@mail.example", text: value } }, actor),
         (err: unknown) => {
           assert.ok(err instanceof Error, "the call did not error");
-          assert.match(err.message, /decision record write failed/);
-          assert.match(err.message, /EIO/);
+          assert.equal(err.message, "canary-unrecorded");
           return true;
         },
       );

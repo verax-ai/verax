@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { renameLaterWhenLetGo } from "./atomic-write.ts";
 
 type Counts = Record<string, number>;
 
@@ -31,15 +31,7 @@ async function replace(file: string, text: string): Promise<void> {
   const tmp = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     await writeFile(tmp, text, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await rename(tmp, file);
-      } catch (err) {
-        // On Windows a file that somebody reads cannot be replaced.
-        if (attempt >= 10 || !["EPERM", "EACCES", "EBUSY"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
-        await sleep(20);
-      }
-    }
+    await renameLaterWhenLetGo(tmp, file, 10);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => undefined);
     throw err;

@@ -49,6 +49,7 @@ export const ledgerFs: {
 };
 import { basename, dirname, join, relative } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { laterWhenLetGo, whenLetGo } from "./file-in-use.ts";
 
 ledgerFs.writeFileAtomic = writeFileAtomic;
 import { canonical } from "@cedulon/core";
@@ -333,7 +334,7 @@ const INDEX_TAIL_CHUNK = 64 * 1024;
 function settleTail(path: string, owned: () => void, keep?: "keep"): void {
   let fd: number;
   try {
-    fd = openSync(path, "r+");
+    fd = whenLetGo(`open ${path}`, () => openSync(path, "r+"));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw err;
@@ -371,7 +372,7 @@ function mendCopy(path: string, copy: string, owned: () => void): void {
   const lacked = whole.subarray(had);
   owned();
   mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
-  appendFileSync(copy, lacked);
+  whenLetGo(`append ${copy}`, () => appendFileSync(copy, lacked));
   const lines = lacked.reduce((n, byte) => n + Number(byte === 0x0a), 0);
   process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${lines} line(s) of ${basename(path)}; they were added\n`);
 }
@@ -467,6 +468,9 @@ function previewSettledIndex(buf: Buffer): Buffer {
 /** Files that end in a line that could not be finished and not be taken out. Opening the ledger settles them. */
 const unsettledFiles = new Set<string>();
 
+/** Something this ledger has to write, and what has to be written after it. */
+type Step = () => Promise<Step[] | void> | Step[] | void;
+
 export type AppendOpts = {
   /** Called when the line is safe, before anything else can fail. */
   onDurable?: () => void;
@@ -484,10 +488,13 @@ export type AppendOpts = {
  * the disk holds, so such a line is taken out again. The next line would else
  * stand behind a torn one. When it cannot be taken out, nothing more is
  * written behind it. One writer at a time.
+ *
+ * On Windows nobody can write to a file while a program reads it that shares
+ * it for reading only, as `copy` does.
  */
 export async function appendDurable(path: string, line: string, opts: AppendOpts = {}): Promise<void> {
   if (unsettledFiles.has(path)) throw new Error(LEDGER_UNSETTLED);
-  const fh = await ledgerFs.open(path, "a");
+  const fh = await laterWhenLetGo(() => ledgerFs.open(path, "a"));
   try {
     const size = statSync(path).size;
     const end = size + Buffer.byteLength(line);
@@ -513,7 +520,7 @@ export async function appendDurable(path: string, line: string, opts: AppendOpts
 /** Cuts the file back to `size`. False when that is not known to have worked. */
 async function takeBack(path: string, size: number, end: number, owned?: () => void): Promise<boolean> {
   try {
-    const fh = await ledgerFs.open(path, "r+");
+    const fh = await laterWhenLetGo(() => ledgerFs.open(path, "r+"));
     try {
       // Looked at and cut in one step. With a lock that changed hands, what stands there can be the new owner's.
       const now = fstatSync(fh.fd).size;
@@ -1646,23 +1653,31 @@ export class FileLedger implements Ledger {
     if (this.owed.length > 0) await this.q.enqueue(() => this.payOwed());
   }
 
+  /** Writes the effect row of this call if it is owed. Fails while it cannot. */
+  async settleEffect(ref: string): Promise<void> {
+    if (this.owedEffects.has(ref)) await this.q.enqueue(() => this.payOwed());
+  }
+
   /**
    * What goes with rows that are safe and is not written yet: a row's line in the copy, the
    * heartbeat, its index line, the close of a full piece. A row on the chain is recorded whatever
-   * becomes of these, so its append does not fail for them. They are written in order, each once,
-   * and before the next decision or the start of a tool.
+   * becomes of these, so its append does not fail for them. An effect row that could not be written
+   * is owed too: what it tells has happened. They are written in order, each once, and before the
+   * next decision or the start of a tool.
    */
-  private readonly owed: (() => Promise<void> | void)[] = [];
+  private readonly owed: Step[] = [];
+  /** The calls whose effect row is owed. */
+  private readonly owedEffects = new Set<string>();
 
   private async payOwed(): Promise<void> {
     for (let next = this.owed[0]; next !== undefined; next = this.owed[0]) {
-      await next();
-      this.owed.shift();
+      const then = await next();
+      this.owed.splice(0, 1, ...(then ?? []));
     }
   }
 
   /** After a row is safe. What cannot be written now stays owed. */
-  private async follow(steps: (() => Promise<void> | void)[]): Promise<void> {
+  private async follow(steps: Step[]): Promise<void> {
     this.owed.push(...steps);
     await this.payOwed().catch(() => undefined);
   }
@@ -1678,7 +1693,7 @@ export class FileLedger implements Ledger {
 
   private async fsyncPath(path: string): Promise<void> {
     try {
-      const fh = await ledgerFs.open(path, "r+");
+      const fh = await laterWhenLetGo(() => ledgerFs.open(path, "r+"));
       try {
         await fh.sync();
       } finally {
@@ -2250,7 +2265,8 @@ export class FileLedger implements Ledger {
     externalReceipt?: SignedEffectExtract,
   ): Promise<void> {
     this.assertOwned();
-    if (row.effectClass !== "duplicate-effect" && this.effectRefs.has(row.ref)) {
+    const isPrimary = row.effectClass !== "duplicate-effect";
+    if (isPrimary && (this.effectRefs.has(row.ref) || this.owedEffects.has(row.ref))) {
       const dup = lineOf(
         asStoredEffect(
           {
@@ -2265,35 +2281,47 @@ export class FileLedger implements Ledger {
           this.effectSigner,
         ),
       );
-      this.assertOwned();
-      await this.appendRow("effects", dup, () => {
-        this.widenEffectStamps(row.timestampMs);
-        this.activeEffectN += 1;
-        this.effectCount += 1;
-      });
-      const copy = this.copyEffectsPath;
-      await this.follow([() => this.copyLine(copy, dup), () => this.pulseHeartbeat("row")]);
+      await this.landEffect(dup, row.timestampMs, null);
       throw new Error(`duplicate-effect:${row.ref}`);
     }
     const stored = await this.storeEffect(row, witnessClass, resultHash, externalReceipt);
-    const isPrimary = row.effectClass !== "duplicate-effect";
-    const effectIndexLine = isPrimary ? this.indexEffectLine(row.ref, this.activeId) : null;
-    const effectIndexText = effectIndexLine ? lineOf(effectIndexLine) : null;
-    const line = lineOf(stored);
-    this.assertOwned();
-    await this.appendRow("effects", line, () => {
-      this.widenEffectStamps(stored.row.timestampMs);
-      this.activeEffectN += 1;
-      this.effectCount += 1;
-      if (isPrimary) this.effectRefs.add(row.ref);
-    });
-    // Named now: a full piece whose close is owed closes before this line is written.
-    const copy = this.copyEffectsPath;
-    await this.follow([
-      () => this.copyLine(copy, line),
-      () => this.pulseHeartbeat("row"),
-      () => (effectIndexText !== null ? this.writeIndexLine(effectIndexText) : undefined),
-    ]);
+    await this.landEffect(lineOf(stored), stored.row.timestampMs, isPrimary ? row.ref : null);
+  }
+
+  /** One effect line and what goes with it. `ref` is the call whose one effect it is. */
+  private async landEffect(line: string, timestampMs: number, ref: string | null): Promise<void> {
+    const land = async (): Promise<Step[]> => {
+      this.assertOwned();
+      const indexLine = ref === null ? null : this.indexEffectLine(ref, this.activeId);
+      await this.appendRow("effects", line, () => {
+        this.widenEffectStamps(timestampMs);
+        this.activeEffectN += 1;
+        this.effectCount += 1;
+        if (ref !== null) {
+          this.effectRefs.add(ref);
+          this.owedEffects.delete(ref);
+        }
+      });
+      // Named now: a full piece whose close is owed closes before this line is written.
+      const copy = this.copyEffectsPath;
+      return [
+        () => this.copyLine(copy, line),
+        () => this.pulseHeartbeat("row"),
+        () => (indexLine ? this.writeIndexLine(lineOf(indexLine)) : undefined),
+      ];
+    };
+    let then: Step[];
+    try {
+      then = await land();
+    } catch (err) {
+      // A line that could not be taken out again may be the whole row: the next start goes by what the file holds.
+      if (!unsettledFiles.has(this.effectsPath)) {
+        this.owed.push(land);
+        if (ref !== null) this.owedEffects.add(ref);
+      }
+      throw err;
+    }
+    await this.follow(then);
   }
 
   async decisions(): Promise<SignedDecisionRecord[]> {
@@ -2565,7 +2593,8 @@ type LedgerIndex = {
   /** True when two tenant aliases of this ref name different rows. Index only. */
   ambiguousHold?: (ref: string) => boolean;
   noteTenantRef?: (key: string, ref: string) => void;
-  hasPrimaryEffect?: (ref: string) => boolean;
+  hasPrimaryEffect?: (ref: string) => boolean | Promise<boolean>;
+  settleEffect?: (ref: string) => Promise<void>;
   lookupResolvedBy?: (deferRef: string) => ResolutionHit | null;
   noteResolution?: (deferRef: string, hit: ResolutionHit) => void;
   lookupByRequest?: (reasonCode: string, requestHash: string) => string | null;
@@ -2695,7 +2724,11 @@ export async function lookupByRequest(ledger: Ledger, reasonCode: string, reques
 
 export async function hasPrimaryEffect(ledger: Ledger, ref: string): Promise<boolean> {
   const extra = ledger as Ledger & LedgerIndex;
-  if (typeof extra.hasPrimaryEffect === "function") return extra.hasPrimaryEffect(ref);
+  if (typeof extra.hasPrimaryEffect === "function") {
+    // A row that is owed is no missing one.
+    await extra.settleEffect?.(ref);
+    return extra.hasPrimaryEffect(ref);
+  }
   return (await ledger.effects()).some((e) => e.row.ref === ref && e.row.effectClass !== "duplicate-effect");
 }
 

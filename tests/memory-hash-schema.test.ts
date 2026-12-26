@@ -230,7 +230,7 @@ function withFailedFirstHeadRead<T>(headPath: string, run: () => T): { result: T
 }
 
 /** The first read of each named file fails with EIO; `reads` counts the reads of each, in order. */
-function withFailedFirstReads<T>(paths: string[], run: () => T): { result: T; reads: number[] } {
+function withFailedFirstReads<T>(paths: string[], run: () => T, times = 1): { result: T; reads: number[] } {
   const targets = paths.map((path) => resolve(path));
   const origReadFileSync = fs.readFileSync;
   const reads = targets.map(() => 0);
@@ -238,7 +238,7 @@ function withFailedFirstReads<T>(paths: string[], run: () => T): { result: T; re
     const at = typeof path === "string" ? targets.indexOf(resolve(path)) : -1;
     if (at !== -1) {
       reads[at]! += 1;
-      if (reads[at] === 1) {
+      if (reads[at]! <= times) {
         const err = new Error("transient read error") as NodeJS.ErrnoException;
         err.code = "EIO";
         throw err;
@@ -733,6 +733,31 @@ describe("memory hash schema from the signed commit", () => {
         }
       });
     }
+  });
+
+  // The look at the whole file goes on without it when it cannot be read. The chain is read by its own handle later.
+  it("a commit line that repeats a member name is refused by name when only the read of the chain succeeds", async () => {
+    await withFixture(async (fx) => {
+      await writerPut(fx, "n1", 1);
+      await writerPut(fx, "n2", 1);
+      const commitsPath = join(fx.state, MEMORY_COMMITS_FILE);
+      const lines = readFileSync(commitsPath, "utf8").split("\n").filter((line) => line !== "");
+      const second = JSON.parse(lines[1]!) as { payload: Payload };
+      // The last member of a name counts here, so the signature fits; a reader that takes the first sees another commit.
+      const other = JSON.stringify({ ...second.payload, id: "n9" });
+      writeFileSync(commitsPath, `${lines[0]}\n\n{"payload":${other},${lines[1]!.slice(1)}\n`);
+      const { memoryCalls } = countSignCalls(() => {
+        assert.throws(
+          () => withFailedFirstReads([commitsPath], () => open(fx), Infinity),
+          (err: unknown) => {
+            assert.ok(err instanceof MemoryRepeatedMemberError);
+            assert.equal(err.message, `memory-line-repeated-member:${MEMORY_COMMITS_FILE}:3`);
+            return true;
+          },
+        );
+      });
+      assert.equal(memoryCalls, 0);
+    });
   });
 
   // Missing-head pin: green on main too. A valid non-empty chain with no head prints the exact warning and writes no head.

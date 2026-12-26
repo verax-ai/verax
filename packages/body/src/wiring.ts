@@ -45,6 +45,7 @@ import {
 } from "./tools/memory.ts";
 import { auditExplain } from "./tools/audit.ts";
 import { messageRead, messageSend } from "./tools/message.ts";
+import { withoutPath } from "./storage-fault.ts";
 import { spendAuthorize } from "./tools/spend.ts";
 import { requestWitnessCheckpoint, requestWitnessSign } from "./witness.ts";
 import type { ModelGate } from "./model-pin.ts";
@@ -303,7 +304,12 @@ export function createBodyServices(opts: {
         isError: true,
       };
     }
-    return fn(call, principal, ref, bound, refusal);
+    // Here already, so the digest on record is the one of the words that leave, and nothing rebuilds the error first.
+    try {
+      return await fn(call, principal, ref, bound, refusal);
+    } catch (err) {
+      throw withoutPath(err);
+    }
   };
 
   // Halt and resume lines are copied into the ledger when the body opens

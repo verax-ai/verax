@@ -10,7 +10,6 @@ import {
   readdirSync,
   readFileSync,
   readSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeSync,
@@ -18,6 +17,7 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { ledgerLineVerdict, repeatedMemberDocument } from "@verax-ai/proxy";
+import { renameWhenLetGo } from "./atomic-write.ts";
 
 export const ALARM_OUTBOX_DIR = "alarm-outbox";
 export const ALARM_HISTORY = "alarm-history.jsonl";
@@ -86,7 +86,7 @@ function writeFileDurable(finalPath: string, payload: string): void {
   } finally {
     closeSync(fd);
   }
-  renameSync(tmp, finalPath);
+  renameWhenLetGo(tmp, finalPath);
   try {
     chmodSync(finalPath, 0o600);
   } catch {

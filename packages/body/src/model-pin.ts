@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, appendFileSync, type Stats } from "node:fs";
+import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
 import { sha256Canonical } from "@verax-ai/proxy";
+import { renameWhenLetGo } from "./atomic-write.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { raiseModelIncident } from "./model-incident.ts";
 
@@ -451,7 +452,7 @@ export function createModelGate(opts: {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const tmp = `${path}.${randomUUID()}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(state)}\n`, { flag: "wx", mode: 0o600 });
-    renameSync(tmp, path);
+    renameWhenLetGo(tmp, path);
   }
 
   async function note(brain: string, code: string, pinned: string, measured: string | null): Promise<void> {
