@@ -87,10 +87,10 @@ describe("a note of the witness that cannot be written", () => {
 
   it("holds a call up for a moment only when the file stays in use", async () => {
     const dir = stateDir();
-    const from = performance.now();
-    const { got, said } = await refused("EBUSY", Infinity, () => requestWitnessSign(dir, ROW, undefined));
+    const { got, met, said } = await refused("EBUSY", Infinity, () => requestWitnessSign(dir, ROW, undefined));
     assert.equal(got, null);
     assert.match(said, /EBUSY/);
-    assert.ok(performance.now() - from < 1_800);
+    // Tries and no clock: on a loaded machine each of them takes longer.
+    assert.ok(met > 1 && met <= 60, `${met} tries`);
   });
 });
