@@ -20,6 +20,9 @@ const winLayout = {
   npmCli: "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js",
 };
 const adminSddl = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
+/** Not on this computer: a Verax that is installed here is not looked at. */
+const DATA = "C:\\verax-no-such-directory\\data";
+const FILES = "C:\\verax-no-such-directory\\files";
 // What `mkdir C:\node_modules` leaves when a standard user runs it: that user owns it with Modify.
 const plantedSddl = "O:S-1-5-21-9G:S-1-5-21-9D:AI(A;OICIID;0x1301bf;;;S-1-5-21-9)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)";
 
@@ -41,12 +44,12 @@ async function installWith(opts: { moduleDirs: string[]; sddlFor: (file: string)
   const code = await runInstall(["install", "--port", String(await freePort())], {
     platform: "win32",
     env: {
-      ProgramFiles: "C:\\Program Files",
-      ProgramData: "C:\\ProgramData",
+      ProgramFiles: FILES,
+      ProgramData: DATA,
       USERPROFILE: "C:\\Users\\operator",
       USERNAME: "operator",
     },
-    windowsMachineRoots: { programData: "C:\\ProgramData", programFiles: "C:\\Program Files" },
+    windowsMachineRoots: { programData: DATA, programFiles: FILES },
     elevated: () => true,
     codeProbe: () => false,
     layout: opts.layout ?? winLayout,
@@ -112,12 +115,12 @@ describe("module search directories are trust-checked", () => {
   });
 
   it("does not judge what a stopped install left in its own code directory, and still judges the one above it", async () => {
-    const own = "C:\\Program Files\\Verax\\node_modules";
-    const above = "C:\\Program Files\\node_modules";
+    const own = `${FILES}\\Verax\\node_modules`;
+    const above = `${FILES}\\node_modules`;
     // ProgramData is made untrusted so the install stops at the trust check either way.
     const left = await installWith({
       moduleDirs: [own],
-      sddlFor: (file) => ([own.toLowerCase(), "c:\\programdata"].includes(file.toLowerCase()) ? plantedSddl : adminSddl),
+      sddlFor: (file) => ([own.toLowerCase(), DATA.toLowerCase()].includes(file.toLowerCase()) ? plantedSddl : adminSddl),
     });
     assert.notEqual(left.code, 0, left.err);
     assert.equal(left.asked.includes(own.toLowerCase()), false, left.asked.join("\n"));
@@ -136,7 +139,7 @@ describe("module search directories are trust-checked", () => {
     // ProgramData is made untrusted so the install stops at the trust check either way.
     const absent = await installWith({
       moduleDirs: [],
-      sddlFor: (file) => (file.toLowerCase() === "c:\\programdata" ? plantedSddl : adminSddl),
+      sddlFor: (file) => (file.toLowerCase() === DATA.toLowerCase() ? plantedSddl : adminSddl),
     });
     assert.notEqual(absent.code, 0, absent.err);
     assert.equal(absent.asked.includes("c:\\node_modules"), false);
@@ -146,7 +149,7 @@ describe("module search directories are trust-checked", () => {
   it("refuses an install when Users can write the shared PowerShell module directory", async () => {
     // R26 F-I2: PowerShell 5.1 puts this directory in front of the pinned PSModulePath.
     // `Install-Module -Scope AllUsers` guides sometimes loosen it for Users.
-    const shared = "C:\\Program Files\\WindowsPowerShell\\Modules";
+    const shared = `${FILES}\\WindowsPowerShell\\Modules`;
     const loosened = "O:BAG:SYD:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;BU)";
     const refused = await installWith({
       moduleDirs: [shared],

@@ -65,8 +65,11 @@ Usage: verax <command> [options]
                        this account's record matches. Otherwise start the setup in
                        your own account. Sets nothing up.
   uninstall [--keep-state]
-                       stop that body and remove its code. Needs an elevated shell
-                       and the same administrator-owned copy.
+                       stop that body and remove its code, its state with the ledger
+                       and the keys, and the account that the install made for it.
+                       --keep-state leaves the state and the account. On Windows
+                       the agent token and panel.json go all the same.
+                       Needs an elevated shell and the same administrator-owned copy.
   doctor [--json] [--env-file <file>]
                        check the configuration this process would run with.
                        --env-file loads that file the way serve does. An install

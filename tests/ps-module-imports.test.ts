@@ -21,6 +21,9 @@ const CMDLET_MODULE = {
   "Sort-Object": "Microsoft.PowerShell.Utility",
   "New-TimeSpan": "Microsoft.PowerShell.Utility",
   "Get-Date": "Microsoft.PowerShell.Utility",
+  "New-Object": "Microsoft.PowerShell.Utility",
+  "Select-Object": "Microsoft.PowerShell.Utility",
+  "Write-Output": "Microsoft.PowerShell.Utility",
   "Get-Item": "Microsoft.PowerShell.Management",
   "Get-ItemProperty": "Microsoft.PowerShell.Management",
   "Join-Path": "Microsoft.PowerShell.Management",
@@ -41,16 +44,12 @@ const CMDLET_MODULE = {
 
 /**
  * Engine cmdlets. Import-Module is how the other modules load; it does not itself need one.
- * Where-Object, ForEach-Object, Select-Object, Write-Output, Out-Null, New-Object, and
- * Get-Command are on this list because resolving them does not need an explicit module import.
+ * `(Get-Command <name>).ModuleName` answers Microsoft.PowerShell.Core for each of them in Windows PowerShell 5.1.
  */
 const CORE_CMDLETS = new Set([
   "Where-Object",
   "ForEach-Object",
-  "Select-Object",
-  "Write-Output",
   "Out-Null",
-  "New-Object",
   "Get-Command",
   "Set-StrictMode",
   "Import-Module",
@@ -83,14 +82,14 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "file-owner": "Get-Acl",
   "service-sid": "Get-LocalUser",
   "service-sid-or-none": "Get-LocalUser",
-  "task-lookup": null,
+  "task-lookup": "New-Object",
   "profile-image-path": "Get-ItemProperty",
   "account-create": "New-LocalUser",
   "account-update": "Set-LocalUser",
   "scheduled-task": "Register-ScheduledTask",
   "scheduled-task-owned": "Register-ScheduledTask",
   "scheduled-task-start": "Start-ScheduledTask",
-  "parent-module-lock": null,
+  "parent-module-lock": "New-Object",
   "parent-module-confirm": null,
   "desktop-local-account-sids": null,
 };
@@ -258,9 +257,9 @@ describe("PowerShell module imports", () => {
     const desktop = readFileSync(join(root, "desktop.ts"), "utf8");
     // windowsSddlArgv, windowsSddlBatchArgv, windowsPowerShellArgv,
     // ownerModeLine, execute service SID, directoryOwnerSid, ProfileImagePath, windowsServiceSid, stateDirOfWin32,
-    // windowsTaskLookup, windowsFileOwner, and desktop localAccountSids.
-    // A new call site has to join windowsPowerShellScripts.
-    assert.equal(powershellToolCalls(install), 11, install);
-    assert.equal(powershellToolCalls(desktop), 1, desktop);
+    // windowsTaskState, windowsFileOwner, accountThere, and desktop localAccountSids.
+    // The script of a new call site has to join windowsPowerShellScripts.
+    assert.equal(powershellToolCalls(install), 12);
+    assert.equal(powershellToolCalls(desktop), 1);
   });
 });

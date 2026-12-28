@@ -29,7 +29,9 @@ import {
   type PlanOp,
   type ToolExec,
 } from "../packages/body/src/install.ts";
+import { stageRegistryInstall } from "./install-machine.ts";
 import { runInstall } from "./run-install.ts";
+import { taskScheduler } from "./service-state.ts";
 
 const adminSddl = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
 const plantedSddl = "O:S-1-5-21-9G:S-1-5-21-9D:AI(A;OICIID;0x1301bf;;;S-1-5-21-9)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)";
@@ -380,7 +382,7 @@ describe("parent module directories", () => {
             const planted = outsideParent(target) && !existsSync(target);
             return { status: 0, stdout: `${planted ? plantedSddl : serviceAcl(target)}\n`, stderr: "" };
           }
-          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (blob.includes("CreateDirectory")) {
             const created = windowsParentModuleLockPaths(join(programFiles, "Verax"))
@@ -448,8 +450,7 @@ describe("a pre-registered Verax Body task", () => {
 
   it("refuses when the task exists and verax did not write the marker", async () => {
     const text = await installWith("present\n", false);
-    assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
-    assert.match(text, /schtasks \/Delete \/TN "Verax Body" \/F before running verax install again/);
+    assert.match(text, /refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state/);
   });
 
   it("refuses when the task query fails", async () => {
@@ -610,11 +611,11 @@ describe("install hardening c2", () => {
             return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
           }
           if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
           if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "icacls" && argv.some((arg) => arg.includes(":(OI)(CI)RX"))) {
             grants.push(argv.join(" "));
           }
-          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
           if (argv.includes("--omit=dev")) return { status: 1, stdout: "", stderr: "npm failed\n" };
@@ -632,6 +633,7 @@ describe("install hardening c2", () => {
   });
 
   it("rollback removes a parent node_modules this install created", { skip: process.platform !== "win32" }, async () => {
+    let account = false;
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-c2-roll-")));
     const programData = join(root, "data");
     const programFiles = join(root, "files");
@@ -662,9 +664,15 @@ describe("install hardening c2", () => {
             const target = (matched?.[1] ?? "").replace(/''/g, "'");
             return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
           }
+          if (blob.includes("New-LocalUser")) account = true;
           if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: account ? "S-1-5-21-1\n" : "none\n", stderr: "" };
           if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (systemToolName(argv[0] ?? "") === "net") {
+            const deleted = account && argv.includes("/delete");
+            if (deleted) account = false;
+            return deleted ? { status: 0, stdout: "", stderr: "" } : { status: 2, stdout: "", stderr: "not found\n" };
+          }
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
           if (argv.includes("--omit=dev")) return { status: 1, stdout: "", stderr: "npm failed\n" };
@@ -778,9 +786,8 @@ describe("install hardening c2", () => {
               return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
             }
             if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
-          if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+            if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
             if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-            if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
             if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
             if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
             if (argv.includes("--omit=dev")) return { status: 1, stdout: "", stderr: "npm failed\n" };
@@ -852,7 +859,7 @@ describe("install hardening c2", () => {
         io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
       });
       assert.equal(code, 78);
-      assert.match(err.join(""), /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+      assert.match(err.join(""), /refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -880,7 +887,7 @@ describe("install hardening c2", () => {
               return { status: 0, stdout: JSON.stringify(out), stderr: "" };
             }
             if (blob.includes("Schedule.Service")) return { status: 0, stdout: taskStdout, stderr: "" };
-            if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+            if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
             if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
             if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
             return { status: 0, stdout: "", stderr: "" };
@@ -961,6 +968,7 @@ describe("install hardening c3", () => {
     const programFiles = join(root, "files");
     const err: string[] = [];
     const scripts: string[] = [];
+    const touched: string[] = [];
     try {
       const code = await runInstall(["install", "--port", String(await freePort())], {
         platform: "win32",
@@ -980,19 +988,20 @@ describe("install hardening c3", () => {
             scripts.push(blob);
             return { status: 1, stdout: "", stderr: "HRESULT 0x800700b7,Register-ScheduledTask\n" };
           }
-          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: scripts.length > 0 ? "present\n" : "missing\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "schtasks") touched.push(argv.slice(1).join(" "));
           if (blob.includes(".Sddl")) {
             const matched = blob.match(/LiteralPath '([^']*)'/);
             const target = (matched?.[1] ?? "").replace(/''/g, "'");
             return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
           }
           if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
           if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
-          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (argv.includes("install") && argv.includes("--prefix")) {
-            stageBody(argv, winOpts.bodyVersion);
+            stageRegistryInstall(argv, winOpts.bodyVersion);
             return { status: 0, stdout: "", stderr: "" };
           }
           return { status: 0, stdout: "", stderr: "" };
@@ -1003,7 +1012,8 @@ describe("install hardening c3", () => {
       assert.equal(scripts.length, 1, text);
       assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
       assert.equal(code, 78, text);
-      assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+      assert.deepEqual(touched, [], text);
+      assert.match(text, /refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1076,12 +1086,12 @@ describe("install hardening c3", () => {
             return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
           }
           if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
           if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
-          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (argv.includes("install") && argv.includes("--prefix")) {
-            stageBody(argv, winOpts.bodyVersion);
+            stageRegistryInstall(argv, winOpts.bodyVersion);
             return { status: 0, stdout: "", stderr: "" };
           }
           return { status: 0, stdout: "", stderr: "" };
@@ -1131,9 +1141,9 @@ describe("install hardening c3", () => {
           }
           if (systemToolName(argv[0] ?? "") === "icacls" && argv.includes("/setowner")) order.push(`setowner ${argv[1] ?? ""}`);
           if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
           if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
-          if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           return { status: 0, stdout: "", stderr: "" };
         },
@@ -1228,8 +1238,11 @@ describe("install hardening c4", () => {
     };
     const env = { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") };
     const windowsMachineRoots = { programData, programFiles };
+    let account = false;
     const exec = (argv: readonly string[], stdin?: string) => {
       const blob = argv.join("\n");
+      if (blob.includes("New-LocalUser")) account = true;
+      if (blob.includes("/delete") && blob.includes("verax-svc")) account = false;
       if (stdin && stdin.startsWith("[")) {
         const out: Record<string, string> = {};
         for (const file of JSON.parse(stdin) as string[]) out[file] = serviceAcl(file);
@@ -1254,12 +1267,12 @@ describe("install hardening c4", () => {
         return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
       }
       if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+      if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: account ? "S-1-5-21-1\n" : "none\n", stderr: "" };
       if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
       if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
-      if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
       if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
       if (argv.includes("install") && argv.includes("--prefix")) {
-        stageBody(argv, winOpts.bodyVersion);
+        stageRegistryInstall(argv, winOpts.bodyVersion);
         return { status: 0, stdout: "", stderr: "" };
       }
       return { status: 0, stdout: "", stderr: "" };
@@ -1312,10 +1325,10 @@ describe("install hardening c4", () => {
       assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
       assert.match(scripts[0] ?? "", /catch\s*\{[^}]*\[string\]\$_\.FullyQualifiedErrorId\);\s*exit\s+1/);
       assert.equal(second, 78, text);
-      assert.match(text, /refusing: scheduled task Verax Body already exists and was not created by verax install/);
+      assert.match(text, /refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state/);
     } finally {
       await new Promise<void>((resolve) => health.close(() => resolve()));
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }
 
@@ -1357,6 +1370,8 @@ describe("install hardening c7", () => {
     const programData = join(root, "data");
     const programFiles = join(root, "files");
     const err: string[] = [];
+    let account = false;
+    let task = false;
     try {
       const code = await runInstall(["install", "--port", String(await freePort())], {
         platform: "win32",
@@ -1374,24 +1389,35 @@ describe("install hardening c7", () => {
             const files = JSON.parse(stdin) as string[];
             return { status: 0, stdout: JSON.stringify(Object.fromEntries(files.map((file) => [file, serviceAcl(file)]))), stderr: "" };
           }
-          if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: task ? "stopped\n" : "missing\n", stderr: "" };
+          if (blob.includes("Register-ScheduledTask")) {
+            task = true;
+            return { status: 0, stdout: "", stderr: "" };
+          }
           if (blob.includes(".Sddl")) {
             const target = (blob.match(/LiteralPath '([^']*)'/)?.[1] ?? "").replace(/''/g, "'");
             return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
           }
+          if (blob.includes("New-LocalUser")) account = true;
           if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+          if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: account ? "S-1-5-21-1\n" : "none\n", stderr: "" };
           if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           const tool = systemToolName(argv[0] ?? "");
+          if (tool === "schtasks" && argv.includes("/Delete")) task = false;
+          if (tool === "net" && argv.includes("/delete")) {
+            account = false;
+            return { status: 0, stdout: "", stderr: "" };
+          }
           if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
           if (tool === "net" || tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
-          stageBody(argv, winOpts.bodyVersion);
+          stageRegistryInstall(argv, winOpts.bodyVersion);
           return { status: 0, stdout: "", stderr: "" };
         },
         io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
       });
       return { code, stderr: err.join("") };
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   }
 
@@ -1472,6 +1498,23 @@ describe("install hardening c7", () => {
     const result = await failWindowsTaskStart("Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask");
     assert.equal(result.code, 1, result.stderr);
     assert.equal(result.registered, false);
+  });
+
+  it("takes a task away as an uninstall does, and says so when it could not be stopped", { skip: process.platform !== "win32" }, async () => {
+    for (const refused of [undefined, "/DISABLE", "/End"]) {
+      const { task, asked, exec } = taskScheduler({ there: false, enabled: true, runs: false });
+      const result = await runWindowsInstallDouble("verax-b14-task-stop-", (argv) => {
+        if (argv.join("\n").includes("Start-ScheduledTask")) {
+          Object.assign(task, { there: true, runs: true });
+          return { status: 1, stdout: "", stderr: "Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask\n" };
+        }
+        return exec(argv, refused) ?? undefined;
+      });
+      // One that could start again stays, and so does what it runs from.
+      assert.deepEqual([result.code, asked, task.there], refused ? [1, ["/DISABLE", "/End"], true] : [1, ["/DISABLE", "/End", "/Delete"], false], result.stderr);
+      const told = [`schtasks exit 1: ERROR: ${refused} was refused.`, "the service still runs, or can be started", "not taken back whole: the service could not be"];
+      for (const line of told) assert.equal(result.stderr.includes(line), refused !== undefined, result.stderr);
+    }
   });
 
   it("reports a task that remains when delete is denied", { skip: process.platform !== "win32" }, async () => {
@@ -1609,25 +1652,6 @@ describe("install hardening c7", () => {
     }
   });
 });
-
-function stageBody(argv: readonly string[], version: string): void {
-  if (!argv.includes("install") || !argv.includes("--prefix")) return;
-  const codeDir = argv[argv.indexOf("--prefix") + 1];
-  if (!codeDir) return;
-  const pkgDir = join(codeDir, "node_modules", "@verax-ai", "body");
-  mkdirSync(pkgDir, { recursive: true });
-  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@verax-ai/body", version }));
-  writeFileSync(
-    join(codeDir, "package-lock.json"),
-    JSON.stringify({
-      packages: {
-        "node_modules/@verax-ai/body": {
-          resolved: `https://registry.npmjs.org/@verax-ai/body/-/body-${version}.tgz`,
-        },
-      },
-    }),
-  );
-}
 
 function existsAfter(dir: string): boolean {
   try {
