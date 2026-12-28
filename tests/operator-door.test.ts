@@ -186,6 +186,16 @@ function unending(
   });
 }
 
+/**
+ * What a caller hears that asks again when it heard nothing. The door hangs up with octets unread, TCP makes a reset of
+ * that, and the reset takes the answer from a caller that did not read it yet, as on a busy machine.
+ */
+async function untilHeard(ask: () => ReturnType<typeof unending>): ReturnType<typeof unending> {
+  let seen = await ask();
+  for (let again = 0; again < 5 && seen.cut && seen.status === ""; again += 1) seen = await ask();
+  return seen;
+}
+
 /** Runs a CLI entry and hands back what it wrote in place of writing it. */
 async function quiet(run: () => Promise<number>): Promise<{ code: number; out: string; err: string }> {
   const out: string[] = [];
@@ -1095,7 +1105,7 @@ describe("operator door", () => {
       }
       // A caller told the line is full is not then read from for as long as it likes.
       assert.deepEqual(
-        await unending(port, `POST /api/enroll HTTP/1.1\r\nOrigin: ${DOOR_ORIGIN}\r\n`, sockets),
+        await untilHeard(() => unending(port, `POST /api/enroll HTTP/1.1\r\nOrigin: ${DOOR_ORIGIN}\r\n`, sockets)),
         { status: "503", cut: true },
       );
       // The line is one line: a sign-in waits behind enrolment bodies too.
@@ -1126,9 +1136,9 @@ describe("operator door", () => {
     const empty = await openBody(null);
     const sockets: Socket[] = [];
     try {
-      const token = (await signIn(body.doorPort, passkey)).body.token as string;
       const named = `Origin: ${DOOR_ORIGIN}\r\n`;
-      const session = `Authorization: Bearer ${token}\r\n`;
+      // Each request has a session of its own: one of them ends it.
+      const session = "Authorization: Bearer TOKEN\r\n";
       const rows: [why: string, port: number, head: string, status: string, over?: { host?: string; framing?: string }][] = [
         ["another name", body.doorPort, `POST /api/signin HTTP/1.1\r\n${named}`, "400", { host: "evil.example" }],
         ["a target that is no address", body.doorPort, `GET http://x:99999/ HTTP/1.1\r\n`, "400"],
@@ -1149,7 +1159,10 @@ describe("operator door", () => {
         ["sign-out takes no body", body.doorPort, `POST /api/signout HTTP/1.1\r\n${named}${session}`, "200"],
       ];
       for (const [why, port, head, status, over] of rows) {
-        const seen = await unending(port, head, sockets, over);
+        const seen = await untilHeard(async () => {
+          const { token } = (await signIn(body.doorPort, passkey)).body;
+          return unending(port, head.replace("TOKEN", String(token)), sockets, over);
+        });
         assert.deepEqual(seen, { status, cut: true }, why);
       }
     } finally {

@@ -903,8 +903,9 @@ function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string |
         controller.enqueue(chunk);
       },
     });
-    // Settles when the answer was read to its end, broke, or is not read any further.
-    void res.body.pipeTo(counted.writable).then(done, done);
+    // Settles when the answer was read to its end, broke, or is not read any further. It hears the signal itself: in
+    // Node 22 a request may no longer hear its own once the headers are there (undici issue 4627).
+    void res.body.pipeTo(counted.writable, { signal: ending.signal }).then(done, done);
     return new Response(counted.readable, { status: res.status, statusText: res.statusText, headers: res.headers });
   };
 }

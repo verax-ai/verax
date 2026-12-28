@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { doctorExit, runDoctor } from "../packages/body/src/doctor.ts";
+import { SystemToolError } from "../packages/body/src/install.ts";
 
 function stateWithKey(): string {
   const dir = mkdtempSync(join(tmpdir(), "verax-key-custody-"));
@@ -45,6 +46,19 @@ describe("doctor key custody", () => {
       const check = runDoctor({ VERAX_STATE_DIR: dir }, [], { elevated: () => true }).find((c) => c.id === "key-custody");
       assert.equal(check?.level, "warn");
       assert.match(check?.detail ?? "", /elevated/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a session that no tool says of whether it is elevated is a warning that names the tool", () => {
+    const dir = stateWithKey();
+    try {
+      const elevated = (): boolean => {
+        throw new SystemToolError("refusing: whoami.exe did not say");
+      };
+      const check = runDoctor({ VERAX_STATE_DIR: dir }, [], { elevated }).find((c) => c.id === "key-custody");
+      assert.deepEqual(check, { id: "key-custody", level: "warn", detail: "record key could not be checked: refusing: whoami.exe did not say" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
