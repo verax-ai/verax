@@ -18,6 +18,7 @@ import { describe, it } from "node:test";
 import {
   liveInstalledChecks, planInstall, readSddlBatch, serviceAclFiles, systemToolEnv, systemToolPath, verifyServiceAcl, type ExecResult,
 } from "../packages/body/src/install.ts";
+import { expandLocalAccountAliases } from "../packages/body/src/desktop.ts";
 import { oddDir, removes } from "./file-steps.ts";
 import { installed, machine, standInNode, type Run } from "./install-machine.ts";
 import { windowsMachine } from "./install-windows.ts";
@@ -1948,7 +1949,8 @@ describe("files whose rights are checked", () => {
       const rights = (kind: string): boolean[] => {
         const read = readSddlBatch(tool, [state, key]);
         return [state, key].map((file) => {
-          const text = read.get(file)?.text ?? "";
+          // SDDL has a short name for the built-in administrator, who runs the hosted machine.
+          const text = expandLocalAccountAliases(read.get(file)?.text ?? "", me.endsWith("-500") ? { LA: me } : {});
           assert.match(text, /S-1-5-21-/, kind);
           return verifyServiceAcl(text, "state", { svcSid: me, file }).ok;
         });

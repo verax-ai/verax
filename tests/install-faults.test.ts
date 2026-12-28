@@ -16,8 +16,10 @@ type Machine = Awaited<ReturnType<typeof machine>> | Awaited<ReturnType<typeof w
 const REFUSED: ExecResult = { status: 1, stdout: "", stderr: "not now\n" };
 const HEALTH = "ask for health";
 const EVERY = process.env.VERAX_EVERY_FAULT === "1";
-/** A minute and a half on a machine that does nothing else, which is near the two minutes that the runner gives a test. */
-const LIMIT = { timeout: EVERY ? 7_200_000 : 300_000 };
+/** A minute and a half on a machine that does nothing else, which is near the two minutes that the runner gives a test. A hosted one takes longer. */
+const LIMIT = { timeout: EVERY ? 7_200_000 : 600_000 };
+/** Node 22 holds the tests of a describe to one limit together. */
+const TOGETHER = { timeout: 3 * LIMIT.timeout };
 
 /** What a person types after an install that failed: what it named, the install again, and the two lines that this one may name. */
 async function goOn(on: Machine, failed: Run, args: readonly string[]): Promise<void> {
@@ -107,7 +109,7 @@ for (const platform of SYSTEMS) {
     return { on, args: ["--port", String(on.port), "--panel-port", String(on.panelPort), "--force"], theirs: [LINES] };
   };
 
-  describe(`${platform} install with two faults`, () => {
+  describe(`${platform} install with two faults`, TOGETHER, () => {
     for (const [name, prepare] of [["a first install", bare], ["an upgrade", between]] as const) {
       needsNode(`${name}: each step, and with it each step of the way back`, async (node) => {
         const { on, args, theirs } = await prepare(node);
@@ -171,7 +173,7 @@ for (const platform of SYSTEMS) {
     }
   });
 
-  describe(`${platform} with a disk that does not give a file for once`, () => {
+  describe(`${platform} with a disk that does not give a file for once`, TOGETHER, () => {
     type Which = { counts: () => boolean; first: number; by: number };
     /** Runs `command` once for each look at a file that `counts` lets in, from the `first` on each `by`th, and has that one fail. */
     const eachLook = async (on: Machine, command: () => Promise<Run>, after: (done: Run) => Promise<void>, which: Partial<Which> = {}): Promise<void> => {

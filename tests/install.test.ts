@@ -238,7 +238,7 @@ function codeTreeStat(argv: readonly string[]): ExecResult | null {
 
 /**
  * The tests here run real PowerShell in this thread, some for minutes on a hosted runner. A result is written only
- * when the event loop turns, and scripts/run-unit-tests.ts takes six minutes without a word for a hang.
+ * when the event loop turns, and scripts/run-unit-tests.ts takes a long time without a word for a hang.
  * On Node 22 a suite has the time limit of a single test, and with the loop turning it is held to it.
  */
 afterEach(() => new Promise((resolve) => setTimeout(resolve, 5)));

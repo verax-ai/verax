@@ -306,10 +306,12 @@ describe("a setup that the disk stops", () => {
       const stopped = await setup(dir, ["--force"], (_, step) => step === "renameSync jwks.json");
       assert.equal(stopped.code, 1, stopped.said);
       assert.equal(readlinkSync(key), theirs, stopped.said);
-      // It looks at the file it wrote over the link before it puts the link back. Before and after that nothing is opened.
+      // It looks at the file it wrote over the link before it puts the link back. Before and after that nothing is opened,
+      // but that Windows syncs what has the name again, and reads nothing for it.
+      const synced = process.platform === "win32" ? 1 : 0;
       const own = stopped.steps.slice(stopped.steps.indexOf("renameSync key.pem"), stopped.steps.lastIndexOf("renameSync key.pem"));
       const opened = (steps: string[]) => steps.filter((step) => /^(open|readFile)Sync key\.pem$/.test(step)).length;
-      assert.equal(opened(stopped.steps), opened(own), stopped.steps.join());
+      assert.equal(opened(stopped.steps), opened(own) + synced, stopped.steps.join());
       const done = await setup(dir, ["--force"], () => false);
       assert.equal(done.code, 0, done.said);
       assert.equal(lstatSync(key).isFile(), true);
@@ -592,7 +594,7 @@ describe("a setup that the disk stops", () => {
         // Where nothing stood before, nothing is missing.
         assert.equal(said.includes(`${join(dir, "verax.env")} is not as it was before`), args.length > 0, said);
       } finally {
-        rmSync(dir, { recursive: true, force: true });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
     }
   });

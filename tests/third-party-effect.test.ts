@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { generateEffectExtractKeys, signEffectExtract, type EffectExtractClaims, type SignedEffectExtract } from "@cedulon/effect-extract";
 import { openDownstream, parseDownstreamJson } from "../packages/body/src/downstream.ts";
 import { createBodyServices } from "../packages/body/src/wiring.ts";
@@ -140,13 +140,13 @@ for (const variant of ["valid", "missing", "independence", "issuer", "wrong-key"
   });
 }
 
+/** Stands for the nested member until the answer is text: how deep Node itself can write one depends on its version and the system. */
+const DEEP = "nested here";
+const nested = (text: string): string => text.replace(`"${DEEP}"`, `${"[".repeat(10_000)}1${"]".repeat(10_000)}`);
+
 /** A receipt that verifies, and what else its sender can put beside what it signed. */
 const ODD = {
-  "a member nested too deep to be written": (ex: SignedEffectExtract) => {
-    let deep: unknown = 1;
-    for (let i = 0; i < 3000; i += 1) deep = [deep];
-    return { ...ex, note: deep };
-  },
+  "a member nested too deep to be written": (ex: SignedEffectExtract) => ({ ...ex, note: DEEP }),
   "half of a character": (ex: SignedEffectExtract) => ({ ...ex, note: "\ud800" }),
   "a long text": (ex: SignedEffectExtract) => ({ ...ex, note: "n".repeat(100_000) }),
   "blanks in its signature": (ex: SignedEffectExtract) => ({ ...ex, signature: " ".repeat(100_000) + ex.signature }),
@@ -161,9 +161,8 @@ async function downstream(variant: Variant, fn: (ctx: { services: ReturnType<typ
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c);
     const body = Buffer.concat(chunks).toString();
-    const server = new Server({ name: "fake-shop", version: "1" }, { capabilities: { tools: {} } });
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: "lookup", inputSchema: { type: "object" } }] }));
-    server.setRequestHandler(CallToolRequestSchema, async req => {
+    const message = body ? JSON.parse(body) : undefined;
+    const answer = (req: { params: { name: string; arguments?: Record<string, unknown>; _meta?: Record<string, unknown> } }) => {
       meta = req.params._meta?.["io.cedulon/decision"];
       const decision = meta as { ref?: string } | undefined;
       ex = receipt(decision?.ref ?? "tp", variant === "wrong-key" ? other : keys, b => {
@@ -182,10 +181,16 @@ async function downstream(variant: Variant, fn: (ctx: { services: ReturnType<typ
         : variant === "signature-bytes" ? { ...ex, signature: [...Buffer.from(ex.signature, "base64")] }
         : variant === "malformed" ? { body: null } : ex;
       return { ...normal, ...(variant === "missing" ? {} : { _meta: { "io.cedulon/effect-extract": sent } }) };
-    });
+    };
+    if (message?.method === "tools/call") {
+      res.writeHead(200, { "content-type": "application/json" });
+      return void res.end(nested(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: answer(message) })));
+    }
+    const server = new Server({ name: "fake-shop", version: "1" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: "lookup", inputSchema: { type: "object" } }] }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
-    try { await transport.handleRequest(req, res, body ? JSON.parse(body) : undefined); }
+    try { await transport.handleRequest(req, res, message); }
     finally { await transport.close(); await server.close(); }
   });
   await new Promise<void>(r => http.listen(0, "127.0.0.1", r));
