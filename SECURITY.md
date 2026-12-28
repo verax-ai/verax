@@ -16,14 +16,23 @@ There is no PGP key for this address.
 
 Reports are handled under coordinated disclosure: 90 days from the first
 acknowledged receipt, or until a fix is published, whichever comes first.
-There is no rota. The one bounty is below. The mailbox is read; silence
-after an acknowledgement is a bug in the process, not a policy.
+There is no rota. The bug bounty is paused; its terms are below. The mailbox
+is read; silence after an acknowledgement is a bug in the process, not a
+policy.
 
 ## Break it, and we pay
 
-Each valid report gets USD 100 and the reporter's name in the release notes
-and in this file, unless you ask to stay anonymous. The budget is USD 500
-in total. When it is spent, the offer ends and this section says so.
+**Paused until Verax 0.14.0 is published.** A report sent during the pause
+earns no bounty, now or later. A report sent before this notice was
+published is judged by the terms below, and we will make every payment we
+have promised. Please keep reporting: every report is handled as described
+above.
+
+We pay USD 100 for the first valid report of each issue, if it was sent
+while the offer was open. With their permission, we name reporters in the
+release notes and in this file, including those who report during the pause.
+The budget is USD 500 in total, and what we have promised counts towards it.
+When it is used up, the offer ends and this section says so.
 
 A report is valid when, against Verax 0.4.0 or later installed with
 `verax install` as the README describes and running the default policy, a
@@ -41,8 +50,8 @@ not released; denial of service; and the issues already listed as known in
 the release notes of the version you tested.
 
 Report privately, with steps that reproduce on a clean machine. The first
-valid report of an issue is the one that counts. Payment is arranged with
-you once the issue is confirmed.
+valid report of an issue is the one that counts. For a report that
+qualifies, payment is arranged with you once the issue is confirmed.
 
 We authorise good-faith testing of Verax on a machine of your own, with
 your own accounts and data, within the scope and conditions of this
@@ -51,7 +60,7 @@ service, or anybody else's system.
 
 ### Thanks
 
-No valid report yet.
+With their permission, we name reporters here when the fix is released.
 
 ## HTTP downstreams
 

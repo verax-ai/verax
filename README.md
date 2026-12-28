@@ -16,14 +16,14 @@ npx @verax-ai/body demo
 - **Check it without us.** `verax verify <stateDir>` reads the ledger back offline, with no Verax service involved; `--key` checks decision-record signatures against a public key you already hold.
 - **Install the npm packages offline** on a host that cannot reach the registry: [docs/OFFLINE_INSTALL.md](docs/OFFLINE_INSTALL.md).
 
-What it does not do: it decides only for calls that go through it, and it does not make a model safe. No independent audit has been done; the bounty below is open.
+What it does not do: it decides only for calls that go through it, and it does not make a model safe. No independent audit has been done; the bug bounty is paused.
 
 ```sh
 npm install -g @verax-ai/body
 verax doctor
 ```
 
-**Break it, and we pay.** USD 100 for each valid report of a way for the agent's account to get a refused call allowed, run a call with no decision record, or change the service's code, keys or ledger (USD 500 in total). Terms: [SECURITY.md](SECURITY.md#break-it-and-we-pay).
+**Bug bounty: paused until 0.14.0 is published.** Reports are welcome, but one sent during the pause earns no bounty, now or later. We will make every payment we have promised. Terms: [SECURITY.md](SECURITY.md#break-it-and-we-pay).
 
 > On 0.13.1 or earlier, read this before you upgrade to 0.14.0: [from 0.13.1](docs/STATUS.md#upgrading-from-0131) · [from 0.13.0](docs/STATUS.md#upgrading-from-0130) · [from 0.12.0](docs/STATUS.md#upgrading-from-0120).
 
