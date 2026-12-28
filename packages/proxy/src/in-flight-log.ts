@@ -20,12 +20,12 @@ import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const KLASOR = "in-flight";
+const MARKS_DIR = "in-flight";
 
 /** Ref may carry a tenant prefix and any path character; the name never does. */
 function markPath(stateDir: string, ref: string): string {
-  const ad = createHash("sha256").update(ref, "utf8").digest("hex").slice(0, 32);
-  return join(stateDir, KLASOR, `${ad}.start`);
+  const name = createHash("sha256").update(ref, "utf8").digest("hex").slice(0, 32);
+  return join(stateDir, MARKS_DIR, `${name}.start`);
 }
 
 /**
@@ -42,7 +42,7 @@ function markPath(stateDir: string, ref: string): string {
  */
 export function markStarted(stateDir: string, ref: string, subject: string): boolean {
   try {
-    mkdirSync(join(stateDir, KLASOR), { recursive: true, mode: 0o700 });
+    mkdirSync(join(stateDir, MARKS_DIR), { recursive: true, mode: 0o700 });
     // The body is for a human reading the directory after a crash; nothing parses it.
     writeFileSync(markPath(stateDir, ref), `${JSON.stringify({ ref, subject, atMs: Date.now() })}\n`, {
       encoding: "utf8",

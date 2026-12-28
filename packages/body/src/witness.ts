@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, relative, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -38,8 +38,8 @@ import {
   statementIssuer,
   type StatementIssuer,
 } from "./anchor-cli.ts";
-import { assertEd25519PublicKey, assertKeyPair, writeNewKeys } from "./keys.ts";
-import { appendLine, lockHolderAlive, settleTail } from "@verax-ai/proxy";
+import { assertEd25519PublicKey, assertKeyPair, nameKeys, writeNewKeys } from "./keys.ts";
+import { appendLine, lockHolderAlive, makeDirs, settleTail } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
 const WITNESS_CLASS = "same-org" as const;
@@ -298,9 +298,9 @@ function loadOrCreatePair(priv: string, pub: string): WitnessKeyPair | null {
     };
     if (writeNewKeys([[priv, created.privateKeyPem], [pub, created.publicKeyPem]])) return created;
   }
-  return existsSync(priv) && existsSync(pub)
-    ? { privateKeyPem: readFileSync(priv, "utf8"), publicKeyPem: readFileSync(pub, "utf8") }
-    : null;
+  if (!existsSync(priv) || !existsSync(pub)) return null;
+  nameKeys([priv, pub]);
+  return { privateKeyPem: readFileSync(priv, "utf8"), publicKeyPem: readFileSync(pub, "utf8") };
 }
 
 /** The checkpoint key: it signs checkpoints and is the key anchoring registers. */
@@ -312,7 +312,7 @@ export function loadOrCreateWitnessKeys(stateDir: string): WitnessKeyPair {
   if (existsSync(checkpointsPath(stateDir)) && !files.some((path) => existsSync(path))) {
     throw new Error("witness-key-missing: this state directory holds signed checkpoints and no witness key; put the key back from a copy");
   }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeDirs(dir);
   const pair = loadOrCreatePair(...files);
   if (!pair) throw new Error("witness-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness");
@@ -367,7 +367,7 @@ export function loadOrCreateWitnessExtractKeys(
   env: NodeJS.ProcessEnv = process.env,
 ): WitnessKeyPair {
   const dir = join(stateDir, "keys");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeDirs(dir);
   const pair = loadOrCreatePair(join(dir, "witness-extract.private.pem"), join(dir, "witness-extract.public.pem"));
   if (!pair) throw new Error("witness-extract-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness-extract");
@@ -413,7 +413,7 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
  */
 function appendStatus(stateDir: string, row: Record<string, unknown>): void {
   try {
-    appendLine(statusPath(stateDir), JSON.stringify(row), { tries: 25, mode: 0o666 });
+    appendLine(statusPath(stateDir), JSON.stringify(row), { sync: false, tries: 25, mode: 0o666 });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code ?? "unknown";
     process.stderr.write(`verax-witness: a note was not written to witness-status.jsonl: ${code}\n`);
@@ -628,7 +628,7 @@ function signWindowCheckpoint(
     (row) => decisionRecordHash(row),
   );
   const signed = witnessSigners.signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
-  appendLine(checkpointsPath(stateDir), JSON.stringify(signed), { exact: true, sync: true, mode: 0o666 });
+  appendLine(checkpointsPath(stateDir), JSON.stringify(signed), { exact: true, mode: 0o666 });
   appendStatus(stateDir, {
     atMs: Date.now(),
     result: "checkpoint",
@@ -859,7 +859,7 @@ export type WitnessServer = {
 };
 
 export async function startWitnessServer(stateDir: string): Promise<WitnessServer> {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  makeDirs(stateDir);
   const existing = readWitnessListen(stateDir);
   // A restarted container runs the witness under the same pid; a listen file
   // written before this process started is not a running witness.

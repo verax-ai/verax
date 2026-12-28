@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
-import { connect, type AddressInfo } from "node:net";
+import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -53,6 +53,7 @@ describe("server shutdown", () => {
     const door = operatorDoorOf(server);
     assert.ok(door);
     const doorPort = (door.address() as AddressInfo).port;
+    const accepted = new Promise<Socket>((resolve) => door.once("connection", resolve));
     const socket = connect(doorPort, "127.0.0.1");
     const lock = join(stateDir, "ledger.lock");
     let finished = false;
@@ -61,6 +62,10 @@ describe("server shutdown", () => {
         socket.once("connect", () => resolve());
         socket.once("error", reject);
       });
+      // Half of a request: from Node 26 on, a close ends a connection on which nothing has come yet.
+      socket.write("POST /api/enroll/options HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+      const held = await accepted;
+      while (held.bytesRead === 0) await new Promise((resolve) => setTimeout(resolve, 5));
       const closed = new Promise<void>((resolve) => {
         server.close(() => {
           finished = true;

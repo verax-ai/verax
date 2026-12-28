@@ -1,18 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
 import {
   hasAlarmDelivery,
@@ -21,7 +9,7 @@ import {
   writeAlarmOutbox,
   type AlarmEnvelope,
 } from "./alarm-outbox.ts";
-import { renameWhenLetGo } from "./atomic-write.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { haltBody, readHalt, type HaltState } from "./halt.ts";
 import { assertRecordKeyTrust, resolveKeysDir } from "./keys.ts";
 import type { IntegrityReason } from "./memory-store.ts";
@@ -169,44 +157,8 @@ function oneLine(err: unknown): string {
   return text.replace(/[\r\n]+/g, " ").slice(0, 300);
 }
 
-function isUnsupportedDirFsync(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === "EPERM" || code === "EISDIR" || code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
-}
-
-function fsyncDir(dir: string): void {
-  try {
-    const fd = openSync(dir, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-function writeJsonDurable(path: string, value: unknown): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fsyncDir(dir);
-  const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeFileSync(fd, Buffer.from(`${JSON.stringify(value)}\n`));
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameWhenLetGo(tmp, path);
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Windows may refuse chmod; the file is already written.
-  }
-  fsyncDir(dir);
+function writeJson(path: string, value: unknown): void {
+  writeFileAtomic(path, `${JSON.stringify(value)}\n`);
 }
 
 function incidentEventPath(stateDir: string, eventId: string): string {
@@ -296,7 +248,7 @@ function migrateLegacyIncident(stateDir: string): void {
       process.stderr.write("verax: incident: legacy migrate target is not a file\n");
       return;
     }
-    writeJsonDurable(dest, legacy);
+    writeJson(dest, legacy);
   } catch (err) {
     process.stderr.write(`verax: incident: ${oneLine(err)}\n`);
   }
@@ -335,7 +287,7 @@ function listIncidentRecords(stateDir: string): StoredIncident[] {
 }
 
 function writeIncidentRecord(stateDir: string, record: StoredIncident): void {
-  writeJsonDurable(incidentEventPath(stateDir, record.eventId), record);
+  writeJson(incidentEventPath(stateDir, record.eventId), record);
   try {
     const legacyPath = legacyIncidentPath(stateDir);
     const existing = readIncidentFromPath(legacyPath);
@@ -343,7 +295,7 @@ function writeIncidentRecord(stateDir: string, record: StoredIncident): void {
       process.stderr.write("verax: incident: legacy record retained\n");
       return;
     }
-    writeJsonDurable(legacyPath, record);
+    writeJson(legacyPath, record);
   } catch (err) {
     process.stderr.write(`verax: incident: ${oneLine(err)}\n`);
   }

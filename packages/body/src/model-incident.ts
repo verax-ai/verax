@@ -1,10 +1,10 @@
-import { createPrivateKey, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createPrivateKey, createPublicKey, randomUUID, sign, verify } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { isAlarmEventId, markAlarmDelivered, writeAlarmOutbox } from "./alarm-outbox.ts";
 import { pokeAlarmDelivery, postAlarmWebhook } from "./alarm-webhook.ts";
-import { renameWhenLetGo } from "./atomic-write.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
 import { isAllowedAlarmWebhookUrl } from "./config.ts";
 import { recordKeyId, tryLoadRecordKeys } from "./incidents.ts";
 import { resolveKeysDir } from "./keys.ts";
@@ -51,19 +51,6 @@ export type ReadModelIncident = {
 function oneLine(err: unknown): string {
   const text = err instanceof Error ? err.message : String(err);
   return text.replace(/[\r\n]+/g, " ").slice(0, 300);
-}
-
-function writeDurable(path: string, body: string): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600 });
-  renameWhenLetGo(tmp, path);
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Windows may refuse chmod; the file is already written.
-  }
 }
 
 function triggerOf(code: string): ModelIncidentPayload["triggerCode"] {
@@ -131,7 +118,7 @@ export async function raiseModelIncident(opts: {
     "base64",
   );
   const envelope = { payload, sig };
-  writeDurable(join(opts.stateDir, MODEL_INCIDENTS_DIR, `${eventId}.json`), `${JSON.stringify(envelope)}\n`);
+  writeFileAtomic(join(opts.stateDir, MODEL_INCIDENTS_DIR, `${eventId}.json`), `${JSON.stringify(envelope)}\n`);
   const url = opts.alarmWebhookUrl?.trim() ?? "";
   if (url === "") return;
   if (!isAllowedAlarmWebhookUrl(url)) {

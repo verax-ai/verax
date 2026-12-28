@@ -16,7 +16,7 @@ import {
   drainApprovalCommands,
   enqueueApprovalCommand,
 } from "../packages/proxy/src/approvals.ts";
-import { FileLedger } from "../packages/proxy/src/ledger.ts";
+import { FileLedger, noteResolution } from "../packages/proxy/src/ledger.ts";
 import { inputsLogFor } from "../packages/proxy/src/inputs.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
@@ -675,4 +675,90 @@ describe("approval wait points", { concurrency: 1 }, () => {
       await ledger.close();
     }
   });
+});
+
+describe("what was signed is told, also while approvals.jsonl cannot be written", { concurrency: 1 }, () => {
+  /** A held call whose row nobody can change any more. */
+  const held = async (run: (at: {
+    approve: (nonce: string, more?: { commandId?: string; modelIdentity?: () => Promise<null> }) => ReturnType<typeof approvePending>;
+    /** Approvals of one ref take turns, so one that comes in between is known by the note it leaves in the ledger. */
+    note: () => void;
+    expire: () => Promise<void>;
+    later: () => void;
+    signed: () => string[];
+  }) => Promise<void>): Promise<void> => {
+    const dir = tempDir("row-fault");
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    let nowMs = 10_000;
+    const later = (): void => void (nowMs = 12_000);
+    try {
+      const proxy = createProxy({
+        policy: loadPolicy(JSON.stringify(POLICY)),
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: () => nowMs,
+        nonce: () => `n-${nowMs}`,
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call(putCall, principal);
+      const { policyHash } = (await ledger.decisions())[0]!.claims;
+      const approvals = approvalsLogFor(ledger);
+      approvals.updateStatus = async () => {
+        throw new Error("EIO: i/o error, write");
+      };
+      await run({
+        approve: (nonce, more = {}) =>
+          approvePending({
+            ledger,
+            now: () => nowMs,
+            nonce: () => nonce,
+            ref: "hold-1",
+            approverId: "op",
+            via: "cli",
+            policyHash,
+            approvals,
+            inputsLog: proxy.inputsLog,
+            ...more,
+          }),
+        note: () => noteResolution(ledger, "hold-1", { ref: "theirs", kind: "allow" }),
+        expire: async () => {
+          later();
+          await assert.rejects(proxy.call(putCall, principal), /EIO/);
+        },
+        later,
+        signed: () => decisionClaims(dir).slice(1).map((row) => `${row.decision} ${row.reasonCode} ${row.ref}`),
+      });
+    } finally {
+      await ledger.close();
+    }
+  };
+
+  for (const when of ["before it is approved", "during the binding", "between the binding and the write"] as const) {
+    for (const how of ["approved", "expired"] as const) {
+      it(`${how} by somebody else ${when}`, () =>
+        held(async ({ approve, note, expire, signed }) => {
+          const between = when !== "before it is approved";
+          const other = async (): Promise<void> => {
+            if (how === "expired") return expire();
+            if (between) return note();
+            assert.deepEqual(await approve("theirs"), { ok: true, allowRef: "theirs" });
+          };
+          let answer: Awaited<ReturnType<typeof approve>>;
+          if (!between) {
+            await other();
+            answer = await approve("ours");
+          } else if (when === "during the binding") answer = await withHook(other, () => approve("ours"));
+          else answer = await approve("ours", { modelIdentity: () => other().then(() => null) });
+          assert.deepEqual(answer, { ok: false, reason: "already-resolved", ...(how === "approved" ? { allowRef: "theirs" } : {}) });
+          assert.equal(signed().length, between && how === "approved" ? 0 : 1, signed().join());
+        }));
+    }
+  }
+
+  it("a command that came too late, as often as it comes", () =>
+    held(async ({ approve, later, signed }) => {
+      later();
+      for (let time = 0; time < 2; time += 1) assert.deepEqual(await approve("ours", { commandId: "ab".repeat(16) }), { ok: false, reason: "expired" });
+      assert.equal(signed().length, 1, signed().join());
+    }));
 });

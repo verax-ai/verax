@@ -3,13 +3,13 @@
  * such a file, and what is written right behind that is lost with it.
  */
 import assert from "node:assert/strict";
-import fs, { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 
-import { appendLine } from "../src/append-line.ts";
+import { appendLine, makeDir, makeDirs, writeSynced } from "../src/append-line.ts";
 
 const realWrite = fs.writeSync;
 const home = mkdtempSync(join(tmpdir(), "verax-append-line-"));
@@ -222,8 +222,8 @@ describe("a line that is added to a file", () => {
     };
     syncBuiltinESMExports();
     try {
-      assert.equal(appendLine(path, "new", { sync: true }), true);
-      assert.throws(() => appendLine(path, "more"), { code: "EIO" });
+      assert.equal(appendLine(path, "new"), true);
+      assert.throws(() => appendLine(path, "more", { sync: false }), { code: "EIO" });
     } finally {
       fs.closeSync = real;
       syncBuiltinESMExports();
@@ -231,7 +231,7 @@ describe("a line that is added to a file", () => {
     assert.equal(readFileSync(path, "utf8"), "old\nnew\nmore\n");
   });
 
-  it("is safe before the call comes back when that is asked for", () => {
+  it("is safe before the call comes back, unless the caller can do without that", () => {
     const path = file("old\n");
     const real = fs.fsyncSync;
     const safe: string[] = [];
@@ -241,13 +241,15 @@ describe("a line that is added to a file", () => {
     };
     syncBuiltinESMExports();
     try {
-      appendLine(path, "one");
-      appendLine(path, "two", { sync: true });
+      appendLine(path, "one", { sync: false });
+      assert.deepEqual(safe, []);
+      appendLine(path, "two");
     } finally {
       fs.fsyncSync = real;
       syncBuiltinESMExports();
     }
-    assert.deepEqual(safe, ["old\none\ntwo\n"]);
+    // The line, and then its name.
+    assert.deepEqual([...new Set(safe)], ["old\none\ntwo\n"]);
   });
 
   it("leaves no half of itself with `exact` when the disk is full", () => {
@@ -297,24 +299,22 @@ describe("a line that is added to a file", () => {
 
   it("is taken back with `exact` when it, or the name of its file, is not safe on the disk", () => {
     const real = fs.fsyncSync;
-    for (const [before, fails] of [["old\n", 1], ["old\n", 2], ["", 1], ["", 2]] as const) {
+    // The line, on Windows the file once more under its name, and the directory.
+    const syncs = process.platform === "win32" ? 3 : 2;
+    for (const [before, fails] of ["old\n", ""].flatMap((text) => Array.from({ length: syncs }, (_, at) => [text, at + 1] as const))) {
       const path = file(before);
       let n = 0;
       fs.fsyncSync = (fd) => {
         if ((n += 1) === fails) throw Object.assign(new Error("EIO: i/o error, fsync"), { code: "EIO" });
-        try {
-          real(fd);
-        } catch {
-          // Windows cannot do that with a directory.
-        }
+        real(fd);
       };
       syncBuiltinESMExports();
       try {
-        assert.throws(() => appendLine(path, "new", { exact: true, sync: true }), { code: "EIO" });
+        assert.throws(() => appendLine(path, "new", { exact: true }), { code: "EIO" });
         assert.equal(n, fails);
         // Neither is safe yet. The file is not empty any more, and is not taken for one whose name is.
-        assert.equal(appendLine(path, "new", { exact: true, sync: true }), true);
-        assert.equal(n, fails + 2);
+        assert.equal(appendLine(path, "new", { exact: true }), true);
+        assert.equal(n, fails + syncs);
       } finally {
         fs.fsyncSync = real;
         syncBuiltinESMExports();
@@ -393,5 +393,64 @@ describe("a line that is added to a file", () => {
     const third = file("old\n");
     disk(fiveBytes(() => undefined), () => faulty("closeSync", 1, () => assert.throws(() => appendLine(third, "a longer line"), { code: "ENOSPC" })));
     assert.equal(readFileSync(third, "utf8"), "old\na lon");
+  });
+});
+
+describe("the directories that a file stands in", () => {
+  /** The directories that are synced while `run` runs. Everything from `mount` on is another file system. */
+  function synced(mount: string, run: () => void): string[] {
+    const real = { openSync: fs.openSync, statSync: fs.statSync };
+    const names: string[] = [];
+    Object.assign(fs, {
+      openSync: (at: string) => {
+        names.push(at);
+        throw Object.assign(new Error("a directory"), { code: "EISDIR" });
+      },
+      statSync: (at: string) => ({ dev: at === mount || at.startsWith(join(mount, "/")) ? 2 : 1, isDirectory: () => true }),
+    });
+    syncBuiltinESMExports();
+    try {
+      run();
+    } finally {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    }
+    return names;
+  }
+
+  it("have their names on the disk, also those that were there before, up to where their file system is mounted", () => {
+    const mount = join(home, "mount");
+    const dir = join(mount, "a", "b");
+    mkdirSync(dir, { recursive: true });
+    const names = synced(mount, () => makeDirs(dir));
+    assert.ok(names.includes(dirname(dir)) && names.includes(mount) && !names.includes(home), names.join());
+    assert.deepEqual(synced(mount, () => makeDirs(dir)), []);
+    const found = join(home, "found");
+    mkdirSync(found);
+    assert.ok(synced(home, () => makeDir(join(found, "new"))).includes(home));
+  });
+});
+
+describe("a file that is written as a whole", () => {
+  it("is on the disk before that returns, be it text or bytes, by its name or by a handle", () => {
+    const text = "\u00fcber\n".repeat(3_000);
+    const ways: Record<string, (path: string) => void> = {
+      "text, by name": (path) => writeSynced(path, text),
+      "bytes, by name": (path) => writeSynced(path, Buffer.from(text), { mode: 0o600, flag: "wx" }),
+      "text, by a handle": (path) => {
+        const fd = openSync(path, "wx");
+        try {
+          writeSynced(fd, text);
+        } finally {
+          closeSync(fd);
+        }
+      },
+    };
+    for (const [way, write] of Object.entries(ways)) {
+      const path = file();
+      let atSync = "";
+      assert.throws(() => faulty("fsyncSync", 1, () => write(path), () => (atSync = readFileSync(path, "utf8"))), /EIO: i\/o error, fsyncSync/, way);
+      assert.equal(atSync, text, way);
+    }
   });
 });

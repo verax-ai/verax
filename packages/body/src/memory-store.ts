@@ -1,13 +1,11 @@
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
   fstatSync,
   fsyncSync,
   ftruncateSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -16,11 +14,11 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { chmod, mkdir, open, rm, stat, unlink } from "node:fs/promises";
+import { chmod, open, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
-import { appendDurable, isUnsettled, laterWhenLetGo, repeatedMemberDocument, repeatedMemberLine, requireSettled, settleTail, terminalText, whenLetGo } from "@verax-ai/proxy";
-import { renameLaterWhenLetGo, renameWhenLetGo } from "./atomic-write.ts";
+import { appendDurable, isUnsettled, laterSyncName, laterWhenLetGo, makeDirs, repeatedMemberDocument, repeatedMemberLine, requireSettled, settleTail, syncName, terminalText, whenLetGo } from "@verax-ai/proxy";
+import { renameLaterWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
 import { canonicalizeDirPath, resolveHeadDir } from "./keys.ts";
 
 /** A memory line or memory JSON file repeated a member name. The message is the error name. */
@@ -434,25 +432,6 @@ function parseMemoryObject(raw: string): MemoryObject | null {
   };
 }
 
-function isUnsupportedDirFsync(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === "EPERM" || code === "EISDIR" || code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
-}
-
-async function mkdirDurable(dir: string): Promise<void> {
-  const created: string[] = [];
-  let current = resolve(dir);
-  while (!existsSync(current)) {
-    created.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  for (const path of created) await fsyncDir(path);
-  await fsyncDir(current);
-}
-
 /** `wx`: a name that somebody planted is not followed. */
 async function writeNewFile(path: string, payload: string): Promise<void> {
   const fh = await open(path, "wx", 0o600);
@@ -465,8 +444,7 @@ async function writeNewFile(path: string, payload: string): Promise<void> {
 }
 
 async function writeFileDurable(finalPath: string, payload: string): Promise<void> {
-  const dir = dirname(finalPath);
-  await mkdirDurable(dir);
+  makeDirs(dirname(finalPath));
   const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     await writeNewFile(tmp, payload);
@@ -480,69 +458,7 @@ async function writeFileDurable(finalPath: string, payload: string): Promise<voi
   } catch {
     // Windows may refuse chmod; the file is already written.
   }
-  await fsyncDir(dir);
-}
-
-async function fsyncDir(dir: string): Promise<void> {
-  try {
-    const fh = await open(dir, "r");
-    try {
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-function fsyncDirSync(dir: string): void {
-  try {
-    const fd = openSync(dir, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-function mkdirDurableSync(dir: string): void {
-  const created: string[] = [];
-  let current = resolve(dir);
-  while (!existsSync(current)) {
-    created.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const path of created) fsyncDirSync(path);
-  fsyncDirSync(current);
-}
-
-function writeFileDurableSync(finalPath: string, payload: string): void {
-  const dir = dirname(finalPath);
-  mkdirDurableSync(dir);
-  const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeFileSync(fd, Buffer.from(payload));
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameWhenLetGo(tmp, finalPath);
-  try {
-    chmodSync(finalPath, 0o600);
-  } catch {
-    // Windows may refuse chmod; the file is already written.
-  }
-  fsyncDirSync(dir);
+  await laterSyncName(finalPath);
 }
 
 function encodeHeadLine(payload: MemoryHeadPayload, privateKeyPem: string): string {
@@ -563,7 +479,7 @@ function persistHeadSync(opts: {
     lastHash: opts.lastHash,
     ts: Date.now(),
   };
-  writeFileDurableSync(memoryHeadPath(opts.stateDir, opts.headDir), encodeHeadLine(payload, opts.privateKeyPem));
+  writeFileAtomic(memoryHeadPath(opts.stateDir, opts.headDir), encodeHeadLine(payload, opts.privateKeyPem));
 }
 
 function readVerifiedHead(
@@ -621,11 +537,11 @@ function isCommitted(object: MemoryObject, tenantKey: string, id: string, commit
 }
 
 async function writeWaiting(path: string, payload: string): Promise<void> {
-  await mkdirDurable(dirname(path));
+  makeDirs(dirname(path));
   // Left by a put that ended before its commit.
   await rm(path, { force: true });
   await writeNewFile(path, payload);
-  await fsyncDir(dirname(path));
+  await laterSyncName(path);
 }
 
 /** The bytes behind the last newline. `whole` is false when they are no JSON object: the write of that line was cut. */
@@ -690,7 +606,7 @@ function settleCommitTail(path: string, tail: CommitTail): boolean {
         closeSync(kept);
       }
       // Its name as well, or a power cut could keep the cut below and lose the file that holds the bytes.
-      fsyncDirSync(dirname(path));
+      syncName(`${path}.torn`);
     }
     const fd = openSync(path, "r+");
     try {
@@ -980,11 +896,7 @@ export class MemoryStore {
         if (this.historyUnavailable) return false;
         await this.bringHeadUp();
         await writeWaiting(waiting, payload);
-        if (!existsSync(commits)) {
-          await (await open(commits, "a", 0o600)).close();
-          // Its name first, or a power cut could take the first commit with it.
-          await fsyncDir(this.stateDir);
-        }
+        if (!existsSync(commits)) await (await open(commits, "a", 0o600)).close();
         const commit: MemoryCommitPayload = {
           v: 1,
           seq: this.lastSeq + 1,

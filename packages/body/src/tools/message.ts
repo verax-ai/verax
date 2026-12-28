@@ -1,7 +1,6 @@
-import { mkdirSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { appendLine, laterWhenLetGo, tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
+import { appendLine, laterWhenLetGo, makeDirs, tenantKey, type Principal, type ToolCall, type ToolResult } from "@verax-ai/proxy";
 import { messageQuotaBytes } from "../config.ts";
 
 /** One in-process chain per tenant directory. The body is one process per state dir. */
@@ -62,7 +61,7 @@ export async function messageSend(
   const file = join(dir, "outbox.jsonl");
   const line = JSON.stringify(row);
   return withMessageQuotaLock(dir, async () => {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    makeDirs(dir);
     if (!appendLine(file, line, { exact: true, most: messageQuotaBytes() })) {
       return {
         content: [{ type: "text", text: JSON.stringify({ error: "message-quota" }) }],

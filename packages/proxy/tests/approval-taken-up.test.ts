@@ -12,6 +12,7 @@ import { afterEach, describe, it } from "node:test";
 
 import { approvePending } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
+import { markStarted } from "../src/in-flight-log.ts";
 import { FileLedger, ledgerFs } from "../src/ledger.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
@@ -152,6 +153,8 @@ function world(who: Partial<Principal> = {}) {
       }),
     haltWhileChecking: () => (whileChecking = () => writeFileSync(path("halted"), "1\n")),
     forgetStart: () => rmSync(path("in-flight"), { recursive: true }),
+    /** What 0.13.1 leaves of a call that was started and did not end: this mark alone. */
+    leaveStart: () => assert.equal(markStarted(dir, "held", "memory.put"), true),
     /** The body stops, somebody may touch its files, and it starts again. */
     async restart(meanwhile?: () => void): Promise<void> {
       await ledger.close();
@@ -280,6 +283,34 @@ describe("an approval and the call it is for", () => {
     }
     assert.equal(w.ran.length, 1);
     assert.deepEqual([(await w.takenUp()).length, (await w.verify()).problems], [1, ["decision-without-effect allow-held"]]);
+    await w.close();
+  });
+
+  it("takes the mark that 0.13.1 left for a start, also past the time of the approval", async () => {
+    const w = world();
+    await w.put();
+    await w.approve();
+    await w.restart(w.leaveStart);
+    for (const wait of [0, 30 * MINUTE, 2 * DAY]) {
+      w.later(wait);
+      assert.match(await w.put(), /^denied:outcome-unknown:/);
+    }
+    assert.deepEqual([w.ran.length, (await w.takenUp()).length], [0, 0]);
+    await w.close();
+  });
+
+  it("says that the outcome is unknown also where an earlier release called the started call expired", async () => {
+    const w = world();
+    await w.put();
+    await w.approve();
+    w.later(2 * DAY);
+    assert.match(await w.put(), /^denied:expired:/);
+    await w.restart(w.leaveStart);
+    for (const wait of [0, 2 * DAY]) {
+      w.later(wait);
+      assert.match(await w.put(), /^denied:outcome-unknown:/);
+    }
+    assert.deepEqual([w.ran.length, (await w.verify()).problems], [0, []]);
     await w.close();
   });
 

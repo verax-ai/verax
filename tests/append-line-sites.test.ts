@@ -19,7 +19,10 @@ import { memoryHeadPath, openMemoryStoreSync } from "../packages/body/src/memory
 import { messageRead, messageSend } from "../packages/body/src/tools/message.ts";
 import { runUnlock } from "../packages/body/src/unlock.ts";
 import { requestWitnessCheckpoint, startWitnessServer } from "../packages/body/src/witness.ts";
+import { drainApprovalCommands } from "../packages/proxy/src/approvals.ts";
+import { FileLedger } from "../packages/proxy/src/ledger.ts";
 import { RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
+import { type Kind, LEFT, moments } from "../packages/proxy/tests/power-cut.ts";
 import { privateTempDir } from "./private-temp.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,7 +31,7 @@ after(() => rmSync(home, { recursive: true, force: true }));
 let made = 0;
 function stateDir(): string {
   const dir = join(home, String((made += 1)));
-  mkdirSync(join(dir, "keys"), { recursive: true });
+  mkdirSync(join(dir, "keys"), { recursive: true, mode: 0o700 });
   return dir;
 }
 
@@ -140,8 +143,89 @@ for (const [what, name, mode, half, add] of SITES) {
       await inUse(file, () => add(dir));
       whole(lines(file));
     });
+
+    it("is still there after a power cut, once whoever adds it goes on", async () => {
+      const dir = stateDir();
+      const { left } = (await moments(dir, {}, () => add(dir))).at(-1)!;
+      for (const kind of Object.keys(LEFT) as Kind[]) {
+        const found = left[kind].get(name.replaceAll("\\", "/"))?.toString();
+        assert.ok(found, `${kind}: ${String(found)}`);
+        whole(found.split("\n"));
+      }
+    });
   });
 }
+
+describe("a queued command and a power cut", () => {
+  const command = { ref: "r-1", approverId: "op", atMs: 1 };
+  for (const [what, apply] of [
+    ["is refused", async () => ({ ok: false, reason: "budget-exceeded" }) as const],
+    ["cannot be applied", async () => Promise.reject(new Error("no luck"))],
+  ] as const) {
+    it(`leaves the command or its answer when it ${what}, at every step, and the answer at the end`, async () => {
+      const dir = stateDir();
+      const ledger = new FileLedger(dir);
+      enqueueApprovalCommand(dir, command);
+      const seen = await moments(dir, {}, () => drainApprovalCommands(dir, apply, ledger)).finally(() => ledger.close());
+      const says = (name: string, bytes: Buffer): boolean => name.startsWith("approval-commands") && bytes.includes("r-1");
+      for (const kind of Object.keys(LEFT) as Kind[]) {
+        for (const { step, left } of seen) assert.ok([...left[kind]].some((file) => says(...file)), `${kind}, ${step}: ${[...left[kind].keys()].join()}`);
+        const told = [...seen.at(-1)!.left[kind]].filter((file) => says(...file)).map(([name]) => name);
+        assert.ok(told.includes(what === "is refused" ? "approval-commands.applied.jsonl" : "approval-commands.poison.jsonl"), `${kind}: ${told.join()}`);
+      }
+    });
+  }
+});
+
+describe("a line that root may write in a directory of another account", () => {
+  /** `run` as on Linux. Right after `file` is opened the first time, `then` runs. */
+  const opened = async (file: string, then: () => void, run: () => unknown): Promise<void> => {
+    const real = fs.openSync as (...args: unknown[]) => number;
+    const platform = process.platform;
+    let times = 0;
+    const openSync = (path: unknown, ...rest: unknown[]): number => {
+      const fd = real(path, ...rest);
+      if (path === file && (times += 1) === 1) then();
+      return fd;
+    };
+    Object.defineProperty(process, "platform", { value: "linux" });
+    try {
+      await withFs({ openSync }, run);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  };
+
+  for (const [what, name, , , add] of SITES.filter(([what]) => what === "a halt" || what === "an approval")) {
+    /** Another file that has the name of this one too. */
+    const place = (): [dir: string, file: string, other: string] => {
+      const dir = stateDir();
+      const other = join(stateDir(), "other");
+      writeFileSync(other, "theirs\n");
+      fs.linkSync(other, join(dir, name));
+      return [dir, join(dir, name), other];
+    };
+
+    it(`does not go through a second name of another file: ${what}`, async () => {
+      const [dir, file, other] = place();
+      await assert.rejects(opened(file, () => undefined, async () => add(dir)), /is not a single-link file/);
+      assert.equal(readFileSync(other, "utf8"), "theirs\n");
+    });
+
+    it(`does not go into a file that had the name when it was opened and has only another now: ${what}`, async () => {
+      for (const next of [undefined, ""]) {
+        const [dir, file, other] = place();
+        const change = (): void => {
+          fs.unlinkSync(file);
+          if (next !== undefined) writeFileSync(file, next);
+        };
+        await opened(file, change, () => add(dir));
+        assert.equal(readFileSync(other, "utf8"), "theirs\n");
+        assert.equal(typeof JSON.parse(readFileSync(file, "utf8")), "object");
+      }
+    });
+  }
+});
 
 describe("a file that is replaced on a disk that takes a few bytes at a time", () => {
   it("is whole: an alarm, an incident and the memory head", async () => {
@@ -327,14 +411,58 @@ describe("an inbox", () => {
   });
 });
 
-describe("a line that is added by hand", () => {
-  it("is found in the source nowhere but where a line is mended, or where no line is meant", () => {
-    const found: string[] = [];
-    for (const dir of ["packages/proxy/src", "packages/body/src"]) {
-      for (const name of readdirSync(join(root, dir), { recursive: true }).map(String)) {
-        if (name.endsWith(".ts") && /\bappendFile(Sync)?\(|\bwriteSync\(/.test(readFileSync(join(root, dir, name), "utf8"))) found.push(name);
-      }
+/** The lines of the source that say `what`, as `<how many> <file>`. */
+function sources(what: RegExp, dirs = ["proxy", "body"]): string[] {
+  const found = new Map<string, number>();
+  for (const dir of dirs) {
+    for (const name of readdirSync(join(root, "packages", dir, "src"), { recursive: true }).map(String)) {
+      if (!name.endsWith(".ts")) continue;
+      const lines = readFileSync(join(root, "packages", dir, "src", name), "utf8").split("\n").filter((line) => what.test(line)).length;
+      if (lines > 0) found.set(`${dir}/${name.replaceAll("\\", "/")}`, lines);
     }
-    assert.deepEqual(found.sort(), ["append-line.ts", "body-log.ts", "ledger.ts", "memory-store.ts"]);
+  }
+  return [...found].map(([name, lines]) => `${lines} ${name}`).sort();
+}
+const EVERY = ["proxy", "body", "anchor-service", "inventory"];
+
+describe("what is written by hand", () => {
+  it("is no line, but where one is mended or where no line is meant", () => {
+    const names = sources(/\bappendFile(Sync)?\(|\bwriteSync\(/).map((one) => one.split(" ")[1]);
+    assert.deepEqual(names.sort(), ["body/body-log.ts", "body/memory-store.ts", "proxy/append-line.ts", "proxy/ledger.ts"]);
+  });
+
+  it("is not flushed by Node but in `writeSynced`, since it passes over that for text", () => {
+    assert.deepEqual(sources(/\bflush(: |\s*\})/, EVERY), ["1 proxy/append-line.ts"]);
+  });
+
+  // One that a power cut takes away goes with everything in it. `makeDir` and `makeDirs` wait for the name.
+  it("is no directory, but one that nobody misses", () => {
+    assert.deepEqual(sources(/\bmkdir(Sync)?\(/, EVERY), [
+      // The lock of its store.
+      "1 anchor-service/store-lock.ts",
+      // Marks of calls at work, which a start clears.
+      "1 proxy/in-flight-log.ts",
+      "1 proxy/append-line.ts",
+      // The child that has nothing but Node, and the scratch directory.
+      "2 body/install.ts",
+    ].sort());
+  });
+
+  // Every other line is on the disk before anybody goes on.
+  it("leaves two kinds of lines to luck: the index, which a start makes again, and a note of the witness", () => {
+    assert.deepEqual(sources(/\bsync: false\b/, EVERY), ["1 body/witness.ts", "1 proxy/ledger.ts"]);
+  });
+
+  // `writeFileAtomic` waits for the name that it gives. Whoever renames a file has to do that by itself.
+  it("gets its place from a rename in few places", () => {
+    assert.deepEqual(sources(/\brename(Sync|WhenLetGo|LaterWhenLetGo)\(/, EVERY), [
+      "2 body/install.ts",
+      "2 body/memory-store.ts",
+      "1 body/metrics.ts",
+      "1 body/unlock.ts",
+      "4 proxy/approvals.ts",
+      "1 proxy/atomic-write.ts",
+      "4 body/atomic-write.ts",
+    ].sort());
   });
 });

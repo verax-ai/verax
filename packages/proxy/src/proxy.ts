@@ -1343,6 +1343,13 @@ export function createProxy(deps: ProxyDeps) {
               }
               const rowApproved = snap?.status === "approved" || approvalHasAllow(snap);
               const takeUpOf = (ref: string): TakeUpInput => ({ allow: ref, hold: heldRef });
+              // The chain says when an approval was taken up. A mark left on
+              // disk, or the in-process record kept when there is no
+              // directory, says it of one whose allow is older than those
+              // records.
+              const startedOn = async (ref: string): Promise<boolean> =>
+                (stateDir === null ? unrecordedRelease.has(heldRef) : startedWithoutEnd(stateDir, heldRef)) ||
+                (await takenUp(deps.ledger, profile, takeUpOf(ref)));
               // Before the deadline, an approval or an allow still follows the
               // release rules, and a signed expired already bound to a hold
               // that was never approved is the answer. After the deadline
@@ -1406,8 +1413,7 @@ export function createProxy(deps: ProxyDeps) {
                   recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
                 );
                 const flying = !replay && recordedAllow && Boolean(allow?.ref) && flyingAtArrival;
-                const settle =
-                  replay || flying || (recordedAllow && allow !== null && (await takenUp(deps.ledger, profile, takeUpOf(allow.ref))));
+                const settle = replay || flying || (recordedAllow && allow !== null && (await startedOn(allow.ref)));
                 // The resolution map names an allow when the expired decision
                 // was appended without going through this proxy's writer. The
                 // signed row is still binding: its inputs name this hold.
@@ -1561,17 +1567,9 @@ export function createProxy(deps: ProxyDeps) {
                   return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
                 }
                 // An approved allow means "the operator said yes", not "it ran",
-                // so the first retry after an approval is the first run. The
-                // chain says when an approval was taken up, and a mark left on
-                // disk, or the in-process record kept when there is no
-                // directory, says it of one whose allow is older than those
-                // records. A run that started and never finished cannot be run
-                // again.
-                if (
-                  (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) ||
-                  (stateDir === null && unrecordedRelease.has(heldRef)) ||
-                  (await takenUp(deps.ledger, profile, takeUpOf(allow.ref)))
-                ) {
+                // so the first retry after an approval is the first run. A run
+                // that started and never finished cannot be run again.
+                if (await startedOn(allow.ref)) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
                     profile,

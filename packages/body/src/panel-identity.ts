@@ -123,7 +123,11 @@ function regularCapped(path: string, limit: number): string | null {
 /** The install's record. The package's `dist/panel.json` is a different file and is not read here. */
 export function readPanelRecord(path: string): PanelRecord | null {
   const text = regularCapped(path, RECORD_LIMIT);
-  if (text === null) return null;
+  return text === null ? null : panelRecordOf(text);
+}
+
+/** The record that a text is, or null. */
+export function panelRecordOf(text: string): PanelRecord | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

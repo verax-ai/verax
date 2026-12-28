@@ -7,7 +7,7 @@ import { strict as assert } from "node:assert";
 import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 
 import { gateApprovalSignature } from "../packages/body/src/approval-signature.ts";
@@ -27,6 +27,7 @@ import { foreignFileRefusal, secondNameRefusal } from "../packages/body/src/inst
 import { resolveHeadDir } from "../packages/body/src/keys.ts";
 import { memoryHeadPath, openMemoryStoreSync, reheadMemoryFromChain } from "../packages/body/src/memory-store.ts";
 import { beginPairing, checkPairing, consumePairing, pairingPath } from "../packages/body/src/operator-pairing.ts";
+import { makePanelIdentity, panelRecordText } from "../packages/body/src/panel-identity.ts";
 import { revocationRefusal } from "../packages/body/src/revoke.ts";
 import { markEnded, markStarted, startedWithoutEnd } from "../packages/proxy/src/in-flight-log.ts";
 import { FileLedger } from "../packages/proxy/src/ledger.ts";
@@ -47,9 +48,12 @@ after(() => {
 });
 
 /** While `run` runs, the disk fails `times` looks at `path`, from look number `first` on. */
+/** The list of an install that put nothing into its code directory. */
+const LIST = `${"0".repeat(64)}  package.json\n`;
+
 async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", times = Infinity, first = 1): Promise<T> {
   const open = fs as unknown as Record<string, (path: unknown, ...rest: unknown[]) => unknown>;
-  const real = { existsSync: open.existsSync!, lstatSync: open.lstatSync!, readFileSync: open.readFileSync!, statSync: open.statSync! };
+  const real = { existsSync: open.existsSync!, lstatSync: open.lstatSync!, readdirSync: open.readdirSync!, readFileSync: open.readFileSync!, statSync: open.statSync! };
   let looks = 0;
   const failing = (look: (path: unknown, ...rest: unknown[]) => unknown) => (at: unknown, ...rest: unknown[]) => {
     if (at === path && ++looks >= first && looks < first + times) throw Object.assign(new Error(`${code}: '${path}'`), { code });
@@ -57,6 +61,7 @@ async function unseen<T>(path: string, run: () => T | Promise<T>, code = "EIO", 
   };
   open.existsSync = (at) => !(at === path && looks + 1 >= first && looks + 1 < first + times) && real.existsSync(at);
   open.lstatSync = failing(real.lstatSync);
+  open.readdirSync = failing(real.readdirSync);
   open.readFileSync = failing(real.readFileSync);
   open.statSync = failing(real.statSync);
   syncBuiltinESMExports();
@@ -346,19 +351,75 @@ describe("a file that is there and cannot be looked at", () => {
 
   it("is not passed over where an uninstall or an upgrade asks whose files these are", async () => {
     const dir = newDir();
-    assert.equal(foreignFileRefusal(dir, dir), null);
     writeFileSync(join(dir, "rules.json"), "the administrator's own");
-    assert.match(foreignFileRefusal(dir, dir) ?? "", /rules\.json is not of the install/);
-    assert.equal(await unseen(dir, () => foreignFileRefusal(dir, dir)), `refusing: ${dir} could not be read`);
+    // Without the install's list nothing can be told: an uninstall keeps the whole directory then.
+    assert.equal(foreignFileRefusal(dir), null);
+    writeFileSync(join(dir, "MANIFEST.sha256"), LIST);
+    assert.match(foreignFileRefusal(dir) ?? "", /rules\.json is not of the install/);
+    assert.equal(await unseen(join(dir, "MANIFEST.sha256"), () => foreignFileRefusal(dir)), `refusing: ${join(dir, "MANIFEST.sha256")} could not be read. Run the same command again, and if that does not help, move it away first`);
+    // Moved away, the directory would be without the list that says what in it is of the install.
+    assert.equal(await unseen(dir, () => foreignFileRefusal(dir)), `refusing: ${dir} could not be read (EIO). Run the same command again`);
+    const below = join(dir, "below");
+    mkdirSync(below);
+    assert.equal(await unseen(below, () => foreignFileRefusal(dir)), `refusing: ${below} could not be read. Run the same command again, and if that does not help, move it away first`);
+    rmSync(below, { recursive: true });
     await assert.rejects(unseen(dir, () => secondNameRefusal(dir)), /EIO/);
     const gone = join(dir, "gone");
-    assert.deepEqual([foreignFileRefusal(gone, gone), secondNameRefusal(gone)], [null, null]);
+    assert.deepEqual([foreignFileRefusal(gone), secondNameRefusal(gone)], [null, null]);
+  });
+
+  const panelRecord = panelRecordText({ origin: "http://localhost:8790", publicKey: makePanelIdentity().publicKey, version: 1 });
+
+  it("is a panel.json that is no record of the panel: releases up to 0.13.1 wrote none", () => {
+    const dir = newDir();
+    const file = join(dir, "panel.json");
+    writeFileSync(join(dir, "MANIFEST.sha256"), LIST);
+    for (const text of ["", "{}\n", '{"origin":"http://localhost:8790","version":1}\n', '{"dashboards":["agents"]}\n']) {
+      writeFileSync(file, text);
+      for (const platform of ["linux", "darwin"] as const) assert.match(foreignFileRefusal(dir, platform) ?? "", /panel\.json is not of the install/, text);
+    }
+    writeFileSync(file, panelRecord);
+    for (const platform of ["linux", "darwin"] as const) assert.equal(foreignFileRefusal(dir, platform), null);
+  });
+
+  it("is the install's own by its name only where an install of that platform puts it", () => {
+    const staging = `.install-tmp-${"0a".repeat(16)}`;
+    const own = {
+      win32: ["MANIFEST.sha256"],
+      linux: ["MANIFEST.sha256", "install.json", "panel.json"],
+      darwin: ["MANIFEST.sha256", "panel.json"],
+    };
+    const names = [...new Set(Object.values(own).flat()), `${staging}/file`];
+    for (const [platform, ours] of Object.entries(own)) {
+      for (const name of names) {
+        const code = join(newDir(), "code");
+        const staged = name.includes("/file");
+        // The temporary name is the one that every release wrote it under.
+        for (const [file, whose] of [[name, true], [`${name}.12.00ff00ff00ff00ff.tmp`, true], [`${name}.12.0a.tmp`, staged]] as const) {
+          mkdirSync(dirname(join(code, file)), { recursive: true });
+          writeFileSync(join(code, "MANIFEST.sha256"), LIST);
+          const own = name === "panel.json" ? panelRecord : name === "install.json" ? JSON.stringify({ version: "0.13.1", codeDir: code }) : "";
+          if (file !== "MANIFEST.sha256") writeFileSync(join(code, file), own);
+          const said = foreignFileRefusal(code, platform as NodeJS.Platform);
+          assert.equal(said === null, whose && ours.includes(name), `${platform} ${file}: ${said}`);
+          if (own !== "" && file === name) {
+            // One that is empty, or was cut short, says nothing of an install.
+            for (const text of ["", own.slice(0, own.length / 2)]) {
+              writeFileSync(join(code, file), text);
+              assert.match(foreignFileRefusal(code, platform as NodeJS.Platform) ?? "", /is not of the install/, `${platform} ${file}: ${text}`);
+            }
+          }
+          rmSync(join(code, file));
+        }
+      }
+    }
   });
 
   /** What the check says of a file that is there for two looks and then goes as `goes` has it. */
   const brief = (goes: (file: string, dir: string) => void): string | null => {
     const dir = newDir();
     const file = join(dir, "MANIFEST.SHA256.tmp");
+    writeFileSync(join(dir, "MANIFEST.sha256"), LIST);
     writeFileSync(file, "");
     const real = fs.lstatSync;
     let looks = 0;
@@ -369,7 +430,7 @@ describe("a file that is there and cannot be looked at", () => {
     Object.assign(fs, { lstatSync });
     syncBuiltinESMExports();
     try {
-      return foreignFileRefusal(dir, dir);
+      return foreignFileRefusal(dir);
     } finally {
       Object.assign(fs, { lstatSync: real });
       syncBuiltinESMExports();

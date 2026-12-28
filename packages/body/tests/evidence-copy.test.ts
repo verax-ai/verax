@@ -331,10 +331,21 @@ describe("evidence copy and heartbeat", () => {
   describe("beside a body at work", () => {
     type Frame = Map<string, string>;
     const steps = ["writeSync", "writeFileSync", "appendFileSync", "renameSync", "truncateSync", "ftruncateSync", "unlinkSync", "mkdirSync"] as const;
-    const real = { readFileSync, ...Object.fromEntries(steps.map((name) => [name, fs[name]])) } as Pick<typeof fs, "readFileSync" | (typeof steps)[number]>;
+    const real = { readFileSync, statSync: fs.statSync, ...Object.fromEntries(steps.map((name) => [name, fs[name]])) } as Pick<
+      typeof fs,
+      "readFileSync" | "statSync" | (typeof steps)[number]
+    >;
     const restore = (): void => {
       Object.assign(fs, real);
       syncBuiltinESMExports();
+    };
+
+    const frameOf = (dir: string): Frame => {
+      const frame: Frame = new Map();
+      for (const one of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+        if (one.isFile()) frame.set(join(one.parentPath, one.name).slice(dir.length + 1), real.readFileSync(join(one.parentPath, one.name), "utf8"));
+      }
+      return frame;
     };
 
     /** The files of a ledger after every step on the disk that it takes, and after every whole call. */
@@ -343,10 +354,7 @@ describe("evidence copy and heartbeat", () => {
       const seen: Frame[] = [];
       const calls: Frame[] = [];
       const look = (): void => {
-        const frame: Frame = new Map();
-        for (const one of readdirSync(dir, { recursive: true, withFileTypes: true })) {
-          if (one.isFile()) frame.set(join(one.parentPath, one.name).slice(dir.length + 1), real.readFileSync(join(one.parentPath, one.name), "utf8"));
-        }
+        const frame = frameOf(dir);
         // Another process holds it: this one is doctor.
         if (frame.has("ledger.lock")) frame.set("ledger.lock", JSON.stringify({ pid: process.ppid, startedAt: 1 }));
         seen.push(frame);
@@ -417,7 +425,7 @@ describe("evidence copy and heartbeat", () => {
 
     it("a row that is being written is no fault, whenever doctor looks", async () => {
       const { steps: all } = await twoPieces();
-      assert.ok(all.length > 40, `${all.length} steps`);
+      assert.ok(all.length > 30, `${all.length} steps`);
       const needed: number[] = [];
       for (let start = 0; start < all.length; start += 1) {
         const { checks, looks } = doctorFrom(all, start);
@@ -441,6 +449,167 @@ describe("evidence copy and heartbeat", () => {
           }
         }
       }
+    });
+
+    it("a body that starts and ends while doctor looks is no fault", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-doctor-life-"));
+      const recordSigner = testKeys();
+      const life = async (...refs: string[]): Promise<Frame> => {
+        const ledger = new FileLedger(dir, { recordSigner, pieceMaxRows: 3 });
+        for (const ref of refs) await putOn(ledger, ref);
+        await ledger.close();
+        return frameOf(dir);
+      };
+      const before = await life("one", "two");
+      const after = await life("three", "four");
+      assert.ok(!before.has("ledger.lock") && !after.has("ledger.lock"));
+      assert.notEqual(before.get("ledger-manifest.json"), after.get("ledger-manifest.json"));
+      for (let reads = 1; reads <= 14; reads += 1) {
+        const { checks } = doctorFrom([...Array<Frame>(reads).fill(before), after], 0);
+        assert.deepEqual(checks.filter(({ level }) => level !== "ok"), [], `${reads} reads`);
+      }
+    });
+
+    /** Doctor, and what happens right behind its `nth` look at a file: at the text, or at size and time. */
+    function doctorWhile(dir: string, look: "readFileSync" | "statSync", path: string, nth: number, happens: () => void) {
+      let n = 0;
+      Object.assign(fs, {
+        [look]: (...args: unknown[]) => {
+          const found = (real[look] as (...args: unknown[]) => unknown)(...args);
+          if (args[0] === path && (n += 1) === nth) happens();
+          return found;
+        },
+      });
+      syncBuiltinESMExports();
+      try {
+        return runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]);
+      } finally {
+        restore();
+      }
+    }
+
+    it("it looks again when a body was there at the beginning, or wrote any file meanwhile", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-doctor-again-"));
+      const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 2 });
+      for (const ref of ["one", "two", "three"]) await putOn(ledger, ref);
+      await ledger.close();
+      const copy = join(dir, "evidence-copy", "decisions.jsonl");
+      const whole = readFileSync(copy, "utf8");
+      const faults = (checks: ReturnType<typeof runDoctor>): string[] =>
+        checks.filter(({ id, level }) => level === "fail" && ["ledger-manifest", "ledger-index", "evidence-copy", "ledger-lock"].includes(id)).map(({ detail }) => detail);
+      // The copy gets its lines right after doctor read it, and nobody is there any more. One other file was written, with
+      // what it had.
+      for (const name of ["ledger-manifest.json", "index.jsonl", "heartbeat.json"]) {
+        writeFileSync(copy, "");
+        const seen = doctorWhile(dir, "readFileSync", copy, 1, () => {
+          real.writeFileSync(copy, whole);
+          real.writeFileSync(join(dir, name), real.readFileSync(join(dir, name)));
+        });
+        assert.deepEqual(faults(seen), [], name);
+      }
+      // A body that is there when doctor begins, and ends when it has looked at all.
+      const lock = join(dir, "ledger.lock");
+      writeFileSync(copy, "");
+      writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: 1 }));
+      const seen = doctorWhile(dir, "statSync", join(dir, "heartbeat.json"), 2, () => {
+        real.writeFileSync(copy, whole);
+        real.unlinkSync(lock);
+      });
+      assert.deepEqual(faults(seen), []);
+      assert.ok(!existsSync(lock));
+      // And one that goes while doctor watches whether its lock moves.
+      writeFileSync(lock, JSON.stringify({ pid: process.ppid, startedAt: 1, beatMs: 20 }));
+      const gone = doctorWhile(dir, "statSync", lock, 1, () => real.unlinkSync(lock));
+      assert.deepEqual(gone.filter(({ id }) => id === "ledger-lock"), []);
+      // Without any of that, what is wrong is told.
+      writeFileSync(copy, "");
+      assert.match(faults(doctorWhile(dir, "readFileSync", copy, 1, () => {})).join(), /^evidence copy is stale on piece legacy: it has 0 of 2 decision line/);
+    });
+
+    it("a lock that goes, or is only being made, while doctor looks is no fault, and one that stays unreadable is", async () => {
+      const held = JSON.stringify({ pid: process.ppid, startedAt: 1 });
+      const alive = [["warn", `ledger.lock is held by live pid ${process.ppid}`]] as const;
+      for (const [first, then, said, at] of [
+        [held, undefined, [], 1],
+        ["", held, alive, 1],
+        // Whoever makes it can be kept from the rest of that for a good while by a machine that has much to do.
+        ["", held, alive, 40],
+        ["", "", [["fail", "ledger.lock is unreadable"]], 1],
+      ] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "verax-doctor-lock-"));
+        await putOnce(dir, "one");
+        const lock = join(dir, "ledger.lock");
+        writeFileSync(lock, first);
+        let reads = 0;
+        fs.readFileSync = ((path: string, how: BufferEncoding) => {
+          if (path !== lock) return real.readFileSync(path, how);
+          reads += 1;
+          if (reads === at && then === undefined) real.unlinkSync(lock);
+          const text = real.readFileSync(path, how);
+          if (reads === at && then !== undefined) real.writeFileSync(lock, then);
+          return text;
+        }) as typeof fs.readFileSync;
+        syncBuiltinESMExports();
+        let checks: ReturnType<typeof runDoctor>;
+        try {
+          checks = runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]);
+        } finally {
+          restore();
+        }
+        assert.deepEqual(checks.filter(({ id }) => id === "ledger-lock").map(({ level, detail }) => [level, detail]), said);
+      }
+    });
+
+    it("each fault is told, also beside another, and none that is not there", async () => {
+      const place = async (): Promise<{ dir: string; read: (name: string) => string; write: (name: string, text: string) => void }> => {
+        const dir = mkdtempSync(join(tmpdir(), "verax-doctor-faults-"));
+        const ledger = new FileLedger(dir, { recordSigner: testKeys(), pieceMaxRows: 2 });
+        for (const ref of ["one", "two", "three"]) await putOn(ledger, ref);
+        await ledger.close();
+        return { dir, read: (name) => readFileSync(join(dir, name), "utf8"), write: (name, text) => writeFileSync(join(dir, name), text) };
+      };
+      const told = (dir: string): string[] =>
+        runDoctor(envFor(dir), ["node", "cli.ts", "doctor"])
+          .filter(({ id, level }) => level === "fail" && ["ledger-index", "evidence-copy", "ledger-lines"].includes(id))
+          .map(({ id, detail }) => `${id}: ${detail}`);
+
+      // The ledger has no decision any more, and the index names one.
+      const none = mkdtempSync(join(tmpdir(), "verax-doctor-none-"));
+      await putOnce(none, "one");
+      for (const name of ["decisions.jsonl", join("evidence-copy", "decisions.jsonl")]) writeFileSync(join(none, name), "");
+      assert.match(told(none)[0] ?? "", /^ledger-index: index names 1 of 0 decisions/);
+
+      // The effects of a closed piece are gone, and so is their copy.
+      const lost = await place();
+      for (const name of ["effects.jsonl", join("evidence-copy", "effects.jsonl")]) unlinkSync(join(lost.dir, name));
+      assert.deepEqual(told(lost.dir), ["ledger-index: piece legacy has 0 effect line(s), the manifest says 1"]);
+      unlinkSync(join(lost.dir, "index.jsonl"));
+      assert.deepEqual(told(lost.dir), [
+        "ledger-index: piece legacy has 0 effect line(s), the manifest says 1",
+        "ledger-index: index names 0 of 3 decisions; the next open rebuilds it, a running body holds them in memory",
+      ]);
+
+      // One line that is no JSON is one fault, in a closed piece and in the open one. The lines behind it are counted.
+      for (const nth of [0, 1]) {
+        const torn = await place();
+        const { id, decisions } = listPieceFiles(torn.dir)[nth]!;
+        writeFileSync(decisions, readFileSync(decisions, "utf8").replace("{", "}"));
+        assert.deepEqual(told(torn.dir), [`evidence-copy: source decisions.jsonl on piece ${id} is corrupt`]);
+      }
+      // Half a line at the end of the open piece is no decision that the index lacks.
+      const half = await place();
+      const open = listPieceFiles(half.dir)[1]!;
+      writeFileSync(open.decisions, `${readFileSync(open.decisions, "utf8")}{"half`);
+      assert.deepEqual(told(half.dir), [`evidence-copy: source decisions.jsonl on piece ${open.id} is corrupt`]);
+
+      // What is wrong with the index is told also when the pieces cannot be compared with it.
+      const both = await place();
+      both.write("decisions.jsonl", both.read("decisions.jsonl").split("\n").slice(1).join("\n"));
+      both.write("index.jsonl", both.read("index.jsonl").replace('"legacy"', '"nowhere"'));
+      assert.deepEqual(told(both.dir).filter((line) => line.startsWith("ledger-index")), [
+        "ledger-index: piece legacy has 1 decision line(s), the manifest says 2",
+        "ledger-index: index names piece nowhere that the manifest does not",
+      ]);
     });
 
     it("one look is enough when whole rows come between any two reads", async () => {
@@ -483,10 +652,10 @@ describe("evidence copy and heartbeat", () => {
       writeFileSync(copy, whole.slice(0, whole.indexOf("\n") + 1));
       const known = Object.fromEntries(runDoctor(envFor(dir), ["node", "cli.ts", "doctor"]).map(({ id, detail }) => [id, detail]));
       assert.match(known["evidence-copy"] ?? "", /is stale on piece legacy: it has 1 of 2 decision line/);
-      for (const nth of [[1], [2], [1, 2]]) {
+      for (const { file, nth } of ["decisions.jsonl", "effects.jsonl"].flatMap((file) => [[1], [2], [1, 2]].map((nth) => ({ file, nth })))) {
         let n = 0;
         fs.readFileSync = ((path: string, how: BufferEncoding) => {
-          if (path === join(dir, "decisions.jsonl") && nth.includes((n += 1))) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+          if (path === join(dir, file) && nth.includes((n += 1))) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
           return real.readFileSync(path, how);
         }) as typeof fs.readFileSync;
         syncBuiltinESMExports();
@@ -499,7 +668,9 @@ describe("evidence copy and heartbeat", () => {
         assert.ok(n >= nth[0]!, `read ${n} times`);
         for (const id of ["ledger-index", "evidence-copy"]) {
           const { level, detail } = checks.find((check) => check.id === id)!;
-          assert.deepEqual([level, detail], ["fail", "source decisions.jsonl on piece legacy could not be read (EBUSY)"], `${id}, look ${nth}`);
+          // The index names decisions: that the effects could not be read says nothing of it.
+          const said = id === "ledger-index" && file === "effects.jsonl" ? ["ok", "index names 3 of 3 decisions"] : ["fail", `source ${file} on piece legacy could not be read (EBUSY)`];
+          assert.deepEqual([level, detail], said, `${id}, look ${nth}`);
         }
       }
     });

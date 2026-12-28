@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadPolicy } from "@verax-ai/proxy";
 
-import { writeFileAtomic } from "./atomic-write.ts";
+import { writeNamed } from "./atomic-write.ts";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -19,19 +19,10 @@ export function persistPolicySnapshot(stateDir: string, hash: string, document: 
     throw new Error(`policy-hash-invalid:${hash}`);
   }
   const path = snapshotPath(stateDir, hash);
-  const bytes = Buffer.from(`${JSON.stringify(document)}\n`);
-  if (existsSync(path)) {
-    const existing = readFileSync(path);
-    if (existing.equals(bytes)) return;
-    if (!bytes.subarray(0, existing.length).equals(existing)) {
-      if (loadPolicy(JSON.parse(existing.toString("utf8")) as unknown, { unknownKeys: "ignore" }).hash !== hash) {
-        throw new Error(`policy-snapshot-mismatch:${hash}`);
-      }
-      return;
-    }
-    process.stderr.write(`verax: policies/${hash}.json had only the first ${existing.length} of ${bytes.length} bytes; it is written again\n`);
+  if (writeNamed(path, Buffer.from(`${JSON.stringify(document)}\n`))) return;
+  if (loadPolicy(JSON.parse(readFileSync(path, "utf8")) as unknown, { unknownKeys: "ignore" }).hash !== hash) {
+    throw new Error(`policy-snapshot-mismatch:${hash}`);
   }
-  writeFileAtomic(path, bytes);
 }
 
 export function readPolicySnapshots(

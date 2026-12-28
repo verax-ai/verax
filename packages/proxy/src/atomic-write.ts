@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
+import { makeDirs, writeSynced } from "./append-line.ts";
 import { whenLetGo } from "./file-in-use.ts";
 
 /**
@@ -22,12 +23,17 @@ import { whenLetGo } from "./file-in-use.ts";
  * The temporary name carries this process and a random suffix. A fixed `.tmp`
  * next to the destination is what two writers, or a crashed writer, collide
  * on.
+ *
+ * The bytes are on the disk before they get the name. Without that a power cut
+ * can leave an empty file, or one of zeros, where the old one stood. `flush` is
+ * false for a file that is written with every row and that no start needs.
  */
-export function writeFileAtomic(path: string, text: string): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+export function writeFileAtomic(path: string, text: string | Uint8Array, flush = true): void {
+  makeDirs(dirname(path));
   const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
+    if (flush) writeSynced(tmp, text, { mode: 0o600 });
+    else writeFileSync(tmp, text, { encoding: "utf8", mode: 0o600 });
     chmodSync(tmp, 0o600);
     // Nothing comes after the rename: a caller that is told of a fault has the old file.
     whenLetGo(`rename ${path}`, () => renameSync(tmp, path));

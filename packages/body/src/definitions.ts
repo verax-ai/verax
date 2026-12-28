@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { writeFileAtomic } from "./atomic-write.ts";
+import { writeNamed } from "./atomic-write.ts";
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
@@ -26,18 +26,5 @@ export function copyDefinition(stateDir: string, definitionsDir: string, digest:
   if (createHash("sha256").update(bytes).digest("hex") !== digest) {
     throw new Error(`downstream-manifest-invalid:${digest}`);
   }
-  const dest = join(stateDir, "definitions", `${digest}.json`);
-  let existing: Buffer | undefined;
-  try {
-    existing = readFileSync(dest);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  if (existing?.equals(bytes)) return;
-  // The beginning of these bytes and no more: a stop or a full disk cut the copy short, up to 0.13.1.
-  if (existing !== undefined && !bytes.subarray(0, existing.length).equals(existing)) {
-    throw new Error(`downstream-manifest-conflict:${digest}`);
-  }
-  if (existing !== undefined) process.stderr.write(`verax: definitions/${digest}.json had only the first ${existing.length} of ${bytes.length} bytes; it is written again\n`);
-  writeFileAtomic(dest, bytes);
+  if (!writeNamed(join(stateDir, "definitions", `${digest}.json`), bytes)) throw new Error(`downstream-manifest-conflict:${digest}`);
 }

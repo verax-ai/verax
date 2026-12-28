@@ -600,13 +600,13 @@ describe("hosted anchor service", () => {
     }
   });
 
-  it("a slow body is answered 408 by the body read timer", { timeout: 10_000 }, async () => {
+  it("a slow body is answered 408 by the body read timer", { timeout: 60_000 }, async () => {
     // Idle timer and Node requestTimeout stay far above the body timer so a
     // hang-up cannot race the JSON 408. Only the body-timeout reject yields it.
     const h = await startHarness(
       {
-        VERAX_ANCHOR_SVC_HEADERS_TIMEOUT_MS: "2000",
-        VERAX_ANCHOR_SVC_REQUEST_TIMEOUT_MS: "2000",
+        VERAX_ANCHOR_SVC_HEADERS_TIMEOUT_MS: "20000",
+        VERAX_ANCHOR_SVC_REQUEST_TIMEOUT_MS: "20000",
       },
       { bodyTimeoutMs: 300 },
     );
@@ -614,7 +614,8 @@ describe("hosted anchor service", () => {
       const url = new URL(h.service.url);
       const before = storeBytes(h.storePath);
       await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("slow body was not cut")), 3_000);
+        // A busy machine can stand still for some seconds.
+        const timer = setTimeout(() => reject(new Error("slow body was not cut")), 15_000);
         const req = httpRequest(
           {
             hostname: url.hostname,

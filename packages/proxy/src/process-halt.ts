@@ -1,6 +1,7 @@
-import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
+import { makeDirs, syncName } from "./append-line.ts";
 import { terminalText } from "./policy.ts";
 
 /**
@@ -51,7 +52,8 @@ export function switchState(stateDir: string): SwitchState {
 
 /** Writes the switch. True when this call made it, false when it was there. Throws when it can be neither. */
 export function makeHaltSwitch(stateDir: string): boolean {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  // Nothing else comes first where the directory is there.
+  if (!existsSync(stateDir)) makeDirs(stateDir);
   try {
     writeFileSync(haltSwitchPath(stateDir), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
     return true;
@@ -59,6 +61,15 @@ export function makeHaltSwitch(stateDir: string): boolean {
     if (switchState(stateDir) === "there") return false;
     throw err;
   }
+}
+
+/**
+ * The names of the switch and of its directory reach the disk. For whoever finds the switch as well: the one who made
+ * it may have failed at one of these steps.
+ */
+export function nameHaltSwitch(stateDir: string): void {
+  syncName(haltSwitchPath(stateDir));
+  makeDirs(stateDir);
 }
 
 export function markProcessHalted(stateDir: string): void {
@@ -73,11 +84,13 @@ export function clearProcessHalted(stateDir: string): void {
   bag().dirs.delete(keyOf(stateDir));
 }
 
-/** If the process flag is set and the switch path is free, write the empty file. A written file owns the halt; the flag is then dropped. */
+/** If the process flag is set and the switch path is free, write the empty file. One that a power cut leaves owns the halt; the flag is then dropped. */
 export function persistHaltedSwitch(stateDir: string): boolean {
   if (!isProcessHalted(stateDir)) return switchState(stateDir) === "there";
   try {
     makeHaltSwitch(stateDir);
+    // `haltBody` writes a line beside it, which does this. Here nothing follows.
+    nameHaltSwitch(stateDir);
     clearProcessHalted(stateDir);
     return true;
   } catch {

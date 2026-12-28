@@ -4,11 +4,11 @@
  * in their browser. What the directory holds decides what happens, and only a
  * directory that is not there at all is written without a question first.
  */
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import type { Server } from "node:http";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { terminalText } from "@verax-ai/proxy";
+import { makeDirs, terminalText } from "@verax-ai/proxy";
 
 import { EX_CONFIG } from "./config.ts";
 import { psQuoted, shQuoted } from "./connect-text.ts";
@@ -437,7 +437,7 @@ async function runIn(term: Terminal, command: "install" | "panel", asked: LocalF
         if (existsSync(dir)) continue;
         return refuse(ports);
       }
-      mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+      makeDirs(dirname(dir));
       let said = "";
       // A setup that stops halfway has to be deleted by hand, so Ctrl+C waits for the few files.
       let interrupted = false;

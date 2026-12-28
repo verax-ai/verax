@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, open, readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import {
   closeSync,
   constants,
@@ -7,7 +7,6 @@ import {
   fstatSync,
   fsyncSync,
   ftruncateSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
@@ -33,7 +32,7 @@ export const ledgerFs: {
   readFile: typeof readFile;
   readFileSync: typeof readFileSync;
   open: typeof open;
-  writeFileAtomic: (file: string, text: string) => void;
+  writeFileAtomic: typeof writeFileAtomic;
 } = {
   readFile,
   readFileSync,
@@ -48,7 +47,7 @@ export const ledgerFs: {
   },
 };
 import { basename, dirname, join, relative } from "node:path";
-import { appendBytes, appendLine, syncName } from "./append-line.ts";
+import { appendBytes, appendLine, makeDirs, syncName, syncNames, writeSynced } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { laterWhenLetGo, whenLetGo } from "./file-in-use.ts";
 
@@ -368,7 +367,8 @@ export function settleTail(path: string, owned: () => void, keep?: "keep"): void
  *
  * `owned` throws when the lock is another's by now. It is asked before the copy is written. A closed piece has `rows`
  * lines, and a file with fewer is not copied; up to 0.13.1 a row whose copy failed was not among those counted. The copy
- * of a closed piece is gone when somebody took it away, and one as long as its file is not read at every start.
+ * of a closed piece is gone when somebody took it away. One as long as its file is not read at every start: it is on the
+ * disk before the piece is closed.
  *
  * What kept the copy from being read is returned: it may say something of its own, and the ledger opens without it.
  */
@@ -388,14 +388,19 @@ function mendCopy(path: string, copy: string, owned: () => void, rows?: number):
   const known = inFile(had, whole);
   if (known === null) return null;
   owned();
-  mkdirSync(dirname(copy), { recursive: true, mode: 0o700 });
+  makeDirs(dirname(copy));
   if (known.torn.length > 0) {
     keepTorn(copy, Buffer.concat(known.torn), known.torn.length);
     owned();
   }
-  // A stop between the two leaves a copy that is the beginning of its file, and the next start adds the rest.
-  if (known.same < had.length) whenLetGo(`cut ${copy}`, () => truncateSync(copy, known.same));
-  appendBytes(copy, whole.subarray(known.same));
+  if (rows !== undefined) {
+    // No start would find what a power cut left of bytes that were only added.
+    writeFileAtomic(copy, whole);
+  } else {
+    // A stop between the two leaves a copy that is the beginning of its file, and the next start adds the rest.
+    if (known.same < had.length) whenLetGo(`cut ${copy}`, () => truncateSync(copy, known.same));
+    appendBytes(copy, whole.subarray(known.same));
+  }
   if (known.lacks > 0) process.stderr.write(`verax-ledger: ${terminalText(copy)} lacked ${known.lacks} line(s) of ${basename(path)}; they were added\n`);
   return null;
 }
@@ -486,7 +491,7 @@ function keepTorn(path: string, torn: Buffer, lines?: number): void {
   } finally {
     closeSync(fd);
   }
-  syncName(path);
+  syncName(`${path}.torn`);
   const [what, why] = lines === undefined ? ["the last line", "was never finished; it was"] : [`${lines} line(s)`, "are no rows; they were"];
   process.stderr.write(`verax-ledger: ${what} of ${terminalText(path)} ${why} moved to ${terminalText(basename(path))}.torn\n`);
 }
@@ -595,6 +600,8 @@ export async function appendDurable(path: string, line: string, opts: AppendOpts
   const fh = await laterWhenLetGo(() => ledgerFs.open(path, "a"));
   try {
     const size = statSync(path).size;
+    // A power cut could lose a new file, and all that was added to it. The first line waits for the name.
+    if (size === 0) syncName(path);
     const end = size + Buffer.byteLength(line);
     opts.begins?.(size);
     try {
@@ -644,9 +651,7 @@ function assertDirPrivate(dir: string): PermissionCheck {
 }
 
 function ensureLedgerDir(dir: string): PermissionCheck {
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
+  makeDirs(dir);
   return assertDirPrivate(dir);
 }
 
@@ -1351,6 +1356,8 @@ export class FileLedger implements Ledger {
     // and a last line that was never finished is taken out first.
     assertJsonDocument(this.dir, manifestPath(this.dir));
     const stored = readLedgerManifest(this.dir);
+    // The ledger before this one may have failed at that step, or have ended before it.
+    if (stored) syncName(manifestPath(this.dir));
     this.pieces = stored ? stored.pieces.map((p) => ({ ...p })) : [legacyPieceRow()];
     const open = [...this.pieces].reverse().find((p) => !p.closed);
     // One write closes a piece and names the next. A list with none open is damaged, and a closed piece takes no more rows.
@@ -1458,7 +1465,7 @@ export class FileLedger implements Ledger {
     // named below, where it is compared.
     if (this.countsReadable) mendCopy(this.decisionsPath, this.copyDecisionsPath, owned);
     mendCopy(this.effectsPath, this.copyEffectsPath, owned);
-    // A piece can close before the copy of its last row is written.
+    // Up to 0.13.1 a piece could close before the copy of its last row was written.
     for (const { id, closed, decisions, effects, n, effectN } of this.pieces) {
       if (!closed) continue;
       this.touchHeldLock();
@@ -1497,12 +1504,12 @@ export class FileLedger implements Ledger {
         warnLedger("index stamp not written", indexFormatPath(this.dir), err);
       }
     }
-    for (const path of [this.copyDecisionsPath, this.copyEffectsPath, indexFile]) {
-      this.madeUpTo.set(path, statSync(path, { throwIfNoEntry: false })?.size ?? 0);
-    }
+    const goesOn = (path: string): unknown => this.madeUpTo.set(path, statSync(path, { throwIfNoEntry: false })?.size ?? 0);
+    goesOn(indexFile);
     for (const [path, copy] of [[this.decisionsPath, this.copyDecisionsPath], [this.effectsPath, this.copyEffectsPath]] as const) {
       this.touchHeldLock();
       try {
+        goesOn(copy);
         if (!sameBytes(path, copy)) this.leaves(copy, `is not a copy of ${basename(path)}`);
       } catch (err) {
         // The rows do not need it, so the ledger opens. No line is added to what may not be a copy.
@@ -1568,7 +1575,7 @@ export class FileLedger implements Ledger {
     if (this.effectRefs.has(ref)) return;
     const line = this.indexEffectLine(ref, pieceId);
     if (!line) return;
-    appendLine(indexPath(this.dir), canonical(line));
+    appendLine(indexPath(this.dir), canonical(line), { sync: false });
     this.effectRefs.add(ref);
   }
 
@@ -1737,7 +1744,7 @@ export class FileLedger implements Ledger {
     return async () => {
       this.assertOwned();
       if (this.changedByOthers.has(path)) return;
-      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      makeDirs(dirname(path));
       const fh = await laterWhenLetGo(() => ledgerFs.open(path, "a"));
       try {
         const begins = this.madeUpTo.get(path) ?? 0;
@@ -1793,6 +1800,7 @@ export class FileLedger implements Ledger {
 
   /** One line of the open piece. No reader goes past where it begins until it is safe. */
   private async appendRow(file: LedgerFile, line: string, onDurable: () => void): Promise<void> {
+    this.nameOpenPiece();
     try {
       await appendDurable(this.openFile(file), line, {
         owned: () => this.assertLockHeld(),
@@ -1807,6 +1815,15 @@ export class FileLedger implements Ledger {
     } finally {
       if (!unsettledFiles.has(this.openFile(file))) delete this.unsafeFrom[file];
     }
+  }
+
+  /** Whether a power cut could bring back the manifest that does not name the open piece, and with it lose every row in there. */
+  private unnamed = false;
+
+  /** Asked before a row goes into the open piece. The effect of a call that ran does not wait for what is owed. */
+  private nameOpenPiece(): void {
+    if (this.unnamed) syncName(manifestPath(this.dir));
+    this.unnamed = false;
   }
 
   private assertSettled(): void {
@@ -1884,8 +1901,8 @@ export class FileLedger implements Ledger {
   }
 
   private ensurePieceFiles(piece: LedgerPieceRow): void {
-    mkdirSync(dirname(this.pieceFile(piece.decisions)), { recursive: true, mode: 0o700 });
-    mkdirSync(dirname(this.pieceFile(copyRel(piece.id, "decisions.jsonl"))), { recursive: true, mode: 0o700 });
+    makeDirs(dirname(this.pieceFile(piece.decisions)));
+    makeDirs(dirname(this.pieceFile(copyRel(piece.id, "decisions.jsonl"))));
     for (const rel of [piece.decisions, piece.effects, piece.inputs, copyRel(piece.id, "decisions.jsonl"), copyRel(piece.id, "effects.jsonl")]) {
       try {
         writeFileSync(this.pieceFile(rel), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
@@ -1895,7 +1912,7 @@ export class FileLedger implements Ledger {
     }
   }
 
-  private async closeActivePiece(): Promise<void> {
+  private async closeActivePiece(): Promise<Step[]> {
     this.assertOwned();
     const closing = this.activePiece();
     // Opening the ledger settles the files of the open piece only.
@@ -1903,6 +1920,12 @@ export class FileLedger implements Ledger {
     await this.fsyncPath(this.decisionsPath);
     await this.fsyncPath(this.effectsPath);
     await this.fsyncPath(this.inputsPath);
+    for (const copy of [this.copyDecisionsPath, this.copyEffectsPath]) {
+      if (this.changedByOthers.has(copy)) continue;
+      await this.fsyncPath(copy);
+      // The piece closes without one that somebody took away by now. `verax doctor` names that.
+      if (existsSync(copy)) syncNames(copy, this.dir);
+    }
     this.assertOwned();
     // The legacy piece is not in a manifest until this close. A deny-only
     // piece never had an effects file; create only what is still missing
@@ -1917,37 +1940,42 @@ export class FileLedger implements Ledger {
       closing.lastMs ?? Date.now(),
     );
     const next = newPieceRow(nextId);
-    // The new piece's files exist before the manifest names them.
+    // The new piece's files exist before the manifest names them, and so do their names and their directory's after a power cut.
     this.ensurePieceFiles(next);
+    syncNames(this.pieceFile(next.decisions), this.dir);
     const closed = { ...closing, closed: true, closedAtMs: Date.now(), n: this.activeDecisionN, effectN: this.activeEffectN, lastHash: this.tailHash };
     const pieces = [...this.pieces.map((p) => (p === closing ? closed : p)), next];
     this.pruneCounted(Date.now());
     writeLedgerManifest(this.dir, { version: 1, pieces, countedAtMs: [...this.countedAt] });
+    this.unnamed = true;
     // Only now: had the manifest not been written, readers and the next append would be in different pieces.
     this.pieces = pieces;
     this.activeId = nextId;
     this.applyActivePaths();
     this.activeDecisionN = 0;
     this.activeEffectN = 0;
-    try {
-      await this.onPieceClose?.({
-        startMs: Math.max(0, minMs),
-        endMs: (Number.isFinite(maxMs) ? maxMs : (closing.lastMs ?? 0)) + 1,
-        pieceId: closing.id,
-      });
-    } catch {
-      // witness down: the piece stays closed
-    }
+    return [
+      () => this.nameOpenPiece(),
+      async () => {
+        try {
+          await this.onPieceClose?.({
+            startMs: Math.max(0, minMs),
+            endMs: (Number.isFinite(maxMs) ? maxMs : (closing.lastMs ?? 0)) + 1,
+            pieceId: closing.id,
+          });
+        } catch {
+          // witness down: the piece stays closed
+        }
+      },
+    ];
   }
 
-  private async maybeRotate(): Promise<void> {
-    if (this.activeDecisionN >= this.pieceMaxRows) {
-      await this.closeActivePiece();
-      return;
-    }
-    const bytes = statSync(this.decisionsPath, { throwIfNoEntry: false })?.size ?? 0;
-    if (bytes >= this.pieceMaxBytes) await this.closeActivePiece();
-  }
+  /** Closes a full piece. Whatever else is owed comes first: no row is added to a closed piece, nor to its copy. */
+  private readonly maybeRotate: Step = async () => {
+    if (this.owed.some((step) => step !== this.maybeRotate)) return [this.maybeRotate];
+    const full = this.activeDecisionN >= this.pieceMaxRows || (statSync(this.decisionsPath, { throwIfNoEntry: false })?.size ?? 0) >= this.pieceMaxBytes;
+    return full ? this.closeActivePiece() : [];
+  };
 
   private lockBody(): string {
     const bootId = currentBootId();
@@ -2055,7 +2083,7 @@ export class FileLedger implements Ledger {
     }
     const pid = existing?.pid ?? "unknown";
     if (existing && lockState(this.lockPath, existing) === "stale") {
-      return new Error(`ledger-locked-stale:${pid}\nrun: verax unlock ${this.dir}`);
+      return new Error(`ledger-locked-stale:${pid}; run: verax unlock "${this.dir}"`);
     }
     return new Error(`ledger-locked:${pid}`);
   }
@@ -2086,7 +2114,8 @@ export class FileLedger implements Ledger {
     }
     let fault: unknown;
     try {
-      writeFileSync(fd, body, { encoding: "utf8" });
+      // Synced: `verax unlock` takes a lock that a power cut emptied only with --force.
+      writeSynced(fd, body);
     } catch (err) {
       fault = err;
     }
@@ -2249,7 +2278,7 @@ export class FileLedger implements Ledger {
     const own = ownEntry(entry);
     const prev = await this.lastDecisionHashUnlocked();
     const signed = sealDecision(profile, signer, own, prev, build);
-    await mkdir(this.dir, { recursive: true, mode: 0o700 });
+    makeDirs(this.dir);
     // A crash after this row and before the record leaves a row no record
     // names. Readers find a row from a record's ref and inputsHash, so it is never read.
     // Admit only this inputs append (not `build` or the whole turn), so a turn
@@ -2279,7 +2308,7 @@ export class FileLedger implements Ledger {
       this.adds(this.copyDecisionsPath, line),
       () => this.pulseHeartbeat("row"),
       ...(built ? [this.adds(indexPath(this.dir), built.text)] : []),
-      () => this.maybeRotate(),
+      this.maybeRotate,
     ]);
     return { ref: own.ref, recordHash, profile };
   }
@@ -2500,7 +2529,6 @@ export class FileLedger implements Ledger {
         }
       });
       return [
-        // The path is taken now: a full piece whose close is owed closes before this line is written.
         this.adds(this.copyEffectsPath, line),
         () => this.pulseHeartbeat("row"),
         ...(indexLine ? [this.adds(indexPath(this.dir), lineOf(indexLine))] : []),
@@ -2606,6 +2634,7 @@ export class FileLedger implements Ledger {
         lastDecisionN: this.decisionCount,
         lastEffectN: this.effectCount,
       })}\n`,
+      false,
     );
   }
 

@@ -131,8 +131,8 @@ describe("D FileLedger directory lock", () => {
     );
     assert.throws(() => new FileLedger(dir), (err: unknown) => {
       assert.ok(err instanceof Error);
-      assert.match(err.message, new RegExp(`^ledger-locked-stale:${pid}\\b`));
-      assert.match(err.message, /run: verax unlock /);
+      // On one line: the body prints the message of an error with its line breaks as they are written in a string.
+      assert.equal(err.message, `ledger-locked-stale:${pid}; run: verax unlock "${dir}"`);
       return true;
     });
   });

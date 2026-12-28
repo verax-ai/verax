@@ -388,7 +388,10 @@ describe("a disk that fails under the ledger", () => {
     const { ledger } = open(dir);
     restore();
     try {
-      assert.deepEqual(did.slice(0, 4), ["sync decisions.jsonl.torn", "sync the directory", "cut decisions.jsonl", "sync decisions.jsonl"]);
+      const inOrder = ["sync decisions.jsonl.torn", "sync the directory", "cut decisions.jsonl", "sync decisions.jsonl"];
+      // The new file is synced once more there, under the name that it has now.
+      if (process.platform === "win32") inOrder.splice(1, 0, "sync decisions.jsonl.torn");
+      assert.deepEqual(did.slice(0, inOrder.length), inOrder);
       assert.equal(readFileSync(path, "utf8") + readFileSync(`${path}.torn`, "utf8"), `${text}\n`);
     } finally {
       ledger.close();

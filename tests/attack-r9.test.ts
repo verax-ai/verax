@@ -20,6 +20,7 @@ import {
   systemToolName,
 } from "../packages/body/src/install.ts";
 import type { ExecResult, PlanOp } from "../packages/body/src/install.ts";
+import { serviceState } from "./service-state.ts";
 
 const linuxEnv = {
   SUDO_USER: "runner",
@@ -122,9 +123,7 @@ describe("attack R9", () => {
             return { status: 0, stdout: "verax:x:480:480::/:/usr/sbin/nologin\n", stderr: "" };
           }
           if (tool === "getent" && argv[1] === "group") return { status: 0, stdout: "verax:x:480:\n", stderr: "" };
-          if (tool === "id") return { status: 0, stdout: "uid=480(verax)\n", stderr: "" };
-          if (tool === "systemctl") return { status: 1, stdout: "", stderr: "Unit verax.service not found.\n" };
-          return { status: 1, stdout: "", stderr: "" };
+          return serviceState(argv) ?? { status: 1, stdout: "", stderr: "" };
         },
         io: {
           stdout: { write: (s: string) => out.push(s) },
@@ -165,10 +164,8 @@ describe("attack R9", () => {
           if (tool === "getent" && argv[1] === "passwd") {
             return { status: 0, stdout: "verax:x:480:480::/:/usr/sbin/nologin\n", stderr: "" };
           }
-          if (tool === "id") return { status: 0, stdout: "uid=480(verax)\n", stderr: "" };
           if (tool === "userdel") return { status: 1, stdout: "", stderr: "" };
-          if (tool === "systemctl") return { status: 1, stdout: "", stderr: "Unit verax.service not found.\n" };
-          return { status: 1, stdout: "", stderr: "" };
+          return serviceState(argv) ?? { status: 1, stdout: "", stderr: "" };
         },
         io: {
           stdout: { write: (s: string) => out.push(s) },

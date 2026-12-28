@@ -1,7 +1,7 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { linkSync, readFileSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { whenLetGo } from "@verax-ai/proxy";
+import { makeDirs, syncName, whenLetGo, writeSynced } from "@verax-ai/proxy";
 import { onceLetGo } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
 
@@ -78,18 +78,27 @@ function pair(): KeyPair {
  * Makes the files of a new set of keys. All of them are written under other names before the first one gets
  * its own, so a full disk leaves none. A name that is taken stays as it is: false then, and the set is that
  * of the start that was faster. A file that has its name is never taken away or written over here, since
- * another start may be using it by then.
+ * another start may be using it by then. The files and their names are on the disk when this returns: rows
+ * are signed next, and those outlive a power cut.
  */
 export function writeNewKeys(files: readonly (readonly [path: string, pem: string])[]): boolean {
   const aside = files.map(([path]) => `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
   try {
-    files.forEach(([, pem], at) => writeFileSync(aside[at]!, pem, { encoding: "utf8", mode: 0o600, flag: "wx" }));
-    return files.every(([path], at) => giveName(aside[at]!, path));
+    files.forEach(([, pem], at) => writeSynced(aside[at]!, pem, { mode: 0o600, flag: "wx" }));
+    if (!files.every(([path], at) => giveName(aside[at]!, path))) return false;
   } finally {
     for (const tmp of aside) {
       if (!onceLetGo(() => rmSync(tmp, { force: true }))) process.stderr.write(`verax: ${tmp} could not be removed; it holds a key, take it away\n`);
     }
   }
+  // Behind that, so that a power cut does not bring the other names back.
+  nameKeys(files.map(([path]) => path));
+  return true;
+}
+
+/** What stands at `paths` keeps its names in a power cut. Whoever finds a set asks for it too: who made it may have failed at this step. */
+export function nameKeys(paths: readonly string[]): void {
+  for (const path of paths) for (const name of [path, dirname(path)]) syncName(name);
 }
 
 /** Puts a finished file at `path` in one step. False when something is there already. */
@@ -102,7 +111,7 @@ function giveName(from: string, path: string): boolean {
       } catch (err) {
         if (taken(err)) throw err;
         // Some file systems have no links. `copyFileSync` would take the file away again when it fails.
-        writeFileSync(path, readFileSync(from), { mode: 0o600, flag: "wx" });
+        writeSynced(path, readFileSync(from), { mode: 0o600, flag: "wx" });
       }
     });
     return true;
@@ -211,7 +220,7 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
   const present = () => paths.filter((p) => existsSync(p)).length;
   // Asked in this order: another first start makes its keys before it signs, so keys behind what is signed are seen.
   if (signedBefore(stateDir) && present() === 0) throw new KeysMissingError(dir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeDirs(dir);
   // The keys are made before the ledger is locked, so two bodies can be here at once. One of them
   // makes the first file, and the keys are that one's: the other waits for the rest of them.
   const made =
@@ -238,6 +247,7 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
     }
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   }
+  if (made === null) nameKeys(paths);
   const loaded = made ?? {
     recordSigner: {
       privateKeyPem: readFileSync(recPriv, "utf8"),

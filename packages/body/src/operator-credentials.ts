@@ -1,7 +1,7 @@
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { OPERATOR_REMOVED_DIR, operatorRemovalMark, whenLetGo, type LedgerMoment } from "@verax-ai/proxy";
+import { makeDirs, OPERATOR_REMOVED_DIR, operatorRemovalMark, syncName, whenLetGo, writeSynced, type LedgerMoment } from "@verax-ai/proxy";
 
 import { writeFileAtomic } from "./atomic-write.ts";
 import { isFor, type Audience } from "./operator-audience.ts";
@@ -187,15 +187,20 @@ export function removeCredential(stateDir: string, id: string): Removal {
   const removed = readRemoved(stateDir);
   if (!removed) return "unreadable";
   if (!everEnrolled(stateDir, id)) return "unknown";
-  if (removed.has(id)) return "already-removed";
-  mkdirSync(removedPath(stateDir), { recursive: true, mode: 0o700 });
+  makeDirs(removedPath(stateDir));
+  // The name is the mark. The id inside is for whoever reads the directory.
+  const mark = join(removedPath(stateDir), operatorRemovalMark(id));
+  let did: Removal = "already-removed";
   try {
-    // The name is the mark. The id inside is for whoever reads the directory.
-    writeFileSync(join(removedPath(stateDir), operatorRemovalMark(id)), `${id}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    if (!removed.has(id)) {
+      writeSynced(mark, `${id}\n`, { flag: "wx", mode: 0o600 });
+      did = "removed";
+    }
   } catch (err) {
     // Another removal of the same passkey got there between the look and the write.
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") return "already-removed";
-    throw err;
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
   }
-  return "removed";
+  // A power cut must not let the passkey back in, also when the mark is of a removal that failed at this step.
+  for (const name of [mark, removedPath(stateDir)]) syncName(name);
+  return did;
 }

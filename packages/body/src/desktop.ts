@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
 import { get } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
 import { basename, dirname, join, parse, resolve } from "node:path";
@@ -25,7 +25,7 @@ import {
   type InstallPlatform,
 } from "./install.ts";
 import { hasRegisteredOperator } from "./operator-credentials.ts";
-import { lockHolderAlive, terminalText } from "@verax-ai/proxy";
+import { lockHolderAlive, makeDirs, terminalText } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 
 // With VERAX_DESKTOP_TRACE=1 each startup step writes one stderr line with the
@@ -999,7 +999,7 @@ function ensureDesktopDirectory(
     if ((existing.mode & 0o077) !== 0) chmodSync(dir, 0o700);
     return;
   }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeDirs(dir);
   // A missing intermediate directory another user created between the first check and mkdir is theirs now.
   let createdAcl: readonly string[] | "unreadable" | undefined;
   if (platform === "win32") {

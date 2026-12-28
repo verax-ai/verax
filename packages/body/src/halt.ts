@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 import { canonical } from "@cedulon/core";
@@ -8,8 +8,11 @@ import {
   clearProcessHalted,
   isProcessHalted,
   ledgerLineVerdict,
+  makeDirs,
   makeHaltSwitch,
   markProcessHalted,
+  nameHaltSwitch,
+  openOnlyName,
   persistHaltedSwitch,
   switchState,
   whenLetGo,
@@ -110,15 +113,9 @@ export function notStateDir(stateDir: string): string | null {
 }
 
 function appendHistory(stateDir: string, event: HaltEvent): void {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  // Neither a link nor a second name of another file: root writes here too where it may not change its account.
-  const open = (path: string): number => {
-    const fd = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0), 0o600);
-    if (process.platform === "win32" || fstatSync(fd).nlink === 1) return fd;
-    closeSync(fd);
-    throw new Error(`${HISTORY} has a second name`);
-  };
-  appendLine(join(stateDir, HISTORY), JSON.stringify(event), { sync: true, open });
+  makeDirs(stateDir);
+  // Root writes here too where it may not change its account.
+  appendLine(join(stateDir, HISTORY), JSON.stringify(event), process.platform === "win32" ? {} : { open: openOnlyName });
 }
 
 /**
@@ -201,7 +198,7 @@ export function haltShown(stateDir: string): HaltState {
 
 /**
  * Halting twice is one halt: the first line keeps saying who stopped it. When this throws, the body is halted, and only
- * that line is missing or not safe on the disk.
+ * that line is missing, or it or the switch is not safe on the disk.
  */
 export function haltBody(
   stateDir: string,
@@ -239,7 +236,7 @@ export function haltBody(
       ...(incident?.triggerCode ? { triggerCode: incident.triggerCode } : {}),
       ...(incident?.memoryHead ? { memoryHead: incident.memoryHead } : {}),
     });
-  }
+  } else nameHaltSwitch(stateDir);
   return haltedBy(stateDir);
 }
 

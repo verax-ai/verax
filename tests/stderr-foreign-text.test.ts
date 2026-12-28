@@ -249,7 +249,7 @@ describe("verax serve with a downstream child whose error carries controls", () 
 
   it("any other start error: escaped, no source excerpt, exit 1", { timeout: 45_000 }, async (t) => {
     if (skipIfElevated(t)) return;
-    // A state directory that is a file, named with a bidi override: mkdir fails with ENOTDIR.
+    // A state directory that is a file, named with a bidi override: it cannot be made.
     const run = await serveWith((dir) => {
       const file = join(dir, `st${cp(0x202e)}ate`);
       writeFileSync(file, "not a directory\n", "utf8");
@@ -258,7 +258,7 @@ describe("verax serve with a downstream child whose error carries controls", () 
     const shown = JSON.stringify(run.stderr.slice(0, 600));
     assert.deepEqual(rawCodePointsIn(run.stderr), [], `raw on the terminal: ${shown}`);
     const lines = linesOf(run.stderr);
-    assert.ok(lines.length >= 1 && lines[0]!.includes("ENOTDIR"), `the first line names the error: ${shown}`);
+    assert.ok(lines.length >= 1 && /EEXIST|ENOTDIR/.test(lines[0]!), `the first line names the error: ${shown}`);
     assert.ok(lines[0]!.includes("\\u202e"), shown);
     assert.equal(lines.some((line) => /^\s*\^+\s*$/.test(line)), false, `Node's source excerpt was printed: ${shown}`);
     assert.equal(run.signal, null, `ended by signal ${run.signal}`);

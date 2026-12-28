@@ -1,16 +1,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  mkdirSync,
   readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { appendLine } from "./append-line.ts";
+import { appendLine, makeDirs, syncName } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { currentBootId, lockHolderAlive } from "./ledger.ts";
-import { clearProcessHalted, makeHaltSwitch, markProcessHalted } from "./process-halt.ts";
+import { clearProcessHalted, makeHaltSwitch, markProcessHalted, nameHaltSwitch } from "./process-halt.ts";
 
 /**
  * A canary is a credential-shaped value nothing legitimate uses. The gate
@@ -155,6 +154,7 @@ export function readCanaryFile(stateDir: string): StoredCanary[] {
 
 export function writeCanaryFile(stateDir: string, rows: readonly StoredCanary[]): void {
   writeFileAtomic(canaryPath(stateDir), `${JSON.stringify({ v: 1, canaries: rows })}\n`);
+  syncName(canaryPath(stateDir));
   dropCache(stateDir);
 }
 
@@ -200,7 +200,7 @@ function readCanaryLock(path: string): { pid: number; startedAt: number; bootId?
  * `finally`.
  */
 function withCanaryLock<T>(stateDir: string, fn: () => T): T {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  makeDirs(stateDir);
   const path = join(stateDir, CANARY_LOCK_FILE);
   const bootId = currentBootId();
   const body = `${JSON.stringify({
@@ -746,7 +746,9 @@ export function writeCanaryIncident(
     where: hit.where,
     enforcement: hit.enforcement,
   };
-  writeFileAtomic(join(stateDir, "incidents", `${eventId}.json`), `${JSON.stringify(record)}\n`);
+  const path = join(stateDir, "incidents", `${eventId}.json`);
+  writeFileAtomic(path, `${JSON.stringify(record)}\n`);
+  syncName(path);
 }
 
 /**
@@ -757,9 +759,8 @@ export function writeCanaryIncident(
 export function haltForCanary(stateDir: string, atMs: number): void {
   const made = makeHaltSwitch(stateDir);
   clearProcessHalted(stateDir);
-  if (!made) return;
-  const event = { action: "halt", atMs, by: "verax:canary", via: "cli" };
-  appendLine(join(stateDir, "halt-history.jsonl"), JSON.stringify(event), { sync: true });
+  if (made) appendLine(join(stateDir, "halt-history.jsonl"), JSON.stringify({ action: "halt", atMs, by: "verax:canary", via: "cli" }));
+  nameHaltSwitch(stateDir);
 }
 
 /** Used when the switch file could not be written. Same flag the proxy already honours. */
