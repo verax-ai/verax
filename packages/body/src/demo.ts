@@ -511,7 +511,7 @@ export async function runDemo(argv: string[], env: NodeJS.ProcessEnv, io: DemoIo
     writeOut(`effects  ${counted.effects}\n`);
     if (keep) {
       writeOut(`ledger   ${terminalText(stateDir)}\n`);
-      writeOut(`verax verify ${terminalText(stateDir)}\n`);
+      writeOut(`verax verify "${terminalText(stateDir)}"\n`);
     } else {
       writeOut("ledger   removed on exit (run with --keep to keep it and check it with verax verify)\n");
     }

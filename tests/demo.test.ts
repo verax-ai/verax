@@ -58,11 +58,12 @@ function ioFor(opts: { isTTY?: boolean; answer?: string | string[] } = {}) {
 }
 
 function keepDir(text: string): string | null {
-  const m = /verax verify (\S+)/.exec(text);
+  const m = /verax verify "([^"]+)"/.exec(text);
   return m ? m[1]! : null;
 }
 
-const DEMO_PREFIX = "verax-demo-body-";
+// With a space, as in the name of many a user.
+const DEMO_PREFIX = "verax demo-body-";
 
 function runOwnedDemo(argv: string[], env: NodeJS.ProcessEnv, io: Parameters<typeof runDemo>[2]): Promise<number> {
   return runDemo(argv, env, io, { statePrefix: DEMO_PREFIX });

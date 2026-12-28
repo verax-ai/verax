@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { appendLine, lockBeatOf, lockState } from "@verax-ai/proxy";
+import { appendLine, lockBeatOf, lockState, terminalText } from "@verax-ai/proxy";
 import { invokedBy } from "./state-owner.ts";
 
 export function pidAlive(pid: number): boolean {
@@ -122,7 +122,7 @@ export function runUnlock(
       writeErr(`still-running:${existing.pid}\n`);
       if (state === "quiet") {
         writeErr(
-          `lock-not-beating: pid ${existing.pid} is alive but the lock has not moved; if no body is running, run verax unlock --force\n`,
+          `lock-not-beating: pid ${existing.pid} is alive but the lock has not moved; if no body is running, run verax unlock --force "${terminalText(stateDir)}"\n`,
         );
       }
       return 1;
