@@ -107,6 +107,7 @@ function stopTree(child: ChildProcess): void {
 
 function runFile(
   file: string,
+  ports: string,
   extra: string[],
   graceMs: number,
   testTimeoutMs: number,
@@ -116,6 +117,7 @@ function runFile(
     const env = withObserveEnv({ ...process.env });
     delete env.NODE_TEST_CONTEXT;
     env.VERAX_UNIT_FILE = file;
+    env.VERAX_TEST_PORTS = ports;
     env.VERAX_UNIT_EXIT_GRACE_MS = String(graceMs);
     const child = spawn(
       process.execPath,
@@ -180,21 +182,21 @@ async function runBatch(
 ): Promise<number> {
   if (batch.length === 0) return 0;
   console.log(`run-unit-tests: ${label} (${batch.length} file(s))`);
+  const workers = Math.max(1, Math.min(concurrency, batch.length));
   let status = 0;
   let cursor = 0;
-  const worker = async (): Promise<void> => {
+  const worker = async (_: unknown, part: number): Promise<void> => {
     for (;;) {
       const index = cursor;
       cursor += 1;
       if (index >= batch.length) return;
       const file = batch[index];
       if (file === undefined) return;
-      const code = await runFile(file, extra, graceMs, testTimeoutMs, guard);
+      const code = await runFile(file, `${part}/${workers}`, extra, graceMs, testTimeoutMs, guard);
       if (code !== 0) status = 1;
     }
   };
-  const workers = Math.max(1, Math.min(concurrency, batch.length));
-  await Promise.all(Array.from({ length: workers }, () => worker()));
+  await Promise.all(Array.from({ length: workers }, worker));
   return status;
 }
 

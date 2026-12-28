@@ -28,6 +28,12 @@ const hasIpv6 = await bind(0, V6).then(
 export const noV6 = hasIpv6 ? false : "this host has no IPv6 loopback";
 export const LOOPBACKS: readonly string[] = hasIpv6 ? [V4, V6] : [V4];
 
+// Of files that run side by side, one could take a port between another one's look and its use. The runner of the suite
+// gives each of them a part of its own: "<which>/<how many>".
+const [part = 0, parts = 1] = (process.env.VERAX_TEST_PORTS ?? "0/1").split("/").map(Number);
+const SPAN = Math.floor(12_000 / parts);
+const FIRST = 20_000 + part * SPAN;
+
 /**
  * A port that was free a moment ago on both addresses, or on 127.0.0.1 where that is the only one. It is below the
  * ports that a system hands out for port 0 (from 32768 on Linux, 49152 on Windows and macOS): one of those can go to
@@ -35,7 +41,7 @@ export const LOOPBACKS: readonly string[] = hasIpv6 ? [V4, V6] : [V4];
  */
 export async function freePort(...besides: number[]): Promise<number> {
   for (let tries = 0; tries < 50; tries += 1) {
-    const port = randomInt(20_000, 32_000);
+    const port = randomInt(FIRST, FIRST + SPAN);
     if (besides.includes(port)) continue;
     const taken: Server[] = [];
     try {

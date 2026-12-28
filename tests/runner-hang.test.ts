@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const runner = join(root, "scripts", "run-unit-tests.ts");
@@ -89,5 +89,40 @@ describe("a test file that does not exit", { timeout: 180_000 }, () => {
     const out = `${ran.stdout}${ran.stderr}`;
     assert.equal(ran.error, undefined, out.slice(-1500));
     assert.equal(existsSync(marker), true, out.slice(-1500));
+  });
+});
+
+describe("test files that run side by side", { timeout: 180_000 }, () => {
+  it("take their free ports from parts of their own", () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-runner-"));
+    const helper = pathToFileURL(join(root, "tests", "loopback-ports.ts")).href;
+    const names = ["one", "two"];
+    const files = names.map((name) => {
+      const file = join(dir, `${name}.fixture.ts`);
+      const source = `import { it } from "node:test";
+import { freePorts } from ${JSON.stringify(helper)};
+it("takes ports", async () => {
+  const ports = await freePorts(12);
+  console.log("ports of ${name}:", process.env.VERAX_TEST_PORTS, Math.min(...ports), Math.max(...ports));
+});
+`;
+      writeFileSync(file, source, "utf8");
+      return file;
+    });
+    const ran = run(files);
+    const out = `${ran.stdout}${ran.stderr}`;
+    assert.equal(ran.error, undefined, out.slice(-1500));
+    assert.equal(ran.status, 0, out.slice(-1500));
+    const parts = names.map((name) => {
+      const said = new RegExp(`ports of ${name}: ([0-9]+)/([0-9]+) ([0-9]+) ([0-9]+)`).exec(out);
+      assert.ok(said, out.slice(-1500));
+      const [which, of, low, high] = said.slice(1).map(Number) as [number, number, number, number];
+      return { which, of, low, high };
+    });
+    const [first, second] = parts.sort((a, b) => a.which - b.which) as [(typeof parts)[0], (typeof parts)[0]];
+    // With two processors the runner has one worker, which runs one file after the other.
+    if (first.of === 1) return;
+    assert.notEqual(first.which, second.which);
+    assert.ok(first.high < second.low, JSON.stringify(parts));
   });
 });
