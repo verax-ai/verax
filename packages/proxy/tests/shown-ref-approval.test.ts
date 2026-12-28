@@ -84,7 +84,7 @@ describe("approval by the ref the operator is shown", () => {
   const args = { id: "n1", body: "hello" };
 
   async function releaseShown(ledger: Ledger) {
-    const nonce = queuedNonce(["shown-1", "allow-1", "other-1", "reuse-1"]);
+    const nonce = queuedNonce(["shown-1", "allow-1", "other-1", "reuse-1", "used-1", "swap-1"]);
     const now = tickingNow(1_000, 10);
     const { proxy, ran } = proxyOn(ledger, nonce, now);
     const first = await proxy.call({ name: "memory.put", arguments: args }, owner);
@@ -360,7 +360,7 @@ describe("approval by the ref the operator is shown", () => {
 
   it("reopens the ledger between the hold and the release, and again after", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-shown-reopen-"));
-    const nonce = queuedNonce(["shown-1", "allow-1", "spare-1", "spare-2"]);
+    const nonce = queuedNonce(["shown-1", "used-1", "spare-1", "spare-2"]);
     const now = tickingNow(8_000, 10);
     let ran = 0;
     const open: FileLedger[] = [];
@@ -707,7 +707,7 @@ describe("approval by the ref the operator is shown", () => {
     const ledger = new UnindexedLedger(new MemoryLedger({ recordSigner: RECORD_SIGNER }));
     const inputsLog = new MemoryInputsLog();
     let ran = 0;
-    const nonce = queuedNonce(["allow-sep", "spare-sep", "spare-sep-2"]);
+    const nonce = queuedNonce(["used-sep", "spare-sep", "spare-sep-2"]);
     const now = tickingNow(90_000, 10);
     const proxy = createProxy({
       policy: loadPolicy(POLICY),
@@ -755,7 +755,7 @@ describe("approval by the ref the operator is shown", () => {
       effectSigner: EFFECT_SIGNER,
       ledger,
       now: () => 110_000,
-      nonce: queuedNonce(["allow-h", "deny-h", "spare-h"]),
+      nonce: queuedNonce(["used-h", "deny-h", "spare-h"]),
       inner: async () => {
         ran += 1;
         return { content: [{ type: "text", text: "ok" }], isError: false };

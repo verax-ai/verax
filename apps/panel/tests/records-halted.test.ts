@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { chainFor } from "../src/blackbox/recorder.ts";
+import { spendFields } from "../src/records/spend.ts";
 import { kindOf, statusWord } from "../src/records/line.ts";
 import type { RailAction } from "../src/rail/types.ts";
 
@@ -57,5 +58,43 @@ describe("panel :halted is its own outcome", () => {
     assert.equal(effect?.say, "effect.halted");
     assert.equal(effect?.state, "stopped");
     assert.notEqual(effect?.say, "effect");
+  });
+});
+
+describe("a refusal that closes a held call", () => {
+  it("does not say that a call never ran that was approved and started, and whose end is not on record", () => {
+    const held = haltedAllow();
+    const action: RailAction = {
+      ...held,
+      record: { claims: { ...held.record.claims, decision: "deny", reasonCode: "outcome-unknown" } },
+      effect: null,
+      inputs: { principal: { brain: "agent-1", scopes: [] }, inputs: [], approver: { id: "verax-proxy", via: "proxy", resolves: "d-1" } },
+    };
+    const said = (rows: RailAction[]) => chainFor(action, rows, []).slice(3).map(({ id, say, state, detail }) => [id, say, state, detail]);
+    const first = (decision: "allow" | "defer"): RailAction => ({ ...held, record: { claims: { ...held.record.claims, ref: "d-1", decision } } });
+    const effect = ["effect", "effect.unknown", "missing", null];
+    assert.deepEqual(said([action, first("defer")]), [["approval", "approval.done", "done", null], effect]);
+    // A rule let that call through, or its row is not here: nobody is said to have approved it.
+    assert.deepEqual(said([action, first("allow")]), [effect]);
+    assert.deepEqual(said([action]), [effect]);
+    for (const copy of [en, tr]) assert.ok(copy["rec.say.effect.unknown"]);
+  });
+
+  it("is not drawn as an approval, whoever the record names", () => {
+    for (const [reasonCode, say] of [["expired", "approval.expired"], ["tenant-mismatch", "approval.refused"]] as const) {
+      const held = haltedAllow();
+      const action: RailAction = {
+        ...held,
+        record: { claims: { ...held.record.claims, subject: "spend", decision: "deny", reasonCode } },
+        effect: null,
+        inputs: { principal: { brain: "agent-1", scopes: [] }, inputs: [], approver: { id: "verax-proxy", via: "proxy", resolves: "d-1" } },
+      };
+      const link = chainFor(action, [action], []).find(({ id }) => id === "approval");
+      assert.deepEqual([link?.say, link?.state, link?.detail, link?.code], [say, "stopped", null, "d-1"]);
+      for (const copy of [en, tr] as Record<string, string>[]) {
+        assert.ok(copy[`rec.say.${say}`]);
+        assert.equal(spendFields(copy, action, [], null, "en")?.approver, copy["spend.approver.none"]);
+      }
+    }
   });
 });

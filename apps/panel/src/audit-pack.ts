@@ -1,4 +1,5 @@
 import type { RailAction } from "./rail/types.ts";
+import { saveFile } from "./save-file.ts";
 
 /**
  * The published verifier. `packages/body/README.md` does not document
@@ -43,16 +44,7 @@ export function auditPackFilename(at: Date): string {
 
 /** One JSON file, no request. The caller already holds the rows. */
 export function downloadAuditPack(pack: AuditPack, at: Date): void {
-  const blob = new Blob([JSON.stringify(pack, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = auditPackFilename(at);
-  a.rel = "noopener";
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  saveFile(new Blob([JSON.stringify(pack, null, 2)], { type: "application/json" }), auditPackFilename(at));
 }
 
 /**

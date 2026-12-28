@@ -5,7 +5,8 @@
  */
 import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -336,26 +337,35 @@ describe("approval command drain work files", { concurrency: 1 }, () => {
       join(dir, `approval-commands.processing-${Date.now()}-${process.pid}`),
       `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`,
     );
-    const { mkdirSync } = await import("node:fs");
-    mkdirSync(join(dir, "approval-commands.poison.jsonl"));
+    const { openSync } = fs;
+    const refusing = (path: unknown, ...rest: unknown[]): unknown => {
+      if (path === join(dir, "approval-commands.poison.jsonl")) throw Object.assign(new Error("EIO: i/o error, open"), { code: "EIO" });
+      return (openSync as (...args: unknown[]) => unknown)(path, ...rest);
+    };
     await withLedger(dir, async (ledger) => {
       const applied: string[] = [];
-      await assert.rejects(() =>
-        drainApprovalCommands(
-          dir,
-          async (cmd) => {
-            applied.push(cmd.ref);
-          },
-          ledger,
-        ),
-      );
+      Object.assign(fs, { openSync: refusing });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          drainApprovalCommands(
+            dir,
+            async (cmd) => {
+              applied.push(cmd.ref);
+            },
+            ledger,
+          ),
+          /EIO/,
+        );
+      } finally {
+        Object.assign(fs, { openSync });
+        syncBuiltinESMExports();
+      }
       assert.deepEqual(applied, ["a"]);
       const processing = namesOf(dir).filter((name) =>
         /^approval-commands\.processing-\d+-\d+(?:-[0-9a-f]{16})?$/.test(name),
       );
       assert.equal(processing.length, 1, namesOf(dir).join(","));
-      const { rmSync } = await import("node:fs");
-      rmSync(join(dir, "approval-commands.poison.jsonl"), { recursive: true, force: true });
       const again: string[] = [];
       await drainApprovalCommands(
         dir,

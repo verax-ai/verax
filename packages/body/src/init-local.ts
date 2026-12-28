@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { syncName, terminalText, whenLetGo } from "@verax-ai/proxy";
+import { type Changed, onceLetGo, putBackChanged, removeNoted, replaceNoted, stands } from "./atomic-write.ts";
+import { parseEnvLines } from "./env-upgrade.ts";
 import { beginWinOwnerRun, endWinOwnerRun, ensureTokenParent, mkdirLeaf, restrictToOwnerWin32, SystemToolError } from "./install.ts";
 import {
   calculateJwkThumbprint,
@@ -10,15 +13,15 @@ import {
   importPKCS8,
   SignJWT,
 } from "jose";
-import { EX_CONFIG, readOperatorDoor, type OperatorDoorConfig } from "./config.ts";
+import { connectText, shQuoted } from "./connect-text.ts";
+import { EX_CONFIG, readOperatorDoor, readOperatorPanel, type OperatorDoorConfig } from "./config.ts";
 import { shippedPolicyPath } from "./shipped-policy.ts";
 
-const ISSUER = "verax-local";
+/** Who the token of a local setup is from, whom it is for, and what it may ask. */
+export const LOCAL_AGENT = { issuer: "verax-local", subject: "local-agent", scope: "verax:read verax:memory" } as const;
 
 /** JOSE `alg` passed to this issuer's keygen, PKCS8 import, and token header. */
 export const INIT_LOCAL_JOSE_ALG = "ES256";
-const SUBJECT = "local-agent";
-const SCOPE = "verax:read verax:memory";
 const DEFAULT_DAYS = 30;
 const MAX_DAYS = 90;
 const DEFAULT_PORT = 8787;
@@ -31,28 +34,10 @@ export type InitIo = {
 };
 
 export function loadEnvText(text: string, env: NodeJS.ProcessEnv = process.env): { ok: true } | { ok: false; reason: string } {
-  const parsed: Array<[string, string]> = [];
-  for (const line of text.split(/\r?\n/)) {
-    let trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    if (trimmed.startsWith("export ")) trimmed = trimmed.slice("export ".length).trim();
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || !key.startsWith("VERAX_")) {
-      return { ok: false, reason: `env file refuses ${key}` };
-    }
-    let value = trimmed.slice(eq + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
-      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
-    ) {
-      value = value.slice(1, -1);
-    }
-    parsed.push([key, value]);
-  }
+  const parsed = parseEnvLines(text);
+  if (!parsed.ok) return parsed;
   clearVeraxEnv(env);
-  for (const [key, value] of parsed) env[key] = value;
+  for (const [key, value] of parsed.values) env[key] = value;
   return { ok: true };
 }
 
@@ -103,17 +88,9 @@ function slashPath(path: string): string {
   return path.replaceAll("\\", "/");
 }
 
-function shQuote(path: string): string {
-  return `'${slashPath(path).replaceAll("'", "'\\''")}'`;
-}
-
-function psQuote(path: string): string {
-  return `'${slashPath(path).replaceAll("'", "''")}'`;
-}
-
-function parseInitArgs(
+export function parseInitArgs(
   argv: readonly string[],
-): { stateDir: string; force: boolean; days: number; port: number; operatorDoor?: OperatorDoorConfig } | { error: string } {
+): { stateDir: string; force: boolean; days: number; port: number; panelPort?: number; operatorDoor?: OperatorDoorConfig } | { error: string } {
   let stateDir = "";
   let force = false;
   let days = DEFAULT_DAYS;
@@ -121,8 +98,14 @@ function parseInitArgs(
   let sawDays = false;
   let sawPort = false;
   let operatorDoor: OperatorDoorConfig | undefined;
+  let panelRaw: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]!;
+    if (a === "--panel-port") {
+      panelRaw = argv[i + 1] ?? "";
+      i += 1;
+      continue;
+    }
     if (a === "--operator-door") {
       const door = parseOperatorDoorFlag(argv[i + 1]);
       i += 1;
@@ -158,7 +141,7 @@ function parseInitArgs(
     return { error: `flag-unknown:${a}` };
   }
   if (stateDir === "" || stateDir.startsWith("-")) {
-    return { error: "verax init --local <stateDir> [--force] [--days N] [--port N] [--operator-door <origin>]" };
+    return { error: "verax init --local <stateDir> [--force] [--days N] [--port N] [--panel-port N] [--operator-door <origin>]" };
   }
   if (sawDays && (!Number.isInteger(days) || days < 1 || days > MAX_DAYS)) {
     return { error: "--days wants an integer from 1 to 90" };
@@ -169,7 +152,16 @@ function parseInitArgs(
   if (operatorDoor && operatorDoor.bindPort === port) {
     return { error: `--operator-door listens on ${operatorDoor.bindPort}, which --port has taken` };
   }
-  return { stateDir: resolve(stateDir), force, days, port, ...(operatorDoor ? { operatorDoor } : {}) };
+  const panel = panelRaw === undefined ? null : parsePanelPortFlag(panelRaw, port, operatorDoor);
+  if (panel !== null && "error" in panel) return panel;
+  return {
+    stateDir: resolve(stateDir),
+    force,
+    days,
+    port,
+    ...(panel === null ? {} : { panelPort: panel.value }),
+    ...(operatorDoor ? { operatorDoor } : {}),
+  };
 }
 
 /**
@@ -185,6 +177,15 @@ export function parseOperatorDoorFlag(raw: string | undefined): { value: Operato
   if (!door.ok) return { error: door.reason.replace("VERAX_OPERATOR_DOOR", "--operator-door") };
   if (!door.value) return { error: "--operator-door needs an origin, such as https://approve.example.com" };
   return { value: door.value };
+}
+
+/** The port after `--panel-port`, held to what the body will accept as `VERAX_OPERATOR_PANEL_PORT`. */
+export function parsePanelPortFlag(raw: string, port: number, door?: OperatorDoorConfig): { value: number } | { error: string } {
+  const panel = readOperatorPanel({ VERAX_OPERATOR_PANEL_PORT: raw }, { mainPort: port, door: door ?? null });
+  if (panel.ok && panel.value) return { value: panel.value.bindPort };
+  if (panel.ok) return { error: "--panel-port wants an integer from 1024 to 65535" };
+  const flags = { VERAX_OPERATOR_PANEL_PORT: "--panel-port", VERAX_BIND: "--port", VERAX_OPERATOR_DOOR: "--operator-door" };
+  return { error: Object.entries(flags).reduce((said, [name, flag]) => said.replaceAll(name, flag), panel.reason) };
 }
 
 export type InitLocalOpts = {
@@ -203,20 +204,38 @@ export type InitLocalOpts = {
   env?: NodeJS.ProcessEnv;
   /**
    * Install path. Writes `VERAX_INSTALLED=1` into verax.env so the credential
-   * check refuses. `verax init --local` leaves the line unset and only warns.
+   * check refuses. `verax init --local` writes `VERAX_LOCAL=1` and only warns.
    */
   installed?: boolean;
+  /**
+   * Install path. Where the agent's user will find the token once it has been
+   * moved there; empty when that is not known. Only named in verax.env, for
+   * the panel to show. Without it the place the token is written to is named.
+   */
+  displayTokenPath?: string;
   /** Test hook. A throw here runs the rollback after the issuer directory exists and before any file is written. */
   beforeWrite?: () => void;
+  /** Called before anything is written, and again ahead of every try to put the settings in place. What it throws ends the setup. */
+  beforeSettings?: () => void;
+  /** Install path. Written as `verax.env` after the other files. Init does not rebuild it. */
+  envText?: string;
+  /** Install path. The port the service answers on. */
+  port?: number;
+  /** Install path. The audience the service checks, when it is not the address itself. */
+  audience?: string;
 };
 
-function pathExists(target: string): boolean {
-  try {
-    lstatSync(target);
-    return true;
-  } catch {
-    return false;
-  }
+/** The token of a local setup's one agent, signed by the setup's own key. Setup and renewal both make it here. */
+export async function signLocalAgentToken(key: CryptoKey, kid: string, audience: string, fromS: number, lastsS: number): Promise<string> {
+  return await new SignJWT({ scope: LOCAL_AGENT.scope })
+    .setProtectedHeader({ alg: INIT_LOCAL_JOSE_ALG, kid })
+    .setIssuer(LOCAL_AGENT.issuer)
+    .setAudience(audience)
+    .setSubject(LOCAL_AGENT.subject)
+    .setJti(randomUUID())
+    .setIssuedAt(fromS)
+    .setExpirationTime(fromS + lastsS)
+    .sign(key);
 }
 
 export async function runInitLocal(
@@ -249,8 +268,8 @@ async function runInitLocalBody(
     return EX_CONFIG;
   }
   const policyDest = join(stateDir, "policy.json");
-  const policySrc = existsSync(policyDest) ? null : shippedPolicyPath();
-  if (!existsSync(policyDest) && !policySrc) {
+  const policySrc = stands(policyDest) ? null : shippedPolicyPath();
+  if (!stands(policyDest) && !policySrc) {
     io.stderr.write("shipped policy file not found\n");
     return EX_CONFIG;
   }
@@ -264,108 +283,114 @@ async function runInitLocalBody(
   const publicJwk = { ...jwk, alg: INIT_LOCAL_JOSE_ALG, use: "sig", kid };
   const key = await importPKCS8(pem, INIT_LOCAL_JOSE_ALG);
   const now = Math.floor(Date.now() / 1000);
-  const origin = `http://127.0.0.1:${parsed.port}`;
-  const token = await new SignJWT({ scope: SCOPE })
-    .setProtectedHeader({ alg: INIT_LOCAL_JOSE_ALG, kid })
-    .setIssuer(ISSUER)
-    .setAudience(origin)
-    .setSubject(SUBJECT)
-    .setJti(randomUUID())
-    .setIssuedAt(now)
-    .setExpirationTime(now + parsed.days * 24 * 60 * 60)
-    .sign(key);
+  const port = opts.port ?? parsed.port;
+  const origin = `http://127.0.0.1:${port}`;
+  const token = await signLocalAgentToken(key, kid, opts.audience ?? origin, now, parsed.days * 24 * 60 * 60);
 
-  const createdState = !pathExists(stateDir);
-  const issuerExisted = pathExists(issuerDir);
   const wrote: string[] = [];
-  const createdFiles = new Set<string>();
+  const changed: Changed = new Map();
+  /** The outermost first. */
+  const createdDirs: string[] = [];
+  /**
+   * What this run made goes, and what was there before comes back. Another setup of the same directory
+   * can run beside it, so a directory goes only when it is empty. A file that somebody saved or took
+   * away since this run wrote it is not this run's to replace.
+   */
   const rollback = (): void => {
-    if (createdState) {
-      rmSync(stateDir, { recursive: true, force: true });
-      return;
+    putBackChanged(
+      changed,
+      (file, why) => io.stderr.write(`${terminalText(file)} is not as it was before: ${terminalText(why)}\n`),
+      process.platform === "win32" ? (tmp) => ownerOnly(tmp, grantOwner) : undefined,
+    );
+    for (const dir of [...createdDirs].reverse()) {
+      const gone = onceLetGo(() => {
+        if (existsSync(dir)) rmdirSync(dir);
+      });
+      if (!gone) io.stderr.write(`${terminalText(dir)} was made by this setup and stays: it is not empty, or in use\n`);
     }
-    for (const p of [...createdFiles].reverse()) rmSync(p, { force: true });
-    if (!issuerExisted) rmSync(issuerDir, { recursive: true, force: true });
   };
-  const writeNew = (target: string, contents: string, mode?: number): void => {
-    if (!pathExists(target)) createdFiles.add(target);
-    writeFileSync(target, contents, mode === undefined ? { encoding: "utf8" } : { encoding: "utf8", mode });
-    wrote.push(target);
-  };
+  const makeDir = (dir: string, existingOk: boolean): void => void mkdirLeaf(dir, 0o700, { existingOk }, createdDirs);
   const grantOwner = opts.noOwnerGrant !== true;
+  const writeNew = (target: string, contents: string, ask?: () => void): void => {
+    replaceNoted(changed, target, contents, 0o600, (tmp) => ownerOnly(tmp, grantOwner), ask);
+    wrote.push(target);
+    syncName(target);
+  };
   try {
-  if (createdState) mkdirLeaf(stateDir, 0o700);
+  if (!stands(stateDir)) makeDir(stateDir, false);
   if (process.platform === "win32" && grantOwner) restrictToOwnerWin32(stateDir);
   // --force keeps the existing issuer directory and rewrites what is in it.
-  mkdirLeaf(issuerDir, 0o700, { existingOk: parsed.force === true });
+  makeDir(issuerDir, parsed.force === true);
   opts.beforeWrite?.();
+  if (opts.beforeSettings) whenLetGo(`settings in ${stateDir}`, opts.beforeSettings);
   const keyPath = join(issuerDir, "key.pem");
   const jwksPath = join(issuerDir, "jwks.json");
   const insideToken = join(issuerDir, "agent.token");
   const external = opts.tokenPath !== undefined && resolve(opts.tokenPath) !== resolve(insideToken);
   const tokenPath = external ? resolve(opts.tokenPath!) : insideToken;
-  if (external) ensureTokenParent(dirname(tokenPath), opts.env ?? process.env);
+  if (external) createdDirs.push(...ensureTokenParent(dirname(tokenPath), opts.env ?? process.env));
   const envPath = join(stateDir, "verax.env");
-  writeNew(keyPath, pem, 0o600);
-  ownerOnly(keyPath, grantOwner);
-  writeNew(jwksPath, `${JSON.stringify({ keys: [publicJwk] })}\n`, 0o600);
-  ownerOnly(jwksPath, grantOwner);
-  writeNew(tokenPath, token, 0o600);
-  ownerOnly(tokenPath, grantOwner);
-  if (external && existsSync(insideToken)) unlinkSync(insideToken);
-
-  if (!existsSync(policyDest) && policySrc) {
-    writeNew(policyDest, readFileSync(policySrc, "utf8"));
-    ownerOnly(policyDest, grantOwner);
+  writeNew(keyPath, pem);
+  writeNew(jwksPath, `${JSON.stringify({ keys: [publicJwk] })}\n`);
+  writeNew(tokenPath, token);
+  if (external) {
+    removeNoted(changed, insideToken);
+    syncName(insideToken);
   }
-  const envBody = [
-    `VERAX_ISSUER=${ISSUER}`,
-    `VERAX_JWKS_FILE=${jwksPath}`,
-    `VERAX_AUDIENCE=${origin}`,
-    `VERAX_STATE_DIR=${stateDir}`,
-    `VERAX_POLICY_FILE=${policyDest}`,
-    `VERAX_BIND=127.0.0.1:${parsed.port}`,
-    ...(opts.installed ? ["VERAX_INSTALLED=1"] : []),
-    ...(parsed.operatorDoor ? [`VERAX_OPERATOR_DOOR=${parsed.operatorDoor.origin}`] : []),
-    "",
-  ].join("\n");
-  writeNew(envPath, envBody);
-  ownerOnly(envPath, grantOwner);
 
+  if (!stands(policyDest) && policySrc) {
+    writeNew(policyDest, readFileSync(policySrc, "utf8"));
+  }
+  const shownToken = opts.displayTokenPath ?? tokenPath;
+  const envBody =
+    opts.envText ??
+    [
+      `VERAX_ISSUER=${LOCAL_AGENT.issuer}`,
+      `VERAX_JWKS_FILE=${jwksPath}`,
+      `VERAX_AUDIENCE=${origin}`,
+      `VERAX_STATE_DIR=${stateDir}`,
+      `VERAX_POLICY_FILE=${policyDest}`,
+      `VERAX_BIND=127.0.0.1:${port}`,
+      opts.installed ? "VERAX_INSTALLED=1" : "VERAX_LOCAL=1",
+      ...(shownToken === "" ? [] : [`VERAX_AGENT_TOKEN_FILE=${shownToken}`]),
+      ...(parsed.operatorDoor ? [`VERAX_OPERATOR_DOOR=${parsed.operatorDoor.origin}`] : []),
+      ...(parsed.panelPort === undefined ? [] : [`VERAX_OPERATOR_PANEL_PORT=${parsed.panelPort}`]),
+      "",
+    ].join("\n");
+  writeNew(envPath, envBody, opts.beforeSettings);
+
+  const connect = connectText(`${origin}/mcp`, slashPath(tokenPath));
   const lines = [
     ...wrote.map((p) => `wrote ${p}`),
     "",
     "A shell as the same user can read this directory and approve its own calls, so for anything that matters run the body as another OS user or in a container, or keep the agent in a sandbox that cannot read the state directory.",
     "",
     "Start the body:",
-    `verax serve --env-file ${shQuote(envPath)}`,
+    `verax serve --env-file ${shQuoted(slashPath(envPath))}`,
     "",
     "Claude Code (sh):",
-    `claude mcp add --transport http verax ${origin}/mcp --header "Authorization: Bearer $(cat ${shQuote(tokenPath)})"`,
+    connect.sh,
     "",
     "Claude Code (PowerShell):",
-    `claude mcp add --transport http verax ${origin}/mcp --header "Authorization: Bearer $(Get-Content -Raw ${psQuote(tokenPath)})"`,
+    connect.powershell,
     "",
     "Cursor / generic mcp.json:",
-    `{
-  "mcpServers": {
-    "verax": {
-      "url": "${origin}/mcp",
-      "headers": { "Authorization": "Bearer <token from your issuer>" }
-    }
-  }
-}`,
+    connect.json,
     `The token is the content of ${tokenPath}.`,
     "",
-    "A held call is approved on this machine with: verax approve",
+    `A held call is approved on this machine with: verax approve ${shQuoted(slashPath(stateDir))} <ref>`,
+    ...(parsed.panelPort === undefined
+      ? []
+      : [
+          `or in the panel, at http://localhost:${parsed.panelPort} while the body runs. The code for its first passkey:`,
+          `verax operator enroll --state ${shQuoted(slashPath(stateDir))} --panel`,
+        ]),
     "",
   ];
   if (!opts.quiet) io.stdout.write(lines.join("\n"));
   return 0;
   } catch (err) {
-    const externalToken = wrote.find((p) => !p.startsWith(stateDir));
     rollback();
-    if (externalToken && createdFiles.has(externalToken)) rmSync(externalToken, { force: true });
     const detail = err instanceof Error ? err.message : "owner-only failed";
     io.stderr.write(`${detail}\n`);
     return err instanceof SystemToolError ? EX_CONFIG : 1;

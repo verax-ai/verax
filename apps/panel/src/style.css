@@ -1,20 +1,31 @@
 :root {
+  /* The panel's one set of colours, faces and corners. The black box draws in a
+     shadow tree and inherits them: it declares none of its own. Colours carry
+     meaning only: blue allowed, coral refused, amber waiting. */
+  --ground: #000000;
+  --line: #ffffff14;
+  --line-2: #ffffff24;
+  --ink: #e9f1f7;
+  --muted: #93a6bc;
+  --faint: #7d8da3;
+  --allow: #5895ff;
+  --deny: #ff6b61;
+  --defer: #f0b54a;
+  --effect: #aac8ff;
+  --display: "Manrope", "Segoe UI", sans-serif;
+  --body: "DM Sans", "Segoe UI", system-ui, sans-serif;
+  --code: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --round: 14px;
+  --round-s: 8px;
   --type-sentence: 1.35rem;
   --type-title: 1.05rem;
   --type-body: 0.95rem;
   --type-meta: 0.75rem;
-  --ink: #e8eef4;
-  --paper: #000000;
-  --accent: #d4a017;
-  --line: #243044;
-  --mute: #8b9aab;
-  --ok: #5ca36a;
-  --no: #c45c5c;
   color: var(--ink);
-  background: var(--paper);
-  /* One family across the panel: the black box's DM Sans, served from the
-     panel itself (fonts.css, imported in main.tsx). */
-  font-family: "DM Sans", "Segoe UI", system-ui, sans-serif;
+  background: var(--ground);
+  color-scheme: dark;
+  /* Served from the panel itself (fonts.css, imported in main.tsx). */
+  font-family: var(--body);
   font-size: 16px;
 }
 body {
@@ -40,7 +51,7 @@ body {
   grid-template-rows: auto minmax(0, 1fr) auto;
   min-height: 100vh;
   height: 100vh;
-  background: var(--paper);
+  background: var(--ground);
   color: var(--ink);
 }
 /* The records tab draws no rail, so the row is two panes. The width the rail
@@ -68,7 +79,7 @@ body {
   align-items: center;
   gap: 0.75rem;
   padding: 1rem 1.5rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-2);
 }
 .pending-approvals {
   margin: 1rem 0;
@@ -93,16 +104,29 @@ body {
    the black box gives an approval. */
 .approve {
   font: inherit;
-  background: #162033;
+  background: transparent;
   color: inherit;
-  border: 1px solid #5895ff;
+  border: 1px solid var(--allow);
   padding: 0.4rem 0.9rem;
+  cursor: pointer;
+}
+/* The way out of the question drew as the browser's white default, against the yes. */
+.overview .approve-confirm {
+  margin-top: 0.9rem;
+}
+.approve-confirm > .focusable:not(.approve) {
+  margin-left: 0.6rem;
+  padding: 0.4rem 0.9rem;
+  font: inherit;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--line-2);
   cursor: pointer;
 }
 .obs-left {
   grid-area: left;
   padding: 1.25rem 1.35rem;
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--line-2);
   overflow: auto;
   font-size: var(--type-meta);
 }
@@ -117,12 +141,12 @@ body {
   /* The bottom inset used to be the largest of the four; it was padding under
      the last question, and the question was what had to fit. */
   padding: 1.5rem 2rem 1.5rem;
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--line-2);
   overflow: auto;
 }
 .obs-timeline {
   grid-area: time;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line-2);
   overflow-x: hidden;
   padding: 1rem 1.5rem 1.35rem;
   min-height: 4.75rem;
@@ -136,9 +160,9 @@ body {
 }
 .obs-timeline button,
 .obs-left button {
-  background: #0d1828;
+  background: transparent;
   color: inherit;
-  border: 1px solid #1a2a40;
+  border: 1px solid var(--line-2);
   padding: 0.35rem 0.5rem;
   cursor: pointer;
 }
@@ -148,8 +172,8 @@ body {
 }
 .lang-switch button {
   background: transparent;
-  color: var(--mute);
-  border: 1px solid var(--line);
+  color: var(--muted);
+  border: 1px solid var(--line-2);
   padding: 0.2rem 0.45rem;
   cursor: pointer;
   font: inherit;
@@ -157,8 +181,8 @@ body {
   letter-spacing: 0.04em;
 }
 .lang-switch button[aria-pressed="true"] {
-  color: var(--accent);
-  border-color: var(--accent);
+  color: var(--ink);
+  border-color: var(--allow);
 }
 [role="tablist"] {
   display: flex;
@@ -167,13 +191,13 @@ body {
 [role="tab"] {
   background: transparent;
   color: inherit;
-  border: 1px solid #1a2a40;
+  border: 1px solid var(--line-2);
   padding: 0.45rem 0.8rem;
   cursor: pointer;
   min-height: 44px;
 }
 [role="tab"][aria-selected="true"] {
-  border-color: var(--accent);
+  border-color: var(--allow);
 }
 .demo-badge {
   position: absolute;
@@ -181,13 +205,13 @@ body {
   right: 0.8rem;
   margin: 0;
   padding: 0.2rem 0.5rem;
-  border: 1px solid #d4a017;
-  color: #d4a017;
+  border: 1px solid var(--defer);
+  color: var(--defer);
   font-size: 0.75rem;
   letter-spacing: 0.04em;
 }
 .muted {
-  color: var(--mute);
+  color: var(--muted);
 }
 .rail-ledger {
   list-style: disc;
@@ -198,40 +222,12 @@ body {
   list-style: none;
   margin: 0 0 0.6rem;
   padding: 0.15rem 0 0.15rem 0.65rem;
-  border-left: 2px dashed #5a6a7a;
+  border-left: 2px dashed var(--faint);
 }
 .rail-inventory li {
-  color: #8aa0b5;
+  color: var(--muted);
   font-style: italic;
   padding: 0.1rem 0;
-}
-.rail-inventory button {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  text-align: left;
-}
-.anatomy {
-  position: relative;
-  min-height: 28rem;
-}
-.anatomy-labels {
-  position: absolute;
-  inset: 0;
-  list-style: none;
-  padding: 0;
-  margin: 0;
-  pointer-events: none;
-}
-.anatomy-labels li {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  font-size: 0.75rem;
-  color: #c5d0dc;
-  white-space: nowrap;
 }
 .observatory h2,
 .observatory h3 {
@@ -246,7 +242,7 @@ body {
 .detail-pane h3 {
   font-size: var(--type-body);
   margin: 0.75rem 0 0.2rem;
-  color: var(--accent);
+  color: var(--muted);
 }
 .observatory h2:first-child,
 .detail-pane h2:first-child {
@@ -273,7 +269,7 @@ body {
   .obs-left,
   .obs-detail {
     border: 0;
-    border-top: 1px solid #1a2a40;
+    border-top: 1px solid var(--line-2);
   }
   /* A thumb is not a mouse pointer. 44 CSS pixels is the smallest target it
      hits reliably, and on 11 Sep 2026 six controls on this screen were under
@@ -284,9 +280,11 @@ body {
   .refresh,
   .contest,
   .approve,
+  .approve-confirm > .focusable,
+  .records-filter select,
+  .records-filter input,
   .timeline-mark,
   .obs-left button,
-  .rail-records button,
   /* The group fold on the agents table. It was left out of this list when the
      table landed, and nothing caught it: the only screen this gate can open is
      the sample, and the sample had no agents table to draw. */
@@ -300,6 +298,7 @@ body {
   }
   /* The marks sit on a track; growing them downward would push the strip into
      the band below, so they grow around their own middle. */
+  .refresh,
   .timeline-mark {
     display: inline-flex;
     align-items: center;
@@ -322,95 +321,40 @@ body {
   .obs-detail {
     overflow-wrap: anywhere;
   }
-  /* 22rem plus its padding is wider than the window here, and the auto margin
-     pushed what was left off the right edge: the card measured 408 wide with
-     its right edge at 438 in a 390 viewport. A fixed column is a desktop
-     shape. */
-  .reconcile-card {
-    width: auto;
-    max-width: 100%;
-    margin-left: 0;
-    /* Its own 1rem of side padding sits outside max-width without this, which
-       is how a 365-wide card still reached 394 in a 390 window. */
-    box-sizing: border-box;
-  }
-}
-.stage {
-  position: relative;
-}
-.stage canvas {
-  display: block;
-  width: 100%;
-  height: 100vh;
-}
-.matrix {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-.model-missing {
-  position: absolute;
-  z-index: 2;
-  margin: 1rem;
-  color: #e8eef5;
-  font-family: ui-monospace, monospace;
-}
-aside {
-  z-index: 1;
-}
-.rail-head {
-  width: 22rem;
-  margin-left: auto;
-  padding: 1rem 1rem 0;
 }
 .rail-status,
 .age {
-  margin: 0 0 0.4rem;
+  margin: 0;
   font-size: 0.85rem;
 }
 .rail-status.error,
 .age.stale,
 .rail-status.stale {
-  color: #c45c5c;
+  color: var(--deny);
 }
 .reconcile-card {
-  width: 22rem;
-  margin-left: auto;
-  padding: 0 1rem;
+  max-width: 48rem;
 }
 .reconcile-card p {
   margin: 0.6rem 0 0;
   font-size: 0.85rem;
-  color: #c5d0dc;
+  color: var(--ink);
 }
 .refresh {
   display: inline-flex;
-  background: #162033;
+  background: transparent;
   color: inherit;
-  border: 1px solid #2a3b55;
+  border: 1px solid var(--line-2);
   padding: 0.4rem 0.6rem;
   cursor: pointer;
 }
-.rail {
-  width: 22rem;
-  margin-left: auto;
-  padding: 1rem;
-}
-.rail ol {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-.row,
 .contest {
   display: flex;
   gap: 0.5rem;
   width: 100%;
-  background: #162033;
+  background: transparent;
   color: inherit;
-  border: 1px solid #2a3b55;
+  border: 1px solid var(--line-2);
   padding: 0.6rem;
   text-align: left;
   cursor: pointer;
@@ -421,37 +365,11 @@ aside {
   margin-top: 0.6rem;
 }
 .focusable:focus {
-  outline: 2px solid #7eb6ff;
+  outline: 2px solid var(--allow);
   outline-offset: 2px;
 }
-.row.deny {
-  border-left: 4px solid #c45c5c;
-}
-.row.allow {
-  border-left: 4px solid #5ca36a;
-}
-.row.threw {
-  border-left: 4px solid #d4a017;
-}
-.icon {
-  font-weight: 700;
-  width: 1rem;
-}
-.questions h2 {
-  font-size: 0.85rem;
-  margin: 0.8rem 0 0.2rem;
-}
 .rule-missing {
-  color: #c45c5c;
-}
-.guarantee.unconditional {
-  color: #5ca36a;
-}
-.guarantee.conditional {
-  color: #d4a017;
-}
-.witness {
-  font-size: var(--type-meta);
+  color: var(--deny);
 }
 .records-summary {
   margin: 0 0 0.5rem;
@@ -472,8 +390,7 @@ aside {
   line-height: 1.6;
   max-width: 36rem;
 }
-.record-list,
-.rail-records {
+.record-list {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -493,7 +410,7 @@ aside {
   width: 100%;
   background: transparent;
   color: inherit;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   padding: 0.85rem 1rem;
   text-align: left;
   cursor: pointer;
@@ -501,7 +418,7 @@ aside {
   font-size: var(--type-body);
 }
 .record-row.is-selected {
-  border-color: var(--accent);
+  border-color: var(--allow);
 }
 .record-status {
   grid-area: status;
@@ -513,11 +430,11 @@ aside {
 }
 .record-status.allow,
 .record-row.allow .record-status {
-  color: var(--ok);
+  color: var(--allow);
 }
 .record-status.deny,
 .record-row.deny .record-status {
-  color: var(--no);
+  color: var(--deny);
 }
 .record-status.defer,
 .record-row.defer .record-status,
@@ -525,19 +442,19 @@ aside {
 .record-row.threw .record-status,
 .record-status.halted,
 .record-row.halted .record-status {
-  color: var(--accent);
+  color: var(--defer);
 }
 .record-asked {
   grid-area: asked;
 }
 .record-when {
   grid-area: when;
-  color: var(--mute);
+  color: var(--muted);
   font-size: var(--type-meta);
 }
 .record-rule {
   grid-area: rule;
-  color: var(--mute);
+  color: var(--muted);
   font-size: var(--type-meta);
 }
 .record-outcome {
@@ -545,13 +462,13 @@ aside {
   font-size: var(--type-meta);
 }
 .outcome-code {
-  color: var(--mute);
+  color: var(--muted);
   font-size: 0.85em;
 }
 .update-card {
   margin: 0 0 0.85rem;
   padding: 0.75rem 0.9rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
 }
 .health-line {
   margin: 0.35rem 0 0.85rem;
@@ -560,31 +477,19 @@ aside {
   display: block;
 }
 .health-line.ok .health-state {
-  color: var(--ok);
+  color: var(--allow);
 }
 .health-line.attention .health-state {
-  color: var(--accent);
+  color: var(--defer);
 }
 .health-line.unknown .health-state {
-  color: var(--mute);
+  color: var(--muted);
 }
 .health-note {
   display: block;
   max-width: 62ch;
   margin-top: 0.15rem;
-  color: var(--mute);
-  font-size: var(--type-meta);
-}
-.rail-records button {
-  display: block;
-  width: 100%;
-  background: transparent;
-  color: inherit;
-  border: 0;
-  padding: 0.35rem 0;
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
+  color: var(--muted);
   font-size: var(--type-meta);
 }
 .detail-pane p,
@@ -641,13 +546,13 @@ aside {
 .timeline-span {
   margin: 0 0 0.35rem;
   font-size: var(--type-meta);
-  color: var(--mute);
+  color: var(--muted);
 }
 /* A fold stands for more than one record, so it reads as a count, not as a
    stamp that happens to be short. */
 .timeline-mark.is-fold {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--effect);
+  color: var(--effect);
   min-width: 1.9rem;
   text-align: center;
 }
@@ -659,15 +564,15 @@ aside {
   position: relative;
   height: 2px;
   margin: 1.7rem 0 0.4rem;
-  background: var(--line);
+  background: var(--line-2);
 }
 .timeline-mark {
   position: absolute;
   top: -0.45rem;
   transform: translateX(-50%);
-  background: var(--paper);
+  background: var(--ground);
   color: inherit;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   padding: 0.15rem 0.4rem;
   cursor: pointer;
   font: inherit;
@@ -675,8 +580,8 @@ aside {
   white-space: nowrap;
 }
 .timeline-mark.is-selected {
-  border-color: var(--accent);
-  color: var(--accent);
+  border-color: var(--allow);
+  color: var(--ink);
 }
 .obs-timeline.is-static .timeline-mark,
 .obs-timeline.is-static .timeline-track {
@@ -687,7 +592,7 @@ aside {
 .contest,
 .record-row,
 .timeline-mark {
-  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-family: inherit;
 }
 /* A wide tab is one scene across the window: no rail, no detail pane. Two
    classes, so it outranks the stacked phone rule without repeating it. */
@@ -720,7 +625,7 @@ aside {
 .agents-table td {
   text-align: left;
   padding: 0.25rem 0.5rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-2);
   white-space: nowrap;
 }
 .agents-table th {
@@ -756,7 +661,7 @@ aside {
 .records-filter input {
   background: transparent;
   color: var(--ink);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   border-radius: 4px;
   padding: 0.2rem 0.4rem;
   font: inherit;
@@ -792,7 +697,7 @@ aside {
 }
 .record-list li.records-reveal button {
   background: transparent;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   border-radius: 4px;
   color: var(--ink);
   font: inherit;
@@ -813,22 +718,22 @@ aside {
   margin: 0;
 }
 .stop-switch button {
-  background: #162033;
+  background: transparent;
   color: inherit;
-  border: 1px solid #2a3b55;
+  border: 1px solid var(--line-2);
   padding: 0.4rem 0.8rem;
   cursor: pointer;
   font: inherit;
 }
 .stop-switch button.stop {
-  background: var(--no);
-  border-color: var(--no);
-  color: #ffffff;
+  background: var(--deny);
+  border-color: var(--deny);
+  color: #1c0503;
   font-weight: bold;
 }
 .stop-switch button.resume {
-  border-color: var(--ok);
-  color: var(--ok);
+  border-color: var(--allow);
+  color: var(--allow);
 }
 .stop-confirm {
   display: flex;
@@ -843,14 +748,22 @@ aside {
 .stop-switch.halted {
   padding: 0.3rem 0.7rem;
   background: #3a1111;
-  border: 2px solid var(--no);
+  border: 2px solid var(--deny);
+}
+/* Stopped is said across the whole bar, and the way out stays where it was. */
+.obs-top .stop-switch.halted {
+  order: 1;
+  flex-basis: 100%;
+}
+.stop-switch.halted ~ .session-bar {
+  margin-left: auto;
 }
 .stop-switch.halted .stop-title {
-  color: #ff8a8a;
+  color: var(--deny);
   letter-spacing: 0.08em;
 }
 .stop-said {
-  color: var(--accent);
+  color: var(--defer);
 }
 /* The sample badge is pinned to the top right corner; the switch keeps clear of it. */
 .demo-badge ~ .obs-top .stop-switch {
@@ -863,6 +776,220 @@ aside {
     margin-right: 0;
   }
   .stop-switch button {
+    min-height: 44px;
+  }
+}
+
+/* A line that belongs to every tab: it takes the top bar's whole width. */
+.strip {
+  order: 2;
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--defer);
+  border-radius: var(--round-s);
+  color: var(--defer);
+  font-size: 0.85rem;
+}
+.strip.bad {
+  border-color: var(--deny);
+  color: var(--deny);
+}
+
+/* The overview: four questions, and what can be handed on. */
+.overview {
+  display: grid;
+  gap: 18px;
+  box-sizing: border-box;
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 26px 32px 40px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.card,
+.welcome {
+  min-width: 0;
+  padding: 20px 22px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round);
+}
+.observatory .card h2 {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font: 600 14px/1.4 var(--display);
+}
+.card p {
+  margin: 0 0 12px;
+}
+.card .card-says {
+  display: flex;
+  gap: 14px;
+  margin: 0 0 14px;
+  font: 600 clamp(18px, 1.6vw, 22px)/1.35 var(--display);
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+.card-when {
+  color: var(--muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+/* The mark differs in shape and not in colour alone. */
+.card-says i {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-top: 0.42em;
+  box-sizing: border-box;
+  border-radius: 50%;
+  background: var(--allow);
+}
+.card.attention .card-says i {
+  border: 2px solid var(--defer);
+  border-radius: 2px;
+  background: none;
+  transform: rotate(45deg);
+}
+.card.bad .card-says i {
+  border-radius: 2px;
+  background: var(--deny);
+}
+.card.unknown .card-says i {
+  border: 2px dashed var(--faint);
+  background: none;
+}
+.card.attention {
+  border-color: color-mix(in srgb, var(--defer) 50%, transparent);
+}
+.card.bad {
+  border-color: var(--deny);
+}
+.card-behind {
+  color: var(--defer);
+}
+.overview button:not(.primary, .approve),
+.overview .choice button {
+  padding: 8px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.overview .choice button[aria-pressed="true"] {
+  border-color: var(--allow);
+}
+.overview code {
+  color: var(--muted);
+  font: 12px/1.4 var(--code);
+  overflow-wrap: anywhere;
+}
+.held {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+.held li {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.held li > .muted {
+  display: block;
+  font-size: 13px;
+}
+.held .approve {
+  margin-top: 8px;
+}
+/* One line of it, however long: the agent wrote it, so it is drawn as the question draws it, left to right. */
+.held .excerpt {
+  display: block;
+  overflow: hidden;
+  margin-top: 4px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  direction: ltr;
+  unicode-bidi: bidi-override;
+}
+.split {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 0 0 12px;
+}
+.split div {
+  display: flex;
+  flex-direction: column-reverse;
+  padding-left: 12px;
+  border-left: 3px solid var(--allow);
+}
+.split .denied {
+  border-color: var(--deny);
+}
+.split .deferred {
+  border-color: var(--defer);
+}
+.split dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.split dd {
+  margin: 0;
+  font: 600 26px/1.2 var(--display);
+  font-variant-numeric: tabular-nums;
+}
+.arrived {
+  margin: 0;
+  color: var(--allow);
+  font: 600 18px/1.4 var(--display);
+}
+.observatory .welcome h2 {
+  margin: 0 0 8px;
+  font: 600 clamp(22px, 2.4vw, 30px)/1.25 var(--display);
+  letter-spacing: -0.015em;
+}
+.welcome p {
+  max-width: 68ch;
+}
+.choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.connect pre {
+  margin: 0 0 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--round-s);
+  font: 13px/1.6 var(--code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.observatory button,
+.records-filter select,
+.records-filter input,
+.record-row,
+.obs-top a {
+  border-radius: var(--round-s);
+}
+@media (max-width: 800px) {
+  .overview {
+    padding: 16px;
+  }
+  .cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .card,
+  .welcome {
+    padding: 16px;
+  }
+  .overview button {
     min-height: 44px;
   }
 }

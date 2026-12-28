@@ -13,7 +13,7 @@ export { pinnedApproveTarget } from "./approve-target.ts";
 export function usePinnedApproval(row: PinnedApproval) {
   const [asking, setAsking] = useState(false);
   const [sending, setSending] = useState(false);
-  const [said, setSaid] = useState<string | null>(null);
+  const [said, setSaid] = useState<{ text: string; over: boolean } | null>(null);
   const captured = useRef<PinnedApproval | null>(null);
   const epoch = useRef(0);
   const ref = row.ref;
@@ -54,9 +54,13 @@ export function usePinnedApproval(row: PinnedApproval) {
     return { row: held, epoch: token };
   }
 
-  function acceptResult(token: number): boolean {
-    return epoch.current === token;
+  /** What came of a press. Not over: nothing is known to be approved, so the call can be asked about again. */
+  function finish(token: number, text: string, over: boolean): void {
+    if (epoch.current !== token) return;
+    setSaid({ text, over });
+    setAsking(false);
+    setSending(false);
   }
 
-  return { asking, sending, said, setSaid, ask, dismiss, beginSend, acceptResult };
+  return { asking, sending, said, ask, dismiss, beginSend, finish };
 }

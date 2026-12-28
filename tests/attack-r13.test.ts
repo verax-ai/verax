@@ -26,11 +26,11 @@ import {
   codeDirFor,
   healthzProvesService,
   planInstall,
-  runInstall,
   serviceHealthIsNonce,
   stateDirFor,
   windowsSystemRoot,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const root = dirname(fileURLToPath(import.meta.url));
 const repo = join(root, "..");
@@ -282,12 +282,12 @@ describe("attack R13", () => {
     const code = await runInstall(["install", "--port", String(installPort)], {
       platform: "win32",
       env: {
-        ProgramFiles: "C:\\Program Files",
+        ProgramFiles: "C:\\verax-no-such-directory",
         ProgramData: "C:\\Users\\x\\fake",
         USERPROFILE: "C:\\Users\\operator",
         USERNAME: "operator",
       },
-      windowsMachineRoots: { programData: "C:\\Users\\x\\fake", programFiles: "C:\\Program Files" },
+      windowsMachineRoots: { programData: "C:\\Users\\x\\fake", programFiles: "C:\\verax-no-such-directory" },
       elevated: () => true,
         codeProbe: () => false,
       layout: winLayout,
@@ -371,27 +371,28 @@ describe("attack R13", () => {
     const held = createNetServer();
     const busyPort = await listen(held);
     const err: string[] = [];
-    let ran = 0;
+    const ran: string[] = [];
     try {
       const code = await runInstall(["install", "--port", String(busyPort)], {
         platform: "win32",
         env: {
           ProgramData: "C:\\ProgramData",
-          ProgramFiles: "C:\\Program Files",
+          ProgramFiles: join(tmpdir(), "no-verax-here"),
           USERPROFILE: "C:\\Users\\operator",
         },
         elevated: () => true,
         codeProbe: () => false,
         layout: winLayout,
-        exec: () => {
-          ran += 1;
+        exec: (argv: string[]) => {
+          ran.push(argv.join(" "));
           return { status: 0, stdout: "", stderr: "" };
         },
         io: { stdout: { write: () => undefined }, stderr: { write: (line) => err.push(line) } },
       });
       assert.equal(code, EX_CONFIG);
       assert.match(err.join(""), new RegExp(`port-busy:${busyPort}`));
-      assert.equal(ran, 0);
+      // It asks whether the service of Verax holds the port, and takes no step.
+      assert.deepEqual(ran.filter((line) => !line.includes("GetTask('Verax Body')")), []);
     } finally {
       await close(held);
     }

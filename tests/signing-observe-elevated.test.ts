@@ -211,8 +211,9 @@ describe("signing observe elevated runner", () => {
       .filter((item) => item.reason === "verifier-reason-mismatch")
       .map((item) => item.site)
       .sort();
-    assert.deepEqual(reasonSites, ["init-local-agent-jwt", "witness-checkpoint"]);
-    assert.equal(result.failures.length, 7, JSON.stringify(reasonsOf(result)));
+    // The agent's token is also checked where a person's own setup renews it, on every runner.
+    assert.deepEqual(reasonSites, ["witness-checkpoint"]);
+    assert.equal(result.failures.length, 6, JSON.stringify(reasonsOf(result)));
   });
 
   it("on Node 22 and an elevated runner, only the two named differences apply", () => {

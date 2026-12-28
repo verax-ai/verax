@@ -2,6 +2,7 @@ import { assertLedgerOpen, FileLedger } from "@verax-ai/proxy";
 import { EX_CONFIG } from "./config.ts";
 import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
 import { assertMemoryCommandFiles, reheadMemoryFromChain } from "./memory-store.ts";
+import { actAsOwner } from "./state-owner.ts";
 
 function usage(): string {
   return "verax memory rehead <stateDir>\n";
@@ -25,6 +26,11 @@ export async function runMemoryRehead(
   if (stateDir === "") {
     stderr.write(usage());
     return EX_CONFIG;
+  }
+  const kept = actAsOwner(stateDir);
+  if (kept) {
+    stderr.write(`memory-rehead-failed:${kept}\n`);
+    return 1;
   }
   let ledger: FileLedger;
   try {
@@ -68,6 +74,6 @@ export async function runMemoryRehead(
     stderr.write(`memory-rehead-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
     return 1;
   } finally {
-    ledger.close();
+    await ledger.close();
   }
 }

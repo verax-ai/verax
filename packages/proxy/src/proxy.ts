@@ -11,6 +11,7 @@ import {
   approvalsLogFor,
   createApprovalBudgetGuard,
   drainApprovalCommands,
+  heldRow,
   lookupHoldResolution,
   signedApprovalDispatch,
   spentTodayMinorOf,
@@ -32,7 +33,7 @@ import {
   indexedHoldAmbiguous,
   FileLedger,
   lookupDecisionByRef,
-  lookupReauthByHash,
+  lookupByRequest,
   lookupResolvedBy,
   noteResolution,
   noteTenantRef,
@@ -54,8 +55,8 @@ import {
 import { spokenReason } from "./spoken-reason.ts";
 import { resolveToolLabels } from "./tool-labels.ts";
 import { tenantKey } from "./tenant.ts";
-import type { DecisionInputRow, DecisionInputs, Ledger, ModelIdentity, Principal, ProxyDeps, ToolCall, ToolResult } from "./types.ts";
-import { isTextContent } from "./types.ts";
+import { recordTakeUp, takenUp } from "./take-up.ts";
+import { isTextContent, type DecisionInputRow, type DecisionInputs, type Ledger, type ModelIdentity, type Principal, type ProxyDeps, type ResolvedInput, type TakeUpInput, type ToolCall, type ToolResult } from "./types.ts";
 
 type SessionMark = { session: string; jti: string; readsUntrusted: true };
 
@@ -90,6 +91,19 @@ function sameTenant(
       org: recorded.org,
     })
   );
+}
+
+/**
+ * Thrown by a tool that had to wait for a turn of its own, was told by `refusal` that its call may
+ * not run any more, and has done nothing.
+ */
+export class NotRun extends Error {
+  readonly reasonCode: string;
+  constructor(reasonCode: string) {
+    super(reasonCode);
+    this.name = "NotRun";
+    this.reasonCode = reasonCode;
+  }
 }
 
 export class LedgerDenyUnrecorded extends Error {
@@ -218,6 +232,50 @@ function declaredInputs(
   return out;
 }
 
+/**
+ * A record holds the name twice, as `subject` and as `effectClass`, and its reader takes at most
+ * 16,384 bytes. Without a limit here one call with a long name wrote a record nobody could read.
+ */
+export const MAX_TOOL_NAME_BYTES = 1024;
+export const TOOL_NAME_TOO_LONG = "tool-name-too-long";
+
+/**
+ * A digest is taken by going down into a value, and so are the copy a tool gets and the checks of
+ * others who read the record. Without a limit the depth at which one of them stops is the caller's
+ * to choose, and between a signed allow and its effect that leaves a ledger that never verifies.
+ */
+export const MAX_NESTING = 256;
+export const ARGUMENTS_TOO_DEEP = "arguments-too-deep";
+/** Arguments or a tool name that have no canonical form: half a character, a number past the range, no object. */
+export const CALL_UNRECORDABLE = "call-unrecordable";
+const RESULT_UNRECORDABLE = "result-unrecordable";
+
+/** `value` as JSON would carry it, with U+FFFD for half a character. Throws where even that has no form. */
+function repaired(value: unknown): unknown {
+  const whole = (text: string): string => Buffer.from(text, "utf8").toString("utf8");
+  const walk = (at: unknown): unknown => {
+    if (typeof at === "string") return whole(at);
+    if (Array.isArray(at)) return at.map(walk);
+    if (at === null || typeof at !== "object") return at;
+    return Object.fromEntries(Object.entries(at).map(([key, item]) => [whole(key), walk(item)]));
+  };
+  return walk(JSON.parse(JSON.stringify(value)));
+}
+
+/** What a tool returned and its digest. The tool has run by now, so this gives both for every value. */
+function recordableResult(profile: SigningProfile, returned: unknown, ref: string): { result: ToolResult; resultHash: string } {
+  for (const form of [(value: unknown) => value, repaired]) {
+    try {
+      const result = form(returned) as ToolResult;
+      if (Array.isArray(result?.content)) return { result, resultHash: profile.digest(result) };
+    } catch {
+      // The next form, and after the last one the answer below.
+    }
+  }
+  const result: ToolResult = { content: [{ type: "text", text: `${RESULT_UNRECORDABLE}:${ref}` }], isError: true };
+  return { result, resultHash: profile.digest(result) };
+}
+
 function readRef(args: Record<string, unknown>): string | "invalid" | null {
   if (!Object.prototype.hasOwnProperty.call(args, "_ref")) return null;
   const raw = args._ref;
@@ -227,7 +285,8 @@ function readRef(args: Record<string, unknown>): string | "invalid" | null {
 
 /**
  * The input-validity fold a new decision uses. A cited input that is missing,
- * mismatched, or outside validFromMs..validUntilMs is a deny for that reason.
+ * mismatched, outside validFromMs..validUntilMs, or that cannot be looked up is
+ * a deny for that reason.
  * An approved retry calls this same function before inner; it does not grow a second copy.
  */
 function applyInputValidity(
@@ -395,7 +454,8 @@ export function createProxy(deps: ProxyDeps) {
     try {
       return await writeRecord(opts);
     } catch (err) {
-      if (opts.reasonCode === "ledger-disk-low") {
+      const { code } = err as NodeJS.ErrnoException;
+      if (opts.reasonCode === "ledger-disk-low" || code === "ENOSPC" || code === "EDQUOT") {
         throw new LedgerDenyUnrecorded("ledger-disk-low", err);
       }
       throw err;
@@ -420,7 +480,7 @@ export function createProxy(deps: ProxyDeps) {
     timestampMs: number,
     subject: string,
   ): Promise<ToolResult> {
-    const existingReauth = await lookupReauthByHash(deps.ledger, requestHash);
+    const existingReauth = await lookupByRequest(deps.ledger, "spend-reauth-required", requestHash);
     if (existingReauth) return denied("spend-reauth-required", existingReauth);
     const ref = deps.nonce();
     await writeRecord({
@@ -437,6 +497,9 @@ export function createProxy(deps: ProxyDeps) {
     return denied("spend-reauth-required", ref);
   }
 
+  // The answers of calls that were allowed and did not run, for a retry that waits for one of them.
+  const unrun = new WeakSet<ToolResult>();
+
   // The allow is already on the chain. A halt that lands now must not leave
   // that ref without a primary effect (retry would answer outcome-unknown)
   // and must not leave a start mark for a run that never started.
@@ -446,6 +509,7 @@ export function createProxy(deps: ProxyDeps) {
     dispatchedCall: ToolCall,
     principal: Principal,
     effectRecorded?: { ok: boolean },
+    reasonCode = "halted",
   ): Promise<ToolResult> {
     const dispatchedHash = profile.digest(effectDescriptor(dispatchedCall.name, dispatchedCall.arguments));
     const row: EffectRow = {
@@ -462,7 +526,9 @@ export function createProxy(deps: ProxyDeps) {
       // Still refuse the run. A missing effect keeps the start mark, so a
       // retry cannot start the tool.
     }
-    return denied("halted", allowRef);
+    const answer = denied(reasonCode, allowRef);
+    unrun.add(answer);
+    return answer;
   }
 
   function sessionTool(name: string): boolean {
@@ -537,6 +603,7 @@ export function createProxy(deps: ProxyDeps) {
     effectRecorded: { ok: boolean },
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
+    credentialRefusal?: () => string | null,
   ): Promise<ToolResult> {
     const dispatchedName = call.name;
     const dispatchedArgs = deepFreeze(structuredClone(call.arguments));
@@ -548,13 +615,19 @@ export function createProxy(deps: ProxyDeps) {
       arguments: dispatchedArgs,
     });
     let result: ToolResult;
-    if (stateDir && isProxyHalted(stateDir)) {
-      return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded);
+    const refusal = (): string | null =>
+      stateDir && isProxyHalted(stateDir) ? "halted" : (credentialRefusal?.() ?? null);
+    const refused = refusal();
+    if (refused !== null) {
+      return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded, refused);
     }
     try {
-      result = await deps.inner(frozenCall, principal, ref, bound);
+      result = await deps.inner(frozenCall, principal, ref, bound, refusal);
     } catch (err) {
-      const resultHash = profile.digest(thrownPayload(err));
+      if (err instanceof NotRun) {
+        return recordHaltedAfterAllow(profile, ref, frozenCall, principal, effectRecorded, err.reasonCode);
+      }
+      const resultHash = profile.digest(repaired(thrownPayload(err)));
       const row = {
         ref,
         effectHash: thrownHash,
@@ -589,8 +662,8 @@ export function createProxy(deps: ProxyDeps) {
       actor: principal.brain,
       ...(taintMark ? { receivingSession: { jti: taintMark.jti, sessionId: taintMark.session } } : {}),
     } as EffectRow;
-    const { effectReceipt, ...normalResult } = result;
-    const resultHash = profile.digest(normalResult);
+    const { effectReceipt, ...returned } = result ?? {};
+    const { result: normalResult, resultHash } = recordableResult(profile, returned, ref);
     const signedRow = effectReceipt?.body?.effects?.[0];
     const external = effectReceipt?.body?.effects?.length === 1 && signedRow?.ref === ref &&
       signedRow.effectHash === dispatchedHash && signedRow.effectClass === dispatchedName;
@@ -612,6 +685,20 @@ export function createProxy(deps: ProxyDeps) {
       now: deps.now,
       writeRecord,
     });
+  }
+
+  /** The cited version of an input, while it holds, or why the call cannot rest on it. */
+  async function citedInput(item: { id: string; versionHash: string }, atMs: number, principal: Principal): Promise<ResolvedInput | string> {
+    let got: ResolvedInput | null | undefined;
+    try {
+      got = await deps.resolveInput?.(item.id, principal);
+    } catch (err) {
+      // It may be as it was. The call is refused, and nothing is said of the input.
+      process.stderr.write(`verax-proxy: a cited input could not be looked up: ${terminalText(err instanceof Error ? err.message : String(err))}\n`);
+      return "input-unreadable";
+    }
+    if (!got || got.versionHash !== item.versionHash || got.validFromMs > atMs || got.validUntilMs < atMs) return "input-invalid";
+    return got;
   }
 
   async function resolveInputs(
@@ -638,16 +725,11 @@ export function createProxy(deps: ProxyDeps) {
     const rows: DecisionInputRow[] = [];
     if (declared) {
       for (const item of declared) {
-        const got = deps.resolveInput ? await deps.resolveInput(item.id, principal) : null;
-        if (
-          !got ||
-          got.versionHash !== item.versionHash ||
-          got.validFromMs > timestampMs ||
-          got.validUntilMs < timestampMs
-        ) {
+        const got = await citedInput(item, timestampMs, principal);
+        if (typeof got === "string") {
           return {
             inputs: { principal: principalInputs(principal), inputs: [] },
-            reasonCode: "input-invalid",
+            reasonCode: got,
           };
         }
         const row: DecisionInputRow = {
@@ -673,15 +755,8 @@ export function createProxy(deps: ProxyDeps) {
   ): Promise<string | null> {
     for (const item of rows) {
       if (deps.resolveInput) {
-        const got = await deps.resolveInput(item.id, principal);
-        if (
-          !got ||
-          got.versionHash !== item.versionHash ||
-          got.validFromMs > timestampMs ||
-          got.validUntilMs < timestampMs
-        ) {
-          return "input-invalid";
-        }
+        const got = await citedInput(item, timestampMs, principal);
+        if (typeof got === "string") return got;
         continue;
       }
       if (item.validFromMs > timestampMs || item.validUntilMs < timestampMs) return "input-invalid";
@@ -728,7 +803,14 @@ export function createProxy(deps: ProxyDeps) {
       }
     | { kind: "wait"; work: Promise<ToolResult>; replayRef: string };
 
-  function launchInner(
+  /** The run with this mark is on record, or it did not start. */
+  function unmark(flightKey: string): void {
+    if (stateDir !== null) markEnded(stateDir, flightKey);
+    else unrecordedRelease.delete(flightKey);
+  }
+
+  /** `takeUp` signs that an approval was taken up. Only the release of a held call has one. */
+  async function launchInner(
     profile: SigningProfile,
     dispatchedCall: ToolCall,
     principal: Principal,
@@ -736,8 +818,9 @@ export function createProxy(deps: ProxyDeps) {
     flightKey: string,
     bound: ReadonlyArray<{ id: string; versionHash: string }>,
     taintMark: SessionMark | null,
-    requireMark = false,
-  ): AdmissionPlan | null {
+    credentialRefusal: (() => string | null) | undefined,
+    takeUp?: () => Promise<void>,
+  ): Promise<AdmissionPlan | null> {
     // Written before the tool runs, removed after the effect is recorded. A
     // mark that survives the process is what tells a restarted body that this
     // ref was already started (in-flight-log.ts). An approval release does not
@@ -746,12 +829,27 @@ export function createProxy(deps: ProxyDeps) {
     // dropped only once the effect row lands.
     if (stateDir !== null) {
       const wrote = markStarted(stateDir, flightKey, dispatchedCall.name);
-      if (requireMark && !wrote) return null;
-    } else if (requireMark) {
+      if (takeUp && !wrote) return null;
+    } else if (takeUp) {
       unrecordedRelease.add(flightKey);
     }
+    try {
+      await takeUp?.();
+    } catch (err) {
+      // No record says that the approval was taken up, so the caller may come back for it.
+      unmark(flightKey);
+      throw err;
+    }
+    try {
+      await deps.ledger.assertWritable?.();
+    } catch (err) {
+      // The ledger takes no more rows, so the tool does not start. If it takes one more, it says so.
+      await recordHaltedAfterAllow(profile, allowRef, dispatchedCall, principal);
+      unmark(flightKey);
+      throw err;
+    }
     const effectRecorded = { ok: false };
-    const work = runInner(profile, dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark);
+    const work = runInner(profile, dispatchedCall, principal, allowRef, effectRecorded, bound, taintMark, credentialRefusal);
     inFlight.set(flightKey, work);
     return { kind: "run", work, key: flightKey, replayRef: allowRef, effectRecorded };
   }
@@ -887,7 +985,11 @@ export function createProxy(deps: ProxyDeps) {
     approvals,
     inputsLog,
     syncControlRecords,
-    async call(call: ToolCall, principal: Principal): Promise<ToolResult> {
+    /**
+     * `credentialRefusal` names why the caller's credential no longer holds, or is null while it does.
+     * It is asked when the call's turn comes: the door looked once, for a whole batch.
+     */
+    async call(call: ToolCall, principal: Principal, credentialRefusal?: () => string | null): Promise<ToolResult> {
       if (stateDir) {
         // Halt (file or process flag) is checked before the queue can authorize
         // a spend or any other pending tool. approvePending uses the same gate.
@@ -918,17 +1020,36 @@ export function createProxy(deps: ProxyDeps) {
         }
         await syncControlRecords();
       }
+      const args: unknown = call.arguments;
+      if (args === null || typeof args !== "object") call = { name: call.name, arguments: {} };
       const dispatched = toolCallOf(call);
-      const tooDeep =
-        deps.policy.dataClasses !== undefined && argumentDepth(call.arguments) > MAX_ARGUMENT_DEPTH;
+      // What a refusal names. Past the limit the name itself is only in `requestHash`.
+      const nameTooLong = Buffer.byteLength(call.name, "utf8") > MAX_TOOL_NAME_BYTES;
+      const nameless = /\p{Surrogate}/u.test(call.name);
+      const subject = nameTooLong ? TOOL_NAME_TOO_LONG : nameless ? CALL_UNRECORDABLE : call.name;
+      const depthLimit = deps.policy.dataClasses !== undefined ? MAX_ARGUMENT_DEPTH : MAX_NESTING;
+      const tooDeep = argumentDepth(call.arguments, depthLimit) > depthLimit;
       // The call's one snapshot, taken before its first signed digest. Every
       // record this call writes, and its effect and result rows, use it.
       const profile = deps.ledger.signingProfile();
-      const requestHash = tooDeep
-        ? profile.digest({ name: dispatched.name, tooDeep: true })
-        : profile.digest(dispatched);
+      let requestHash: string;
+      /** Why no digest covers this call, or null. The record of its refusal then holds a mark in place of the arguments. */
+      let uncovered: string | null = null;
+      try {
+        if (tooDeep) uncovered = deps.policy.dataClasses ? "data-class-unscanned" : ARGUMENTS_TOO_DEEP;
+        else if (args !== call.arguments) uncovered = CALL_UNRECORDABLE;
+        // `_inputs` is not in the request's digest, and what it says of a source is in the inputs'.
+        else if (Object.hasOwn(call.arguments, "_inputs")) profile.digest(call.arguments._inputs);
+        requestHash = uncovered ? "" : profile.digest(dispatched);
+      } catch {
+        uncovered = CALL_UNRECORDABLE;
+        requestHash = "";
+      }
+      if (uncovered) requestHash = profile.digest({ name: nameless ? subject : call.name, [tooDeep ? "tooDeep" : "unrecordable"]: true });
       const timestampMs = deps.now();
-      const resolved = await resolveInputs(call, principal, timestampMs);
+      const resolved = uncovered
+        ? { inputs: { principal: principalInputs(principal), inputs: [] }, reasonCode: null }
+        : await resolveInputs(call, principal, timestampMs);
       // A class in `_inputs` must not reach disk on the halt or disk-low
       // record. Scan here only to scrub; the deny reason stays 0.7.0's.
       const metaReason = deps.policy.dataClasses
@@ -940,20 +1061,30 @@ export function createProxy(deps: ProxyDeps) {
           ? inputsWithoutSource(resolved.inputs)
           : resolved.inputs;
       async function denyIfHalted(): Promise<ToolResult | null> {
-        if (!stateDir || !isProxyHalted(stateDir)) return null;
+        return stateDir && isProxyHalted(stateDir) ? await denyUnrun("halted") : null;
+      }
+      async function denyUnrun(reasonCode: string): Promise<ToolResult> {
         const ref = deps.nonce();
-        await writeRecord({
+        await writeRecordOrUnrecorded({
           profile,
           decision: "deny",
-          reasonCode: "halted",
+          reasonCode,
           ref,
           requestHash,
           inputs: preMetaInputs,
           effectHash: null,
-          subject: call.name,
+          subject,
           timestampMs,
         });
-        return denied("halted", ref);
+        return denied(reasonCode, ref);
+      }
+      async function denyIfCredentialGone(): Promise<ToolResult | null> {
+        const reasonCode = credentialRefusal?.() ?? null;
+        return reasonCode === null ? null : await denyUnrun(reasonCode);
+      }
+      async function denyIfDiskLow(): Promise<ToolResult | null> {
+        if (!stateDir || diskProbe.freeBytes(stateDir) >= deps.policy.limits.diskFreeBytes) return null;
+        return await denyUnrun("ledger-disk-low");
       }
       async function denyIfModelChanged(inputs: DecisionInputs, checked?: ModelIdentity | null): Promise<ToolResult | null> {
         const view = checked !== undefined ? checked : await deps.modelIdentity?.(principal.brain);
@@ -967,7 +1098,7 @@ export function createProxy(deps: ProxyDeps) {
           requestHash,
           inputs,
           effectHash: null,
-          subject: call.name,
+          subject,
           timestampMs,
           modelView: view,
         });
@@ -987,7 +1118,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: { principal: resolved.inputs.principal, inputs: [] },
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return denied(loaded.reason, ref);
@@ -1005,7 +1136,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: { principal: resolved.inputs.principal, inputs: [] },
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return denied("canary-unscanned", ref);
@@ -1023,10 +1154,10 @@ export function createProxy(deps: ProxyDeps) {
             persistHaltedSwitch(stateDir);
           }
         }
-        const failures: string[] = [];
+        let recorded = true;
         const reportWrite = (note: string): void => {
           process.stderr.write(`verax-proxy: ${terminalText(note)}\n`);
-          failures.push(note);
+          recorded = false;
         };
         try {
           writeCanaryIncident(stateDir, {
@@ -1053,34 +1184,24 @@ export function createProxy(deps: ProxyDeps) {
               canary: { finding: CANARY_FINDING, id: matched.id, where: matched.where },
             },
             effectHash: null,
-            subject: matched.subject,
+            subject: matched.subject === call.name ? subject : matched.subject,
             timestampMs,
           });
         } catch (err) {
           const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
           reportWrite(`canary decision record write failed: ${message}`);
         }
-        if (failures.length > 0) throw new Error(failures.join("; "));
+        // The notes name files of the operator. They stay on stderr.
+        if (!recorded) throw new Error("canary-unrecorded");
         return denied(CANARY_FINDING, ref);
       }
       {
         const halted = await denyIfHalted();
         if (halted) return halted;
       }
-      if (stateDir && diskProbe.freeBytes(stateDir) < deps.policy.limits.diskFreeBytes) {
-        const ref = deps.nonce();
-        await writeRecordOrUnrecorded({
-          profile,
-          decision: "deny",
-          reasonCode: "ledger-disk-low",
-          ref,
-          requestHash,
-          inputs: preMetaInputs,
-          effectHash: null,
-          subject: call.name,
-          timestampMs,
-        });
-        return denied("ledger-disk-low", ref);
+      {
+        const full = await denyIfDiskLow();
+        if (full) return full;
       }
       const given = readRef(call.arguments);
       const labelled = sessionTool(dispatched.name);
@@ -1091,10 +1212,11 @@ export function createProxy(deps: ProxyDeps) {
         if (stateDir) await syncControlRecords();
         // The replay already ran outside this queue. The clear file writes, so it stays here.
         if (labelled) await applySessionClears();
-        // A call that waited here behind another admission reads the halt flag again.
-        {
-          const halted = await denyIfHalted();
-          if (halted) return { kind: "done", result: halted };
+        // A call that waited here behind another admission reads the halt flag again,
+        // and with it whether its credential and the disk still hold.
+        for (const check of [denyIfHalted, denyIfCredentialGone, denyIfDiskLow]) {
+          const refused = await check();
+          if (refused) return { kind: "done", result: refused };
         }
         {
           const caught = await denyIfCanary();
@@ -1104,8 +1226,8 @@ export function createProxy(deps: ProxyDeps) {
           const refused = await denyIfModelChanged(preMetaInputs);
           if (refused) return { kind: "done", result: refused };
         }
-        if (tooDeep) {
-          const reasonCode = "data-class-unscanned";
+        if (uncovered) {
+          const reasonCode = uncovered;
           const ref = deps.nonce();
           await writeRecord({
             profile,
@@ -1115,7 +1237,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: { principal: principalInputs(principal), inputs: [] },
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return { kind: "done", result: denied(reasonCode, ref) };
@@ -1132,11 +1254,26 @@ export function createProxy(deps: ProxyDeps) {
               requestHash,
               inputs: { principal: principalInputs(principal), inputs: [] },
               effectHash: null,
-              subject: call.name,
+              subject,
               timestampMs,
             });
             return { kind: "done", result: denied(metaReason, ref) };
           }
+        }
+        if (nameTooLong) {
+          const ref = deps.nonce();
+          await writeRecord({
+            profile,
+            decision: "deny",
+            reasonCode: TOOL_NAME_TOO_LONG,
+            ref,
+            requestHash,
+            inputs: resolved.inputs,
+            effectHash: null,
+            subject,
+            timestampMs,
+          });
+          return { kind: "done", result: denied(TOOL_NAME_TOO_LONG, ref) };
         }
         if (given === "invalid") {
           const ref = deps.nonce();
@@ -1148,7 +1285,7 @@ export function createProxy(deps: ProxyDeps) {
             requestHash,
             inputs: resolved.inputs,
             effectHash: null,
-            subject: call.name,
+            subject,
             timestampMs,
           });
           return { kind: "done", result: denied("ref-invalid", ref) };
@@ -1181,7 +1318,7 @@ export function createProxy(deps: ProxyDeps) {
               return { kind: "done", result: denied("ref-reuse", ref) };
             }
             if (existing.decision === "defer") {
-              const snap = await approvals.get(heldRef);
+              let snap = await approvals.get(heldRef);
               const boundHit = lookupResolvedBy(deps.ledger, heldRef);
               // The snapshot is the deadline fixed when the hold was written.
               // The signed defer does not carry a TTL. With the snapshot gone,
@@ -1196,15 +1333,32 @@ export function createProxy(deps: ProxyDeps) {
               const recordedAllow = Boolean(
                 allow?.ref && allow.decision === "allow" && allow.reasonCode === "approved-by-operator",
               );
+              if (snap?.status === "pending" && allow && recordedAllow && !approvalHasAllow(snap)) {
+                // The allow is signed and its row did not follow: the disk
+                // refused it, or the process stopped before it. Below, a
+                // pending row is a call nobody approved. When the row cannot
+                // be written now either, nothing is signed and the call fails.
+                await approvals.updateStatus(heldRef, "approved", { allowRef: allow.ref, approvedAtMs: allow.timestampMs });
+                snap = await approvals.get(heldRef);
+              }
               const rowApproved = snap?.status === "approved" || approvalHasAllow(snap);
+              const takeUpOf = (ref: string): TakeUpInput => ({ allow: ref, hold: heldRef });
+              // The chain says when an approval was taken up. A mark left on
+              // disk, or the in-process record kept when there is no
+              // directory, says it of one whose allow is older than those
+              // records.
+              const startedOn = async (ref: string): Promise<boolean> =>
+                (stateDir === null ? unrecordedRelease.has(heldRef) : startedWithoutEnd(stateDir, heldRef)) ||
+                (await takenUp(deps.ledger, profile, takeUpOf(ref)));
               // Before the deadline, an approval or an allow still follows the
               // release rules, and a signed expired already bound to a hold
               // that was never approved is the answer. After the deadline
               // nothing runs. A recorded effect is replayed and the approvals
               // row is left as it is, so an approved spend keeps its day. An
-              // allow with no effect, a still-pending hold, or a signed expired
-              // already bound to this hold is denied:expired. The tool does
-              // not run. A second expired record is written only when none is
+              // allow that was taken up in time and has no effect is
+              // outcome-unknown, as it was before the deadline. An allow nobody
+              // took up, a still-pending hold, or a signed expired already
+              // bound to this hold is denied:expired. The tool does not run. A second expired record is written only when none is
               // already bound. Only a pending row with no allow is marked
               // expired; an approved row stays approved and keeps counting.
               const protectedApproval = Boolean(snap) && (rowApproved || recordedAllow);
@@ -1243,10 +1397,12 @@ export function createProxy(deps: ProxyDeps) {
                 // A recorded effect is what happened: it replays, whatever
                 // expired record another writer bound to the hold. A run that
                 // started in time and is still going is not expired by a retry
-                // that arrives while it runs. Both fall through: the release
-                // path below checks the caller, the arguments, the policy and
-                // the tool, then replays, or hands back a wait plan so this
-                // caller waits outside the admission queue. Nothing past the
+                // that arrives while it runs, and neither is one whose end is
+                // not on record. All fall through: the release path below
+                // checks the caller, the arguments, the policy and the tool,
+                // then replays, hands back a wait plan so this caller waits
+                // outside the admission queue, or says that the outcome is
+                // unknown. Nothing past the
                 // deadline reaches the launch: see the check after the
                 // start-mark below.
                 // The in-flight map is read before the effect: a run that ends
@@ -1257,7 +1413,7 @@ export function createProxy(deps: ProxyDeps) {
                   recordedAllow && allow?.ref && (await hasPrimaryEffect(deps.ledger, allow.ref)),
                 );
                 const flying = !replay && recordedAllow && Boolean(allow?.ref) && flyingAtArrival;
-                const settle = replay || flying;
+                const settle = replay || flying || (recordedAllow && allow !== null && (await startedOn(allow.ref)));
                 // The resolution map names an allow when the expired decision
                 // was appended without going through this proxy's writer. The
                 // signed row is still binding: its inputs name this hold.
@@ -1402,15 +1558,18 @@ export function createProxy(deps: ProxyDeps) {
                 if (policyDeny) return { kind: "done", result: policyDeny };
                 const flying = inFlight.get(heldRef);
                 if (flying) return { kind: "wait", work: flying, replayRef: allow.ref };
+                // One approval, one run. The effect check above can read "no
+                // effect" while a run is still going; that run can land its
+                // effect and leave the in-flight map before the check for a
+                // run in flight. Look at the effect again here, after both: a
+                // run that finished is replayed, not run a second time.
+                if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
+                  return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
+                }
                 // An approved allow means "the operator said yes", not "it ran",
-                // so the first retry after an approval is the first run. A mark
-                // left on disk, or the in-process record kept when there is no
-                // directory, says a run was already started and never finished.
-                // That one cannot be run again.
-                if (
-                  (stateDir !== null && startedWithoutEnd(stateDir, heldRef)) ||
-                  (stateDir === null && unrecordedRelease.has(heldRef))
-                ) {
+                // so the first retry after an approval is the first run. A run
+                // that started and never finished cannot be run again.
+                if (await startedOn(allow.ref)) {
                   const unknownRef = deps.nonce();
                   await writeRecord({
                     profile,
@@ -1427,15 +1586,6 @@ export function createProxy(deps: ProxyDeps) {
                     timestampMs,
                   });
                   return { kind: "done", result: denied("outcome-unknown", unknownRef) };
-                }
-                // One approval, one run. The effect check above can read "no
-                // effect" while a run is still going; that run can land its
-                // effect and leave the in-flight map before the check for a
-                // run in flight. Its start mark is gone by then too. Look at
-                // the effect again here, after both: a run that finished is
-                // replayed, not run a second time.
-                if (await hasPrimaryEffect(deps.ledger, allow.ref)) {
-                  return { kind: "done", result: await replayAfterEffect(deps.ledger, allow.ref) };
                 }
                 // A retry that arrived after the deadline never launches the
                 // tool.
@@ -1583,7 +1733,19 @@ export function createProxy(deps: ProxyDeps) {
                   liveId && liveJti && bound?.toolLabels?.readsUntrusted === true
                     ? { session: liveId, jti: liveJti, readsUntrusted: true }
                     : null;
-                const started = launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, true);
+                const started = await launchInner(profile, toRun, principal, allow.ref, heldRef, boundRows, taintMark, credentialRefusal, () =>
+                  recordTakeUp({
+                    ledger: deps.ledger,
+                    inputsLog,
+                    profile,
+                    policyHash: policyHashUnder(deps.policy, profile),
+                    ref: deps.nonce(),
+                    principal: principalInputs(principal),
+                    takeUp: takeUpOf(allow.ref),
+                    session: taintMark?.jti,
+                    timestampMs,
+                  }),
+                );
                 if (!started) {
                   return {
                     kind: "done",
@@ -1599,6 +1761,38 @@ export function createProxy(deps: ProxyDeps) {
                   };
                 }
                 return started;
+              }
+              if (!snap && !boundHit) {
+                // The hold is signed and its row is not there: the disk
+                // refused it, or the process stopped before it. Without a row
+                // no operator can approve the call, so the call that asks
+                // again writes it, with the deadline the hold was given. What
+                // is not in the signed inputs is not made up here.
+                const signed =
+                  typeof existing.inputsHash === "string"
+                    ? await inputsMatchingHash(inputsLog, heldRef, existing.inputsHash)
+                    : null;
+                const gate = gateDataClasses(dispatched, deps.policy.dataClasses);
+                if (signed && gate.action !== "deny") {
+                  // Under another policy the hold ran out above. This one has
+                  // one rule for the tool at most: the one that held the call.
+                  const { rule: ruleId } = deps.policy.evaluate(dispatched, principal);
+                  const gated = gate.action === "forward" ? gate : undefined;
+                  await approvals.append(
+                    heldRow({
+                      ref: heldRef,
+                      requestHash,
+                      sent: gated ? { name: dispatched.name, arguments: gated.arguments } : dispatched,
+                      gated,
+                      ruleId,
+                      ruleText: deps.policy.rule(ruleId)?.text ?? null,
+                      inputIds: signed.inputs.map((input) => input.id),
+                      atMs: existing.timestampMs,
+                      ttlMs: deps.policy.approvalTtlMs,
+                      brain: signed.principal.brain,
+                    }),
+                  );
+                }
               }
               return { kind: "done", result: deferred(given) };
             }
@@ -1678,8 +1872,7 @@ export function createProxy(deps: ProxyDeps) {
         }
         let forwarded = dispatched;
         let recordInputs = resolved.inputs;
-        let snapshotForwarded: Record<string, unknown> | undefined;
-        let snapshotDataClasses: DecisionInputs["dataClasses"] | undefined;
+        let heldGate: Parameters<typeof heldRow>[0]["gated"];
         if (decision === "allow" || decision === "defer") {
           const classGated = gateDataClasses(dispatched, deps.policy.dataClasses);
           if (classGated.action === "deny") {
@@ -1688,10 +1881,7 @@ export function createProxy(deps: ProxyDeps) {
           } else if (classGated.action === "forward") {
             forwarded = { name: dispatched.name, arguments: classGated.arguments };
             recordInputs = { ...resolved.inputs, dataClasses: classGated.dataClasses };
-            if (decision === "defer") {
-              snapshotForwarded = classGated.arguments;
-              snapshotDataClasses = classGated.dataClasses;
-            }
+            if (decision === "defer") heldGate = classGated;
           }
         }
         // Bind the final gate result to both the signed row and dispatch.
@@ -1791,31 +1981,20 @@ export function createProxy(deps: ProxyDeps) {
         // found by the tenant lookup above; the alias is this row, not another caller's.
         noteTenantRef(deps.ledger, tenantKey(principal), ref);
         if (decision === "defer") {
-          const rule = deps.policy.rule(verdict.rule);
-          const amount = forwarded.name === "spend" ? forwarded.arguments.amountMinor : forwarded.arguments.amount;
-          const payee = forwarded.arguments.payee;
-          const currency = forwarded.arguments.currency;
-          await approvals.append({
-            ref,
-            requestHash,
-            subject: dispatched.name,
-            args: forwarded.arguments,
-            ...(snapshotForwarded !== undefined ? { forwardedArgs: snapshotForwarded } : {}),
-            ...(snapshotDataClasses !== undefined ? { dataClasses: snapshotDataClasses } : {}),
-            ruleId: verdict.rule,
-            ruleText: rule?.text ?? null,
-            inputsSummary: {
-              count: resolved.inputs.inputs.length,
-              ids: resolved.inputs.inputs.map((i) => i.id),
-            },
-            ...(amount !== undefined ? { amount } : {}),
-            ...(payee !== undefined ? { payee } : {}),
-            ...(currency !== undefined ? { currency } : {}),
-            createdAtMs: timestampMs,
-            expiresAtMs: timestampMs + deps.policy.approvalTtlMs,
-            status: "pending",
-            brain: principal.brain,
-          });
+          await approvals.append(
+            heldRow({
+              ref,
+              requestHash,
+              sent: forwarded,
+              gated: heldGate,
+              ruleId: verdict.rule,
+              ruleText: deps.policy.rule(verdict.rule)?.text ?? null,
+              inputIds: resolved.inputs.inputs.map((input) => input.id),
+              atMs: timestampMs,
+              ttlMs: deps.policy.approvalTtlMs,
+              brain: principal.brain,
+            }),
+          );
           return { kind: "done", result: deferred(shown) };
         }
         if (!allow) {
@@ -1826,7 +2005,7 @@ export function createProxy(deps: ProxyDeps) {
         }
         const taintMark: SessionMark | null =
           session && rawJti && labels.readsUntrusted ? { session, jti: rawJti, readsUntrusted: true } : null;
-        const started = launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark);
+        const started = await launchInner(profile, forwarded, principal, ref, ref, resolved.inputs.inputs, taintMark, credentialRefusal);
         if (!started) {
           return { kind: "done", result: denied("in-flight-unwritable", ref) };
         }
@@ -1838,6 +2017,7 @@ export function createProxy(deps: ProxyDeps) {
         try {
           const result = await plan.work;
           if (isEffectUnrecorded(result)) return result;
+          if (unrun.has(result)) return denied("not-run-halted", plan.replayRef);
           return allowedReplay(plan.replayRef);
         } catch {
           // The first call recorded the throw on its effect row. The
@@ -1855,10 +2035,7 @@ export function createProxy(deps: ProxyDeps) {
         // instead of running again. A returned tool is not recorded as `:threw`.
         // With no directory the in-process record is that mark: it is dropped
         // only after the effect row lands.
-        if (plan.effectRecorded.ok) {
-          if (stateDir !== null) markEnded(stateDir, plan.key);
-          else unrecordedRelease.delete(plan.key);
-        }
+        if (plan.effectRecorded.ok) unmark(plan.key);
       }
     },
   };

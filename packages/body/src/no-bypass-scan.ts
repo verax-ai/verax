@@ -69,6 +69,13 @@ export function scanNoBypass(
     // Desktop supervises issuer/body/panel. Install copies the body under another
     // account. Watch runs an operator's isolation command. None is a tool-call path.
     const desktop = rel === "src/desktop.ts" || rel === "src/install.ts" || rel === "src/watch.ts";
+    // The operator panel's report is made in a process of its own: this
+    // package's entry file and no other. Not a tool-call path.
+    const report = rel === "src/report-runner.ts";
+    // `verax install` in a person's own account opens the panel's address with
+    // the system's own opener: a fixed path and that one address, no shell.
+    // Not a tool-call path.
+    const browser = rel === "src/open-browser.ts";
     // The downstream spike attaches one stdio MCP server. Not a tool-call path.
     const downstream = rel === "src/downstream.ts";
     const originalLines = text.split(/\r?\n/);
@@ -98,7 +105,7 @@ export function scanNoBypass(
       if (REQUIRE.test(line)) push("require(");
       if (CREATE_REQUIRE.test(line)) push("createRequire");
       if (CONCAT_TOOLS.test(line)) push("concatenated tools path");
-      if (CHILD.test(line) && !desktop) push("child_process");
+      if (CHILD.test(line) && !desktop && !report && !browser) push("child_process");
       if (WORKER.test(line)) push("worker_threads");
       if (SDK_STDIO.test(line) && !downstream) push("sdk-stdio-spawn");
     }

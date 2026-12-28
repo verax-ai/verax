@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { desktopAncestorDaclHook, privateTempDir } from "./private-temp.ts";
+import { serviceState } from "./service-state.ts";
 
 import {
   forwardIpv6Loopback,
@@ -279,23 +280,27 @@ describe("attack R20", () => {
       );
 
       const data = join(root, "data");
+      const files = join(root, "files");
       mkdirSync(data);
+      mkdirSync(files);
       if (process.platform !== "win32") chmodSync(data, 0o700);
       linkDir(join(real, "Verax"), join(data, "Verax"));
       const err: string[] = [];
       const code = await runUninstall(["uninstall"], {
         platform: "win32",
         env: {
-          ProgramFiles: "C:\\Program Files",
+          ProgramFiles: files,
           ProgramData: data,
           USERPROFILE: join(root, "home"),
           USERNAME: "operator",
           USERDOMAIN: "DESKTOP",
         },
-        windowsMachineRoots: { programData: data, programFiles: "C:\\Program Files" },
+        // A directory of this test: a Verax that is installed on the machine that runs it is not looked at.
+        windowsMachineRoots: { programData: data, programFiles: files },
         elevated: () => true,
         codeProbe: () => false,
-        exec: () => ({ status: 1, stdout: "", stderr: "" }),
+        // No task of that name. Silence would not say that there is none.
+        exec: (argv) => serviceState(argv) ?? { status: 1, stdout: "", stderr: "" },
         io: {
           stdout: { write: () => undefined },
           stderr: { write: (line: string) => err.push(String(line)) },

@@ -16,22 +16,55 @@
  * is no key on disk that could sign one, and a restart ends them all. The
  * session lets the operator look. An approval still needs a passkey
  * assertion made for that one request.
+ *
+ * The operator panel's listener is this door opened a second time, for this
+ * machine's own browser at `http://localhost`. It adds the ledger, the
+ * inventory, the agents and contest, and it serves the panel's page in place
+ * of the door's. Nothing is common
+ * to the two but the files and what the body passes in: a session, a sign-in
+ * or enrolment challenge, a pairing code or a passkey of one is not taken by
+ * the other. What an approval signs comes from the held call's row in the
+ * ledger, and what a halt or a resume signs from the last row of the halt
+ * history, so it is the same at both; which passkey may sign it is not.
  */
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { rmSync } from "node:fs";
+import { createHash, createHmac, randomBytes, timingSafeEqual, type KeyObject } from "node:crypto";
+import { lstatSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { join } from "node:path";
 
 import { approvalDispatchArgs, loadApprovalLinesFromDir, terminalText } from "@verax-ai/proxy";
 
-import { boundOnDisk } from "./approval-bound.ts";
+import { heldOnDisk } from "./approval-bound.ts";
 import { asAssertion } from "./approval-signature.ts";
+import { stillWaits } from "./agents.ts";
+import {
+  auditFault,
+  CONTEST_PATH,
+  handleAgents,
+  handleContest,
+  handleHealth,
+  handleInventory,
+  handleLedger,
+  type AuditRequest,
+  type SetupShown,
+} from "./audit-handlers.ts";
 import { readBearer } from "./auth.ts";
 import type { OperatorDoorConfig } from "./config.ts";
 import { heldSpend } from "./held-spend.ts";
 import { contentLengthOverLimit, readJsonBody, send, trackDoorRequest } from "./http-io.ts";
+import { shareIpv6Loopback } from "./loopback.ts";
+import {
+  loadPanelIdentityKey,
+  nonceHolds,
+  PANEL_IDENTITY_FILE,
+  PanelIdentityError,
+  signPanelIdentity,
+} from "./panel-identity.ts";
+import type { Audience } from "./operator-audience.ts";
 import {
   DEFAULT_OPERATOR_SUB,
+  enrolledElsewhereOnly,
   everEnrolled,
   findCredential,
   hasRegisteredOperator,
@@ -42,6 +75,9 @@ import {
 import { DOOR_CSS, DOOR_HTML, DOOR_JS } from "./operator-door-page.ts";
 import { handleApprove, handleApproveChallenge, handleControl, type OperatorRequest } from "./operator-handlers.ts";
 import { checkPairing, consumePairing, pairingPath, readPairing } from "./operator-pairing.ts";
+import type { PanelFiles } from "./panel-files.ts";
+import type { ReportRunner } from "./report-runner.ts";
+import { reportWindow } from "./report-window.ts";
 import { COSE_ALGORITHMS, verifyAssertion, verifyRegistration, type PostedRegistration } from "./webauthn-verify.ts";
 import { createUpdateCheck, type UpdateCheck } from "./update-check.ts";
 import type { createBodyServices } from "./wiring.ts";
@@ -53,6 +89,9 @@ export const OPERATOR_DOOR_MAC_KEY_BYTES = 32;
 
 export const DOOR_SESSION_TTL_MS = 10 * 60_000;
 export const DOOR_CHALLENGE_TTL_MS = 2 * 60_000;
+/** A panel session ends this long after the last thing its operator did, and at the latest `PANEL_SESSION_MS` after sign-in. */
+export const PANEL_IDLE_MS = 15 * 60_000;
+export const PANEL_SESSION_MS = 8 * 60 * 60_000;
 const MAX_SESSIONS = 8;
 const SIGNIN_BODY_BYTES = 16 * 1024;
 const SIGNIN_BODY_MS = 5_000;
@@ -61,21 +100,27 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const HEADERS_TIMEOUT_MS = 20_000;
 const SESSION_SCOPES: ReadonlySet<string> = new Set(["verax:approve", "verax:audit"]);
 
-type Session = { sub: string; credentialId: string; expiresAtMs: number };
+/** How often a report being made looks whether the session that asked for it is still there. */
+const REPORT_SESSION_MS = 1_000;
+
+/** `endsAtMs` is set at sign-in and never moves; `expiresAtMs` never passes it. */
+type Session = { sub: string; credentialId: string; expiresAtMs: number; endsAtMs: number };
 
 /**
  * The page loads its own script and stylesheet and talks to its own origin.
  * Nothing else loads, nothing frames it, and the browsers that enforce
  * Trusted Types refuse markup written from a string.
  */
-const PAGE_HEADERS: Record<string, string> = {
-  "content-security-policy":
-    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+const pageHeaders = (loads: string): Record<string, string> => ({
+  "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'self'; ${loads}connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'`,
   "x-frame-options": "DENY",
   "referrer-policy": "no-referrer",
   "cross-origin-opener-policy": "same-origin",
   "cross-origin-resource-policy": "same-origin",
-};
+});
+const PAGE_HEADERS = pageHeaders("");
+/** The panel's page has a picture and fonts of its own beside these. */
+const PANEL_PAGE_HEADERS = pageHeaders("img-src 'self'; font-src 'self'; ");
 
 /** The page is three files. They hold no secret and name nothing about this body, so they need no session. */
 const PAGE = new Map<string, { type: string; text: string }>([
@@ -84,11 +129,8 @@ const PAGE = new Map<string, { type: string; text: string }>([
   ["/door.css", { type: "text/css; charset=utf-8", text: DOOR_CSS }],
 ]);
 
-/** Method and path, exactly. Anything else on the door is not found. */
-const ROUTES = new Set([
-  "GET /",
-  "GET /door.js",
-  "GET /door.css",
+/** Method and path, exactly. What both listeners answer. */
+const OPERATOR_ROUTES = [
   "POST /api/enroll/options",
   "POST /api/enroll",
   "POST /api/signin/options",
@@ -103,6 +145,19 @@ const ROUTES = new Set([
   "POST /api/resume",
   "GET /api/resume/challenge",
   "GET /api/update",
+];
+/** Anything else on the door is not found. */
+const DOOR_ROUTES: ReadonlySet<string> = new Set([...OPERATOR_ROUTES, "GET /", "GET /door.js", "GET /door.css"]);
+/** Anything else on the panel's listener is not found, its page's files and `POST /api/contest/<ref>` aside. */
+const PANEL_ROUTES: ReadonlySet<string> = new Set([
+  ...OPERATOR_ROUTES,
+  "GET /healthz",
+  "GET /api/session",
+  "GET /api/health",
+  "GET /api/ledger",
+  "GET /api/inventory",
+  "GET /api/agents",
+  "GET /api/report",
 ]);
 
 function first(value: string | string[] | undefined): string | undefined {
@@ -141,6 +196,14 @@ function challengeInClientData(clientDataJSON: string): string | null {
   }
 }
 
+/** What `GET /api/report` was asked for: its three parameters once each and no other, or the refusal. */
+function reportAsked(query: URLSearchParams): { from: string; to: string; format: "html" | "json" } | string {
+  if ([...query.keys()].sort().join(" ") !== "format from to") return "bad-query";
+  const [from, to, format] = [query.get("from")!, query.get("to")!, query.get("format")!];
+  if (format !== "html" && format !== "json") return "bad-format";
+  return reportWindow(from, to).ok ? { from, to, format } : "bad-window";
+}
+
 /** Oldest out first: a Map keeps insertion order. */
 function capped<K, V>(map: Map<K, V>, max: number): void {
   while (map.size > max) {
@@ -160,10 +223,41 @@ export async function openOperatorDoor(opts: {
   /** Test hook. Stands in for the pairing check, to make its write fail. */
   checkPairing?: typeof checkPairing;
   updateCheck?: UpdateCheck;
+  /** Opens the panel's listener in place of the door. */
+  panel?: {
+    inventoryFile: string | null | undefined;
+    files: PanelFiles;
+    downstream: readonly unknown[];
+    /** Asked at every request: the main listener opens after this one. */
+    setup: () => SetupShown;
+    reports: ReportRunner;
+  };
+  /** Test hook. What a session may do; every session of this version may do all of it. */
+  scopes?: ReadonlySet<string>;
+  /** Codes no listener of this body takes any more. See `codeHolds`. */
+  uncountable?: Set<string>;
+  /** Test hook. Stands in for the `[::1]` socket, to make its bind fail. */
+  ipv6Listener?: Parameters<typeof shareIpv6Loopback>[1];
 }): Promise<Server> {
-  const { door, stateDir, services } = opts;
+  const { door, stateDir, services, panel } = opts;
+  const audience: Audience | undefined = panel ? "panel" : undefined;
+  // The identity key is read once, and only the panel's listener answers for it.
+  let identityKey: KeyObject | null = null;
+  if (panel) {
+    const identityPath = join(stateDir, PANEL_IDENTITY_FILE);
+    try {
+      lstatSync(identityPath);
+      identityKey = loadPanelIdentityKey(identityPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw new PanelIdentityError(identityPath);
+    }
+  }
+  const routes = panel
+    ? new Set([...PANEL_ROUTES, ...(identityKey ? ["POST /api/identity"] : [])])
+    : DOOR_ROUTES;
   const updateCheck = opts.updateCheck ?? createUpdateCheck({ env: process.env });
   const now = opts.now ?? (() => Date.now());
+  const scopes = opts.scopes ?? SESSION_SCOPES;
   const pairingCheck = opts.checkPairing ?? checkPairing;
   const sessions = new Map<string, Session>();
   const signinBodyMs = opts.signinBodyMs ?? SIGNIN_BODY_MS;
@@ -234,12 +328,13 @@ export async function openOperatorDoor(opts: {
   // one. A wrong try that cannot be counted, as on a full disk, ends the code
   // instead: the file is removed, which needs no room, and this body refuses
   // the code for as long as it runs in case the file could not be removed either.
-  const uncountable = new Set<string>();
+  // It refuses it on both listeners: the body hands them one set.
+  const uncountable = opts.uncountable ?? new Set<string>();
   const codeHolds = (code: string): boolean => {
     const open = readPairing(stateDir);
     if (open && uncountable.has(open.hash)) return false;
     try {
-      return pairingCheck(stateDir, code, now()).ok;
+      return pairingCheck(stateDir, code, now(), audience).ok;
     } catch (err) {
       process.stderr.write(`verax-door: pairing check: ${terminalText(err instanceof Error ? err.message : "fault")}\n`);
       if (open) uncountable.add(open.hash);
@@ -261,11 +356,16 @@ export async function openOperatorDoor(opts: {
     const row = sessions.get(key);
     if (!row) return null;
     // A credential taken off the machine ends the sessions it opened.
-    if (now() >= row.expiresAtMs || !findCredential(stateDir, row.credentialId)) {
+    if (now() >= row.expiresAtMs || !findCredential(stateDir, row.credentialId, audience)) {
       sessions.delete(key);
       return null;
     }
     return row;
+  };
+  /** Looking a session up never lengthens it. This does, and only while it is still live. */
+  const keepAlive = (token: string | null): void => {
+    const row = liveSession(token);
+    if (row) row.expiresAtMs = Math.min(now() + PANEL_IDLE_MS, row.endsAtMs);
   };
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
@@ -288,8 +388,23 @@ export async function openOperatorDoor(opts: {
         send(res, 403, { error: "origin-not-allowed" });
         return;
       }
+      // Before the operator check, as the door's page is below. The path is
+      // taken as it was sent: one that comes to a file's only once it has
+      // been resolved is not found.
+      const file = req.method === "GET" ? panel?.files.get((req.url ?? "").split("?", 1)[0]!) : undefined;
+      if (file) {
+        // A passkey made for localhost works at that name only, and the page's
+        // own requests name its origin: opened at the address, it is sent on.
+        if (first(req.headers.host)!.trim().toLowerCase() !== new URL(door.origin).host) {
+          send(res, 302, { error: "open-at-localhost" }, { location: `${door.origin}${req.url}` });
+          return;
+        }
+        send(res, 200, file.body, { "content-type": file.type, ...PANEL_PAGE_HEADERS });
+        return;
+      }
       const url = new URL(req.url ?? "/", door.origin);
-      if (!ROUTES.has(`${req.method} ${url.pathname}`)) {
+      const contest = panel !== undefined && req.method === "POST" && url.pathname.startsWith(CONTEST_PATH);
+      if (!contest && !routes.has(`${req.method} ${url.pathname}`)) {
         send(res, 404, { error: "not-found" });
         return;
       }
@@ -300,6 +415,22 @@ export async function openOperatorDoor(opts: {
       }
       if (req.method === "POST" && contentLengthOverLimit(req)) {
         send(res, 413, { error: "payload-too-large" });
+        return;
+      }
+      // Panel only, and all it says to a caller who has not signed in.
+      if (url.pathname === "/healthz") {
+        send(res, 200, { ok: true });
+        return;
+      }
+      if (url.pathname === "/api/identity" && identityKey) {
+        const read = await readUnvouched(req, res);
+        if (!read) return;
+        const posted = read.value && typeof read.value === "object" && !Array.isArray(read.value) ? (read.value as Record<string, unknown>) : null;
+        if (!posted || Object.keys(posted).length !== 1 || !nonceHolds(posted.nonce)) {
+          send(res, 400, { error: "bad-nonce" });
+          return;
+        }
+        send(res, 200, { signature: signPanelIdentity(identityKey, posted.nonce, door.origin) });
         return;
       }
       // Before the operator check: the screen that takes a pairing code is this page.
@@ -334,7 +465,7 @@ export async function openOperatorDoor(opts: {
             pubKeyCredParams: COSE_ALGORITHMS.map((alg) => ({ type: "public-key" as const, alg })),
             authenticatorSelection: { userVerification: "required", residentKey: "preferred" },
             attestation: "none",
-            excludeCredentials: readCredentials(stateDir).map((row) => ({ id: row.id, type: "public-key" as const })),
+            excludeCredentials: readCredentials(stateDir, audience).map((row) => ({ id: row.id, type: "public-key" as const })),
             timeout: DOOR_CHALLENGE_TTL_MS,
           });
           return;
@@ -375,6 +506,7 @@ export async function openOperatorDoor(opts: {
           publicKey: enrolled.publicKeyCose,
           counter: enrolled.counter,
           sub: DEFAULT_OPERATOR_SUB,
+          ...(audience ? { for: audience } : {}),
         });
         send(res, 200, { enrolled: true, sub: DEFAULT_OPERATOR_SUB });
         return;
@@ -388,10 +520,15 @@ export async function openOperatorDoor(opts: {
       }
 
       if (url.pathname === "/api/signin/options") {
+        // Someone enrolled at the other listener has no passkey to offer here.
+        if (enrolledElsewhereOnly(stateDir, audience)) {
+          send(res, 403, { error: "no-operator" });
+          return;
+        }
         send(res, 200, {
           challenge: mintChallenge(signinKey),
           rpId: door.rpID,
-          allowCredentials: readCredentials(stateDir).map((row) => ({ id: row.id, type: "public-key" as const })),
+          allowCredentials: readCredentials(stateDir, audience).map((row) => ({ id: row.id, type: "public-key" as const })),
           userVerification: "required",
           timeout: DOOR_CHALLENGE_TTL_MS,
         });
@@ -404,7 +541,7 @@ export async function openOperatorDoor(opts: {
         const assertion = asAssertion((read.value as { assertion?: unknown } | undefined)?.assertion);
         const challenge = assertion ? challengeInClientData(assertion.response.clientDataJSON) : null;
         const expiresAtMs = challenge ? challengeExpiry(signinKey, challenge) : null;
-        const stored = assertion ? findCredential(stateDir, assertion.id) : null;
+        const stored = assertion ? findCredential(stateDir, assertion.id, audience) : null;
         if (!assertion || !challenge || expiresAtMs === null || !stored) {
           send(res, 403, { error: "signin-refused" });
           return;
@@ -426,10 +563,21 @@ export async function openOperatorDoor(opts: {
           return;
         }
         const token = randomBytes(32).toString("base64url");
-        const session: Session = { sub: stored.sub, credentialId: stored.id, expiresAtMs: now() + DOOR_SESSION_TTL_MS };
+        const at = now();
+        const session: Session = {
+          sub: stored.sub,
+          credentialId: stored.id,
+          expiresAtMs: at + (panel ? PANEL_IDLE_MS : DOOR_SESSION_TTL_MS),
+          endsAtMs: at + (panel ? PANEL_SESSION_MS : DOOR_SESSION_TTL_MS),
+        };
         sessions.set(sessionKey(token), session);
         capped(sessions, MAX_SESSIONS);
-        send(res, 200, { token, sub: session.sub, expiresAtMs: session.expiresAtMs });
+        send(res, 200, {
+          token,
+          sub: session.sub,
+          expiresAtMs: session.expiresAtMs,
+          ...(panel ? { endsAtMs: session.endsAtMs } : {}),
+        });
         return;
       }
 
@@ -438,6 +586,101 @@ export async function openOperatorDoor(opts: {
       if (!session) {
         send(res, 401, { error: "unauthorized" });
         return;
+      }
+
+      const operatorRequest: OperatorRequest = {
+        req,
+        res,
+        url,
+        stateDir,
+        services,
+        subject: session.sub,
+        scopes,
+        refuseStale: async () => {
+          if (liveSession(token)) return false;
+          send(res, 401, { error: "unauthorized" });
+          return true;
+        },
+        env: rpEnv,
+        audience,
+        signed: true,
+      };
+
+      if (panel) {
+        // Being asked how long is left, or asked again by a page nobody is
+        // at, is not use. The page says which those are; what does not rest
+        // on its word is `endsAtMs`. Nor is an answer that did not go out
+        // whole, as when the caller hung up before it: that never finishes.
+        if (url.pathname !== "/api/session" && first(req.headers["x-verax-poll"]) !== "1") {
+          res.once("finish", () => {
+            if (res.statusCode < 400 && !operatorRequest.signatureRefused) keepAlive(token);
+          });
+        }
+        if (url.pathname === "/api/session") {
+          send(res, 200, {
+            sub: session.sub,
+            expiresAtMs: session.expiresAtMs,
+            endsAtMs: session.endsAtMs,
+            scopes: [...scopes],
+          });
+          return;
+        }
+        const auditRequest: AuditRequest = { res, url, stateDir, inventoryFile: panel.inventoryFile, services };
+        if (url.pathname === "/api/health") {
+          await handleHealth(auditRequest, panel.downstream, panel.setup());
+          return;
+        }
+        if (url.pathname === "/api/inventory") {
+          handleInventory(auditRequest);
+          return;
+        }
+        if (url.pathname === "/api/ledger") {
+          await handleLedger(auditRequest);
+          return;
+        }
+        if (url.pathname === "/api/agents") {
+          await handleAgents(auditRequest);
+          return;
+        }
+        if (contest) {
+          await handleContest(auditRequest);
+          return;
+        }
+        if (url.pathname === "/api/report") {
+          if (!scopes.has("verax:audit")) {
+            send(res, 403, { error: "scope-missing" });
+            return;
+          }
+          const asked = reportAsked(url.searchParams);
+          if (typeof asked === "string") {
+            send(res, 400, { error: asked });
+            return;
+          }
+          // It may take minutes, so asking for it is use, and not only having it.
+          if (first(req.headers["x-verax-poll"]) !== "1") keepAlive(token);
+          const over = new AbortController();
+          res.once("close", () => over.abort());
+          const watch = setInterval(() => {
+            if (!liveSession(token)) over.abort();
+          }, REPORT_SESSION_MS);
+          const made = await panel.reports.run({ stateDir, ...asked }, over.signal).finally(() => clearInterval(watch));
+          if (res.destroyed || (await operatorRequest.refuseStale())) return;
+          if (!made.ok) {
+            if (made.why === "busy" || made.why === "closing") send(res, 503, { error: made.why }, { "retry-after": "5" });
+            else if (made.why === "too-slow") send(res, 503, { error: "report-too-slow" });
+            else send(res, 500, { error: "report-failed" });
+            return;
+          }
+          const { from, to, format } = asked;
+          if (format === "json") send(res, 200, made.body);
+          else {
+            send(res, 200, made.body, {
+              "content-type": "text/html; charset=utf-8",
+              "content-disposition": `attachment; filename="verax-report-${from}-to-${to}.html"`,
+            });
+          }
+          return;
+        }
       }
 
       if (url.pathname === "/api/signout") {
@@ -455,44 +698,31 @@ export async function openOperatorDoor(opts: {
         const at = now();
         // A row edited on disk is not listed: what the phone shows is what
         // the signed defer names, and that is what an approval sends.
-        const isBound = await boundOnDisk(stateDir);
-        const read = loadApprovalLinesFromDir(stateDir);
+        const heldBy = await heldOnDisk(stateDir);
+        const read = loadApprovalLinesFromDir(stateDir, services.ledger);
         const waiting = read.rows
-          .filter((row) => row.status === "pending" && row.expiresAtMs > at && isBound(row))
-          .map((row) => {
+          .filter((row) => stillWaits(row, at))
+          .flatMap((row) => {
+            const held = heldBy(row);
+            if (held === null) return [];
             const spend = heldSpend(row);
-            return {
+            return [{
               ref: row.ref,
               requestHash: row.requestHash,
               tool: row.subject,
               args: approvalDispatchArgs(row),
               agent: row.brain,
-              rule: row.ruleText,
+              rule: held.ruleText,
               ...(row.createdAtMs !== undefined ? { createdAtMs: row.createdAtMs } : {}),
               expiresAtMs: row.expiresAtMs,
               // The payee and the amount as `verax approve` prints them at the machine.
               ...(spend ? { spend } : {}),
-            };
+            }];
           });
         send(res, 200, { waiting, ...(read.unread > 0 ? { unreadLines: read.unread } : {}) });
         return;
       }
 
-      const operatorRequest: OperatorRequest = {
-        req,
-        res,
-        url,
-        stateDir,
-        services,
-        subject: session.sub,
-        scopes: SESSION_SCOPES,
-        refuseStale: async () => {
-          if (liveSession(token)) return false;
-          send(res, 401, { error: "unauthorized" });
-          return true;
-        },
-        env: rpEnv,
-      };
       if (url.pathname === "/api/approve/challenge") {
         await handleApproveChallenge(operatorRequest);
         return;
@@ -511,16 +741,12 @@ export async function openOperatorDoor(opts: {
         send(res, 400, { error: "bad-request" });
         return;
       }
-      const message = err instanceof Error ? err.message : "";
-      if (
-        message.startsWith("ledger-line-repeated-member:") ||
-        message.startsWith("approvals-line-repeated-member:") ||
-        message.startsWith("inputs-line-repeated-member:")
-      ) {
-        send(res, 409, { error: message });
+      const named = auditFault(err);
+      if (named) {
+        send(res, named.status, { error: named.error });
         return;
       }
-      process.stderr.write(`verax-door: ${terminalText(message || "fault")}\n`);
+      process.stderr.write(`verax-door: ${terminalText((err instanceof Error ? err.message : "") || "fault")}\n`);
       send(res, 500, { error: "fault" });
     }
     })());
@@ -538,5 +764,20 @@ export async function openOperatorDoor(opts: {
     server.once("error", reject);
     server.listen(door.bindPort, door.bindHost, () => resolve());
   });
+  if (door.bothLoopbacks) {
+    try {
+      if (!(await shareIpv6Loopback(server, opts.ipv6Listener))) {
+        process.stderr.write("verax-door: this host has no IPv6 loopback; the door holds 127.0.0.1 only\n");
+      }
+    } catch (err) {
+      // Someone else holds [::1] on this port. A door on 127.0.0.1 alone would
+      // leave a browser that prefers [::1] on their page.
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+      throw err;
+    }
+  }
   return server;
 }

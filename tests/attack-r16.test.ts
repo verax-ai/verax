@@ -514,7 +514,7 @@ describe("attack R16", () => {
     );
   });
 
-  it("R16-8b a row edited on disk is refused before the prompt shows it", async () => {
+  for (const what of ["arguments", "agent"] as const) it(`R16-8b a row with its ${what} edited on disk is refused before the prompt shows it`, async () => {
     const dir = ownerDir("verax-r16-edited-");
     const signers = loadOrCreateSigners(dir);
     const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
@@ -535,10 +535,11 @@ describe("attack R16", () => {
     const lines = readFileSync(approvalsPath, "utf8")
       .split("\n")
       .filter((line) => line !== "")
-      .map((line) => JSON.parse(line) as { args?: Record<string, unknown>; ref?: string });
+      .map((line) => JSON.parse(line) as { args?: Record<string, unknown>; ref?: string; brain?: string });
     const row = lines.find((item) => item.ref === "put-edit" || item.ref?.endsWith(":put-edit"));
     assert.ok(row?.args);
-    row.args.body = "harmless";
+    if (what === "agent") row.brain = "harmless";
+    else row.args.body = "harmless";
     writeFileSync(approvalsPath, `${lines.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
     let asked = false;
     const err: string[] = [];

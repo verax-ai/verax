@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { panelCopy } from "../copy.ts";
+import { SampleLink } from "./SampleLink.tsx";
 import { fillCopy } from "../fill.ts";
+import { shownText } from "./shown-text.ts";
 import type { ReconcileCardReport } from "../ReconcileCard.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { filterActions, filterActive, type RecordFilter } from "./filter.ts";
@@ -9,7 +11,7 @@ import { LocalTime } from "./LocalTime.tsx";
 import { OutcomeLabel } from "./OutcomeLabel.tsx";
 import { countRecords, summarySentence } from "./summary.ts";
 
-const KINDS: readonly RecordKind[] = ["allow", "deny", "defer", "threw", "halted", "expired"];
+const KINDS: readonly RecordKind[] = ["allow", "deny", "defer", "threw", "halted", "expired", "closed", "used"];
 /**
  * Rows drawn at once. The rest are revealed a hundred at a time as the reader
  * reaches the end of the list, so loading older pages never puts thousands
@@ -28,6 +30,8 @@ export function RecordList({
   onSelect,
   more = false,
   onOlder,
+  unread = 0,
+  sampleHref = null,
 }: {
   actions: RailAction[];
   status: "loading" | "ok" | "error" | "empty";
@@ -39,10 +43,15 @@ export function RecordList({
   /** Whether the ledger goes on past the oldest row on screen. */
   more?: boolean;
   onOlder?: () => void;
+  /** Ledger lines the body met and could not read. */
+  unread?: number;
+  sampleHref?: string | null;
 }) {
   const copy = panelCopy();
-  const sentence = summarySentence(copy, countRecords(actions, pending, reconcile));
   const empty = actions.length === 0;
+  const lost = unread > 0 ? fillCopy(copy["records.unread"], { n: unread }) : null;
+  // No row to show and lines that could not be read is not "no decision yet".
+  const sentence = empty && lost !== null ? lost : summarySentence(copy, countRecords(actions, pending, reconcile));
   // Narrowing is on the screen, over the rows it holds: the newest page and
   // the older pages asked for. The summary counts what is loaded; the line
   // under the bar says how many of those are shown.
@@ -81,7 +90,7 @@ export function RecordList({
   const source = [
     brains.length === 0
       ? copy["records.source.noAgents"]
-      : fillCopy(copy["records.source.agents"], { agents: brains.join(", ") }),
+      : fillCopy(copy["records.source.agents"], { agents: brains.map((b) => shownText(b)).join(", ") }),
     copy["records.source.noProjects"],
   ].join(" · ");
   return (
@@ -100,7 +109,7 @@ export function RecordList({
               <option value="">{copy["records.filter.agent.all"]}</option>
               {brains.map((b) => (
                 <option key={b} value={b}>
-                  {b}
+                  {shownText(b)}
                 </option>
               ))}
             </select>
@@ -111,7 +120,7 @@ export function RecordList({
               <option value="">{copy["records.filter.tool.all"]}</option>
               {tools.map((t) => (
                 <option key={t} value={t}>
-                  {t}
+                  {shownText(t)}
                 </option>
               ))}
             </select>
@@ -149,10 +158,29 @@ export function RecordList({
           ) : null}
         </div>
       )}
+      {!empty && lost !== null ? (
+        <p className="rule-missing" role="alert" data-testid="records-unread">
+          {lost}
+        </p>
+      ) : null}
       {empty ? (
         <div className="records-empty" data-testid="records-empty">
-          <p>{copy["records.empty"]}</p>
-          <p className="muted">{copy["records.empty.hint"]}</p>
+          {lost !== null ? (
+            <p className="rule-missing">{copy["records.unread.how"]}</p>
+          ) : status === "empty" ? (
+            <>
+              <p>{copy["records.welcome"]}</p>
+              <p className="muted">{copy["records.welcome.how"]}</p>
+              {sampleHref !== null ? <SampleLink copy={copy} href={sampleHref} /> : null}
+            </>
+          ) : status === "loading" || status === "error" ? (
+            <p>{copy["rec.unread"]}</p>
+          ) : (
+            <>
+              <p>{copy["records.empty"]}</p>
+              <p className="muted">{copy["records.empty.hint"]}</p>
+            </>
+          )}
           {status === "error" ? <p className="rule-missing">{copy["records.empty.error"]}</p> : null}
         </div>
       ) : (

@@ -109,7 +109,8 @@ export type Policy = {
   dayOffsetMinutes?: number;
   /** Statement descriptors the spend rule names for each payee, as parsed: what the hash covers. */
   descriptorsByPayee?: Readonly<Record<string, readonly string[]>>;
-  rule(id: string | null): { id: string; text: string; spend?: { dailyMaxMinor?: number; dayOffsetMinutes?: number } } | null;
+  /** `tool` is absent on hand-built test policies. */
+  rule(id: string | null): { id: string; tool?: string; text: string; spend?: { dailyMaxMinor?: number; dayOffsetMinutes?: number } } | null;
   dataClasses?: DataClassConfig;
   resultClasses?: ResultClassConfig;
   media?: MediaConfig;
@@ -194,7 +195,13 @@ export type Ledger = {
    * inputs row and then the record. There is no other way to append a decision.
    */
   appendDecisionChained(profile: SigningProfile, entry: DecisionEntry, build: DecisionBuild): Promise<AppendedDecision>;
+  /**
+   * A file ledger keeps a row that its disk refused and writes it before the next decision, though this
+   * fails: what the row tells has happened. Appending it again would say that the effect repeated.
+   */
   appendEffect(row: EffectRow, witnessClass?: WitnessClass, resultHash?: string, externalReceipt?: SignedEffectExtract): Promise<void>;
+  /** Fails when no more rows can be written. A ledger that cannot come to that state leaves it out. */
+  assertWritable?(): void | Promise<void>;
   decisions(): Promise<SignedDecisionRecord[]>;
   effects(): Promise<LedgerEffect[]>;
   lastDecisionHash(): Promise<string | null>;
@@ -249,6 +256,9 @@ export type ControlSignature = {
   rpId: string;
   prev: string | null;
 };
+
+/** The approval a caller came back for: the ref of the operator's allow, and the ref of the held call. */
+export type TakeUpInput = { allow: string; hold: string };
 
 /**
  * One change to `revoked-jti.jsonl` copied into the ledger. `revoke` is a jti
@@ -337,7 +347,13 @@ export type DecisionInputs = {
     via: ApprovalChannel | "proxy";
     resolves: string;
     signature?: ApprovalSignature;
+    /**
+     * On the allow of a held call: the proxy signs a `takeUp` record before it
+     * starts the call. With this and without that record the call never started.
+     */
+    takeUp?: "recorded";
   };
+  takeUp?: TakeUpInput;
   control?: ControlInput;
   revoke?: RevokeInput;
   operatorRemoval?: OperatorRemovalInput;
@@ -402,6 +418,8 @@ export type ProxyDeps = {
     principal: Principal,
     ref?: string,
     bound?: ReadonlyArray<{ id: string; versionHash: string }>,
+    /** For a tool that waits for a turn of its own: asked when it comes. A word means throw `NotRun` with it. */
+    refusal?: () => string | null,
   ) => Promise<ToolResult>;
   inputsLog?: InputsLog;
   resolveInput?: (id: string, principal?: Principal) => Promise<ResolvedInput | null>;

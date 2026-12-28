@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { readJsonlTail, seekOffsetByTimestamp } from "../src/jsonl-tail.ts";
+import { readJsonlTail, readLedgerTailLines, seekOffsetByTimestamp } from "../src/jsonl-tail.ts";
 
 type Row = { i: number; pad?: string; text?: string; ts?: number };
 
@@ -145,5 +145,23 @@ describe("seekOffsetByTimestamp", () => {
       tail.map((r) => r.i),
       Array.from({ length: 10 }, (_, k) => 2490 + k),
     );
+  });
+
+  it("readLedgerTailLines passes over half a row at the end, and over nothing else", async () => {
+    const path = join(dir(), "half.jsonl");
+    const rows = '{"i":0}\n{"i":1}\n';
+    // Any chunk size, so that the newline before the half row falls on every side of a chunk.
+    for (const chunkBytes of [1, 2, 7, 8, 9, 64]) {
+      const read = async (text: string) => {
+        writeFileSync(path, text, "utf8");
+        return (await readLedgerTailLines<Row>(path, () => "take", { chunkBytes })).rows.map((row) => row.i);
+      };
+      assert.deepEqual(await read(`${rows}{"i":`), [0, 1]);
+      assert.deepEqual(await read(`${rows}{"i":2}`), [0, 1, 2]);
+      assert.deepEqual(await read('{"i":'), []);
+      await assert.rejects(read(`${rows}{"i":\n`), SyntaxError);
+      await assert.rejects(read(`${rows}{"i":\n{"i":2}\n`), SyntaxError);
+      await assert.rejects(read(`${rows}{"i":\n{"i":`), SyntaxError);
+    }
   });
 });

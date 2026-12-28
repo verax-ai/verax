@@ -5,6 +5,7 @@ export const REVIEWED_POLICY: Readonly<Record<string, string>> = {
   "approval-expired-deny": "operator-approval",
   "approval-model-refusal": "operator-approval",
   "approval-allow": "operator-approval",
+  "approval-taken-up": "operator-approval",
   "halt-resume-control": "halt-resume-control-sync",
   "revoke-control": "revoke-jti-sync",
   "taint-clear-decision": "session-taint-clear",
@@ -27,6 +28,7 @@ export const REVIEWED_POLICY: Readonly<Record<string, string>> = {
   "init-local-agent-jwt": "init-local-issuer",
   "demo-agent-jwt": "demo-issuer",
   "pq-mldsa-self-test": "crypto-runtime-probe",
+  "panel-identity": "panel-identity",
 };
 
 export const NA_VERIFIER_REASONS: Readonly<Record<string, string>> = {

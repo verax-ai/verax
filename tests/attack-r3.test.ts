@@ -3,13 +3,14 @@
 // the assertion fails. A fix should turn that assertion green without weakening it.
 
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { EX_CONFIG } from "../packages/body/src/config.ts";
-import { installedBoundaryChecks, planInstall, runInstall, type ExecResult } from "../packages/body/src/install.ts";
+import { installedBoundaryChecks, planInstall, type ExecResult } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 
 const winEnv = {
   ProgramFiles: "C:\\Program Files",
@@ -89,9 +90,7 @@ describe("attack R3", () => {
       if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       const line = argv.join(" ");
       if (line.includes("reparsepoint")) return { status: 1, stdout: "", stderr: "not a reparse" };
-      if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) {
-        return { status: 1, stdout: "", stderr: "The user name could not be found." };
-      }
+      if (line.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
       const attacker = `O:${ATTACKER_SID}G:${ATTACKER_SID}D:(A;OICI;FA;;;${ATTACKER_SID})(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`;
       const paths = sddlBatchPaths(stdin);
       if (paths) {
@@ -138,9 +137,7 @@ describe("attack R3", () => {
       if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       const line = argv.join(" ");
       if (line.includes("reparsepoint")) return { status: 1, stdout: "", stderr: "not a reparse" };
-      if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) {
-        return { status: 1, stdout: "", stderr: "The user name could not be found." };
-      }
+      if (line.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
       // The agent token folder is named by the invoking SID (R14-8).
       if (/whoami\.exe$/i.test(argv[0] ?? "") && argv.includes("/user")) {
         return { status: 0, stdout: "desk\\operator S-1-5-21-1001\n", stderr: "" };
@@ -241,7 +238,7 @@ describe("attack R3", () => {
     assert.equal(plan.ok, false);
     if (plan.ok) return;
     assert.equal(plan.code, EX_CONFIG);
-    assert.match(plan.message, /verax already exists and was not created by verax install/);
+    assert.match(plan.message, /verax already exists, and no record of verax install matches it/);
   });
 
   it("W1 the root lock is the first op and the empty npmrc files are exclusive", () => {
@@ -257,7 +254,7 @@ describe("attack R3", () => {
     assert.equal(npmrc.exclusive, true);
   });
 
-  it("W1 a raced child in a fresh root is refused and removed", { skip: process.platform !== "win32" && "creates real Windows paths" }, async () => {
+  it("W1 a raced child in a fresh root is refused, left alone, and refused by the next install", { skip: process.platform !== "win32" && "creates real Windows paths" }, async () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-w1-race-")));
     const data = join(root, "data");
     const verax = join(data, "Verax");
@@ -269,26 +266,30 @@ describe("attack R3", () => {
         return { status: 0, stdout: "", stderr: "" };
       }
       if (argv.join(" ").includes("reparsepoint")) return { status: 1, stdout: "", stderr: "" };
-      if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) return { status: 1, stdout: "", stderr: "not found" };
+      if (argv.join(" ").includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
       if (/whoami/i.test(argv[0] ?? "")) return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
       const paths = sddlBatchPaths(stdin);
       if (paths) return { status: 0, stdout: sddlJson(paths, () => adminAcl), stderr: "" };
       return { status: 0, stdout: adminAcl, stderr: "" };
     };
+    const install = (): Promise<number> => runInstall(["install", "--port", "8801"], {
+      platform: "win32",
+      env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
+      windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
+      elevated: () => true,
+      codeProbe: () => false,
+      layout: { execPath: winOpts.execPath, bodyVersion: winOpts.bodyVersion, npmCli: winOpts.npmCli },
+      exec,
+      io: { stdout: { write: () => undefined }, stderr: { write: (s: string) => err.push(s) } },
+    });
     try {
-      const code = await runInstall(["install", "--port", "8801"], {
-        platform: "win32",
-        env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
-        windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
-        elevated: () => true,
-        codeProbe: () => false,
-        layout: { execPath: winOpts.execPath, bodyVersion: winOpts.bodyVersion, npmCli: winOpts.npmCli },
-        exec,
-        io: { stdout: { write: () => undefined }, stderr: { write: (s: string) => err.push(s) } },
-      });
-      assert.equal(code, EX_CONFIG);
-      assert.match(err.join(""), /keys/);
-      assert.equal(existsSync(verax), false);
+      assert.equal(await install(), EX_CONFIG);
+      assert.match(err.join(""), /keys appeared in /);
+      // Whoever made it still owns it. An administrator who deletes it with all below it may be led out of the root.
+      assert.deepEqual(readdirSync(verax), ["keys"]);
+      err.length = 0;
+      assert.equal(await install(), EX_CONFIG);
+      assert.match(err.join(""), /Verax was not created by verax install/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

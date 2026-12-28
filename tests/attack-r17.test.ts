@@ -195,8 +195,10 @@ describe("attack R17", () => {
       { elevated: () => false, stateProbe: () => true, env },
     );
     assert.equal(openErr.join("").includes("elevated approve only opens the installed state directory"), false);
-    assert.match(openErr.join(""), /approve-unknown-ref/);
-    assert.equal(open, 78);
+    // Nothing here was ever signed: no key is made for the planted row.
+    assert.match(openErr.join(""), /approve-failed:record-key-missing/);
+    assert.equal(open, 1);
+    assert.equal(existsSync(join(dir, "keys")), false);
   });
 
   it("R17-5 the install section names an always-elevated account", () => {

@@ -748,15 +748,60 @@ describe("HTTP downstream credential", () => {
     assert.deepEqual(warnings, ["verax-body: local: downstream-http-credential-required:local"]);
   });
 
-  caseIt("the probe protocol version equals the SDK version", async () => {
-    const seen: string[] = [];
-    const url = await childWhereProbe((_req, res, msg) => {
-      seen.push(String(msg.params?.protocolVersion ?? ""));
-      res.writeHead(401, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "unauthorized" }));
+  /** A child that wants the credential, but for the methods in `open`. */
+  async function childOpenFor(open: Record<string, (res: ServerResponse, id: unknown) => void>): Promise<{ url: string; without: string[]; versions: unknown[] }> {
+    const without: string[] = [];
+    const versions: unknown[] = [];
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const msg = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { id?: unknown; method?: string; params?: { name?: string; protocolVersion?: string } };
+      const method = String(msg.method ?? req.method);
+      if (req.headers.authorization !== `Bearer ${SECRET}`) {
+        versions.push(msg.params?.protocolVersion ?? req.headers["mcp-protocol-version"]);
+        without.push(method === "tools/call" ? `${method} ${msg.params?.name}` : method);
+        const answer = open[method];
+        if (answer) return answer(res, msg.id);
+        return void res.writeHead(401).end();
+      }
+      if (method.startsWith("notifications/") || req.method !== "POST") return void res.writeHead(202).end();
+      const result =
+        method === "tools/list"
+          ? { tools: [{ name: "lookup", description: "looks up", inputSchema: { type: "object", properties: {} } }] }
+          : { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "child", version: "0" } };
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
     });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    return { url: `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`, without, versions };
+  }
+  const says = (body: object) => (res: ServerResponse, id: unknown) =>
+    void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, ...body }));
+  const NO_SUCH_TOOL = "tools/call verax-credential-probe-no-such-tool";
+
+  for (const [title, open, finding] of [
+    ["answers a tools/call", { "tools/call": says({ result: { content: [], isError: true } }) }, REASON],
+    ["answers a tools/list", { "tools/list": says({ result: { tools: [] } }) }, REASON],
+    ["names the tool unknown", { "tools/call": says({ error: { code: -32602, message: "Unknown tool" } }) }, UNDECIDED],
+    ["wants a session for a tools/call", { "tools/call": (res: ServerResponse) => void res.writeHead(400).end() }, UNDECIDED],
+  ] as const) {
+    caseIt(`a child that refuses the initialize and ${title} without the credential is refused`, async () => {
+      const { url, without } = await childOpenFor(open);
+      const doc = { prefix: "kb", url, headers: credentialHeaders };
+      await assert.rejects(attach(doc), new RegExp(finding));
+      assert.deepEqual([...without].sort(), ["initialize", NO_SUCH_TOOL, "tools/list"]);
+      const line = (await doctor(writeDoc(temp(), doc))).find((check) => check.id === finding);
+      assert.equal(line?.level, "fail");
+      assert.match(line?.detail ?? "", /a tools\/call for a tool that does not exist/);
+      await attach({ ...doc, unauthenticated: "acknowledged" });
+    });
+  }
+
+  caseIt("a child that refuses every method is attached, and the probe calls no tool it could have", async () => {
+    const { url, without, versions } = await childOpenFor({});
     await attach({ prefix: "kb", url, headers: credentialHeaders });
-    assert.deepEqual(seen, [LATEST_PROTOCOL_VERSION]);
+    assert.deepEqual([...without].sort(), ["initialize", NO_SUCH_TOOL, "tools/list"]);
+    assert.deepEqual(versions, Array(3).fill(LATEST_PROTOCOL_VERSION), "the version the real connection sends");
   });
 
   caseIt("attach refuses when the child returns 401 only for an initialize that differs from the SDK", async () => {

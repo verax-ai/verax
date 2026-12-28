@@ -9,6 +9,7 @@ import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedul
 import { listPieceFiles, operatorRemovalMark, readLedgerLines, readLines, unreadLinesSegment } from "@verax-ai/proxy";
 import type { ApprovalSignature, LedgerMoment } from "@verax-ai/proxy";
 
+import type { Audience } from "./operator-audience.ts";
 import {
   credentialsPath,
   findCredential,
@@ -90,8 +91,12 @@ export async function gateApprovalSignature(opts: {
   ref: string;
   requestHash: string;
   deferRecordHash: string;
+  /** Whose passkeys may answer. Unnamed, the ones that are not the panel's. */
+  audience?: Audience;
+  /** The listener takes no unsigned approval, whatever the credentials file says by now. */
+  signed?: boolean;
 }): Promise<ApprovalGate> {
-  if (!hasRegisteredOperator(opts.stateDir)) return { ok: true };
+  if (!opts.signed && !hasRegisteredOperator(opts.stateDir)) return { ok: true };
   const rp = readRpConfig(opts.env);
   if (!rp.ok) return { ok: false, status: 503, error: "passkey-closed", reason: rp.reason };
   if (opts.assertion === undefined || opts.assertion === null) {
@@ -99,7 +104,7 @@ export async function gateApprovalSignature(opts: {
   }
   const assertion = asAssertion(opts.assertion);
   if (!assertion) return { ok: false, status: 403, error: "approve-signature-invalid" };
-  const stored = findCredential(opts.stateDir, assertion.id);
+  const stored = findCredential(opts.stateDir, assertion.id, opts.audience);
   if (!stored) return { ok: false, status: 403, error: "unknown-credential" };
   const expectedChallenge = approvalChallenge({
     ref: opts.ref,

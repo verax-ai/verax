@@ -231,6 +231,28 @@ describe("attack R22", () => {
     }
   });
 
+  it("R22-2 a copy with as many lines as its source that say something else fails evidence-copy", () => {
+    const right = { decisions: '{"n":1}\n{"n":2}\n', effects: '{"e":1}\n{"e":2}\n' };
+    for (const [what, copied] of [
+      ["decision", { copyDecisions: '{"n":1}\n{"n":3}\n', copyEffects: right.effects }],
+      ["decision", { copyDecisions: '{"n":2}\n{"n":1}\n', copyEffects: right.effects }],
+      ["effect", { copyDecisions: right.decisions, copyEffects: '{"e":1}\n{"e":1}\n' }],
+    ] as const) {
+      const dir = ownerDir("verax-r22-other-");
+      try {
+        writeLegacy(dir, { ...right, ...copied });
+        const copy = evidenceCopy(dir);
+        assert.equal(copy?.level, "fail", JSON.stringify(copy));
+        assert.match(copy?.detail ?? "", new RegExp(`piece legacy has as many ${what} lines as its source, and they do not say the same`));
+        // Empty lines say nothing.
+        writeLegacy(dir, { ...right, copyDecisions: right.decisions.replace("\n", "\n\n\n"), copyEffects: right.effects });
+        assert.equal(evidenceCopy(dir)?.level, "ok");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
   it("R22-2 a decisions copy longer than its source fails evidence-copy", () => {
     const dir = ownerDir("verax-r22-short-dec-");
     try {

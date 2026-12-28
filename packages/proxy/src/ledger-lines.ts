@@ -27,6 +27,21 @@ export function ledgerLineVerdict(line: string): LedgerLineVerdict {
   return jsonDuplicateMemberName(line) === null ? "use" : "leave-out";
 }
 
+/**
+ * The token id a line of `revoked-jti.jsonl` takes back. Null when the line names none: it does not
+ * parse, repeats a member name, or has no `jti` with a text in it. Such a line was meant to name a
+ * token, so everyone who reads the file refuses every token while it is there.
+ */
+export function revokedIdOf(line: string): string | null {
+  if (ledgerLineVerdict(line) === "leave-out") return null;
+  try {
+    const row = JSON.parse(line) as { jti?: unknown } | null;
+    return typeof row?.jti === "string" && row.jti !== "" ? row.jti : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 1-based line of the first repeated member name, or null. A blank line is not a line. */
 export function repeatedMemberLine(text: string): number | null {
   const lines = text.split("\n");
@@ -64,6 +79,31 @@ export function splitLedgerLines(text: string): LedgerLines {
     else lines.push(line);
   }
   return { lines, unread: unreadAt.length, unreadAt };
+}
+
+/**
+ * The text without a last line that was never finished. The writer ends every
+ * row, so half a row at the end holds no call, and the rows before it are read.
+ */
+export function finishedLines(text: string): string {
+  const end = text.lastIndexOf("\n") + 1;
+  if (end === text.length) return text;
+  try {
+    JSON.parse(text.slice(end));
+    return text;
+  } catch {
+    return text.slice(0, end);
+  }
+}
+
+/** The whole file, or no text when it is not there. */
+export function readFileIfThere(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw err;
+  }
 }
 
 /**

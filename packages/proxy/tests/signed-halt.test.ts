@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -456,6 +457,51 @@ describe("signed halt: a halt that lands during a sync", () => {
       );
       const subjects = (await ledger.decisions()).map((row) => row.claims.subject);
       assert.deepEqual(subjects, ["verax.halt"]);
+    } finally {
+      ledger.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("T11b a history that changes behind every read is read again, and nobody's halt is lost", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-signed-halt-t11b-"));
+    const { ledger, proxy } = await openProxy(dir);
+    const halt = (by: string) => () => {
+      writeFileSync(join(dir, "halted"), "", "utf8");
+      writeHistory(dir, historyLine("halt", 1000, by));
+    };
+    const resume = (by: string) => () => {
+      rmSync(join(dir, "halted"));
+      writeHistory(dir, historyLine("resume", 1000, by));
+    };
+    const events = [halt("op-1"), resume("op-2"), halt("op-3")];
+    const real = fs.readFileSync;
+    Object.assign(fs, {
+      readFileSync: (at: string, ...rest: unknown[]) => {
+        try {
+          return (real as (...all: unknown[]) => unknown)(at, ...rest);
+        } finally {
+          if (String(at).endsWith("halt-history.jsonl")) events.shift()?.();
+        }
+      },
+    });
+    syncBuiltinESMExports();
+    try {
+      await proxy.syncControlRecords();
+      assert.equal(events.length, 0);
+      await proxy.syncControlRecords();
+    } finally {
+      Object.assign(fs, { readFileSync: real });
+      syncBuiltinESMExports();
+    }
+    try {
+      const said = (await ledger.decisions()).map((row) => {
+        const control = inputsFor(dir, row.claims.ref ?? "").control;
+        return `${control?.action} ${control?.by} ${control?.line}`;
+      });
+      assert.deepEqual(said, ["halt op-1 0", "resume op-2 1", "halt unknown -1", "halt op-3 2"]);
+      const verified = await verifyLedger(dir);
+      assert.equal(verified.ok, true, JSON.stringify(verified.problems));
     } finally {
       ledger.close();
       rmSync(dir, { recursive: true, force: true });

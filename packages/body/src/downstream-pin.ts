@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { canonical } from "@cedulon/core";
-import { DISPLAY_ESCAPE_CLASS, sha256Canonical } from "@verax-ai/proxy";
+import { DISPLAY_ESCAPE_CLASS, makeDirs, sha256Canonical } from "@verax-ai/proxy";
+import { writeNamed } from "./atomic-write.ts";
 import { defaultElevated } from "./install.ts";
 import { listDownstreamOnce, parseDownstreamDocument, type DownstreamSpec } from "./downstream.ts";
 import {
@@ -317,21 +318,12 @@ function writeManifest(docDir: string, manifest: unknown): { ok: true; digest: s
   // that runs the body read a manifest an operator account wrote. chmod
   // follows the create because the process umask would otherwise clear
   // the other-read and other-execute bits.
-  mkdirSync(folder, { recursive: true, mode: 0o755 });
+  makeDirs(folder, 0o755);
   chmodSync(folder, 0o755);
   try {
-    writeFileSync(dest, bytes, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    if (!writeNamed(dest, Buffer.from(bytes), 0o644)) return { ok: false, reason: `downstream-manifest-conflict:${digest}` };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return { ok: false, reason: errorText(err) };
-    let existing: Buffer;
-    try {
-      existing = readFileSync(dest);
-    } catch (readErr) {
-      return { ok: false, reason: errorText(readErr) };
-    }
-    if (!existing.equals(Buffer.from(bytes, "utf8"))) {
-      return { ok: false, reason: `downstream-manifest-conflict:${digest}` };
-    }
+    return { ok: false, reason: errorText(err) };
   }
   chmodSync(dest, 0o644);
   return { ok: true, digest };

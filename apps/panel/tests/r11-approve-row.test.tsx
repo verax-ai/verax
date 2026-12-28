@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Observatory } from "../src/observatory/Observatory.tsx";
 import { panelCopy } from "../src/copy.ts";
 import type { PendingApproval } from "../src/rail/types.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 afterEach(() => {
   cleanup();
@@ -12,6 +12,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
 });
 
 function row(ref: string, requestHash: string): PendingApproval {
@@ -24,6 +25,9 @@ function row(ref: string, requestHash: string): PendingApproval {
     amount: 1000,
     currency: "TRY",
     payee: "example-payee",
+    bound: true,
+    principalBound: true,
+    args: { amountMinor: 1000, currency: "TRY", payee: "example-payee" },
     expiresAtMs: 9_999_999_999_999,
     status: "pending",
     brain: "sample-brain",
@@ -71,7 +75,7 @@ describe("R11-2 approval confirmation stays on its row", () => {
     const view = render(
       <Observatory actions={[]} status="ok" demo={false} pending={[rowA]} canApprove onApprove={onApprove} />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     fireEvent.click(screen.getByRole("button", { name: panelCopy()["approve.button"] }));
     expect(screen.getByTestId("approve-confirm")).toBeTruthy();
 

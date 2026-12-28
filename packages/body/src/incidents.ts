@@ -1,19 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, randomBytes, randomUUID, sign, verify } from "node:crypto";
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeSync,
-} from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
 import {
   hasAlarmDelivery,
@@ -22,9 +9,10 @@ import {
   writeAlarmOutbox,
   type AlarmEnvelope,
 } from "./alarm-outbox.ts";
-import { haltBody, isHaltSwitchFile, readHalt } from "./halt.ts";
+import { writeFileAtomic } from "./atomic-write.ts";
+import { haltBody, readHalt, type HaltState } from "./halt.ts";
 import { assertRecordKeyTrust, resolveKeysDir } from "./keys.ts";
-import { markHistoryUnavailable, type IntegrityReason } from "./memory-store.ts";
+import type { IntegrityReason } from "./memory-store.ts";
 
 export const INCIDENT_BY = "verax:memory-integrity";
 export const INCIDENT_RECORD = "incident.json";
@@ -169,44 +157,8 @@ function oneLine(err: unknown): string {
   return text.replace(/[\r\n]+/g, " ").slice(0, 300);
 }
 
-function isUnsupportedDirFsync(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === "EPERM" || code === "EISDIR" || code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
-}
-
-function fsyncDir(dir: string): void {
-  try {
-    const fd = openSync(dir, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-function writeJsonDurable(path: string, value: unknown): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fsyncDir(dir);
-  const tmp = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(value)}\n`, 0, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, path);
-  try {
-    chmodSync(path, 0o600);
-  } catch {
-    // Windows may refuse chmod; the file is already written.
-  }
-  fsyncDir(dir);
+function writeJson(path: string, value: unknown): void {
+  writeFileAtomic(path, `${JSON.stringify(value)}\n`);
 }
 
 function incidentEventPath(stateDir: string, eventId: string): string {
@@ -296,7 +248,7 @@ function migrateLegacyIncident(stateDir: string): void {
       process.stderr.write("verax: incident: legacy migrate target is not a file\n");
       return;
     }
-    writeJsonDurable(dest, legacy);
+    writeJson(dest, legacy);
   } catch (err) {
     process.stderr.write(`verax: incident: ${oneLine(err)}\n`);
   }
@@ -335,7 +287,7 @@ function listIncidentRecords(stateDir: string): StoredIncident[] {
 }
 
 function writeIncidentRecord(stateDir: string, record: StoredIncident): void {
-  writeJsonDurable(incidentEventPath(stateDir, record.eventId), record);
+  writeJson(incidentEventPath(stateDir, record.eventId), record);
   try {
     const legacyPath = legacyIncidentPath(stateDir);
     const existing = readIncidentFromPath(legacyPath);
@@ -343,7 +295,7 @@ function writeIncidentRecord(stateDir: string, record: StoredIncident): void {
       process.stderr.write("verax: incident: legacy record retained\n");
       return;
     }
-    writeJsonDurable(legacyPath, record);
+    writeJson(legacyPath, record);
   } catch (err) {
     process.stderr.write(`verax: incident: ${oneLine(err)}\n`);
   }
@@ -454,9 +406,8 @@ function safeHasAlarmDelivery(stateDir: string, eventId: string): boolean {
   }
 }
 
-function readHistoryIdentity(stateDir: string): StoredIncident | null {
-  const halt = readHalt(stateDir);
-  if (!halt.halted || halt.since?.via !== "integrity" || typeof halt.since.eventId !== "string") return null;
+function historyIdentity(halt: HaltState): StoredIncident | null {
+  if (halt.since?.via !== "integrity" || typeof halt.since.eventId !== "string") return null;
   if (!isAlarmEventId(halt.since.eventId)) {
     process.stderr.write("verax: incident: history eventId rejected\n");
     return null;
@@ -478,10 +429,9 @@ function recordForEvent(stateDir: string, eventId: string): StoredIncident | nul
   return listIncidentRecords(stateDir).find((row) => row.eventId === eventId) ?? null;
 }
 
-function readIntegrityIdentity(stateDir: string): StoredIncident | null {
-  const halt = readHalt(stateDir);
+function readIntegrityIdentity(stateDir: string, halt: HaltState): StoredIncident | null {
   if (!halt.halted) return null;
-  const history = readHistoryIdentity(stateDir);
+  const history = historyIdentity(halt);
   if (history) {
     const record = recordForEvent(stateDir, history.eventId);
     if (record) return record;
@@ -585,11 +535,11 @@ function finishAllClosedPending(opts: {
 }
 
 /** Resume: same verify/re-sign path; pending marker is atomic or resume does not finish. */
-export function closeIncidentsOnResume(stateDir: string, keysDir?: string | null): void {
+export function closeIncidentsOnResume(stateDir: string, halt: HaltState, keysDir?: string | null): void {
   migrateLegacyIncident(stateDir);
   const keys = tryLoadRecordKeys(stateDir, keysDir);
   const records = listIncidentRecords(stateDir);
-  const history = readHistoryIdentity(stateDir);
+  const history = historyIdentity(halt);
   if (history && !records.some((row) => row.eventId === history.eventId)) records.push(history);
   for (const stored of records) {
     if (safeHasAlarmDelivery(stateDir, stored.eventId)) {
@@ -635,7 +585,8 @@ export function raiseMemoryIntegrityIncident(opts: {
   let already = false;
 
   try {
-    already = isHaltSwitchFile(opts.stateDir);
+    const halt = readHalt(opts.stateDir);
+    already = halt.halted;
     eventId = allocateIncidentEventId({
       observedAt,
       triggerCode,
@@ -646,7 +597,7 @@ export function raiseMemoryIntegrityIncident(opts: {
     const leftoverOpen = !already
       ? (listIncidentRecords(opts.stateDir).find((row) => !row.closedPendingDelivery) ?? null)
       : null;
-    identity = already ? readIntegrityIdentity(opts.stateDir) : leftoverOpen;
+    identity = already ? readIntegrityIdentity(opts.stateDir, halt) : leftoverOpen;
     if (already && !identity) {
       abort = true;
       return null;
@@ -679,9 +630,6 @@ export function raiseMemoryIntegrityIncident(opts: {
         });
       } catch (err) {
         process.stderr.write(`verax: halt: ${oneLine(err)}\n`);
-        if (!isHaltSwitchFile(opts.stateDir)) {
-          markHistoryUnavailable(opts.stateDir);
-        }
       }
     }
   }
@@ -722,7 +670,8 @@ export function completeMemoryIntegrityIncident(opts: {
 }): AlarmEnvelope | null {
   migrateLegacyIncident(opts.stateDir);
   const pending = finishAllClosedPending(opts);
-  if (!isHaltSwitchFile(opts.stateDir)) {
+  const halt = readHalt(opts.stateDir);
+  if (!halt.halted) {
     const leftover = listIncidentRecords(opts.stateDir).find((row) => !row.closedPendingDelivery);
     if (leftover) {
       return raiseMemoryIntegrityIncident({
@@ -733,7 +682,7 @@ export function completeMemoryIntegrityIncident(opts: {
     }
     return pending;
   }
-  const existing = readIntegrityIdentity(opts.stateDir);
+  const existing = readIntegrityIdentity(opts.stateDir, halt);
   return (
     raiseMemoryIntegrityIncident({
       ...opts,

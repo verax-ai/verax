@@ -20,8 +20,8 @@ jobs:
   windows:
     runs-on: windows-latest
     # Every elevated command first checks who can change its code (one PowerShell), and
-    # this job runs many of them; 15 minutes no longer covered it.
-    timeout-minutes: 30
+    # this job runs many of them, two upgrades among them.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -412,6 +412,18 @@ jobs:
             Write-Host $_.Exception.ToString()
           }
           exit 0
+      - name: upgrade over a kept state, from this pull request and from 0.13.1
+        shell: pwsh
+        run: |
+          foreach ($from in @('pr', '0.13.1')) {
+            node --experimental-strip-types tests/e2e/service-upgrade.ts $env:VERAX_TARBALLS $from
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::upgrade from $from exit $LASTEXITCODE"; exit $LASTEXITCODE }
+          }
+      - name: panel of the installed service; the normal window is the function with an opener and a terminal given to it
+        shell: pwsh
+        run: |
+          node --experimental-strip-types tests/e2e/service-panel.ts $env:VERAX_TARBALLS
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::service panel exit $LASTEXITCODE"; exit $LASTEXITCODE }
       - name: second run refuses a state dir the probe user pre-created
         id: planted-dir
         shell: pwsh
@@ -602,7 +614,7 @@ jobs:
 
   linux:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -734,6 +746,15 @@ jobs:
           sudo -E env "PATH=$PATH" /opt/verax-cli/bin/verax install --from-tarballs "$VERAX_TARBALLS" --port 8801
           curl -fsS http://127.0.0.1:8801/healthz >/dev/null
           sudo -E env "PATH=$PATH" /opt/verax-cli/bin/verax uninstall
+      - name: upgrade over a kept state, from this pull request and from 0.13.1
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" pr
+          node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" 0.13.1
+      - name: panel of the installed service, and verax panel under a virtual terminal
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types tests/e2e/service-panel.ts "$VERAX_TARBALLS"
       - name: uninstall
         if: always()
         run: sudo -E env "PATH=$PATH" /opt/verax-cli/bin/verax uninstall || true
@@ -786,7 +807,7 @@ jobs:
   macos:
     if: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'release/') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -931,6 +952,17 @@ jobs:
           set -e
           test "$code" = "78"
           printf '%s\n' "$log" | grep -q "was not created by verax install"
+      - name: upgrade over a kept state, from this pull request and from 0.13.1
+        run: |
+          set -euo pipefail
+          # The refusal above left the directory it made.
+          sudo rm -rf "/Library/Application Support/Verax" /Library/Verax
+          node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" pr
+          node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" 0.13.1
+      - name: panel of the installed service, and verax panel under a virtual terminal
+        run: |
+          set -euo pipefail
+          node --experimental-strip-types tests/e2e/service-panel.ts "$VERAX_TARBALLS"
       - name: uninstall
         if: always()
         run: |

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createPublicKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotoc
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema, LATEST_PROTOCOL_VERSION, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Principal, ToolCall, ToolResult } from "@verax-ai/proxy";
+import { topCounter } from "./wide.ts";
 
 export type DownstreamToolFn = (
   call: ToolCall,
@@ -107,10 +109,67 @@ const MAX_TOOL_BYTES = 64 * 1024;
  * the list the per-tool bounds are then applied to.
  */
 const MAX_CHILD_MESSAGE_BYTES = 10 * 1024 * 1024;
+/** The names at the top of one message, or of all the messages of a list. MCP has six for a message. */
+const MAX_TOP_NAMES = 1_000;
 const MESSAGE_TOO_LARGE = "downstream-message-too-large";
+/** What a timer holds. Node fires a longer one at once, so no child could attach under it. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /** Set when a child sent a message over the bound. The child is then detached. */
 type Overflow = { hit: boolean; detach: () => void };
+
+/** A request to a child, for as long as its answer is not read to its end. */
+type Connection = { close: () => void };
+
+/**
+ * One tool call to a child, or the request for its tool list. An attempt to take its broken event
+ * stream up again runs in the call's context, so it is known without asking the child, which
+ * chooses its event ids.
+ */
+type ChildCall = { over: boolean; resumed: number; open: Set<Connection> };
+const childCall = new AsyncLocalStorage<ChildCall>();
+
+/** Whether what is being sent is a message nothing waits for: a cancellation, or the answer to what the child asks. */
+const sentAside = new AsyncLocalStorage<boolean>();
+
+/**
+ * How many connections to one child may stay open whose call is over. A child may still use one, for
+ * instance to answer another call on it, so none is closed for its age. But a child that never
+ * finishes would gather them, one for every call, so past this many the oldest is closed.
+ */
+const MAX_LEFT_OPEN = 64;
+/** How often the stream of a call that is over is taken up again. A child can break it at once, every time. */
+const MAX_LATE_RESUMES = 16;
+/**
+ * How many messages nothing waits for may wait for one child to take them. Past this many no more
+ * are sent. Closing the oldest for the newest would not do here: a child asks as fast as it likes,
+ * and every message is a new connection.
+ */
+const MAX_UNTAKEN = 64;
+
+function leaveOpen(left: Set<Connection>, connection: Connection): void {
+  left.add(connection);
+  if (left.size <= MAX_LEFT_OPEN) return;
+  const [oldest] = left;
+  oldest!.close();
+}
+
+async function asChildCall<T>(left: Set<Connection>, send: () => Promise<T>): Promise<T> {
+  const call: ChildCall = { over: false, resumed: 0, open: new Set() };
+  try {
+    return await childCall.run(call, send);
+  } finally {
+    call.over = true;
+    for (const connection of call.open) leaveOpen(left, connection);
+  }
+}
+
+let turn: Promise<void> = Promise.resolve();
+/** The next turn of the event loop that no other piece of a child's answer has. */
+function nextTurn(): Promise<void> {
+  turn = turn.then(() => new Promise((done) => void setImmediate(done)));
+  return turn;
+}
 
 function tripOverflow(overflow: Overflow): void {
   if (overflow.hit) return;
@@ -264,7 +323,7 @@ export function parseDownstreamJson(raw: string, bodyPublicKeyPems: readonly str
     spec.env = env;
   }
   if (rec.timeoutMs !== undefined) {
-    if (typeof rec.timeoutMs !== "number" || !Number.isInteger(rec.timeoutMs) || rec.timeoutMs <= 0) {
+    if (typeof rec.timeoutMs !== "number" || !Number.isInteger(rec.timeoutMs) || rec.timeoutMs <= 0 || rec.timeoutMs > MAX_TIMEOUT_MS) {
       throw new Error("downstream-timeout-invalid");
     }
     spec.timeoutMs = rec.timeoutMs;
@@ -437,7 +496,7 @@ export function downstreamHasCredential(spec: DownstreamSpec): boolean {
   return Object.values(spec.headers).some((value) => value.trim() !== "");
 }
 
-/** What the headerless initialize came back as. Only 401 and 403 are `refused`. */
+/** What the headerless requests came back as. `refused` is a 401 or a 403 to every one of them. */
 export type HttpProbeOutcome = "answered" | "refused" | "undecided";
 
 /**
@@ -455,7 +514,7 @@ export function httpCredentialFinding(
   const prefix = spec.prefix;
   const required = `downstream-http-credential-required:${prefix}`;
   const notSeen =
-    `child ${prefix} was not seen to refuse an initialize sent with no credential. ` +
+    `child ${prefix} was not seen to refuse ${PROBE_REQUESTS} sent with no credential. ` +
     "An agent that can reach it can call it with no decision record.";
   if (!downstreamHasCredential(spec)) {
     return {
@@ -468,8 +527,9 @@ export function httpCredentialFinding(
     return {
       id: `downstream-http-credential-undecided:${prefix}`,
       detail:
-        `child ${prefix}: the probe could not decide whether an initialize sent with no credential was refused. ` +
-        "An agent that can reach it can call it with no decision record.",
+        `child ${prefix}: the probe could not decide whether ${PROBE_REQUESTS} sent with no credential were each refused. ` +
+        "An agent that can reach it can call it with no decision record. " +
+        "Let it, or the proxy before it, answer 401 or 403 to every request without the credential.",
     };
   }
   return null;
@@ -528,6 +588,10 @@ function httpDownstreamInitializeMessage(): {
     id: PROBE_ID,
   };
 }
+
+/** No server has this tool: the probe asks whether a call is let in, and must not run one. */
+const PROBE_TOOL = "verax-credential-probe-no-such-tool";
+const PROBE_REQUESTS = "an initialize, a tools/list and a tools/call for a tool that does not exist";
 
 type ProbeBodyCall = "answered" | "rpc-error" | "no-decision";
 type ProbeClass = "answered" | "rpc-error" | "ignore";
@@ -648,7 +712,9 @@ async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
 
 /**
  * One `initialize`, the same one `httpDownstreamClient` sends, and none of
- * the operator's headers. When the answer carries `Mcp-Session-Id`, one
+ * the operator's headers. A child may guard that one method and no other, so
+ * after a refusal a `tools/list` and a `tools/call` go out the same way, and
+ * each has to be refused too. When an answer carries `Mcp-Session-Id`, one
  * `DELETE` for that session, again with none of those headers. A JSON-RPC
  * result means the child is reachable with no credential. A 2xx the probe
  * cannot read counts the same way. Only 401 and 403 are a refusal. Every
@@ -658,8 +724,24 @@ async function readProbe(res: Response, max: number): Promise<ProbeBodyCall> {
  */
 export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpProbeOutcome> {
   if (spec.url === undefined) return "refused";
-  const url = spec.url;
-  const timeoutMs = spec.timeoutMs ?? 10_000;
+  const { url, timeoutMs = 10_000 } = spec;
+  const first = await probeRequest(url, timeoutMs, httpDownstreamInitializeMessage());
+  if (first !== "refused") return first;
+  const later = await Promise.all(
+    [
+      { method: "tools/list", params: {}, jsonrpc: "2.0", id: PROBE_ID },
+      { method: "tools/call", params: { name: PROBE_TOOL, arguments: {} }, jsonrpc: "2.0", id: PROBE_ID },
+    ].map((message) => probeRequest(url, timeoutMs, message, { "mcp-protocol-version": LATEST_PROTOCOL_VERSION })),
+  );
+  return later.find((outcome) => outcome === "answered") ?? later.find((outcome) => outcome === "undecided") ?? "refused";
+}
+
+async function probeRequest(
+  url: string,
+  timeoutMs: number,
+  message: object,
+  headers: Record<string, string> = {},
+): Promise<HttpProbeOutcome> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -669,8 +751,9 @@ export async function probeHttpDownstream(spec: DownstreamSpec): Promise<HttpPro
       headers: {
         accept: HTTP_DOWNSTREAM_ACCEPT,
         "content-type": HTTP_DOWNSTREAM_CONTENT_TYPE,
+        ...headers,
       },
-      body: JSON.stringify(httpDownstreamInitializeMessage()),
+      body: JSON.stringify(message),
     });
   } catch {
     return "undecided";
@@ -723,10 +806,18 @@ async function deleteProbeSession(url: string, sessionId: string, timeoutMs: num
   }
 }
 
-function httpTransport(spec: DownstreamSpec, overflow: Overflow): StreamableHTTPClientTransport {
+/** Requests are waited for, and so is the `initialized` that attaches the child. */
+class ChildHttpTransport extends StreamableHTTPClientTransport {
+  override send(...given: Parameters<StreamableHTTPClientTransport["send"]>): Promise<void> {
+    const aside = [given[0]].flat().every((message) => !("method" in message) || message.method === "notifications/cancelled");
+    return sentAside.run(aside, () => super.send(...given));
+  }
+}
+
+function httpTransport(spec: DownstreamSpec, overflow: Overflow, left: Set<Connection>): StreamableHTTPClientTransport {
   if (spec.url === undefined) throw new Error("downstream-url-invalid");
-  return new StreamableHTTPClientTransport(new URL(spec.url), {
-    fetch: boundedFetch(overflow),
+  return new ChildHttpTransport(new URL(spec.url), {
+    fetch: boundedFetch(overflow, left),
     requestInit: {
       // The child's address is the operator's document, not a place the
       // child may name. Following a redirect would rewrite that document
@@ -744,49 +835,95 @@ function httpTransport(spec: DownstreamSpec, overflow: Overflow): StreamableHTTP
  * A JSON answer is one message. On an event stream each event is one, and an
  * empty line ends it; a stream that ends its lines with a bare CR is counted
  * as a single message.
+ *
+ * It also bounds the connections no call waits for. A call that ran out of time is answered by the
+ * client, which leaves its request open and takes a broken event stream up again.
  */
-function boundedFetch(overflow: Overflow): (url: string | URL, init?: RequestInit) => Promise<Response> {
+function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string | URL, init?: RequestInit) => Promise<Response> {
+  const untaken = new Set<Connection>();
   return async (url, init) => {
-    const res = await fetch(url, init);
-    if (res.body === null) return res;
+    const call = childCall.getStore();
+    const aside = init?.method === "POST" && sentAside.getStore() === true;
+    // 202 is how a server takes a message.
+    if (aside && untaken.size >= MAX_UNTAKEN) return new Response(null, { status: 202 });
+    // 405 is how a server without such a stream answers, and the client then leaves it.
+    if (call?.over && init?.method === "GET" && (call.resumed += 1) > MAX_LATE_RESUMES) return new Response(null, { status: 405 });
+    const ending = new AbortController();
+    const transport = init?.signal;
+    const done = (): void => {
+      transport?.removeEventListener("abort", close);
+      untaken.delete(connection);
+      call?.open.delete(connection);
+      left.delete(connection);
+    };
+    const close = (): void => {
+      done();
+      ending.abort();
+    };
+    const connection: Connection = { close };
+    transport?.addEventListener("abort", close);
+    if (aside) untaken.add(connection);
+    else if (call?.over) leaveOpen(left, connection);
+    // Outside a call this is what attaches the child, or the stream the body listens on. That one stays as long as the child is attached.
+    else call?.open.add(connection);
+    if (transport?.aborted) close();
+    let res: Response;
+    try {
+      res = await fetch(url, { ...init, signal: ending.signal });
+    } catch (err) {
+      done();
+      throw err;
+    }
+    if (res.body === null) {
+      done();
+      return res;
+    }
     // Events only where every version of the client reads events: a success
     // whose media type is exactly this. An error answer is read whole as text,
     // and so is a JSON answer whose parameters merely mention the name; an
     // empty line inside either must not restart the count.
     const mediaType = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
     const events = res.ok && mediaType === "text/event-stream";
+    // The client reads what it is given for a GET as events, whatever its media type is.
+    const read = events || init?.method === "GET";
+    const wideTop = res.ok ? topCounter(MAX_TOP_NAMES, read) : () => false;
     let count = 0;
     let lineEmpty = true;
-    const counted = res.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          if (!events) {
-            count += chunk.byteLength;
-          } else {
-            let at = 0;
-            while (at < chunk.byteLength && count <= MAX_CHILD_MESSAGE_BYTES) {
-              const newline = chunk.indexOf(0x0a, at);
-              const end = newline === -1 ? chunk.byteLength : newline;
-              const length = end - at;
-              if (length > 1 || (length === 1 && chunk[at] !== 0x0d)) lineEmpty = false;
-              count += length;
-              if (newline === -1) break;
-              count += 1;
-              if (lineEmpty) count = 0;
-              lineEmpty = true;
-              at = newline + 1;
-            }
+    let first = true;
+    const counted = new TransformStream<Uint8Array, Uint8Array>({
+      async transform(chunk, controller) {
+        // The client goes through all that a piece holds in one go.
+        if (!first) await nextTurn();
+        first = false;
+        if (!events) {
+          count += chunk.byteLength;
+        } else {
+          let at = 0;
+          while (at < chunk.byteLength && count <= MAX_CHILD_MESSAGE_BYTES) {
+            const newline = chunk.indexOf(0x0a, at);
+            const end = newline === -1 ? chunk.byteLength : newline;
+            const length = end - at;
+            if (length > 1 || (length === 1 && chunk[at] !== 0x0d)) lineEmpty = false;
+            count += length;
+            if (newline === -1) break;
+            count += 1;
+            if (lineEmpty) count = 0;
+            lineEmpty = true;
+            at = newline + 1;
           }
-          if (count > MAX_CHILD_MESSAGE_BYTES) {
-            tripOverflow(overflow);
-            controller.error(new Error(MESSAGE_TOO_LARGE));
-            return;
-          }
-          controller.enqueue(chunk);
-        },
-      }),
-    );
-    return new Response(counted, { status: res.status, statusText: res.statusText, headers: res.headers });
+        }
+        if (count > MAX_CHILD_MESSAGE_BYTES || wideTop(chunk)) {
+          tripOverflow(overflow);
+          controller.error(new Error(MESSAGE_TOO_LARGE));
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    });
+    // Settles when the answer was read to its end, broke, or is not read any further. It hears the signal itself: in
+    // Node 22 a request may no longer hear its own once the headers are there (undici issue 4627).
+    void res.body.pipeTo(counted.writable, { signal: ending.signal }).then(done, done);
+    return new Response(counted.readable, { status: res.status, statusText: res.statusText, headers: res.headers });
   };
 }
 
@@ -1037,7 +1174,8 @@ export async function listDownstreamOnce(
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
   const stderrChunks: Buffer[] = [];
-  const transport = spec.url !== undefined ? httpTransport(spec, overflow) : stdioTransport(spec, stderrChunks);
+  const left = new Set<Connection>();
+  const transport = spec.url !== undefined ? httpTransport(spec, overflow, left) : stdioTransport(spec, stderrChunks);
   const client = new Client({ name: "verax-downstream-pin", version: "0.0.0" });
   overflow.detach = () => void transport.close().catch(() => undefined);
   // On stdio the client's read buffer enforces the bound and closes the child.
@@ -1048,7 +1186,7 @@ export async function listDownstreamOnce(
   const stderrNow = () => Buffer.concat(stderrChunks).toString("utf8");
   try {
     await connectWithDeadline(client, transport, timeoutMs, spec.prefix);
-    const listed = await requestToolList(client, timeoutMs);
+    const listed = await asChildCall(left, () => requestToolList(client, timeoutMs));
     return { tools: snapshotRecord(acceptedTools(spec, listed.tools)), stderr: stderrNow() };
   } catch (err) {
     const stderr = stderrNow();
@@ -1086,7 +1224,8 @@ export async function openDownstream(
   }
   const timeoutMs = spec.timeoutMs ?? 10_000;
   const overflow: Overflow = { hit: false, detach: () => undefined };
-  const transport = spec.url !== undefined ? httpTransport(spec, overflow) : stdioTransport(spec);
+  const left = new Set<Connection>();
+  const transport = spec.url !== undefined ? httpTransport(spec, overflow, left) : stdioTransport(spec);
   const client = httpDownstreamClient();
   // Closing the transport ends every call still waiting on this child at once,
   // an event stream included, instead of at its timeout.
@@ -1100,7 +1239,7 @@ export async function openDownstream(
   let listed: Awaited<ReturnType<Client["listTools"]>>;
   try {
     await connectWithDeadline(client, transport, timeoutMs, spec.prefix);
-    listed = await requestToolList(client, timeoutMs);
+    listed = await asChildCall(left, () => requestToolList(client, timeoutMs));
   } catch (err) {
     await shut(client, transport);
     if (overflow.hit) throw new Error(`${MESSAGE_TOO_LARGE}:${spec.prefix}`);
@@ -1139,7 +1278,7 @@ export async function openDownstream(
         try {
           // Mutation check: stub this call and the allow test expecting
           // "pong":true from the child goes red.
-          raw = await client.request(
+          raw = await asChildCall(left, () => client.request(
             { method: "tools/call",
               params: { name: childName, arguments: call.arguments,
                 ...(spec.effectKeyPem ? { _meta: { "io.cedulon/decision": { ref, deciderId: "verax-proxy", prefix: spec.prefix } } } : {}),
@@ -1147,7 +1286,7 @@ export async function openDownstream(
             },
             CallToolResultSchema,
             { timeout: timeoutMs },
-          );
+          ));
         } catch (err) {
           throw new DownstreamCallError(spec.prefix, childName, overflow.hit ? new Error(MESSAGE_TOO_LARGE) : err);
         }
@@ -1160,7 +1299,11 @@ export async function openDownstream(
           const reason = thirdPartyReceiptRejection(receipt, spec.effectKeyPem, ref, name,
             sha256Canonical(effectDescriptor(name, call.arguments)));
           if (reason) process.stderr.write(`verax-body: third-party receipt rejected: ${terminalText(reason)}\n`);
-          else result.effectReceipt = receipt as SignedEffectExtract;
+          else {
+            // The rest of what came is nobody's signed word, and can be made so that no ledger can write the row.
+            const { body, signature } = receipt as SignedEffectExtract;
+            result.effectReceipt = { body, signature: Buffer.from(signature, "base64").toString("base64"), publicKeyPem: spec.effectKeyPem };
+          }
         }
         return result;
       },

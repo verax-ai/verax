@@ -1,5 +1,5 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, type Stats } from "node:fs";
 import { get } from "node:http";
 import { createConnection, createServer, type Server } from "node:net";
 import { basename, dirname, join, parse, resolve } from "node:path";
@@ -25,7 +25,7 @@ import {
   type InstallPlatform,
 } from "./install.ts";
 import { hasRegisteredOperator } from "./operator-credentials.ts";
-import { lockHolderAlive } from "@verax-ai/proxy";
+import { lockHolderAlive, makeDirs, terminalText } from "@verax-ai/proxy";
 import { readLockFile } from "./unlock.ts";
 
 // With VERAX_DESKTOP_TRACE=1 each startup step writes one stderr line with the
@@ -491,6 +491,16 @@ export function superviseDesktopChildren(
 
 export function desktopChildExitedLine(name: DesktopChildName): string {
   return `desktop-child-exited:${name}\n`;
+}
+
+/** The last lines a child wrote, for the person who has to find out why it stopped. A token is not repeated. */
+export function desktopChildLastLines(name: DesktopSpawnName, output: string): string {
+  return output
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "")
+    .slice(-8)
+    .map((line) => `  ${name}: ${terminalText(line.replace(/eyJ[\w-]+(?:\.[\w-]*)*/g, "[token]")).slice(0, 300)}\n`)
+    .join("");
 }
 
 export type DesktopSpawnName = DesktopChildName | "browser";
@@ -989,7 +999,7 @@ function ensureDesktopDirectory(
     if ((existing.mode & 0o077) !== 0) chmodSync(dir, 0o700);
     return;
   }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeDirs(dir);
   // A missing intermediate directory another user created between the first check and mkdir is theirs now.
   let createdAcl: readonly string[] | "unreadable" | undefined;
   if (platform === "win32") {
@@ -1353,7 +1363,9 @@ export async function runDesktop(
     cwd: string,
     hideWindow = true,
   ): ChildProcess => (hooks?.spawn ? hooks.spawn(name, cmd, args, env, cwd) : spawnLogged(cmd, args, env, cwd, hideWindow));
+  const spoke = new Map<DesktopSpawnName, { own: { text: string }; closed: Promise<unknown> }>();
   const pipe = (name: DesktopSpawnName, child: ChildProcess, own: { text: string }) => {
+    spoke.set(name, { own, closed: new Promise((resolve) => child.once("close", resolve)) });
     const feed = (chunk: Buffer | string) => {
       const text = String(chunk);
       own.text = rememberChildOutput(own.text, text);
@@ -1402,9 +1414,16 @@ export async function runDesktop(
     stopAll();
     return true;
   };
-  const childFailed = (name: DesktopChildName): number => {
-    writeErr(desktopChildExitedLine(exited.name ?? name));
+  const childFailed = async (name: DesktopChildName): Promise<number> => {
+    const who = exited.name ?? name;
+    writeErr(desktopChildExitedLine(who));
     stopAll();
+    const said = spoke.get(who);
+    if (said) {
+      // The exit can be seen before the last of the output.
+      await Promise.race([said.closed, new Promise((resolve) => setTimeout(resolve, 500))]);
+      writeErr(desktopChildLastLines(who, said.own.text));
+    }
     return 1;
   };
 
@@ -1655,11 +1674,6 @@ export async function runDesktop(
       if (browser.exitCode !== null || browser.signalCode !== null) resolve();
       else browser.once("close", () => resolve());
     });
-    const childExit = async (name: DesktopChildName): Promise<number> => {
-      writeErr(desktopChildExitedLine(name));
-      stopAll();
-      return 1;
-    };
     const exitedEarly = await Promise.race([
       closed.then(() => ({ kind: "browser" as const })),
       childGone.then((name) => ({ kind: "child" as const, name })),
@@ -1667,7 +1681,7 @@ export async function runDesktop(
         setTimeout(() => resolve({ kind: "stay" }), 3_000);
       }),
     ]);
-    if (exitedEarly.kind === "child") return childExit(exitedEarly.name);
+    if (exitedEarly.kind === "child") return childFailed(exitedEarly.name);
     if (exitedEarly.kind === "browser") {
       writeErr("desktop-browser-exited-early\n");
       stopAll();
@@ -1677,7 +1691,7 @@ export async function runDesktop(
       closed.then(() => ({ kind: "browser" as const })),
       childGone.then((name) => ({ kind: "child" as const, name })),
     ]);
-    if (ended.kind === "child") return childExit(ended.name);
+    if (ended.kind === "child") return childFailed(ended.name);
     stopAll();
     return 0;
   } catch (err) {

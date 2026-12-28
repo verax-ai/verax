@@ -7,7 +7,7 @@ import { App } from "../src/App.tsx";
 import { panelCopy } from "../src/copy.ts";
 import { fillCopy } from "../src/fill.ts";
 import { rememberToken } from "../src/session.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 const oneDecision = {
   claims: {
@@ -61,6 +61,7 @@ afterEach(() => {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
   rememberToken("test-session");
 });
 
@@ -150,7 +151,7 @@ describe("passkey required before the ledger", () => {
   it("shows the passkey state when the agents read answers 403 scope-missing", async () => {
     installFetch((url) => {
       if (url.includes("/api/agents")) return denied("scope-missing");
-      if (url.includes("/api/ledger")) return okJson({ decisions: [oneDecision], effects: [] });
+      if (url.includes("/api/ledger")) return okJson({ decisions: [oneDecision], effects: [], readAtMs: Date.now(), approvals: [] });
       return openDoors(url) ?? new Response("{}", { status: 404 });
     });
     render(<App />);
@@ -162,7 +163,7 @@ describe("passkey required before the ledger", () => {
   it("shows the passkey state when the inventory read answers 403 scope-missing", async () => {
     installFetch((url) => {
       if (url.includes("/api/inventory")) return denied("scope-missing");
-      if (url.includes("/api/ledger")) return okJson({ decisions: [], effects: [] });
+      if (url.includes("/api/ledger")) return okJson({ decisions: [], effects: [], readAtMs: Date.now(), approvals: [] });
       return openDoors(url) ?? new Response("{}", { status: 404 });
     });
     render(<App />);
@@ -175,7 +176,7 @@ describe("passkey required before the ledger", () => {
   it("shows the passkey state when contest answers 403 scope-missing", async () => {
     installFetch((url) => {
       if (url.includes("/api/contest/")) return denied("scope-missing");
-      if (url.includes("/api/ledger")) return okJson({ decisions: [oneDecision], effects: [], policies: {} });
+      if (url.includes("/api/ledger")) return okJson({ decisions: [oneDecision], effects: [], readAtMs: Date.now(), approvals: [], policies: {} });
       return openDoors(url) ?? new Response("{}", { status: 404 });
     });
     render(<App />);

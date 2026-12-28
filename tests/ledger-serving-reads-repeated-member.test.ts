@@ -35,14 +35,16 @@ import {
   MemoryLedger,
   hasPrimaryEffect,
   lookupDecisionByRef,
-  lookupReauthByHash,
+  lookupByRequest,
 } from "../packages/proxy/src/ledger.ts";
 import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import type { Ledger, Principal } from "../packages/proxy/src/types.ts";
 import { FileLedger as DistFileLedger } from "@verax-ai/proxy";
+import { ledgerFs as distLedgerFs } from "../packages/proxy/dist/ledger.js";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policyFile = join(root, "packages", "proxy", "policy", "default.json");
@@ -240,6 +242,7 @@ async function withBody(
   file: string,
   fn: (port: number, issuer: Awaited<ReturnType<typeof startDevIssuer>>) => Promise<void>,
 ): Promise<void> {
+  giveKeys(stateDir);
   await withHeartbeat(async () => {
     const audience = "http://127.0.0.1/verax-b3b1";
     const issuer = await startDevIssuer(0, audience);
@@ -440,7 +443,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
     } as unknown as Ledger;
     await assert.rejects(() => lookupDecisionByRef(bare, "d1"), (err: unknown) => isName(err, thrown.message));
     await assert.rejects(
-      () => lookupReauthByHash(bare, "hash"),
+      () => lookupByRequest(bare, "spend-reauth-required", "hash"),
       (err: unknown) => isName(err, thrown.message),
     );
     await assert.rejects(
@@ -609,7 +612,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
     }
   });
 
-  it("an approved retry signs the effect, then the decision read stops and signs nothing more", async () => {
+  it("an approved retry signs that it was taken up and its effect, then the decision read stops and signs nothing more", async () => {
     const dir = tempDir("after");
     const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     let now = 1_000;
@@ -652,7 +655,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
         () => proxy.call({ name: putCall.name, arguments: { ...putCall.arguments, _ref: "hold-1" } }, sessionPrincipal),
         (err: unknown) => isName(err, nameOf("decisions.jsonl", line)),
       );
-      assert.equal(usedCount(dir).decisions, before.decisions);
+      assert.equal(usedCount(dir).decisions, before.decisions + 1);
       assert.equal(usedCount(dir).effects, before.effects + 1);
       assert.deepEqual(atThrow, usedCount(dir));
       const effect = JSON.parse(usedLines(join(dir, "effects.jsonl")).at(-1)!) as {
@@ -954,6 +957,39 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
     });
   });
 
+  it("/healthz is 503 once a line that did not reach the disk could not be taken out again", async () => {
+    const dir = tempDir("health-unsettled");
+    await withBody(dir, policyFile, async (port, issuer) => {
+      const brain = await issuer.sign({ scope: "verax:read verax:memory verax:audit" });
+      const call = (id: number) =>
+        postJson(port, "/mcp", brain, { jsonrpc: "2.0", id, method: "tools/call", params: { name: "memory.get", arguments: { id: "none" } } });
+      const health = async () => {
+        const res = await fetch(`http://127.0.0.1:${port}/healthz`, { headers: { authorization: `Bearer ${brain}` } });
+        const { ok, decisions, ledgerUnsettled, ledgerUnreadable } = (await res.json()) as Record<string, unknown>;
+        return [res.status, ok, decisions, ledgerUnsettled, ledgerUnreadable];
+      };
+      assert.equal((await call(1)).status, 200);
+      const [, , decisions] = await health();
+      assert.deepEqual(await health(), [200, true, decisions, undefined, undefined]);
+
+      const real = distLedgerFs.open;
+      distLedgerFs.open = (async (path: string, flags: string) => {
+        if (!String(path).endsWith("decisions.jsonl")) return real(path, flags);
+        if (flags === "r+") throw Object.assign(new Error("busy"), { code: "EBUSY" });
+        const fh = await real(path, flags);
+        if (flags === "a") fh.sync = () => Promise.reject(new Error("input/output error"));
+        return fh;
+      }) as typeof real;
+      const failed = await call(2);
+      distLedgerFs.open = real;
+      assert.ok(failed.status !== 200 || failed.json?.error !== undefined || toolIsError(failed.json), failed.text);
+      assert.deepEqual(await health(), [503, false, decisions, true, undefined]);
+      const refused = await call(3);
+      assert.ok(refused.status !== 200 || refused.json?.error !== undefined || toolIsError(refused.json), refused.text);
+      assert.deepEqual(await health(), [503, false, decisions, true, undefined]);
+    });
+  });
+
   it("verax explain leaves the line out and counts it", async () => {
     const dir = copyLedger("explain");
     const lines = usedLines(join(dir, "decisions.jsonl"));
@@ -1044,6 +1080,7 @@ describe("a serving ledger read stops on a repeated member", { concurrency: 1 },
     );
     const probe = new FileLedger(dir);
     probe.close();
+    giveKeys(dir);
     const line = appendPoison(join(dir, "pieces", "a", "decisions.jsonl"), "plain");
     const expected = nameOf("pieces/a/decisions.jsonl", line);
     let out = "";

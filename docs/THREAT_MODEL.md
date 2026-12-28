@@ -8,9 +8,10 @@ The MCP client is an untrusted program. It may send any tool name, any
 arguments, any replay, and any social prompt. A grant is a signed
 decision, not a mood. A refusal is recorded the same way. Prompt
 injection through tool results is not filtered by policy. Policy reads
-arguments in two places, `spend` (currency, cap per call, payee list,
-daily limit) and the recipient host of `message.send` (egress
-allow-list); otherwise it sees tool name and scopes only.
+arguments in four places: `spend` (currency, cap per call, payee list,
+daily limit), the recipient host of `message.send` (egress allow-list),
+the argument a rule's `amount` names, and all argument text where a rule
+has data classes. Otherwise it sees tool name and scopes only.
 
 ## a planted canary
 
@@ -41,13 +42,14 @@ read.
 
 ## session taint
 
-A result can steer the next call. Verax does not read the text of that
-result. It remembers that this token's session (the SHA-256 of the tenant
+A result can steer the next call. This rule goes by the tool's label, not by
+the text of that result (a policy with result classes looks through the text
+as well). It remembers that this token's session (the SHA-256 of the tenant
 key and the `jti`) received a result
 from a tool labelled `reads-untrusted`, and it holds a later egress call
-for an operator. The default labels are `message.read` as
+for an operator, or refuses it when the policy says so. The default labels are `message.read` as
 `reads-untrusted`, and `message.send` and `spend` as egress. An unlabelled
-downstream tool is treated as both. The record names the call that tainted
+downstream tool is treated as both unless the policy says otherwise. The record names the call that tainted
 the session. The operator clears it with `verax taint clear`; nothing the
 agent sends is a clear.
 
@@ -84,8 +86,9 @@ is spend an open code's five tries, so the operator asks for another, and
 keep the door's 32 sign-in slots busy, which delays a sign-in. Whoever
 terminates TLS in front of the door can read the summaries it serves.
 
-`verax install` puts the code and the state directory out of that shell's
-reach on Windows, Linux, and macOS. The body runs as the dedicated local
+An administrator's `verax install` puts the code and the state directory out
+of that shell's reach on Windows, Linux, and macOS; the setup in a user's own
+account does not. The body runs as the dedicated local
 user `verax-svc` on Windows, as the `verax` system user on Linux, or as
 the hidden `_verax` user on macOS. On Windows the agent token is
 `%ProgramData%\Verax\agent-token\<SID>\agent.token`, owned by
@@ -373,12 +376,13 @@ What this does not catch:
 - Cutting the newest lines off memory-commits.jsonl together with the objects
   they name, when the head is not outside state. Those ids then read as never
   written. The hardened profile catches it; see T2h.
-- Availability: one damaged commit line makes every memory read answer memory-integrity-history-unavailable until the chain is repaired. This is deliberate (fail closed).
+- Availability: one damaged commit line makes every memory read answer memory-integrity-history-unavailable until the chain is repaired. This is deliberate (fail closed). The one exception is a last line whose write was cut: when the signed head confirms every line before it, a start moves it to `memory-commits.jsonl.torn` and says so on stderr, because no put was ever answered for it. A stop between the two writes keeps the bytes in both files, and the next start may keep them twice. When the head names that line, or there is no head, memory stays closed. An older copy of the head put back together with a chain that was cut is the case of T9 above and of T2h, not this one.
 
 0.6.1 flat files `<id>.json` have no commit. `memory.get` answers
 `memory-integrity-unattested`. The operator command `verax memory reattest
-<stateDir>` (body stopped) writes each as revision 1, appends a commit,
-updates the signed head, and prints the ids. The body does not reattest on
+<stateDir>` (body stopped) writes each one it can read as revision 1, appends
+a commit, updates the signed head, prints the ids, and names on stderr the
+files it left out. The body does not reattest on
 start.
 
 ### Upgrading from 0.6.1

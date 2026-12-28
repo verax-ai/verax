@@ -150,7 +150,10 @@ describe("MUST-DP-9: the extract root and the guarantee", () => {
   it("T-A1: a same-org ledger with every key pinned is VERIFIED (conditional: ...), and ok and the exit code stay", async () => {
     const human = await cli(vectorArgs("valid-anchored"));
     assert.equal(human.code, 0, human.text);
-    assert.equal(human.text.split("\n").at(-1), "VERIFIED (conditional: extract-root-same-operator and 4 more)");
+    assert.equal(
+      human.text.split("\n").at(-1),
+      "VERIFIED (rollback not checked: the anchor service was not asked for a newer checkpoint; conditional: extract-root-same-operator and 4 more)",
+    );
     assert.match(
       human.text,
       /\nguarantee {5}conditional: extract-root-same-operator, extract-root-shares-decider-key, single-row-extracts-only, unstated-audit-scope, unstated-audit-window\n\nVERIFIED/,

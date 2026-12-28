@@ -40,6 +40,14 @@ export const INDEX_FORMAT_NAME = "index-format.json";
  */
 export const INDEX_FORMAT = 2;
 
+/**
+ * The stamps in one file of a piece, over all its rows: the least, the greatest,
+ * and the most any row is stamped before one that stands above it. Rows are in
+ * the order they were written; their stamps are the clock's, and two calls that
+ * end together, or a clock set back, put them out of that order.
+ */
+export type StampRange = { minMs: number; maxMs: number; backMs: number };
+
 export type LedgerPieceRow = {
   id: string;
   decisions: string;
@@ -52,6 +60,10 @@ export type LedgerPieceRow = {
   lastHash: string | null;
   closed: boolean;
   closedAtMs?: number;
+  /** Absent on a piece closed before 0.14.0. */
+  decisionStamps?: StampRange | undefined;
+  /** Absent as well on a piece with no effect. */
+  effectStamps?: StampRange | undefined;
 };
 
 export type LedgerManifest = {
@@ -403,7 +415,15 @@ function asPieceRow(raw: unknown): LedgerPieceRow | null {
     lastHash: typeof r.lastHash === "string" ? r.lastHash : null,
     closed: r.closed,
     ...(typeof r.closedAtMs === "number" ? { closedAtMs: r.closedAtMs } : {}),
+    ...(isStampRange(r.decisionStamps) ? { decisionStamps: { ...r.decisionStamps } } : {}),
+    ...(isStampRange(r.effectStamps) ? { effectStamps: { ...r.effectStamps } } : {}),
   };
+}
+
+function isStampRange(raw: unknown): raw is StampRange {
+  if (!raw || typeof raw !== "object") return false;
+  const { minMs, maxMs, backMs } = raw as Record<string, unknown>;
+  return Number.isFinite(minMs) && Number.isFinite(maxMs) && Number.isFinite(backMs) && (backMs as number) >= 0;
 }
 
 export function writeLedgerManifest(dir: string, manifest: LedgerManifest): void {
@@ -483,13 +503,47 @@ export function listPieceFiles(
   }));
 }
 
-export function pieceOverlaps(
-  piece: { firstMs: number | null; lastMs: number | null; n: number; closed: boolean },
-  fromMs: number,
-  toMs: number,
-): boolean {
-  if (piece.firstMs === null || piece.lastMs === null) return piece.n > 0 || !piece.closed;
-  return piece.lastMs >= fromMs && piece.firstMs < toMs;
+/** Of a file nothing is known of: every window reads the whole of it. */
+export const ANY_STAMPS: StampRange = { minMs: -Infinity, maxMs: Infinity, backMs: Infinity };
+
+/** The range with one more row at the end of the file. */
+export function withStamp(range: StampRange | undefined, ts: number): StampRange {
+  if (!Number.isFinite(ts)) return ANY_STAMPS;
+  if (range === undefined) return { minMs: ts, maxMs: ts, backMs: 0 };
+  return {
+    minMs: Math.min(range.minMs, ts),
+    maxMs: Math.max(range.maxMs, ts),
+    backMs: Math.max(range.backMs, range.maxMs - ts),
+  };
+}
+
+export function stampsOf(rows: readonly number[]): StampRange | undefined {
+  return rows.reduce<StampRange | undefined>(withStamp, undefined);
+}
+
+/**
+ * How far back the clock is taken to have gone in a piece closed before 0.14.0,
+ * which says only the stamps of its first and its last decision.
+ */
+export const WINDOW_SLACK_MS = 60_000;
+
+/** The stamps of a piece's decisions. */
+export function decisionStampsOf(piece: LedgerPieceRow): StampRange {
+  if (piece.decisionStamps) return piece.decisionStamps;
+  const { firstMs, lastMs } = piece;
+  // The last before the first: the clock was set back in it, and it does not say how far.
+  if (firstMs === null || lastMs === null || lastMs < firstMs) return ANY_STAMPS;
+  // A row between them can then be earlier than the first, or later than the last, by as much as the clock went back.
+  return { minMs: firstMs - WINDOW_SLACK_MS, maxMs: lastMs + WINDOW_SLACK_MS, backMs: WINDOW_SLACK_MS };
+}
+
+/** The stamps of a piece's effects. An effect can be written long after its decision, and into the next piece. */
+export function effectStampsOf(piece: LedgerPieceRow): StampRange {
+  return piece.effectStamps ?? { ...ANY_STAMPS, backMs: decisionStampsOf(piece).backMs };
+}
+
+export function overlaps(stamps: StampRange, fromMs: number, toMs: number): boolean {
+  return stamps.maxMs >= fromMs && stamps.minMs < toMs;
 }
 
 export function parseIndexText(text: string): LedgerIndexLine[] {

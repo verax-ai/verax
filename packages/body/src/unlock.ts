@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { lockBeatOf, lockState } from "@verax-ai/proxy";
+import { appendLine, lockBeatOf, lockState, terminalText } from "@verax-ai/proxy";
+import { invokedBy } from "./state-owner.ts";
 
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -14,7 +14,7 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-export type LockRecord = { pid: number; startedAt: number; port?: number; bootId?: string; token?: string; beatMs?: number };
+export type LockRecord = { pid: number; startedAt: number; port?: number; panelPort?: number; bootId?: string; token?: string; beatMs?: number };
 
 /** A lock from before the body recorded its port has no `port`. That is still a lock. */
 export function readLockFile(path: string): LockRecord | null {
@@ -23,14 +23,16 @@ export function readLockFile(path: string): LockRecord | null {
       pid?: unknown;
       startedAt?: unknown;
       port?: unknown;
+      panelPort?: unknown;
       bootId?: unknown;
       token?: unknown;
       beatMs?: unknown;
     };
     if (typeof raw.pid !== "number" || typeof raw.startedAt !== "number" || !Number.isFinite(raw.startedAt)) return null;
     const record: LockRecord = { pid: raw.pid, startedAt: raw.startedAt };
-    if (typeof raw.port === "number" && Number.isInteger(raw.port) && raw.port > 0 && raw.port < 65536) {
-      record.port = raw.port;
+    for (const name of ["port", "panelPort"] as const) {
+      const port = raw[name];
+      if (typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65536) record[name] = port;
     }
     if (typeof raw.bootId === "string" && raw.bootId !== "") record.bootId = raw.bootId;
     if (typeof raw.token === "string") record.token = raw.token;
@@ -42,23 +44,12 @@ export function readLockFile(path: string): LockRecord | null {
   }
 }
 
-function operatorName(): string {
-  try {
-    const name = userInfo().username;
-    return name.length > 0 ? name : "unknown";
-  } catch {
-    return "unknown";
-  }
-}
-
 function errnoCode(err: unknown): string {
   return (err as NodeJS.ErrnoException).code ?? "ERR";
 }
 
 function appendUnlockRow(stateDir: string, row: Record<string, unknown>): void {
-  appendFileSync(join(stateDir, "unlocks.jsonl"), `${JSON.stringify(row)}\n`, {
-    encoding: "utf8",
-  });
+  appendLine(join(stateDir, "unlocks.jsonl"), JSON.stringify(row), { mode: 0o666 });
 }
 
 function lockText(path: string): string | null {
@@ -83,7 +74,16 @@ function restoreLock(claim: string, lockPath: string): void {
 export function runUnlock(
   stateDir: string,
   writeErr: (s: string) => void = (s) => process.stderr.write(s),
-  options: { force?: boolean; unlink?: (path: string) => void; afterJudge?: () => void; beforeMove?: () => void } = {},
+  options: {
+    force?: boolean;
+    /** The text of the one lock this is about: any other is left as it is. */
+    only?: string;
+    /** The caller has just watched that lock for its whole time, and it did not move. */
+    watched?: boolean;
+    unlink?: (path: string) => void;
+    afterJudge?: () => void;
+    beforeMove?: () => void;
+  } = {},
 ): number {
   const lockPath = join(stateDir, "ledger.lock");
   if (!existsSync(lockPath)) {
@@ -95,6 +95,10 @@ export function runUnlock(
     writeErr(existsSync(lockPath) ? "lock-unreadable\n" : "no-lock\n");
     return 1;
   }
+  if (options.only !== undefined && options.only !== judged) {
+    writeErr("lock-changed\n");
+    return 1;
+  }
   const existing = readLockFile(lockPath);
   let forcedQuiet = false;
   if (!existing) {
@@ -104,7 +108,9 @@ export function runUnlock(
     }
   } else {
     // A lock that beats is watched, so a body in another container that shares this pid is seen.
-    const state = lockState(lockPath, existing);
+    // Watched already, and of a process that is gone, it is not watched a second time.
+    const gone = options.only !== undefined && options.watched === true && lockState(lockPath, { ...existing, beatMs: undefined }) === "stale";
+    const state = gone ? "stale" : lockState(lockPath, existing);
     if (state === "gone") {
       writeErr("no-lock\n");
       return 1;
@@ -116,13 +122,13 @@ export function runUnlock(
       writeErr(`still-running:${existing.pid}\n`);
       if (state === "quiet") {
         writeErr(
-          `lock-not-beating: pid ${existing.pid} is alive but the lock has not moved; if no body is running, run verax unlock --force\n`,
+          `lock-not-beating: pid ${existing.pid} is alive but the lock has not moved; if no body is running, run verax unlock --force "${terminalText(stateDir)}"\n`,
         );
       }
       return 1;
     }
   }
-  const operator = operatorName();
+  const operator = invokedBy();
   const base = existing
     ? {
         removedPid: existing.pid,

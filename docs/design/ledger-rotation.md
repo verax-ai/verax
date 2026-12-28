@@ -145,6 +145,40 @@ The panel does not change: it already asks `to=<oldest held>&limit=200`
 (`Work\VERAX_OLCEK_OLCUMU_20260917.md` C result). The body becomes
 honest about `more` across the cut.
 
+**Since 0.14.0: pages by place, and windows that are exact.** Rows stand in
+the order they were written, and their stamps are the clock's. Two calls that
+end together can be written the later one first, and a clock can be set back.
+A reader that goes on from the stamp of the last row it holds then misses
+rows without a word. Two things changed.
+
+- The panel no longer asks by stamp. `before=end&limit=N` answers the newest
+  N rows. `older` in the answer names the place above them, for the next
+  `before`. `newer` names the end of the files, for `after`, which answers
+  what was written since. A place is a piece and the bytes of its decisions
+  file and of its effects file that stand before it. When more came than the
+  limit, or the place is none of this ledger, the answer to `after` is the
+  newest page and says `gap: true`. The effects of a page are those of its
+  decisions, wherever they were written. The effects after a place are all of
+  them, so an end that comes late reaches a row that is already on screen.
+  The effects of a page are looked for from the piece of its oldest decision
+  on, and no further than the piece where the last of them stands. A page near
+  the end of the ledger costs about a page, and one far above it at most the
+  pieces its calls began and ended in. A refused second effect comes with a
+  page when it stands in a piece that was read, and always with `after`.
+- `from` and `to` still ask for a stretch of time, for a day's count and for
+  other readers. The manifest keeps for each closed piece `decisionStamps`
+  and `effectStamps`: the least stamp, the greatest, and `backMs`, the most
+  any row is stamped before one that stands above it. A walk from the end may
+  stop at a row stamped more than `backMs` before `from`, because no row above
+  it can be later than that. A row's stamp is counted before the row is written,
+  so a reader that finds the row in the file finds it counted. For a piece
+  closed before 0.14.0 the manifest says only the first and the last stamp.
+  When the last is the earlier of the two, the whole piece is read. Otherwise
+  the clock is taken to have gone back 60 s at most, so a longer step inside
+  such a piece can still hide a row from a window. It hides none from a page.
+- A window by `from` and `to` answers the effects stamped in it, and with them
+  the effect of each decision it returns, also when the call ended outside.
+
 ---
 
 ## F2 — Chain handoff
@@ -156,7 +190,8 @@ from `loadCaches` 436–437). Pieces are a storage split. The chain is
 one chain.
 
 On close, the body asks the witness for a checkpoint over
-`[piece.firstMs, piece.lastMs + 1)` via the existing hook
+`[piece.firstMs, piece.lastMs + 1)`, and since 0.14.0 over the piece's least
+decision stamp to its greatest one plus 1, via the existing hook
 (`requestWitnessCheckpoint` / `signWindowCheckpoint` in
 `packages/body/src/witness.ts` 176–218; `checkpointsPath` in
 `packages/proxy/src/checkpoints.ts` 5–7). The checkpoint's
@@ -359,8 +394,8 @@ with no writer is a window a second body could take the `wx` lock
 
 ## F6 — API
 
-**`GET /api/ledger`.** Same query string (`from`, `to`, `limit`). The
-body walks pieces as in F1. Response gains `piecesTouched: string[]`
+**`GET /api/ledger`.** Same query string (`from`, `to`, `limit`), and since
+0.14.0 `before` or `after` in place of `from` and `to`. The body walks pieces as in F1. Response gains `piecesTouched: string[]`
 (ids only) so a broken window is diagnosable. Rows do not need a piece
 field for the panel to paint; add one later if contest needs it.
 
@@ -422,7 +457,7 @@ These tests do not exist. They should fail on today's tree.
 ## F8 — Measure plan
 
 A window still walks each overlapping piece from the end, 64 KiB at a time.
-When the window's upper edge plus the 60 s slack sits before a piece's last stamp, the reader seeks that stamp and starts the walk there; the gate measures the cost, this note does not quote a number.
+When the window's upper edge plus the piece's `backMs` is not past its greatest stamp, the reader seeks that stamp and starts the walk there; the gate measures the cost, this note does not quote a number.
 
 Same scripts as 17 September 2026: `packages/body/perf/boot.ts`,
 `ledger-scale.ts` (untracked in that run;

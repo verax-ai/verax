@@ -38,6 +38,7 @@ import { loadPolicy } from "../packages/proxy/src/policy.ts";
 import { createProxy } from "../packages/proxy/src/proxy.ts";
 import { EFFECT_SIGNER, queuedNonce, RECORD_SIGNER, tickingNow } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policy = loadPolicy(readFileSync(join(root, "packages", "proxy", "policy", "default.json"), "utf8"));
@@ -344,6 +345,7 @@ describe("signed explain and the witness request stop on a repeated member", { c
     const savedHeartbeat = process.env.VERAX_HEARTBEAT_EVERY_MS;
     process.env.VERAX_HEARTBEAT_EVERY_MS = "600000";
     const stateDir = copyLedger("contest");
+    giveKeys(stateDir);
     const ref = decisionRef(stateDir);
     const original = readFileSync(join(stateDir, "checkpoints.jsonl"));
     const audience = "http://127.0.0.1/verax-b3a";

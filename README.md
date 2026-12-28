@@ -12,18 +12,18 @@ npx @verax-ai/body demo
 
 - **Signed decisions.** Verax signs the allow, deny and defer decisions it writes to the ledger; a refusal is kept the same way as an approval.
 - **A person can approve a deferred call,** at this machine or, with the operator door set up, from another device with a passkey.
-- **Spend authorization.** With a spend rule configured, a spend request that passes the policy checks (scope, payee, currency, amount, and a daily cap if set) still waits for an operator; one that fails them is refused. Verax records the authorization; it does not move money.
+- **Spend authorization.** With a spend rule configured, a spend request that passes every check (scope, payee, currency, amount, and the daily cap and call limits if set) still waits for an operator; one that fails a check is refused. Verax records the authorization; it does not move money.
 - **Check it without us.** `verax verify <stateDir>` reads the ledger back offline, with no Verax service involved; `--key` checks decision-record signatures against a public key you already hold.
 - **Install the npm packages offline** on a host that cannot reach the registry: [docs/OFFLINE_INSTALL.md](docs/OFFLINE_INSTALL.md).
 
-What it does not do: it decides only for calls that go through it, and it does not make a model safe. No independent audit has been done; the bug bounty is paused.
+What it does not do: it decides only for calls that go through it, and it does not make a model safe. No independent audit has been done.
 
 ```sh
 npm install -g @verax-ai/body
 verax doctor
 ```
 
-**Bug bounty: paused until 0.14.0 is published.** Reports are welcome, but one sent during the pause earns no bounty, now or later. We will make every payment we have promised. Terms: [SECURITY.md](SECURITY.md#break-it-and-we-pay).
+**Found a way through?** Tell us privately: [SECURITY.md](SECURITY.md#reporting-a-vulnerability). The bug bounty has ended. We may name reporters, with their permission.
 
 > On 0.13.1 or earlier, read this before you upgrade to 0.14.0: [from 0.13.1](docs/STATUS.md#upgrading-from-0131) · [from 0.13.0](docs/STATUS.md#upgrading-from-0130) · [from 0.12.0](docs/STATUS.md#upgrading-from-0120).
 
@@ -92,9 +92,23 @@ npx @verax-ai/body demo --keep
 npx -y -p @verax-ai/body verax verify <the directory it printed>
 ```
 
+## Start with the panel
+
+In a normal terminal, with Node 22.6 or later:
+
+```sh
+npx @verax-ai/body install
+```
+
+It asks once, then sets Verax up in your own account, runs it in that terminal and opens the operator panel in your browser. (Where an administrator has installed Verax already, it opens the panel of that install instead, if that panel is on.) Type the code from the terminal there, enroll a passkey, sign in, and the panel shows the line that connects your agent. The same command the next day goes on with the same records. A Verax that runs in your own account stops when you press Ctrl+C or close the window, and its records stay on this machine, under `~/.verax/local`. A service that an administrator installed goes on running.
+
+An agent that runs in your account can reach those records and approve its own calls. For work that matters, install it as an administrator, as below.
+
+When an administrator has installed Verax on this computer, type `verax panel` in a normal window, not as administrator. It prints the panel's address, checks that what answers there is the panel the install recorded for your account, and then opens it in your browser. Where the panel is off or that check fails, it says so and opens nothing. The first sign-in asks for a code of 8 digits, good for five minutes: the administrator window of a first install may show one, and `verax panel` shows the command that makes a new one. If the window does not know `verax`, type the administrator's copy in full: on Windows `& "$env:ProgramFiles\verax-cli\verax.cmd" panel`; on Linux and macOS `/opt/verax-cli/bin/verax panel`, which needs `node` on the PATH.
+
 ## Connect your agent
 
-Elevated `verax install` and `verax approve` run a copy of this program that only an administrator can change; a copy your account can change is refused. On Windows a passkey through the operator door (`verax install --operator-door <origin>`) approves without an elevated shell; without the door, an elevated CLI `approve` is the way. It has to be run from a separate administrator account, not this account elevated, because a same-user elevated shell inherits that user's environment variables and PowerShell profile, which the agent can set. Clear `NODE_OPTIONS` in that shell (`Remove-Item Env:NODE_OPTIONS`). Start that other account's PowerShell with `-NoProfile` (an elevated shell otherwise runs your `$PROFILE`, which your account can change):
+Elevated `verax install` and `verax approve` run a copy of this program that only an administrator can change; a copy your account can change is refused. On Windows a passkey approves without an elevated shell: in the panel that `verax panel` opens, or from another device through the operator door (`verax install --operator-door <origin>`). The other way is an elevated CLI `approve`. It has to be run from a separate administrator account, not this account elevated, because a same-user elevated shell inherits that user's environment variables and PowerShell profile, which the agent can set. Clear `NODE_OPTIONS` in that shell (`Remove-Item Env:NODE_OPTIONS`). Start that other account's PowerShell with `-NoProfile` (an elevated shell otherwise runs your `$PROFILE`, which your account can change):
 
 ```powershell
 npm install -g --prefix "$env:ProgramFiles\verax-cli" @verax-ai/body
@@ -110,9 +124,9 @@ sudo /opt/verax-node/<dir>/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/bo
 
 The command installs `@verax-ai/body` from the npm registry into an administrator-owned directory after signature checks, runs that Node, and keeps the ledger under a service account. On Windows the agent token is `%ProgramData%\Verax\agent-token\<your SID>\agent.token` (Administrators and SYSTEM have full control, your SID can read the file and read-execute the directory). On Linux and macOS a child process running as your uid writes `~/.verax/agent.token` from its stdin. It prints the Claude Code line that reads that file. Port 8787 taken? `verax install --port 8797`. Node must be the all-users installer from nodejs.org on Windows; a Node your account can rewrite is refused. On macOS the remedy extracts the official tarball as root into `/opt/verax-node` (root:wheel, not group- or other-writable). On Linux the same place, `/opt/verax-node` (root:root), which SELinux labels `usr_t`. On SELinux systems install requires Node labelled `bin_t` or `usr_t` (distribution Node is; a tarball under `/usr/local/lib` is not) and prints the one-line fix. The service then runs in `unconfined_service_t`. The service account and the file permissions are the boundary.
 
-Approve a held call with `verax approve`, or, when the install named an origin with `--operator-door`, from another device through the operator door with a passkey enrolled by a pairing code from `verax operator enroll`. The passkey panel (`verax desktop`) is not released yet. On Windows run the approve from a separate administrator account, not this account elevated, in a `-NoProfile` PowerShell after `Remove-Item Env:NODE_OPTIONS`: `& "$env:ProgramFiles\verax-cli\verax.cmd" approve`. Linux and macOS: that separate administrator session, then `sudo /usr/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve` or `sudo /opt/verax-node/<dir>/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve`. Uninstall the same way, with `uninstall` in place of `approve` or `install`.
+Approve a held call with `verax approve <ref>`, in the panel that `verax panel` opens, or, when the install named an origin with `--operator-door`, from another device through the operator door with a passkey enrolled by a pairing code from `verax operator enroll`. On Windows run the approve from a separate administrator account, not this account elevated, in a `-NoProfile` PowerShell after `Remove-Item Env:NODE_OPTIONS`: `& "$env:ProgramFiles\verax-cli\verax.cmd" approve <ref>`. Linux and macOS: that separate administrator session, then `sudo /usr/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve <ref>` or `sudo /opt/verax-node/<dir>/bin/node /opt/verax-cli/lib/node_modules/@verax-ai/body/dist/cli.js approve <ref>`. The `<ref>` is in the answer the agent got; for a state directory of your own it is `verax approve <stateDir> <ref>`. Uninstall the same way, with `uninstall` in place of `approve <ref>` or `install`. **A full `uninstall` deletes the ledger, the record keys and everything else in the code and state directories, your own files and mounted disks included.** A directory elsewhere that `VERAX_KEYS_DIR` or `VERAX_MEMORY_HEAD_DIR` names stays, with what is in it: on Linux and macOS give it to root first, because an account made later can get the number of the service account. To upgrade or to keep the records, do not start with it: update the administrator's copy to 0.14.0 first and follow [the steps](docs/STATUS.md#upgrading-an-installed-service). On Linux and macOS, `uninstall --keep-state` of 0.13.1 can delete the service account.
 
-To try it in your own user, which is not a boundary:
+The parts of a setup in your own user, which is not a boundary, by hand:
 
 ```sh
 verax init --local ~/.verax
@@ -134,8 +148,9 @@ run it as a child process; that needs a network.
 Conarium masks the rows, and its sample policy denies its `public.secrets`
 table. Verax puts each call through the same gate as its own tools, keeps a
 signed record and a hash of the answer, and refuses a downstream tool the
-policy does not name before the child sees the call. When Conarium answers
-with an error, the body tells the caller that it did, not what it said.
+policy does not name before the child sees the call. When Conarium marks its
+answer as an error, the body tells the caller that it did, not what it said.
+Do not count on that for a secret: the text of a protocol error goes through.
 
 What it prints, without a terminal to answer the approval question:
 
@@ -181,7 +196,7 @@ Not shown here: a real database (these are Conarium's sample rows); statement re
 
 | Package | What it is |
 | --- | --- |
-| [`@verax-ai/body`](https://www.npmjs.com/package/@verax-ai/body) | The MCP server and the `verax` command: serve, `install`, `uninstall`, `init`, `doctor`, `approve`, `operator`, `downstream`, `reconcile`, `witness`, `halt`, `resume`, `unlock` (`desktop` is not released yet). |
+| [`@verax-ai/body`](https://www.npmjs.com/package/@verax-ai/body) | The MCP server and the `verax` command: serve, `install`, `panel`, `uninstall`, `init`, `doctor`, `approve`, `operator`, `downstream`, `reconcile`, `witness`, `halt`, `resume`, `unlock` (`desktop` is not released yet). |
 | [`@verax-ai/proxy`](https://www.npmjs.com/package/@verax-ai/proxy) | The decision proxy the body is built on: policy, signed records, ledger, `explain`, reconcile. |
 | [`@verax-ai/inventory`](https://www.npmjs.com/package/@verax-ai/inventory) | The roster document a body serves and the panel lists, with its strict parser. |
 
@@ -229,7 +244,7 @@ starts        1; largest gap none; previous beat missing at 1792241614080; 1 of 
 VERIFIED (internal consistency only)
 ```
 
-The demo approves nothing and halts nothing, so both signature counts are zero; an
+This run approved nothing and halted nothing, so both signature counts are zero; an
 approval given through the operator door is counted on the `approval
 signatures` line ([remote approval](docs/design/remote-approval.md)). `tail`
 and `anchors` are about checkpoints, below. `starts` summarizes the
@@ -259,12 +274,18 @@ same thing: the files agree with each other, not that the key was ever yours.
 The last line says it too: `VERIFIED (internal consistency only)` while any key,
 operator credentials included, came from the files; `VERIFIED (tail not covered: ...)`
 while newest records have no checkpoint over them; `VERIFIED (rollback not checked:
-no anchored checkpoint)` without a receipt that verifies under `--anchor-key`; and
-`VERIFIED` with all of those in place.
+no anchored checkpoint)` without a receipt, and `anchor receipts not checked` there
+when the files hold receipts and no `--anchor-key` was given; and
+`VERIFIED (rollback not checked: the anchor service was not asked for a newer
+checkpoint)` with all of those in place. There is no bare `VERIFIED`: a receipt
+shows that its checkpoint was registered, not that it was the last one. Where
+the verdict rests on conditions, the line ends with the first of them and how
+many more there are: `; conditional: extract-root-same-operator and 4 more`.
 Checkpoints are signed by the witness key. Every checkpoint row is checked under one key: `--checkpoint-key <public.pem>` when you pin it, otherwise one key taken from the checkpoint file, with the same note that agreement is not trust. The tail counts only checkpoints whose signatures verified. Someone who can rewrite the files can still roll that file back to an older valid prefix together with the records after it; only a checkpoint held elsewhere detects that. `--json` prints
 the same result for a
 pipeline; the exit code is 0 when it verifies and 1 when it does not, and a
-directory with no ledger in it is never quiet success.
+directory with no ledger in it is never quiet success. A directory it is not
+allowed to read ends with 77 and one plain sentence, with `--json` too.
 
 Records are COSE_Sign1 with algorithm `-19` (Ed25519, RFC 9864), not the
 older polymorphic `-8` (EdDSA). Some COSE libraries do not know `-19` yet:
@@ -299,8 +320,9 @@ the same verdict at the same stage. It is not an independent audit of the body.
 reads the ledger and re-evaluates each recorded decision under that policy.
 It writes nothing and runs no tool. The table lists how many decisions stay
 the same and how many move, for example allow to deny or allow to held
-(`held` is the ledger's defer). When the rehearsed policy's hash is the
-hash on the record, the decision is unchanged. Otherwise a decision the
+(`held` is the ledger's defer). A record that is not a policy decision, such
+as an operator's approval, is left aside. When the rehearsed policy's hash is
+the hash on the record, the decision is unchanged. Otherwise a decision the
 rehearsal cannot reproduce is counted as not rehearsable, never as changed or
 unchanged: a rule that needs an argument, a counter, free space or text
 the record does not keep; a data-class policy, because the proxy refuses
@@ -310,8 +332,9 @@ before any rule; an allow or a hold
 whose recorded policy snapshot is missing or unreadable; a deny for
 memory.get or audit.explain that would become an allow or a hold, because
 the tenant gate reads arguments the record does not keep; or a timestamp
-outside -8.64e15..8.64e15. Exit 0 when no rehearsed decision changes,
-1 when a rehearsed decision changes, and 2 on usage or a read error.
+outside -8.64e15..8.64e15. Exit 0 when no rehearsed decision changes, 1 when
+one changes or a ledger line had to be left out (it may be one that would
+change), and 2 on usage or a read error.
 
 A rehearsal shows what the recorded calls would get. It says nothing about
 calls that were never made. The detail is in
@@ -330,9 +353,9 @@ A host that cannot reach the npm registry can install from an offline bundle; th
 On an account where every process is elevated (the built-in Administrator, or `EnableLUA=0`), a command from a user-writable npm prefix is refused; use the administrator-owned copy at `%ProgramFiles%\verax-cli`.
 
 Node 22.6 or newer. The body speaks MCP over Streamable HTTP at `/mcp` on
-`VERAX_BIND` (default `127.0.0.1:8787`) and needs an issuer, a JWKS URL, an
-audience, a state directory and a policy file before it listens; `verax
-doctor` names what is missing. The variables and the run steps are in
+`VERAX_BIND` (default `127.0.0.1:8787`) and needs an issuer, a JWKS URL or a
+JWKS file, an audience, a state directory and a policy file before it listens;
+`verax doctor` names what is missing. The variables and the run steps are in
 [`packages/body/README.md`](packages/body/README.md).
 
 ## Tools
@@ -347,13 +370,13 @@ The policy decides which of these a token's scopes may call;
 | `audit.explain` | Reads a decision back from the signed ledger, with its chain, its signatures and its findings. |
 | `message.read` | Reads the inbox. |
 | `message.send` | Writes to the outbox; reaches only hosts the policy allow-lists. |
-| `spend` | Authorizes a payment and records it, under a cap, a payee list and a daily limit from the policy; held for an operator when the policy says so. The body does not move money. |
+| `spend` | Authorizes a payment and records it, under a cap, a payee list and, if set, a daily limit from the policy. One that passes every check, the currency included, always waits for an operator; one that fails a check is refused. The body does not move money. |
 
 ## Session taint
 
-One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. Every call through the served body does: the body refuses a token with none, and every other `jti` is a session, including a long one or one with a control character. An in-process caller of `proxy.call` without a `jti` is not tracked. After `message.read` returns, a later `message.send` or `spend` on that same session is held for an operator, even when the rule would allow the send. `spend` was already held; the record then also names the call that tainted the session. `verax taint clear <stateDir> --session <jti>` clears the session that `jti` names when only one session has it. The same `jti` on another tenant is a different session, and one clear does not open both. The body signs that clear on its next sync. A tool call cannot clear it. `verax explain <stateDir> <ref>` prints the decision and the reason. When that call's inputs name a taint source, it also prints the source and the rule.
+One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. Every call through the served body does: the body refuses a token with none, and every other `jti` is a session, including a long one or one with a control character. An in-process caller of `proxy.call` without a `jti` is not tracked. After `message.read` returns, a later `message.send` or `spend` on that same session is held for an operator, even when the rule would allow the send; with `"sessionTaint": "deny"` in the policy it is refused. `spend` was already held; the record then also names the call that tainted the session. `verax taint clear <stateDir> --session <jti>` clears the session that `jti` names when only one session has it; a `jti` over 4,096 characters or with a control character is named by the session's own hash instead. The same `jti` on another tenant is a different session, and one clear does not open both. The body signs that clear on its next sync. A tool call cannot clear it. `verax explain <stateDir> <ref>` prints the decision and the reason. When that call's inputs name a taint source, it also prints the source and the rule.
 
-`memory.get`, `memory.put` and `audit.explain` do not taint a session and are not egress. A downstream tool nobody labelled is treated as both, and `verax doctor` names it. The operator can label a tool in the policy (`toolLabels`) or in the downstream document (`labels`), including an empty list.
+By default `memory.get`, `memory.put` and `audit.explain` do not taint a session and are not egress. A downstream tool nobody labelled is treated as both, unless the policy says `"unlabelledDownstream": "neither"`. `verax doctor` names it, or its server when the document lists no tools. The operator can label a tool in the policy (`toolLabels`) or in the downstream document (`labels`), including an empty list.
 
 This follows sessions Verax can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. The design is [docs/design/session-taint.md](docs/design/session-taint.md).
 
@@ -418,8 +441,9 @@ whether its signature verifies. `verax verify` and `verax explain`
 show the model identifier, the measured digest or `none`, and the
 expected weights digest when recorded on a refusal. They read
 these fields from the inputs row whose hash is the decision's
-signed `inputsHash`. When that row was changed after signing, the line
-is `model unverified`. A ledger written before this field still verifies.
+signed `inputsHash`. When that row was changed after signing, `explain`
+says `model unverified`, and `verify` reports the row and prints no model for
+it. A ledger written before this field still verifies.
 
 The digest on a decision is a hash Verax computed, or
 null. `source` is `measured` only when the digest is the one Verax
@@ -470,9 +494,10 @@ prints CycloneDX 1.6 JSON; a shell redirect stores that stream as a file. A
 row with a named algorithm is a cryptographic asset. `X25519MLKEM768` is
 recorded as that hybrid and as ML-KEM-768 and X25519.
 
-`--probe-tls` opens a direct TLS connection to each configured HTTPS target
-and records the negotiated key-exchange group, the TLS version, the cipher,
-and the peer certificate's public key. It sends no HTTP request. A hybrid
+`--probe-tls` opens a direct TLS connection to each configured HTTPS endpoint,
+16 different ones at most (the rest are marked `probe-limit`), and records the
+negotiated key-exchange group, the TLS version, the cipher, and the kind and
+size of the peer certificate's public key. It sends no HTTP request. A hybrid
 group describes that handshake's key exchange. It does not describe the socket
 a Verax request uses, inbound TLS, or whether a service authenticates with a
 post-quantum algorithm. Without the flag the command opens no connection.
@@ -500,14 +525,18 @@ unchanged.
 
 ## The reference an operator approves
 
-A hold is released for the caller who was shown that ref, when the tool,
-the arguments digest and the policy hash match the held call. Another
-caller presenting that ref does not run the tool. The same ref with
+An approval can be used once, in any session of the tenant whose call was
+held. The retry has to reach the body before the deadline, and the tool, the
+arguments digest and the policy hash have to match the held call. The policy
+is applied to the retry again, with the scopes of the token that it comes
+with: a token that lacks a scope the rule asks for is refused. A caller of another tenant who presents that ref does not run
+the tool. The same ref with
 different arguments is `ref-reuse`.
 
 `verax approve <short-ref>` refuses as `ambiguous-ref` when that short ref
 matches more than one pending row, and approves nothing. It prints the
-full refs. Passing one full ref approves that row only.
+full refs. Passing one full ref approves that row only, unless it is also
+the end of another waiting ref: settle the longer one first.
 
 A pending approval is voided by a policy edit: the release is
 `policy-changed` and the tool does not run. The caller makes a fresh call.
@@ -515,8 +544,12 @@ A release whose caller is not the tenant on the held inputs and on the
 operator's allow is `principal-mismatch`. A 0.12.0 ledger with two callers
 sharing one unscoped ref no longer releases either of them. If the start
 mark cannot be written, the decision is `in-flight-unwritable` and the
-tool does not run. With no state directory, a release that started and
-never recorded its effect is `outcome-unknown` on the next retry.
+tool does not run. A release that started and never recorded its effect
+is `outcome-unknown` on the next retry. Since 0.14.0 the ledger records
+that an approval is used, before the tool starts, and `verax verify` tells
+an approval nobody used from a call whose effect row is missing. An
+approval that an earlier version signed is judged as before, until its
+call is started under 0.14.0.
 
 ## What the body does beyond the gate
 
@@ -526,26 +559,35 @@ with what it does not do and the test that fails when it stops being
 true.
 
 - Approval: a held call is approved with `verax approve` on this
-  machine, or through the operator door from another device with a passkey
+  machine (while the body runs, a command that was queued answers
+  `approve-queued`, and the body writes the outcome to
+  `approval-commands.applied.jsonl` or names it on stderr; after
+  `approve-failed` look there before you send it again, because the command
+  may still be applied), or through the operator door from another device with a passkey
   and an assertion for that request; the door is off unless an origin is
   named for it. A short ref that matches more than one pending row is
   `ambiguous-ref` and approves nothing. A policy edit voids a pending
   approval (`policy-changed`). A release for a caller who is not the tenant
   on the held inputs and on the operator's allow is `principal-mismatch`.
   On Windows the CLI approve runs from a separate
-  administrator account. The passkey panel behind `verax desktop` is not
-  released yet. The approver's operator id is bound into the signed record
+  administrator account. In a setup in your own account the panel approves
+  with a passkey. The approver's operator id is bound into the signed record
   by hash.
 - Witness: `verax witness` signs effect rows from a second process and writes
-  durable checkpoints; without it the witness class stays `self`.
-- Halt and revoke: `verax halt` turns every further call into a signed deny;
-  a revoked token id is refused before any record is written.
+  durable checkpoints; without it the witness class is `self`, or `third-party`
+  where a downstream server's own signed receipt was accepted.
+- Halt and revoke: `verax halt` refuses every further call that reaches the
+  gate, with a signed deny if the body can still write one, and does not stop
+  a tool that runs already;
+  a request with a revoked token id is refused before any record is written.
+  A call that was already waiting in the body when its token was revoked or
+  ran out does not run either, and the body records that if it can still write.
 - Reconcile: `verax reconcile` matches recorded spends against a card
   statement export and names the matched, ghost and authorized-but-unpaid
   rows.
 - Tenant key: memory and inbox are stored under a key derived from the
-  token's issuer and subject; another tenant's id is answered with a signed
-  deny.
+  token's issuer and subject, and its `tenant` or `org` claim; another tenant's
+  id is answered with a signed deny.
 - Bounds: rate and daily counters, a disk-low refusal (HTTP 507) when a deny
   could not be recorded, and an egress allow-list; counters that cannot be
   read fail closed.
@@ -553,12 +595,12 @@ true.
   the first call finds out.
 - Downstream HTTP: an HTTP downstream must require a credential that only
   the Verax service holds, set in `headers`. A body without a JWKS file
-  refuses one that has no credential in `headers`, that answers one
-  `initialize` sent with none of those headers
+  refuses one that has no credential in `headers`, that answers an
+  `initialize`, a `tools/list` or a `tools/call` sent with none of those headers
   (`downstream-http-credential-required:<prefix>`), or whose probe cannot
   decide (`downstream-http-credential-undecided:<prefix>`). A body with a
-  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (`verax
-  install` writes it into `verax.env`). The probe's `initialize` is the one
+  JWKS file refuses in the same cases when `VERAX_INSTALLED=1` (an
+  administrator's `verax install` writes it into `verax.env`). The probe's `initialize` is the one
   the real connection sends: the same client name and version, the same
   capabilities, the same protocol version, and the same `Accept` and
   `Content-Type`, with none of the configured headers. It reads the stream
@@ -573,11 +615,12 @@ true.
   part of the pin. `verax doctor --env-file` loads the file the way `verax
   serve --env-file` does, fails when the probe sees a result or cannot
   decide, and warns for an acknowledgement. Doctor does not open `verax.env`
-  unless the flag names it. `verax init --local` does not write
-  `VERAX_INSTALLED` and only warns; at attach that warning is one line on
-  stderr. The probe shows that the downstream refuses an unauthenticated
-  `initialize` identical to the one Verax sends. It cannot check where else
-  the downstream's own credential is stored.
+  unless the flag names it. `verax init --local`, and `verax install` in
+  your own account, do not write `VERAX_INSTALLED` and only warn; at attach
+  that warning is one line on stderr. A probe that passes shows that the downstream refuses these three
+  requests when they come without a credential. It cannot check where else
+  the downstream's own credential is stored, or which process listens on the
+  port: over plain `http`, one that takes the port is sent the credential.
 
 ### Watch for silence
 
@@ -599,15 +642,19 @@ resume path. Remote watch reports silence and cannot halt remotely. Tokens
 are read only from files; HTTPS is required except on loopback. An exec
 command runs once per silence episode with `VERAX_WATCH_REASON` in its
 environment, without a shell. Quote executable/arguments containing spaces.
-`--once` exits 0 live, 3 silent or 2 on usage errors. Continuous watch prints
-one JSON line per silence episode and recovery, polling at `max-silence/3`.
+`--once` exits 0 live, 3 silent or 2 on usage errors. Without it the watch
+goes on, polls at `max-silence/3` and prints one JSON line per silence episode
+and one per recovery. A remote watch with no `--exec` ends at the first
+silence with exit 3, and so does a local one whose halt cannot be written.
 Run it where the operator chooses; a same-host watcher shares that host's
 trust and is not independent evidence if both ledger and watcher vanish.
 
 ### Canary
 
 `verax canary add` prints a fake credential once and stores it
-owner-only under the state directory. Put that value where an agent
+under the state directory, for its owner alone (on Windows also for
+Administrators and SYSTEM and, in the state directory of an installed
+service, for the account of that service). Put that value where an agent
 would look: an environment file, a document it can read, or
 `verax canary plant memory <id>`, which writes an ordinary memory note.
 The body must be stopped. If it is running, the command refuses with
@@ -626,9 +673,10 @@ query value from `encodeURIComponent` or `URLSearchParams` is still the
 value when a percent-encoded space or line break splits an encoding.
 Ordinary text that does not carry the value is allowed only inside that
 scan. With one active canary,
-1,000,001 characters, three 400 KB fields, or an object 33 levels deep
-is a signed deny `canary-unscanned` and does not halt. The raw value is
-still searched past that limit, and a value that is found halts.
+1,000,001 characters or an object 33 levels deep is a signed deny
+`canary-unscanned` and does not halt. The raw value is still searched past
+these two limits, and a value that is found halts. A request over 1 MiB is
+refused before that with HTTP 413, and leaves no decision record.
 `verax canary list` shows ids, labels and times, never the values. A
 file under `incidents/` records the canary id and the place.
 Its purpose is `verax.canary-finding.v1`. It is not signed and no alarm
@@ -662,23 +710,23 @@ vulnerability is in [`SECURITY.md`](SECURITY.md).
 
 ## What else is in the tree
 
-- `apps/panel` is the account-for screen: the records list, the black box and
-  the status view, read from the signed ledger. Private; it is not published.
-  The panel session uses the code flow; the access token stays in memory and
-  is dropped on refresh. Vite may still attach `VERAX_DEV_TOKEN` from
-  `.env.local` to `/api` when the request has no Authorization header
-  (desktop MCP brains and tests).
+- `apps/panel` is the account-for screen: the overview, the records list,
+  the black box and the status view, read from the signed ledger. The
+  workspace is private; the page built from it travels in `@verax-ai/body`
+  and signs in with a passkey at the panel's own listener. The page Vite
+  serves for development uses the code flow. In both the token stays in
+  memory and is dropped on refresh.
 - `scripts/dev-issuer.mjs` is development only; not a production
   authorization server. It serves `GET /authorize` (PKCE S256) and
   `POST /token`, writes a token to `--out`, and never prints one. It listens
   on `VERAX_DEV_ISSUER_PORT` (default 8790). `NODE_ENV=production` exits.
-- `scripts/demo-box.mjs` is development only: one process that starts the
+- `scripts/demo-box.mjs` is development only: one command that starts the
   dev issuer and the body on loopback with a temporary ledger, mints itself a
   short-lived token through the issuer's code flow, and speaks MCP over stdio
   for a sandbox that cannot hold a token of its own, such as a directory's
   build check. The body is not changed by it: every call still passes the
-  gate and is recorded, `spend` is always held, and no operator is there to
-  approve it. `NODE_ENV=production` exits. Not a deployment.
+  gate and is recorded, a `spend` within the demo policy's limits is held, and
+  no operator is there to approve it. `NODE_ENV=production` exits. Not a deployment.
 
 ## Developing
 

@@ -287,6 +287,18 @@ function classifyDecisionClaims(claims: DecisionClaims): ClassifyResult {
   }
   if (
     claims.decider === "verax-proxy" &&
+    claims.subject === "verax.approval" &&
+    claims.effectClass === "verax.control" &&
+    claims.decision === "deny" &&
+    claims.reasonCode === "approval-taken-up" &&
+    claims.effectHash === null &&
+    nonceEqualsRef(claims) &&
+    claims.inputsHash !== null
+  ) {
+    matches.push({ recordType: "approval-taken-up", how: "bytes", reason: null });
+  }
+  if (
+    claims.decider === "verax-proxy" &&
     claims.effectClass === "verax.control" &&
     nonceEqualsRef(claims) &&
     claims.inputsHash !== null &&
@@ -505,6 +517,9 @@ function classifyCanonicalJson(obj: Record<string, unknown>, context: ClassifyCo
     return classifyExtractBody(obj, context);
   }
   if (obj.action === "start" && obj.v === 2) return { recordType: "start-row", how: "bytes", reason: null };
+  if (obj.type === "verax.panel-identity.v1" && typeof obj.nonce === "string" && typeof obj.origin === "string") {
+    return { recordType: "panel-identity", how: "bytes", reason: null };
+  }
   return { recordType: null, how: "unclassified", reason: "canonical-json-unknown" };
 }
 

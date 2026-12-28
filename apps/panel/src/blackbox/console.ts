@@ -10,7 +10,7 @@ import type { Lang } from "../lang.ts";
 export type ConsoleView =
   | { kind: "none" }
   | {
-      kind: "waiting" | "approved" | "expired";
+      kind: "waiting" | "approved" | "expired" | "closed";
       row: PendingApproval;
       defer: RailAction | null;
       resolution: RailAction | null;
@@ -34,6 +34,15 @@ export function consoleView(actions: readonly RailAction[], pending: readonly Pe
     defer: byRef(row.ref),
     resolution: row.status === "approved" ? byRef(row.allowRef) : null,
   };
+}
+
+/**
+ * Whether what came of a press on `ref` can stand under the console: under its
+ * own call once that is over, or beside one that still waits. Under another
+ * call that was answered it would be read as that one's answer.
+ */
+export function standsUnder(view: ConsoleView, ref: string): boolean {
+  return view.kind === "none" || (view.kind === "waiting") !== (view.row.ref === ref);
 }
 
 /** Counts the box's layers carry. Each one is read from the ledger, none is declared. */

@@ -29,7 +29,7 @@ import {
   registryLockProblems,
   resolveTrustPath,
   restrictToOwnerWin32,
-  runInstall,
+  defaultElevated,
   runUninstall,
   hashFileWithRetry,
   stageTarballCopies,
@@ -46,6 +46,10 @@ import {
   type ExecResult,
   type UserTokenSpawn,
 } from "../packages/body/src/install.ts";
+import { linuxAccounts, newLinux, stageRegistryInstall } from "./install-machine.ts";
+import { runInstall } from "./run-install.ts";
+import { serviceState } from "./service-state.ts";
+import { runCli } from "../packages/body/src/cli.ts";
 import { runInitLocal } from "../packages/body/src/init-local.ts";
 import { psModuleImportLine } from "../packages/body/src/ps-module-imports.ts";
 
@@ -64,6 +68,9 @@ function machineOf(env: NodeJS.ProcessEnv): { programData: string; programFiles:
     programFiles: env.ProgramFiles ?? "C:\\Program Files",
   };
 }
+
+/** A real run looks at the disk, and the computer that runs the tests can have a Verax of its own. */
+const NOWHERE = { ...winEnv, ProgramData: "C:\\verax-no-such-directory\\data", ProgramFiles: "C:\\verax-no-such-directory\\files" };
 
 const linuxEnv = {
   SUDO_USER: "runner",
@@ -118,7 +125,7 @@ const darwinOpts = {
 };
 
 /** `getent passwd runner` for a Linux runInstall mock: the plan confirms VERAX_INVOKING_HOME against it. */
-function getentAnswer(argv: readonly string[], home: string): { status: number; stdout: string; stderr: string } | null {
+function getentAnswer(argv: readonly string[], home: string): ExecResult | null {
   const toolName = systemToolName(argv[0] ?? "");
   if (toolName === "powershell" && argv.join("\n").includes("ProfileImagePath")) {
     return { status: 0, stdout: `${home}\n`, stderr: "" };
@@ -128,11 +135,8 @@ function getentAnswer(argv: readonly string[], home: string): { status: number; 
     if (who !== "" && who !== "verax" && who !== "_verax") return { status: 0, stdout: "1000\n", stderr: "" };
   }
   const tool = argv[0] ?? "";
-  if (tool.endsWith("getent") && argv[1] === "passwd") {
-    // The account this install creates. A human-shaped verax must not satisfy uninstall.
-    if (argv[2] === "verax") return { status: 0, stdout: "verax:x:999:999::/:/usr/sbin/nologin\n", stderr: "" };
-    return { status: 0, stdout: `${argv[2]}:x:1000:1000::${home}:/bin/bash\n`, stderr: "" };
-  }
+  // The account this install creates. A human-shaped verax must not satisfy uninstall.
+  if (toolName === "getent") return linuxAccounts(argv, home, { user: true, group: true, uid: "999", gid: "999" })?.ran ?? null;
   // macOS asks Directory Services for the same thing.
   if (tool.endsWith("dscl") && argv.includes("NFSHomeDirectory")) {
     return { status: 0, stdout: `NFSHomeDirectory: ${home}\n`, stderr: "" };
@@ -232,28 +236,9 @@ function codeTreeStat(argv: readonly string[]): ExecResult | null {
   return { status: 0, stdout: `root|755|${argv[argv.length - 1] ?? ""}\n`, stderr: "" };
 }
 
-function stageRegistryInstall(argv: readonly string[], version: string): void {
-  if (!argv.includes("install") || !argv.includes("--prefix")) return;
-  const codeDir = argv[argv.indexOf("--prefix") + 1];
-  if (!codeDir) return;
-  const pkgDir = join(codeDir, "node_modules", "@verax-ai", "body");
-  mkdirSync(pkgDir, { recursive: true });
-  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@verax-ai/body", version }));
-  writeFileSync(
-    join(codeDir, "package-lock.json"),
-    JSON.stringify({
-      packages: {
-        "node_modules/@verax-ai/body": {
-          resolved: `https://registry.npmjs.org/@verax-ai/body/-/body-${version}.tgz`,
-        },
-      },
-    }),
-  );
-}
-
 /**
  * The tests here run real PowerShell in this thread, some for minutes on a hosted runner. A result is written only
- * when the event loop turns, and scripts/run-unit-tests.ts takes six minutes without a word for a hang.
+ * when the event loop turns, and scripts/run-unit-tests.ts takes a long time without a word for a hang.
  * On Node 22 a suite has the time limit of a single test, and with the loop turning it is held to it.
  */
 afterEach(() => new Promise((resolve) => setTimeout(resolve, 5)));
@@ -477,6 +462,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
       }
     });
     const err: string[] = [];
+    const accounts = newLinux(home);
     const ausearch: { argv: readonly string[]; stdin: string | undefined }[] = [];
     let getenforcePath = "";
     try {
@@ -495,8 +481,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
         ancestorStat: rootOwnedAncestor,
         healthTimeoutMs: 1,
         exec: (argv, stdin) => {
-          const passwd = getentAnswer(argv, home);
-          if (passwd) return passwd;
+          const known = accounts.ask(argv) ?? getentAnswer(argv, home) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "getenforce") {
             getenforcePath = argv[0] ?? "";
@@ -558,33 +544,13 @@ describe("verax install plan", ALL_OF_THEM, () => {
     const home = join(root, "home").replaceAll("\\", "/");
     mkdirSync(home, { recursive: true });
     const posixRoot = join(root, "fsroot").replaceAll("\\", "/");
-    let user = false;
-    let group = false;
+    const accounts = newLinux(home);
     const calls: string[][] = [];
     const exec = (argv: string[]) => {
       calls.push([...argv]);
-      const passwd = getentAnswer(argv, home);
-      if (passwd) return passwd;
+      const known = accounts.ask(argv) ?? getentAnswer(argv, home) ?? serviceState(argv);
+      if (known) return known;
       const tool = systemToolName(argv[0] ?? "");
-      if (tool === "id" && argv.includes("verax")) {
-        return { status: user ? 0 : 1, stdout: user ? "uid=999(verax)\n" : "", stderr: user ? "" : "id: 'verax': no such user\n" };
-      }
-      if (tool === "useradd") {
-        user = true;
-        group = true;
-        return { status: 0, stdout: "", stderr: "" };
-      }
-      if (tool === "userdel") {
-        user = false;
-        return { status: 0, stdout: "", stderr: "" };
-      }
-      if (tool === "groupdel") {
-        group = false;
-        return { status: 0, stdout: "", stderr: "" };
-      }
-      if (tool === "getent" && argv[1] === "group") {
-        return { status: group ? 0 : 2, stdout: group ? "verax:x:999:\n" : "", stderr: group ? "" : "getent: group verax does not exist\n" };
-      }
       const held = codeTreeStat(argv);
       if (held) return held;
       if (tool === "stat") return { status: 0, stdout: "root\n", stderr: "" };
@@ -597,6 +563,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
       elevated: () => true,
       spawnUserToken: userTokenStandIn,
       codeProbe: () => false,
+      // Only root can take a directory.
+      takeState: () => null,
       layout: { execPath: standIn, bodyVersion: "0.3.0", npmCli: standIn },
       posixRoot,
       ancestorStat: rootOwnedAncestor,
@@ -615,14 +583,13 @@ describe("verax install plan", ALL_OF_THEM, () => {
       assert.equal(userdel[0], systemToolPath("userdel", "linux"));
       assert.deepEqual(userdel.slice(1), ["verax"]);
       assert.ok(calls.some((argv) => systemToolName(argv[0] ?? "") === "groupdel"), "useradd's group was left behind");
-      assert.equal(user, false);
-      assert.equal(group, false);
+      assert.deepEqual([accounts.has().user, accounts.has().group], [false, false]);
       // The marker lives in the code dir. Once that dir is gone, a leftover login is refused.
       const codeDir = `${posixRoot}/opt/verax`;
       if (existsSync(codeDir)) rmSync(codeDir, { recursive: true, force: true });
       const secondErr: string[] = [];
       await run(secondErr);
-      assert.equal(secondErr.join("").includes("verax already exists and was not created by verax install"), false, secondErr.join(""));
+      assert.equal(secondErr.join("").includes("verax already exists"), false, secondErr.join(""));
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
@@ -701,8 +668,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
         ancestorStat: rootOwnedAncestor,
         exec: (argv) => {
           calls.push([...argv]);
-          const passwd = getentAnswer(argv, home);
-          if (passwd) return passwd;
+          const known = getentAnswer(argv, home) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "getenforce") return { status: 0, stdout: "Enforcing\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:lib_t:s0\n", stderr: "" };
@@ -736,6 +703,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
     const posixRoot = join(root, "fsroot").replaceAll("\\", "/");
     const calls: string[][] = [];
     const err: string[] = [];
+    const accounts = newLinux(home);
     try {
       const code = await runInstall(["install", "--port", "8809"], {
         platform: "linux",
@@ -749,8 +717,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
         healthTimeoutMs: 1,
         exec: (argv) => {
           calls.push([...argv]);
-          const passwd = getentAnswer(argv, home);
-          if (passwd) return passwd;
+          const known = accounts.ask(argv) ?? getentAnswer(argv, home) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "getenforce") return { status: 0, stdout: "Enforcing\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:bin_t:s0\n", stderr: "" };
@@ -791,6 +759,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
     const posixRoot = join(root, "fsroot").replaceAll("\\", "/");
     const calls: string[][] = [];
     const err: string[] = [];
+    const accounts = newLinux(home);
     try {
       const code = await runInstall(["install", "--port", "8809"], {
         platform: "linux",
@@ -804,8 +773,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
         healthTimeoutMs: 1,
         exec: (argv) => {
           calls.push([...argv]);
-          const passwd = getentAnswer(argv, home);
-          if (passwd) return passwd;
+          const known = accounts.ask(argv) ?? getentAnswer(argv, home) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "getenforce") return { status: 0, stdout: "Permissive\n", stderr: "" };
           if (tool === "stat" && argv.includes("%C")) return { status: 0, stdout: "system_u:object_r:lib_t:s0\n", stderr: "" };
@@ -1052,6 +1021,25 @@ describe("verax install plan", ALL_OF_THEM, () => {
     const line = checks.find((c) => c.detail === "code was not installed from the registry (release testing only)");
     if (!line) throw new Error("doctor did not name the tarball install");
     assert.equal(line.level, "fail");
+  });
+
+  it("a tool that hangs does not keep a command silent, and is no answer to whether it is elevated", { skip: process.platform !== "win32" }, async () => {
+    const late = { status: null, stdout: "", stderr: "", error: Object.assign(new Error("spawnSync ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+    const says = (stdout: string, status = 0): typeof late | { status: number; stdout: string; stderr: string } => ({ status, stdout, stderr: "" });
+    const [high, medium] = [says("Label S-1-16-12288\n"), says("Label S-1-16-8192\n")];
+    const limits: unknown[] = [];
+    const elevated = (net: ReturnType<typeof says>, whoami: ReturnType<typeof says>): boolean =>
+      defaultElevated("win32", (file, _args, { timeout }) => (limits.push(timeout), systemToolName(file) === "net" ? net : whoami));
+    assert.deepEqual([elevated(says(""), late), elevated(late, high), elevated(late, medium), elevated(says("", 2), high), elevated(says("", 2), medium)], [true, true, false, true, false]);
+    const refusal = /^refusing: .+whoami\.exe did not say within 30 s whether this process is elevated$/;
+    assert.throws(() => elevated(says("", 2), late), { message: refusal });
+    assert.ok(limits.length === 11 && limits.every((ms) => ms === 30_000), JSON.stringify(limits));
+    // Whoever typed the command reads that, and nothing of the command runs.
+    let [out, err] = ["", ""];
+    const io = { stdout: { write: (text: string) => ((out += text), true) }, stderr: { write: (text: string) => ((err += text), true) } };
+    const code = await runCli(["doctor"], { platform: "win32", elevated: () => elevated(late, late), ...io } as Parameters<typeof runCli>[1]);
+    assert.deepEqual([code, out], [78, ""]);
+    assert.match(err.trimEnd(), refusal);
   });
 
   it("poisoned PATH does not select whoami, icacls, or chown", () => {
@@ -1331,8 +1319,9 @@ describe("verax install plan", ALL_OF_THEM, () => {
       healthListening = true;
       health.listen(port, "127.0.0.1");
     };
+    const accounts = newLinux(home);
     try {
-      const code = await runInstall(["install", "--port", String(port)], {
+      const code = await runInstall(["install", "--port", String(port), "--no-panel"], {
         platform,
         env,
         windowsMachineRoots: platform === "win32" ? machineOf(env) : undefined,
@@ -1354,17 +1343,15 @@ describe("verax install plan", ALL_OF_THEM, () => {
           ) {
             ensureHealth();
           }
-          const passwd = getentAnswer(argv, home);
-          if (passwd) return passwd;
+          const known = (platform === "linux" ? accounts.ask(argv) : null) ?? getentAnswer(argv, home) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
           const task = absentVeraxTask(argv);
           if (task) return task;
+          if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (tool === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
-            return { status: 2, stdout: "", stderr: "not found\n" };
-          }
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
           if (tool === "dscl" && argv.includes("-read")) return { status: 1, stdout: "", stderr: "" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
@@ -1427,6 +1414,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
       : { execPath: trustedStandIn!, bodyVersion: "0.3.0", npmCli: trustedStandIn! };
     const posixRoot = platform === "win32" ? undefined : join(root, "fsroot");
     const err: string[] = [];
+    const accounts = newLinux(home);
     try {
       const code = await runInstall(["install", "--port", "8801"], {
         platform,
@@ -1439,17 +1427,15 @@ describe("verax install plan", ALL_OF_THEM, () => {
         posixRoot,
         ancestorStat: rootOwnedAncestor,
         exec: (argv, stdin) => {
-          const passwd = getentAnswer(argv, home);
-          if (passwd) return passwd;
+          const known = (platform === "linux" ? accounts.ask(argv) : null) ?? getentAnswer(argv, home) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
           const task = absentVeraxTask(argv);
           if (task) return task;
+          if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (tool === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
-            return { status: 2, stdout: "", stderr: "not found\n" };
-          }
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
           if (tool === "dscl" && argv.includes("-read")) return { status: 1, stdout: "", stderr: "" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
@@ -1502,9 +1488,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
             seen = (stdin ?? "").replace(/\r?\n$/, "");
             return { status: 1, stdout: "", stderr: `add failed ${seen}\n` };
           }
-          if (systemToolName(argv[0] ?? "") === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
-            return { status: 2, stdout: "", stderr: "not found\n" };
-          }
+          if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
           return { status: 0, stdout: "", stderr: "" };
@@ -1623,7 +1607,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
           sawAdd = true;
           return { status: 1, stdout: "", stderr: "add failed\n" };
         }
-        if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+        if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
         if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
         return { status: 0, stdout: "", stderr: "" };
       },
@@ -1773,8 +1757,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
     const err: string[] = [];
     const code = await runInstall(["install", "--port", "8801"], {
       platform: "win32",
-      env: winEnv,
-      windowsMachineRoots: machineOf(winEnv),
+      env: NOWHERE,
+      windowsMachineRoots: machineOf(NOWHERE),
       elevated: () => true,
       spawnUserToken: userTokenStandIn,
         codeProbe: () => false,
@@ -1801,8 +1785,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
     const err: string[] = [];
     const code = await runInstall(["install", "--port", "8801"], {
       platform: "win32",
-      env: winEnv,
-      windowsMachineRoots: machineOf(winEnv),
+      env: NOWHERE,
+      windowsMachineRoots: machineOf(NOWHERE),
       elevated: () => true,
       spawnUserToken: userTokenStandIn,
         codeProbe: () => false,
@@ -1859,8 +1843,8 @@ describe("verax install plan", ALL_OF_THEM, () => {
         codeProbe: () => false,
         layout: { execPath: link, bodyVersion: "0.3.0", npmCli: target },
         exec: (argv) => {
-          const passwd = getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
-          if (passwd) return passwd;
+          const known = getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME) ?? serviceState(argv);
+          if (known) return known;
           if (platform === "win32" && systemToolName(argv[0] ?? "") === "icacls") {
             return { status: 0, stdout: `${argv[1] ?? resolved} BUILTIN\\Users:(W)\n`, stderr: "" };
           }
@@ -1948,7 +1932,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
           continued = true;
         }
         if (systemToolName(argv[0] ?? "") === "whoami") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-        if (systemToolName(argv[0] ?? "") === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+        if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
         if (systemToolName(argv[0] ?? "") === "fsutil") return { status: 1, stdout: "", stderr: "" };
         if (systemToolName(argv[0] ?? "") === "icacls") {
           const target = argv[1] ?? "";
@@ -1972,6 +1956,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
 
   async function installWithFailingAccountScript(accountStdout: string): Promise<{ code: number; deleted: boolean; rootLeft: boolean }> {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-account-fail-")));
+    let there = false;
     let deleted = false;
     try {
       const code = await runInstall(["install", "--port", "8801"], {
@@ -1989,15 +1974,17 @@ describe("verax install plan", ALL_OF_THEM, () => {
           if (task) return task;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "powershell" && argv.some((arg) => arg.includes("New-LocalUser"))) {
+            there = accountStdout !== "";
             return { status: 1, stdout: accountStdout, stderr: `${PS_ERROR_MARK} secedit exited 1\n` };
           }
+          if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) {
+            return { status: 0, stdout: there ? "S-1-5-21-9\n" : "none\n", stderr: "" };
+          }
           if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (tool === "net") {
-            if (argv.includes("/delete")) {
-              deleted = true;
-              return { status: 0, stdout: "", stderr: "" };
-            }
-            return { status: 2, stdout: "", stderr: "not found\n" };
+          if (tool === "net" && argv.includes("/delete")) {
+            there = false;
+            deleted = true;
+            return { status: 0, stdout: "", stderr: "" };
           }
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (tool === "icacls") {
@@ -2058,7 +2045,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
       });
       assert.notEqual(code, 0);
       assert.equal(accountTouched, false);
-      assert.match(err.join(""), /verax uninstall --keep-state/);
+      assert.match(err.join(""), /files\\Verax is there already, and nothing in it says that verax install made it/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2109,13 +2096,21 @@ describe("verax install plan", ALL_OF_THEM, () => {
       assert.deepEqual(granted.filter((check) => check.level !== "ok"), []);
       assert.ok(aclChecks("S-1-5-21-2").some((check) => check.level === "fail"));
       // A replaced account: the state names the new SID, the live name resolves to it, the marker recorded another.
-      writeFileSync(join(programData, "Verax", "install.json"), JSON.stringify({ accountSid: "S-1-5-21-2" }));
+      writeFileSync(join(programData, "Verax", "install.json"), JSON.stringify({ version: "0.13.1", codeDir: "x", accountSid: "S-1-5-21-2" }));
       assert.ok(aclChecks("S-1-5-21-1").some((check) => check.level === "fail"));
       // The account was replaced while the state still names the recorded SID: the service cannot start.
-      writeFileSync(join(programData, "Verax", "install.json"), JSON.stringify({ accountSid: "S-1-5-21-1" }));
+      writeFileSync(join(programData, "Verax", "install.json"), JSON.stringify({ version: "0.13.1", codeDir: "x", accountSid: "S-1-5-21-1" }));
       const replaced = aclChecks("S-1-5-21-2");
       assert.ok(replaced.some((check) => check.id === "install-account" && check.level === "fail"));
       assert.deepEqual(aclChecks("S-1-5-21-1").filter((check) => check.level !== "ok"), []);
+      // A directory of keys and a list of the code that cannot be read are no reason to say that all is well.
+      writeFileSync(join(programData, "Verax", "state", "keys"), "");
+      mkdirSync(join(programFiles, "Verax", "MANIFEST.sha256"));
+      const unlisted = aclChecks("S-1-5-21-1").filter((check) => check.level !== "ok");
+      assert.deepEqual(unlisted.map((check) => [check.id, check.level, /^not every file under .+ could be listed/.test(check.detail)]), [
+        ["install-acl", "fail", true],
+        ["install-code-acl", "fail", true],
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -2215,6 +2210,7 @@ describe("verax install plan", ALL_OF_THEM, () => {
       t.skip("no root-owned binary to stand in for Node");
       return;
     }
+    const accounts = newLinux(join(root, "home"));
     try {
       const code = await runInstall(["install", "--port", "8801"], {
         platform: posix ?? "win32",
@@ -2236,17 +2232,15 @@ describe("verax install plan", ALL_OF_THEM, () => {
         posixRoot: posix ? join(root, "fsroot") : undefined,
         ancestorStat: rootOwnedAncestor,
         exec: (argv, stdin) => {
-          const passwd = getentAnswer(argv, join(root, "home"));
-          if (passwd) return passwd;
+          const known = (posix === "linux" ? accounts.ask(argv) : null) ?? getentAnswer(argv, join(root, "home")) ?? serviceState(argv);
+          if (known) return known;
           const tool = systemToolName(argv[0] ?? "");
           const sddl = sddlStdout(argv, stdin);
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
           const task = absentVeraxTask(argv);
           if (task) return task;
+          if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (tool === "net" && argv[1] === "user" && argv[2] === "verax-svc" && argv.length === 3) {
-            return { status: 2, stdout: "", stderr: "not found\n" };
-          }
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
           if (tool === "id") return { status: 1, stdout: "", stderr: "" };
           const npmCli = posix ? trustedStandIn! : winOpts.npmCli;
@@ -2983,7 +2977,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
       windowsMachineRoots: { programData: join(root, "data"), programFiles: join(root, "files") },
       elevated: () => true,
         codeProbe: () => false,
-      exec: () => ({ status: 1, stdout: "", stderr: "" }),
+      exec: (argv) => serviceState(argv) ?? (/Get-LocalUser/.test(argv.join(" ")) ? { status: 0, stdout: "none\n", stderr: "" } : { status: 1, stdout: "", stderr: "" }),
       io: ioOf(out, err),
     });
     assert.equal(code, 0);
@@ -3027,9 +3021,11 @@ describe("verax uninstall", ALL_OF_THEM, () => {
   });
 
   it("a task the scheduler cannot confirm missing stops the uninstall, whatever schtasks said", async () => {
-    const ran = await uninstallOnTurkishWindows("");
-    assert.equal(ran.code, 1);
-    assert.match(ran.err, /schtasks exit 1/);
+    for (const said of ["", "MISSING", "missing, or not", "constructor"]) {
+      const ran = await uninstallOnTurkishWindows(said);
+      assert.deepEqual([ran.code, ran.out], [1, ""], said);
+      assert.match(ran.err, /whether the service runs could not be read/);
+    }
   });
 
   it("a second uninstall on a non-English Windows reads the missing account as absent", { skip: process.platform !== "win32" }, async () => {
@@ -3039,7 +3035,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
     try {
       const data = join(root, "data");
       mkdirSync(join(data, "Verax"), { recursive: true });
-      writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
+      writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.13.1", codeDir: "x", createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
       const code = await runUninstall(["uninstall"], {
         platform: "win32",
         env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
@@ -3048,9 +3044,10 @@ describe("verax uninstall", ALL_OF_THEM, () => {
         codeProbe: () => false,
         exec: (argv) => {
           const tool = systemToolName(argv[0] ?? "");
-          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "" };
+          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "HATA: Sistem belirtilen dosyayı bulamıyor.\n" };
+          if (argv.join(" ").includes("Schedule.Service")) return { status: 0, stdout: "missing", stderr: "" };
           if (tool === "net") return { status: 2, stdout: "", stderr: "Kullanıcı adı bulunamadı.\n\nNET HELPMSG 2221 yazarak daha fazla yardım alabilirsiniz.\n" };
-          if (tool === "powershell") return { status: 0, stdout: "", stderr: "" };
+          if (tool === "powershell") return { status: 0, stdout: "none\n", stderr: "" };
           return { status: 1, stdout: "", stderr: "" };
         },
         io: ioOf(out, err),
@@ -3069,7 +3066,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
     try {
       const data = join(root, "data");
       mkdirSync(join(data, "Verax", "state"), { recursive: true });
-      writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
+      writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.13.1", codeDir: "x", createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
       const code = await runUninstall(args, {
         platform: "win32",
         env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
@@ -3077,8 +3074,9 @@ describe("verax uninstall", ALL_OF_THEM, () => {
         elevated: () => true,
         codeProbe: () => false,
         exec: (argv) => {
+          const service = serviceState(argv);
+          if (service) return service;
           const tool = systemToolName(argv[0] ?? "");
-          if (tool === "schtasks") return { status: 1, stdout: "", stderr: "" };
           if (tool === "net" && argv.includes("/delete")) {
             deleted = true;
             return { status: 0, stdout: "", stderr: "" };
@@ -3122,7 +3120,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
       exec: (argv) => {
         const tool = systemToolName(argv[0] ?? "");
         if (tool === "schtasks" || tool === "icacls") return { status: 5, stdout: "", stderr: "access denied\n" };
-        return { status: 0, stdout: "", stderr: "" };
+        return serviceState(argv, "on") ?? { status: 0, stdout: "", stderr: "" };
       },
       io: ioOf(out, err),
     });
@@ -3298,7 +3296,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
           if (sddl !== null) return { status: 0, stdout: sddl, stderr: "" };
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (tool === "net") return { status: 2, stdout: "", stderr: "not found\n" };
+          if (argv.some((arg) => arg.includes("foreach ($user in Get-LocalUser)"))) return { status: 0, stdout: "none\n", stderr: "" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
           const task = absentVeraxTask(argv);
           if (task) return task;
@@ -3393,10 +3391,9 @@ describe("verax uninstall", ALL_OF_THEM, () => {
         codeProbe: () => false,
         exec: (argv) => {
           seen.push([...argv]);
-          const passwd = getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
-          if (passwd) return passwd;
+          const answer = serviceState(argv) ?? getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
+          if (answer) return answer;
           const tool = systemToolName(argv[0] ?? "");
-          if (tool === "id") return { status: 0, stdout: "uid=999(verax)\n", stderr: "" };
           if (tool === "getent" && argv[1] === "group") return { status: 0, stdout: "verax:x:999:\n", stderr: "" };
           return { status: 0, stdout: "", stderr: "" };
         },
@@ -3408,7 +3405,8 @@ describe("verax uninstall", ALL_OF_THEM, () => {
       return { code, seen, out: out.join(""), err: err.join("") };
     };
     try {
-      const withUser = await uninstall(`${JSON.stringify({ createdUser: true })}\n`);
+      const whole = { version: "0.13.1", codeDir: `${posixRoot}/opt/verax` };
+      const withUser = await uninstall(`${JSON.stringify({ ...whole, createdUser: true })}\n`);
       assert.equal(withUser.code, 0, withUser.err);
       const userdel = withUser.seen.find((argv) => systemToolName(argv[0] ?? "") === "userdel");
       assert.ok(userdel, withUser.err);
@@ -3417,20 +3415,25 @@ describe("verax uninstall", ALL_OF_THEM, () => {
       assert.equal(withUser.seen.some((argv) => systemToolName(argv[0] ?? "") === "groupdel"), false);
       assert.match(withUser.out, /removed: account verax/);
 
-      const without = await uninstall(`${JSON.stringify({ version: "0.3.0" })}\n`);
+      const without = await uninstall(`${JSON.stringify({ ...whole, version: "0.3.0" })}\n`);
       assert.equal(without.code, 0, without.err);
       assert.equal(without.seen.some((argv) => systemToolName(argv[0] ?? "") === "userdel"), false);
       assert.equal(without.seen.some((argv) => systemToolName(argv[0] ?? "") === "groupdel"), false);
       assert.equal(without.out.includes("account verax"), false);
 
-      const withGroup = await uninstall(`${JSON.stringify({ createdUser: true, createdGroup: true })}\n`);
+      // What does not read as a record of an install says nothing of the account.
+      const claimed = await uninstall(`${JSON.stringify({ createdUser: true, createdGroup: true })}\n`);
+      assert.equal(claimed.code, 0, claimed.err);
+      assert.equal(claimed.seen.some((argv) => ["userdel", "groupdel"].includes(systemToolName(argv[0] ?? ""))), false);
+
+      const withGroup = await uninstall(`${JSON.stringify({ ...whole, createdUser: true, createdGroup: true })}\n`);
       assert.equal(withGroup.code, 0, withGroup.err);
       const userAt = withGroup.seen.findIndex((argv) => systemToolName(argv[0] ?? "") === "userdel");
       const groupAt = withGroup.seen.findIndex((argv) => systemToolName(argv[0] ?? "") === "groupdel");
       assert.ok(userAt >= 0 && groupAt > userAt, withGroup.err);
       assert.equal(withGroup.seen[groupAt]![0], systemToolPath("groupdel", "linux"));
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

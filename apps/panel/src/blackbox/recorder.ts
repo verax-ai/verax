@@ -1,5 +1,7 @@
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { approvalForRef } from "../records/approval-state.ts";
+import { shownText } from "../records/shown-text.ts";
+import { approvalUnused, isRefusal, isTakeUp } from "../records/take-up.ts";
 
 /**
  * The black box reads the ledger the way a flight recorder is read after an
@@ -12,7 +14,8 @@ import { approvalForRef } from "../records/approval-state.ts";
 /** A quiet stretch longer than this is drawn as a break with its length, not to scale. */
 export const BREAK_MS = 30 * 60 * 1000;
 
-export type Decision = "allow" | "deny" | "defer";
+/** What a mark is drawn as: the decision, or that an approval was used, which decides nothing. */
+export type Decision = "allow" | "deny" | "defer" | "used";
 
 export type TapeMark = {
   key: string;
@@ -37,9 +40,12 @@ export type Tape = {
   lastMs: number | null;
 };
 
-export function brainOf(action: RailAction): string {
+export const brainOf = (action: RailAction): string => agentOf(action) ?? "?";
+
+/** Null when the record does not say who asked. */
+export function agentOf(action: RailAction): string | null {
   const brain = action.inputs?.principal.brain;
-  return typeof brain === "string" && brain !== "" ? brain : "?";
+  return typeof brain === "string" && brain !== "" ? brain : null;
 }
 
 /**
@@ -84,7 +90,7 @@ export function layTape(actions: readonly RailAction[]): Tape {
       key: `${c.ref ?? "no-ref"}:${e.i}`,
       lane: laneOf(brainOf(e.action)),
       x: place(units[k]!),
-      decision: c.decision,
+      decision: isTakeUp(e.action) ? ("used" as const) : c.decision,
       subject: c.subject,
       timestampMs: c.timestampMs,
       ref: c.ref,
@@ -131,7 +137,9 @@ const short = (hash: string | null | undefined) => (typeof hash === "string" && 
 /**
  * The chain of one decision, from the request to the receipt. A link the
  * ledger does not hold is drawn as missing and says which; a refusal stops the
- * chain at the decision, because the tool never ran.
+ * chain at the decision, because the tool never ran. One refusal is another
+ * matter: it answers a call that was let through before and has no end on
+ * record. Whether an operator let it through is what that call's own row says.
  */
 export function chainFor(
   action: RailAction,
@@ -139,8 +147,15 @@ export function chainFor(
   pending: readonly PendingApproval[],
 ): ChainLink[] {
   const c = action.record.claims;
+  if (isTakeUp(action)) {
+    return [
+      { id: "request", state: "done", say: "request.used", detail: shownText(brainOf(action)), code: null },
+      { id: "decision", state: "done", say: "decision.used", detail: `${c.reasonCode} / ${c.decider}`, code: null },
+      { id: "approval", state: "done", say: "approval.done", detail: null, code: action.inputs?.takeUp?.allow ?? null },
+    ];
+  }
   const links: ChainLink[] = [
-    { id: "request", state: "done", say: "request", detail: `${c.subject} / ${brainOf(action)}`, code: short(c.requestHash) },
+    { id: "request", state: "done", say: "request", detail: `${shownText(c.subject)} / ${shownText(brainOf(action))}`, code: short(c.requestHash) },
   ];
 
   if (action.rule === null) links.push({ id: "rule", state: "missing", say: "rule.none", detail: null, code: short(c.policyHash) });
@@ -151,6 +166,7 @@ export function chainFor(
   links.push({ id: "decision", state: decisionState, say: `decision.${c.decision}`, detail: `${c.reasonCode} / ${c.decider}`, code: null });
 
   const approver = action.inputs?.approver;
+  const noEnd = c.decision === "deny" && c.reasonCode === "outcome-unknown";
   if (c.decision === "defer") {
     const row = approvalForRef(pending, c.ref);
     const answer = row?.allowRef ? actions.find((a) => a.record.claims.ref === row.allowRef) : undefined;
@@ -159,14 +175,25 @@ export function chainFor(
       links.push({ id: "approval", state: "done", say: "approval.done", detail: by ? who(by) : null, code: row.allowRef ?? null });
     } else if (row?.status === "expired") {
       links.push({ id: "approval", state: "stopped", say: "approval.expired", detail: null, code: null });
+    } else if (row?.status === "closed") {
+      links.push({ id: "approval", state: "missing", say: "approval.closed", detail: null, code: null });
     } else {
       links.push({ id: "approval", state: "waiting", say: "approval.waiting", detail: null, code: null });
     }
-  } else if (approver) {
+  } else if (approver && c.decision === "allow") {
     links.push({ id: "approval", state: "done", say: "approval.done", detail: who(approver), code: approver.resolves ?? null });
+  } else if (approver && noEnd) {
+    const first = actions.find((a) => a.record.claims.ref !== null && a.record.claims.ref === approver.resolves);
+    if (first?.record.claims.decision === "defer") links.push({ id: "approval", state: "done", say: "approval.done", detail: null, code: approver.resolves ?? null });
+  } else if (approver) {
+    // A refusal that answers a held call names what closed it in the same place. Nobody approved.
+    const say = c.reasonCode === "expired" ? "approval.expired" : "approval.refused";
+    links.push({ id: "approval", state: "stopped", say, detail: null, code: approver.resolves ?? null });
   }
 
-  if (c.decision === "deny") {
+  if (noEnd) {
+    links.push({ id: "effect", state: "missing", say: "effect.unknown", detail: null, code: null });
+  } else if (c.decision === "deny") {
     links.push({ id: "effect", state: "stopped", say: "effect.refused", detail: null, code: null });
   } else if (c.decision === "defer") {
     links.push({ id: "effect", state: "waiting", say: "effect.held", detail: null, code: null });
@@ -182,6 +209,8 @@ export function chainFor(
     });
     const receipt = action.effect.receipt !== undefined && action.effect.receipt !== null;
     links.push({ id: "receipt", state: receipt ? "done" : "missing", say: receipt ? "receipt" : "receipt.none", detail: null, code: null });
+  } else if (approvalUnused(action, actions)) {
+    links.push({ id: "effect", state: "waiting", say: "effect.open", detail: null, code: null });
   } else {
     links.push({ id: "effect", state: "missing", say: "effect.none", detail: null, code: null });
   }
@@ -189,11 +218,15 @@ export function chainFor(
 }
 
 function who(approver: { id: string; via?: string }): string {
-  return approver.via ? `${approver.id} / ${approver.via}` : approver.id;
+  const id = shownText(approver.id);
+  return approver.via ? `${id} / ${approver.via}` : id;
 }
 
 export type RecordHealth = {
-  decisions: number;
+  /** What the body counts in its ledger. Null when it has not said. */
+  decisions: number | null;
+  /** The rows on this page, which everything below is counted from. */
+  rows: number;
   agents: number;
   denied: number;
   waiting: number;
@@ -222,9 +255,10 @@ export function recordHealth(
   const latest = new Map<string, PendingApproval>();
   for (const row of pending) latest.set(row.ref, row);
   return {
-    decisions: decisions ?? actions.length,
+    decisions: decisions ?? null,
+    rows: actions.length,
     agents: new Set(actions.map(brainOf)).size,
-    denied: actions.filter((a) => a.record.claims.decision === "deny").length,
+    denied: actions.filter(isRefusal).length,
     waiting: [...latest.values()].filter((r) => r.status === "pending").length,
     witness,
     inputsBound: actions.filter((a) => a.inputsBound === true).length,

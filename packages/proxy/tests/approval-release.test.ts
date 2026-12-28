@@ -11,7 +11,7 @@ import { inputsLogFor } from "../src/inputs.ts";
 import { FileLedger, ledgerFs, MemoryLedger } from "../src/ledger.ts";
 import { listPieceFiles, readLedgerIndex } from "../src/ledger-manifest.ts";
 import { loadPolicy } from "../src/policy.ts";
-import { createProxy } from "../src/proxy.ts";
+import { createProxy, NotRun } from "../src/proxy.ts";
 import { tenantKey } from "../src/tenant.ts";
 import type { DecisionClaims } from "../src/signing-profile.ts";
 import type { DecisionInputs, InputsLog, Principal, ToolResult } from "../src/types.ts";
@@ -547,6 +547,67 @@ describe("approval release: one approval, one run", () => {
     assert.equal(ran, 1, "one approval ran the tool twice");
     assert.match(textOf(second), /^allowed:allow-once/);
   });
+});
+
+describe("approval release: a run that was refused at the tool", () => {
+  for (const mode of ["allow", "approve"] as const) {
+    it(`${mode}: a retry that waits for it is told that nothing ran, and so is a later one`, async () => {
+      const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
+      let asked = 0;
+      let release: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const policy = loadPolicy({ ...MEMORY_POLICY, rules: [{ ...MEMORY_POLICY.rules[0], mode }] });
+      const proxy = createProxy({
+        policy,
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: () => 10_000,
+        nonce: queuedNonce(["spare-n1", "spare-n2", "spare-n3", "spare-n4", "spare-n5"]),
+        inner: async () => {
+          asked += 1;
+          await gate;
+          throw new NotRun("bearer-revoked");
+        },
+      });
+      const call = memoryCall("unrun-hold");
+      if (mode === "approve") {
+        assert.match(textOf(await proxy.call(call, owner)), /deferred:approval-required:unrun-hold/);
+        const approved = await approvePending({
+          ledger,
+          now: () => 10_000,
+          nonce: queuedNonce(["allow-unrun"]),
+          ref: "unrun-hold",
+          approverId: "op",
+          via: "cli",
+          policyHash: policy.hash,
+          approvals: proxy.approvals,
+          inputsLog: proxy.inputsLog,
+        });
+        assert.equal(approved.ok, true, JSON.stringify(approved));
+      }
+      const first = proxy.call(call, owner);
+      while (asked === 0) await new Promise((r) => setTimeout(r, 1));
+      const waiting = proxy.call(call, owner);
+      // Turns are taken one after the other. This one's is done, so the retry had its own and waits for the run.
+      const other = proxy.call(memoryCall("other-hold"), owner);
+      const ends = mode === "approve" ? 1 : 2;
+      while ((await ledger.decisions()).filter(({ claims }) => claims.ref?.endsWith("other-hold")).length === 0) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+      release();
+      assert.match(textOf(await first), /^denied:bearer-revoked:/);
+      assert.match(textOf(await waiting), /^denied:not-run-halted:/);
+      assert.match(textOf(await proxy.call(call, owner)), /^denied:not-run-halted:/);
+      await other;
+      assert.equal(asked, ends, "a retry asked the tool again");
+      assert.deepEqual(
+        (await ledger.effects()).map(({ row }) => row.effectClass),
+        Array.from({ length: ends }, () => "memory.put:halted"),
+      );
+    });
+  }
 });
 
 describe("approval release: ttl and a run in flight", () => {

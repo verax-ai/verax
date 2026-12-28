@@ -207,6 +207,46 @@ describe("approval binding reads", { concurrency: 1 }, () => {
     }
   });
 
+  it("a held call whose signed inputs name no agent is nobody's, whatever the row says", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-bind-nobody-"));
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    try {
+      const brains = ["brain-1", ""];
+      for (const [i, brain] of brains.entries()) {
+        const proxy = createProxy({
+          policy: loadPolicy(JSON.stringify(POLICY)),
+          effectSigner: EFFECT_SIGNER,
+          ledger,
+          now: () => Date.now(),
+          nonce: () => `hold-nobody-${i}`,
+          inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+        });
+        await proxy.call(
+          { name: "memory.put", arguments: { id: `n${i}`, body: "x", source: { kind: "t" }, validUntilMs: 9_999 } },
+          { brain, scopes: new Set(["verax:memory"]) },
+        );
+      }
+      const rows = await approvalsLogFor(ledger).listPending();
+      const heldBy = await reconcile.signedHoldsFromDir(dir);
+      const said = [];
+      for (const [i] of brains.entries()) {
+        const row = rows.find((item) => item.ref === `hold-nobody-${i}`);
+        assert.ok(row, `no row ${i}`);
+        const { brain: _brain, ...nameless } = row;
+        const as = [row, { ...row, brain: "brain-1" }, { ...row, brain: "" }, nameless as typeof row];
+        said.push(as.map((item) => heldBy(item)?.principalBound ?? null));
+        assert.deepEqual(
+          await Promise.all(as.map((item) => reconcile.approvalBindingOnDisk(dir, item))),
+          as.map((item) => heldBy(item) !== null),
+          `the approval path says otherwise of row ${i}`,
+        );
+      }
+      assert.deepEqual(said, [[true, true, null, null], [null, null, null, null]]);
+    } finally {
+      await ledger.close();
+    }
+  });
+
   it("a multibyte decision file ends the first binding batch at 256 KiB of UTF-8", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-bind-utf8-"));
     const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
@@ -254,6 +294,7 @@ describe("approval binding reads", { concurrency: 1 }, () => {
           ...(typeof defer.claims.inputsHash === "string" ? { inputsHash: defer.claims.inputsHash } : {}),
         });
         assert.equal(disk.bound, true);
+        assert.equal(await reconcile.approvalBindingOnDisk(dir, { ...row, brain: "another-agent" }), false);
       } finally {
         seam.onBindingBatch = prior ?? null;
       }

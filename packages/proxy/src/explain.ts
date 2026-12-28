@@ -45,6 +45,7 @@ import {
   thrownEffectClassBinds,
 } from "./verify-ledger.ts";
 import { CLASSIC_PROFILE } from "./signing-profile.ts";
+import { isTakeUp } from "./take-up.ts";
 
 async function pairFor(
   ledger: Ledger,
@@ -517,15 +518,16 @@ function isExtractSettlementMismatch(
   );
 }
 
-function isExemptResultMissingEffect(
+/** `expectsNoEffect`: a valid result record, or the allow of a call that nobody came back for. */
+function isExemptMissingEffect(
   finding: AuditFindingLike,
   readings: readonly FindingReading[],
   record: SignedDecisionRecord,
   explainedRef: string,
-  validResultRecord: boolean,
+  expectsNoEffect: boolean,
   uniqueRecordNonce: boolean,
 ): boolean {
-  if (!validResultRecord || !uniqueRecordNonce) return false;
+  if (!expectsNoEffect || !uniqueRecordNonce) return false;
   if (finding.code !== "decision-without-effect") return false;
   if (finding.id !== record.claims.nonce) return false;
   const forRef = readings.filter((r) => r.ref === explainedRef);
@@ -1014,12 +1016,14 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
   const allReadings = classifyAuditFindings(allRaw, acceptedRecords, decisions, reconciledRows).map(
     (readings, index) => (auditNotRun && index < report.findings.length ? NON_RECORD_READING : readings),
   );
-  // What another record signs is known only when it verifies and links, so a
-  // result record's walk takes the whole ledger. The chain answer stays the
-  // one for the records up to the explained one.
+  // What another record signs is known only when it verifies and links, so the
+  // walk takes the whole ledger for a result record, and for an approval whose
+  // use is on a later record. The chain answer stays the one for the records up
+  // to the explained one.
   const position = decisions.indexOf(record);
+  const hold = matched?.approver?.takeUp === "recorded" ? matched.approver.resolves : undefined;
   const firstBreak = findDecisionRecordChainBreak(
-    typeof matched?.resultOf === "string" ? decisions : decisions.slice(0, position + 1),
+    typeof matched?.resultOf === "string" || hold !== undefined ? decisions : decisions.slice(0, position + 1),
   );
   const brk = firstBreak !== null && firstBreak.index <= position ? firstBreak : null;
   const validResultRecord =
@@ -1028,8 +1032,15 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     !resultMismatch &&
     !otherInputsUnread &&
     reconciledRows.some((row) => isEffectRowOf(row, matched.resultOf as string));
+  const notTakenUp =
+    hold !== undefined &&
+    record.claims.decision === "allow" &&
+    firstBreak === null &&
+    !effects.some((e) => e.row.ref === ref) &&
+    !decisions.some((d) => isTakeUp(d.claims) && d.claims.requestHash === CLASSIC_PROFILE.digest({ allow: ref, hold }));
+  const expectsNoEffect = validResultRecord || notTakenUp;
   const uniqueRecordNonce =
-    validResultRecord && decisions.filter((d) => d.claims.nonce === record.claims.nonce).length === 1;
+    expectsNoEffect && decisions.filter((d) => d.claims.nonce === record.claims.nonce).length === 1;
 
   const keptReportFindings = new Set(
     dropBoundHaltedClassMismatch(
@@ -1056,14 +1067,14 @@ export async function explain(ledger: Ledger, ref: string, opts?: ExplainOpts): 
     .filter(
       ({ finding, readings }) =>
         (keptReportFindings.has(finding as Finding) || roleFindingsSet.has(finding)) &&
-        !isExemptResultMissingEffect(finding, readings, record, ref, validResultRecord, uniqueRecordNonce),
+        !isExemptMissingEffect(finding, readings, record, ref, expectsNoEffect, uniqueRecordNonce),
     );
   const applicableWarningEntries = rawWarnings
     .map((finding, index) => ({ finding, readings: allReadings[rawFindings.length + index]! }))
     .filter(
       ({ finding, readings }) =>
         keptReportWarnings.has(finding) &&
-        !isExemptResultMissingEffect(finding, readings, record, ref, validResultRecord, uniqueRecordNonce),
+        !isExemptMissingEffect(finding, readings, record, ref, expectsNoEffect, uniqueRecordNonce),
     );
 
   const matchesRef = new Map<readonly FindingReading[], boolean>();

@@ -3,10 +3,10 @@
 import { strict as assert } from "node:assert";
 import { spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { freePorts } from "./loopback-ports.ts";
 import { desktopAncestorDaclHook, privateTempDir } from "./private-temp.ts";
 
 import {
@@ -45,29 +45,14 @@ function writeLock(dir: string, pid: number, port?: number): void {
   writeFileSync(join(dir, "ledger.lock"), `${JSON.stringify(body)}\n`, "utf8");
 }
 
-function takePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close(() => reject(new Error("free-port")));
-        return;
-      }
-      const port = addr.port;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
-/** Run far enough that the state directory and the browser profile both exist. */
-async function driveDesktop(stateDir: string, restrictOwner?: (dir: string) => void): Promise<void> {
-  const [issuerPort, bodyPort, panelPort] = await Promise.all([takePort(), takePort(), takePort()]);
+/** Run far enough that the state directory and the browser profile both exist. Returns what it said on stderr. */
+async function driveDesktop(stateDir: string, restrictOwner?: (dir: string) => void): Promise<string> {
+  let said = "";
+  const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
   const jwks = JSON.stringify({ keys: [{ kty: "EC", kid: "verax-dev", alg: "ES256" }] });
   await runDesktop(
     { stateDir, issuerPort, bodyPort, panelPort, browser: "fake-browser.mjs" },
-    () => {},
+    (text) => (said += text),
     {
       readyMs: 2_000,
       ...desktopAncestorDaclHook(),
@@ -87,6 +72,7 @@ async function driveDesktop(stateDir: string, restrictOwner?: (dir: string) => v
       },
     },
   );
+  return said;
 }
 
 describe("attack R14b", () => {
@@ -129,9 +115,8 @@ describe("attack R14b", () => {
       const stateDir = privateTempDir("verax-r14b-acl-");
       const seen: string[] = [];
       try {
-        await driveDesktop(stateDir, (dir) => seen.push(dir));
-        assert.ok(seen.includes(stateDir), seen.join("\n"));
-        assert.ok(seen.includes(join(stateDir, "browser-profile")), seen.join("\n"));
+        const said = await driveDesktop(stateDir, (dir) => seen.push(dir));
+        assert.deepEqual(seen, [stateDir, join(stateDir, "browser-profile")], said);
       } finally {
         rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
       }

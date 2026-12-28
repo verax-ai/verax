@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
-import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { ledgerLineVerdict, type FileLedger, type LedgerMoment, type RecordSigner } from "@verax-ai/proxy";
+import { appendLine, ledgerLineVerdict, type FileLedger, type LedgerMoment, type RecordSigner } from "@verax-ai/proxy";
 import { canonical } from "@cedulon/core";
 import { readHeartbeat } from "./health-extras.ts";
 
@@ -125,7 +125,7 @@ export function recordBodyStart(
     const sig = sign(START_ROW_SIGN_ALG, startSigningBytes(unsigned), createPrivateKey(signer.privateKeyPem)).toString("base64");
     row = { ...unsigned, sig };
   }
-  appendFileSync(path, `${JSON.stringify(row)}\n`, { encoding: "utf8", mode: 0o600 });
+  appendLine(path, JSON.stringify(row), { exact: true });
 }
 
 export function startHeartbeat(ledger: FileLedger): () => void {

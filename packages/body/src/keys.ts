@@ -1,6 +1,8 @@
-import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes } from "node:crypto";
+import { linkSync, readFileSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { makeDirs, syncName, whenLetGo, writeSynced } from "@verax-ai/proxy";
+import { onceLetGo } from "./atomic-write.ts";
 import { EX_CONFIG } from "./config.ts";
 
 export type KeyPair = { privateKeyPem: string; publicKeyPem: string };
@@ -13,12 +15,41 @@ export class KeysPartialError extends Error {
   }
 }
 
+/** Records are there and the key that signed them is not: a new key would sign a ledger nobody can verify. */
+export class KeysMissingError extends Error {
+  readonly code = EX_CONFIG;
+  constructor(dir: string) {
+    super(
+      `record-key-missing: ${dir} holds no record key, and the state directory holds signed records. If the keys are in another directory, set VERAX_KEYS_DIR to it; otherwise put them back from a copy.`,
+    );
+    this.name = "KeysMissingError";
+  }
+}
+
 export class KeyAlgorithmError extends Error {
   readonly code = EX_CONFIG;
   constructor(which: string) {
     super(`${which} public key is not ed25519`);
     this.name = "KeyAlgorithmError";
   }
+}
+
+export class KeyPairError extends Error {
+  readonly code = EX_CONFIG;
+  constructor(which: string) {
+    super(`${which}-public-key-mismatch`);
+    this.name = "KeyPairError";
+  }
+}
+
+/** What is signed with one key and read with another is a record nobody can verify: that stops the start. */
+export function assertKeyPair(keys: KeyPair, which: string): void {
+  try {
+    if (publicKeyDer(keys.publicKeyPem).equals(publicKeyDerFromPrivate(keys.privateKeyPem))) return;
+  } catch {
+    // A file that is no key does not belong to the other one either.
+  }
+  throw new KeyPairError(which);
 }
 
 /** A public key this process will verify with. Anything but Ed25519 stops start. */
@@ -43,10 +74,87 @@ function pair(): KeyPair {
   };
 }
 
-function writePemAtomic(path: string, pem: string): void {
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, pem, { encoding: "utf8", mode: 0o600 });
-  renameSync(tmp, path);
+/**
+ * Makes the files of a new set of keys. All of them are written under other names before the first one gets
+ * its own, so a full disk leaves none. A name that is taken stays as it is: false then, and the set is that
+ * of the start that was faster. A file that has its name is never taken away or written over here, since
+ * another start may be using it by then. The files and their names are on the disk when this returns: rows
+ * are signed next, and those outlive a power cut.
+ */
+export function writeNewKeys(files: readonly (readonly [path: string, pem: string])[]): boolean {
+  const aside = files.map(([path]) => `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  try {
+    files.forEach(([, pem], at) => writeSynced(aside[at]!, pem, { mode: 0o600, flag: "wx" }));
+    if (!files.every(([path], at) => giveName(aside[at]!, path))) return false;
+  } finally {
+    for (const tmp of aside) {
+      if (!onceLetGo(() => rmSync(tmp, { force: true }))) process.stderr.write(`verax: ${tmp} could not be removed; it holds a key, take it away\n`);
+    }
+  }
+  // Behind that, so that a power cut does not bring the other names back.
+  nameKeys(files.map(([path]) => path));
+  return true;
+}
+
+/** What stands at `paths` keeps its names in a power cut. Whoever finds a set asks for it too: who made it may have failed at this step. */
+export function nameKeys(paths: readonly string[]): void {
+  for (const path of paths) for (const name of [path, dirname(path)]) syncName(name);
+}
+
+/** Puts a finished file at `path` in one step. False when something is there already. */
+function giveName(from: string, path: string): boolean {
+  const taken = (err: unknown): boolean => (err as NodeJS.ErrnoException).code === "EEXIST";
+  try {
+    whenLetGo(`name ${path}`, () => {
+      try {
+        linkSync(from, path);
+      } catch (err) {
+        if (taken(err)) throw err;
+        // Some file systems have no links. `copyFileSync` would take the file away again when it fails.
+        writeSynced(path, readFileSync(from), { mode: 0o600, flag: "wx" });
+      }
+    });
+    return true;
+  } catch (err) {
+    if (taken(err)) return false;
+    throw err;
+  }
+}
+
+/** How long a start waits for the keys another start is writing. It writes four small files. */
+const KEYS_WAIT_MS = 3_000;
+
+/** What a body writes only after it has its keys. */
+const SIGNED = ["decisions.jsonl", "effects.jsonl", "starts.jsonl", "pieces", "memory-commits.jsonl", "model-incidents"];
+
+const signedBefore = (stateDir: string): boolean => SIGNED.some((name) => existsSync(join(stateDir, name)));
+
+function readsAsPrivateKey(path: string): boolean {
+  try {
+    return createPrivateKey(readFileSync(path, "utf8")).asymmetricKeyType === RECORD_KEY_TYPE;
+  } catch {
+    return false;
+  }
+}
+
+const publicOf = (path: string): string =>
+  createPublicKey(readFileSync(path, "utf8")).export({ type: "spki", format: "pem" }).toString();
+
+/**
+ * A first start that was ended while it wrote its keys leaves the first one, two or three of the four.
+ * Nothing was signed with them while the directory holds no ledger, so the set is finished: a key that
+ * is there stays, a public key is read from its private one. Any other partial set is a loss that a
+ * person has to see, and stays refused.
+ */
+function finishFirstKeys(stateDir: string, [recPriv, recPub, effPriv, effPub]: readonly [string, string, string, string]): void {
+  if (signedBefore(stateDir)) return;
+  const there = [recPriv, recPub, effPriv, effPub].map((path) => existsSync(path));
+  if (!there[0] || there.some((is, at) => is && !there[at === 0 ? 0 : at - 1])) return;
+  if (!readsAsPrivateKey(recPriv)) return;
+  if (!there[1]) writeNewKeys([[recPub, publicOf(recPriv)]]);
+  if (!there[2]) writeNewKeys([[effPriv, pair().privateKeyPem]]);
+  if (!readsAsPrivateKey(effPriv)) return;
+  writeNewKeys([[effPub, publicOf(effPriv)]]);
 }
 
 /** Keys live here. Default is `<stateDir>/keys`; `listen` / `createBodyServices` may pass `keysDir`. */
@@ -104,39 +212,56 @@ export function loadOrCreateSigners(stateDir: string, keysDir?: string | null): 
   effectSigner: KeyPair;
 } {
   const dir = resolveKeysDir(stateDir, keysDir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const recPriv = join(dir, "record.private.pem");
   const recPub = join(dir, "record.public.pem");
   const effPriv = join(dir, "effect.private.pem");
   const effPub = join(dir, "effect.public.pem");
   const paths = [recPriv, recPub, effPriv, effPub];
-  const present = paths.filter((p) => existsSync(p)).length;
-  if (present !== 0 && present !== 4) {
-    throw new KeysPartialError();
-  }
-  const loaded =
-    present === 0
+  const present = () => paths.filter((p) => existsSync(p)).length;
+  // Asked in this order: another first start makes its keys before it signs, so keys behind what is signed are seen.
+  if (signedBefore(stateDir) && present() === 0) throw new KeysMissingError(dir);
+  makeDirs(dir);
+  // The keys are made before the ledger is locked, so two bodies can be here at once. One of them
+  // makes the first file, and the keys are that one's: the other waits for the rest of them.
+  const made =
+    present() === 0
       ? (() => {
           const record = pair();
           const effect = pair();
-          writePemAtomic(recPriv, record.privateKeyPem);
-          writePemAtomic(recPub, record.publicKeyPem);
-          writePemAtomic(effPriv, effect.privateKeyPem);
-          writePemAtomic(effPub, effect.publicKeyPem);
-          return { recordSigner: record, effectSigner: effect };
+          return writeNewKeys([
+            [recPriv, record.privateKeyPem],
+            [recPub, record.publicKeyPem],
+            [effPriv, effect.privateKeyPem],
+            [effPub, effect.publicKeyPem],
+          ])
+            ? { recordSigner: record, effectSigner: effect }
+            : null;
         })()
-      : {
-          recordSigner: {
-            privateKeyPem: readFileSync(recPriv, "utf8"),
-            publicKeyPem: readFileSync(recPub, "utf8"),
-          },
-          effectSigner: {
-            privateKeyPem: readFileSync(effPriv, "utf8"),
-            publicKeyPem: readFileSync(effPub, "utf8"),
-          },
-        };
+      : null;
+  const until = performance.now() + KEYS_WAIT_MS;
+  while (made === null && present() !== 4) {
+    if (performance.now() >= until) {
+      if (resolve(dir) === resolve(stateDir, "keys")) finishFirstKeys(stateDir, [recPriv, recPub, effPriv, effPub]);
+      if (present() !== 4) throw new KeysPartialError();
+      break;
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  if (made === null) nameKeys(paths);
+  const loaded = made ?? {
+    recordSigner: {
+      privateKeyPem: readFileSync(recPriv, "utf8"),
+      publicKeyPem: readFileSync(recPub, "utf8"),
+    },
+    effectSigner: {
+      privateKeyPem: readFileSync(effPriv, "utf8"),
+      publicKeyPem: readFileSync(effPub, "utf8"),
+    },
+  };
   assertEd25519PublicKey(loaded.recordSigner.publicKeyPem, "record");
   assertEd25519PublicKey(loaded.effectSigner.publicKeyPem, "effect");
+  // The record keys are compared where the ledger is opened.
+  assertKeyPair(loaded.effectSigner, "effect");
   return loaded;
 }
 

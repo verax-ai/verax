@@ -10,13 +10,15 @@ import {
   listCanaries,
   retireCanary,
   tenantKey,
+  terminalText,
   type CanaryShape,
   type Principal,
 } from "@verax-ai/proxy";
 import { memoryQuotaBytes } from "./config.ts";
-import { restrictToOwnerWin32 } from "./install.ts";
-import { loadOrCreateSigners } from "./keys.ts";
+import { restrictToOwnerWin32, stateDirOfWin32 } from "./install.ts";
+import { assertRecordKeyTrust, loadOrCreateSigners, resolveHeadDir } from "./keys.ts";
 import { memoryStoreFor, type MemoryStore } from "./memory-store.ts";
+import { actAsOwner } from "./state-owner.ts";
 
 const USAGE = `verax canary add [--state <dir>] [--label <text>] [--shape api-key|bearer|password|card]
 verax canary list [--state <dir>]
@@ -63,14 +65,23 @@ function resolveState(flags: Flags, env: NodeJS.ProcessEnv): string | { error: s
   return dir;
 }
 
-/** POSIX mode 0600. Windows: the current user, Administrators and SYSTEM, as init --local does. */
-function ownerOnly(path: string): void {
-  if (process.platform === "win32") {
-    restrictToOwnerWin32(path);
-    return;
-  }
-  chmodSync(path, 0o600);
+/**
+ * POSIX mode 0600. Windows: in the state directory of an installed service the file keeps what the
+ * directory gives the ledger, so the service can read it. In any other directory it is for the
+ * current user, Administrators and SYSTEM, as init --local does. Asked before the file is written;
+ * null when Windows did not say whose directory it is.
+ */
+function ownerOnlyFor(stateDir: string, whoseDir: typeof stateDirOfWin32): (() => void) | null {
+  const path = join(stateDir, CANARY_FILE);
+  if (process.platform !== "win32") return () => chmodSync(path, 0o600);
+  const whose = whoseDir(stateDir);
+  if (whose === "unknown") return null;
+  return () => {
+    if (whose === "own") restrictToOwnerWin32(path);
+  };
 }
+
+const ACCESS_UNREAD = "canary: could not read who may use the state directory; nothing was changed\n";
 
 function asShape(raw: string | null): CanaryShape | undefined | "bad" {
   if (raw === null) return undefined;
@@ -78,15 +89,18 @@ function asShape(raw: string | null): CanaryShape | undefined | "bad" {
   return "bad";
 }
 
-function storeForPlant(stateDir: string): MemoryStore {
+/** Opened with the keys and the memory head the body uses, so the note is one the body can verify. */
+function storeForPlant(stateDir: string, env: NodeJS.ProcessEnv): MemoryStore {
   try {
     return memoryStoreFor(stateDir);
   } catch (err) {
     if (!(err instanceof Error) || err.message !== "memory-store-unopened") throw err;
-    const keys = loadOrCreateSigners(stateDir);
+    const keysDir = env.VERAX_KEYS_DIR;
+    const { recordSigner } = loadOrCreateSigners(stateDir, keysDir);
     return memoryStoreFor(stateDir, {
-      publicKeyPem: keys.recordSigner.publicKeyPem,
-      privateKeyPem: keys.recordSigner.privateKeyPem,
+      publicKeyPem: assertRecordKeyTrust({ stateDir, ...(keysDir !== undefined ? { keysDir } : {}), recordSigner }),
+      privateKeyPem: recordSigner.privateKeyPem,
+      headDir: resolveHeadDir(stateDir, keysDir, env.VERAX_MEMORY_HEAD_DIR),
     });
   }
 }
@@ -96,6 +110,7 @@ export async function runCanary(
   stdout: { write(s: string): unknown },
   stderr: { write(s: string): unknown },
   env: NodeJS.ProcessEnv,
+  whoseDir = stateDirOfWin32,
 ): Promise<number> {
   const command = argv[0];
   if (command !== "add" && command !== "list" && command !== "remove" && command !== "plant") {
@@ -113,6 +128,11 @@ export async function runCanary(
     stderr.write(`${state.error}\n`);
     return state.code;
   }
+  const kept = actAsOwner(state);
+  if (kept) {
+    stderr.write(`canary: ${kept}\n`);
+    return 1;
+  }
   try {
     if (command === "add") {
       if (parsed.rest.length !== 0 || parsed.iss !== null || parsed.sub !== null) {
@@ -124,12 +144,17 @@ export async function runCanary(
         stderr.write("canary: shape must be api-key, bearer, password or card\n");
         return 64;
       }
+      const ownerOnly = ownerOnlyFor(state, whoseDir);
+      if (!ownerOnly) {
+        stderr.write(ACCESS_UNREAD);
+        return 1;
+      }
       const created = addCanary(state, {
         ...(parsed.label !== null ? { label: parsed.label } : {}),
         ...(shape !== undefined ? { shape } : {}),
       });
       try {
-        ownerOnly(join(state, CANARY_FILE));
+        ownerOnly();
       } catch {
         try {
           retireCanary(state, created.id);
@@ -158,13 +183,18 @@ export async function runCanary(
         stderr.write(USAGE);
         return 64;
       }
+      const ownerOnly = ownerOnlyFor(state, whoseDir);
+      if (!ownerOnly) {
+        stderr.write(ACCESS_UNREAD);
+        return 1;
+      }
       const result = retireCanary(state, parsed.rest[0]!);
       if (result === "missing") {
         stderr.write("canary-not-found\n");
         return 1;
       }
       try {
-        ownerOnly(join(state, CANARY_FILE));
+        ownerOnly();
       } catch {
         stderr.write("canary: owner-only failed\n");
         return 1;
@@ -200,7 +230,13 @@ export async function runCanary(
         iss: parsed.iss ?? "verax-local",
         scopes: new Set(["verax:read", "verax:memory", "verax:act"]),
       };
-      const store = storeForPlant(state);
+      let store: MemoryStore;
+      try {
+        store = storeForPlant(state, env);
+      } catch (err) {
+        stderr.write(`canary-plant-failed: ${terminalText(err instanceof Error ? err.message : "unknown")}\n`);
+        return 1;
+      }
       const written = await store.put({
         tenantKey: tenantKey(principal),
         id: memoryId,

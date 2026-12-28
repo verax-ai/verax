@@ -217,7 +217,7 @@ async function buildLedger(): Promise<string> {
 
   let clock = FROM_MS - 1;
   const now = () => clock;
-  const refs = ["before", "at-from", "allow-1", "deny-1", "escape-tool", "img-tool", "amp-tool", "after"];
+  const refs = ["before", "at-from", "allow-1", "deny-1", "approval-used", "escape-tool", "img-tool", "amp-tool", "after"];
   let r = 0;
   const nonce = () => {
     const n = refs[r];
@@ -1180,6 +1180,7 @@ describe("verax report", () => {
     const byTool = report.decisions.byTool!;
     // in window: at-from allow, allow-1 allow, deny-1 deny, defer-approved defer,
     // allow-approved allow, escape-tool allow, img-tool allow, amp-tool allow, still-held defer.
+    // That the approval was used is a deny on the ledger. It refused nothing, and is counted apart.
     assert.equal(total.allow, 6);
     assert.equal(total.deny, 1);
     assert.equal(total.defer, 2);
@@ -1190,6 +1191,8 @@ describe("verax report", () => {
     assert.equal(byTool[ESCAPED_TOOL]?.allow, 1);
     assert.equal(byTool[IMG_TOOL]?.allow, 1);
     assert.equal(byTool[AMP_TOOL]?.allow, 1);
+    assert.equal(byTool["verax.approval"], undefined);
+    assert.equal(report.decisions.takeUps, 1);
     const withoutSubject = report.decisions.withoutSubject!;
     for (const kind of ["allow", "deny", "defer"] as const) {
       const sum = Object.values(byTool).reduce((n, c) => n + c[kind], 0) + withoutSubject[kind];
@@ -1209,7 +1212,7 @@ describe("verax report", () => {
     assert.equal(report.checkpoints.count, 1);
     assert.equal(report.checkpoints.withAnchorVerified, 0);
     assert.equal(report.checkpoints.anchorRowsPresentNotChecked, 0);
-    assert.equal(report.recordCount, 9);
+    assert.equal(report.recordCount, 10);
   });
 
   it("excludes one millisecond before from and the instant at to+1 day; includes from midnight", async () => {

@@ -1,7 +1,7 @@
 import { startAuthentication, type AuthenticationResponseJSON } from "@simplewebauthn/browser";
 
-import { cancelled, descriptors } from "./approve-ceremony.ts";
-import { authorizedFetch } from "./session.ts";
+import { answered, cancelled, descriptors, NOT_SENT, posted, refusalOf } from "./approve-ceremony.ts";
+import type { PanelSession } from "./panel-session.ts";
 import type { HaltState, SwitchOutcome } from "./StopSwitch.tsx";
 
 /**
@@ -13,14 +13,10 @@ import type { HaltState, SwitchOutcome } from "./StopSwitch.tsx";
  * Stopping does not come through here: a halt is one press and never waits
  * for a passkey.
  */
-export async function resumeWithPasskey(): Promise<SwitchOutcome> {
-  const challengeRes = await authorizedFetch("/api/resume/challenge");
-  const challengeBody = (await challengeRes.json().catch(() => ({}))) as {
-    challenge?: unknown;
-    rpId?: unknown;
-    allowCredentials?: unknown;
-    error?: unknown;
-  };
+export async function resumeWithPasskey(session: PanelSession): Promise<SwitchOutcome> {
+  const asked = await answered(session, "/api/resume/challenge");
+  if (asked === null) return { ok: false, error: NOT_SENT };
+  const { res: challengeRes, body: challengeBody } = asked;
   if (!challengeRes.ok) {
     if (challengeRes.status === 503 && challengeBody.error === "passkey-closed") {
       return { ok: false, error: "passkey-closed" };
@@ -52,12 +48,11 @@ export async function resumeWithPasskey(): Promise<SwitchOutcome> {
     if (cancelled(err)) return { ok: false, error: "resume-cancelled" };
     return { ok: false, error: err instanceof Error ? err.message : "unknown" };
   }
-  const res = await authorizedFetch("/api/resume", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ assertion }),
-  });
-  const body = (await res.json().catch(() => ({}))) as HaltState & { error?: unknown };
-  if (res.ok && typeof body.halted === "boolean") return { ok: true, state: body };
-  return { ok: false, error: typeof body.error === "string" ? body.error : `http-${res.status}` };
+  return switchSaid(await answered(session, "/api/resume", posted({ assertion })));
+}
+
+/** What a press of the stop or resume button came to. */
+export function switchSaid(said: Awaited<ReturnType<typeof answered>>): SwitchOutcome {
+  if (said?.res.ok && typeof said.body.halted === "boolean") return { ok: true, state: said.body as HaltState };
+  return { ok: false, error: refusalOf(said) };
 }

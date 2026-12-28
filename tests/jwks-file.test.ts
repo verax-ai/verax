@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,7 +12,7 @@ import { exportPKCS8, generateKeyPair, importPKCS8, SignJWT } from "jose";
 import { loadConfig } from "../packages/body/src/config.ts";
 import { loadEnvFile } from "../packages/body/src/init-local.ts";
 import { listen } from "../packages/body/src/server.ts";
-import { refusedAsElevated } from "./elevated-refusal.ts";
+import { refusedAsElevated, skipIfElevated } from "./elevated-refusal.ts";
 import { keepSigningObserveEnv } from "./signing-observe-env.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -74,11 +75,14 @@ function textOf(json: Record<string, unknown> | null): string {
 }
 
 describe("VERAX_JWKS_FILE", () => {
-  it("accepts the init token and refuses a token from another key", async () => {
+  it("accepts the init token and refuses a token from another key", async (t) => {
     const stateDir = mkdtempSync(join(tmpdir(), "verax-jwks-"));
     let http: Awaited<ReturnType<typeof listen>> | undefined;
     try {
-      if (!init(stateDir)) return;
+      if (!init(stateDir)) {
+        skipIfElevated(t);
+        return;
+      }
       const env = envFromFile(stateDir);
       env.VERAX_BIND = "127.0.0.1:0";
       const loaded = loadConfig(env);
@@ -141,12 +145,15 @@ describe("VERAX_JWKS_FILE", () => {
     if (!loaded.ok) assert.equal(loaded.reason, "both VERAX_JWKS_URL and VERAX_JWKS_FILE");
   });
 
-  it("serves memory through the env file and holds spend", { timeout: 60_000 }, async () => {
+  it("serves memory through the env file and holds spend", { timeout: 60_000 }, async (t) => {
     const stateDir = mkdtempSync(join(tmpdir(), "verax-jwks-e2e-"));
     const port = await freePort();
     let child: ChildProcess | undefined;
     try {
-      if (!init(stateDir)) return;
+      if (!init(stateDir)) {
+        skipIfElevated(t);
+        return;
+      }
       const policyPath = join(stateDir, "policy.json");
       const policy = JSON.parse(readFileSync(policyPath, "utf8")) as { rules: unknown[] };
       policy.rules.push({
@@ -238,6 +245,7 @@ describe("VERAX_JWKS_FILE", () => {
       assert.equal(spendText.startsWith("allowed:"), false);
     } finally {
       if (child?.pid) {
+        const gone = child.exitCode !== null || child.signalCode !== null ? null : once(child, "exit");
         if (process.platform === "win32") {
           spawnSync("taskkill", ["/T", "/PID", String(child.pid), "/F"], { windowsHide: true, stdio: "ignore" });
         } else {
@@ -247,6 +255,7 @@ describe("VERAX_JWKS_FILE", () => {
             // gone
           }
         }
+        await gone;
       }
       rmSync(stateDir, { recursive: true, force: true });
     }

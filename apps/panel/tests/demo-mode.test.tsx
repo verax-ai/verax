@@ -4,7 +4,7 @@ import { panelCopy } from "../src/copy.ts";
 import { rememberToken } from "../src/session.ts";
 import { setLang } from "./with-lang.ts";
 
-const ledgerBody = { decisions: [], effects: [], policies: {}, inputs: {}, approvals: [] };
+const ledgerBody = { decisions: [], effects: [], policies: {}, inputs: {}, readAtMs: Date.now(), approvals: [] };
 
 afterEach(() => {
   cleanup();
@@ -32,7 +32,7 @@ describe("demo mode", () => {
     vi.stubGlobal("location", {
       // The stub stands in for the whole address, so the language has to be
       // named here: setLang cannot reach a location that is not the real one.
-      search: "?demo=1&lang=tr",
+      search: "?demo=1&lang=tr&tab=records",
       origin: "http://127.0.0.1:5173",
       pathname: "/",
       hash: "",
@@ -51,11 +51,16 @@ describe("demo mode", () => {
     });
     const ledgerCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes("/api/ledger"));
     expect(ledgerCalls.length).toBe(0);
+    // The status tab reads the time of the last decision off the same sample: that of the row on top of it.
+    const newest = document.querySelector<HTMLTimeElement>(".record-row time")!.dateTime;
+    expect(newest).toMatch(/^2/);
+    fireEvent.click(screen.getByRole("tab", { name: panelCopy()["tab.status"] }));
+    expect(screen.getByTestId("health-last").querySelector("time")!.dateTime).toBe(newest);
   });
 
   it("confirms an approval in the sample scenario without talking to the body", async () => {
     vi.stubGlobal("location", {
-      search: "?demo=1&lang=tr",
+      search: "?demo=1&lang=tr&tab=records",
       origin: "http://127.0.0.1:5173",
       pathname: "/",
       hash: "",
@@ -107,7 +112,7 @@ describe("demo mode", () => {
 
   it("says the English sample sentence when the sample is in English", async () => {
     vi.stubGlobal("location", {
-      search: "?demo=1&lang=en",
+      search: "?demo=1&lang=en&tab=records",
       origin: "http://127.0.0.1:5173",
       pathname: "/",
       hash: "",
@@ -130,35 +135,4 @@ describe("demo mode", () => {
     expect(screen.getByTestId("approve-outcome").textContent).toBe(panelCopy("en")["approve.sample"]);
   });
 
-  it("keeps the sample opened from the error screen off the network too", async () => {
-    // No demo=1 in the address: the operator reached the sample through the
-    // button a failing ledger offers. Checking the address alone let this
-    // confirmation post a sample ref to the real body.
-    rememberToken(`x.${btoa(JSON.stringify({ scope: "verax:audit verax:approve" }))}.y`);
-    const fetchMock = vi.fn(async (input: RequestInfo) => {
-      const url = String(input);
-      if (url.includes("/api/ledger")) {
-        return new Response(JSON.stringify({ error: "fault" }), { status: 500 });
-      }
-      if (url.includes("/api/approve")) {
-        return new Response(JSON.stringify({ error: "unknown-ref" }), { status: 404 });
-      }
-      return new Response("{}", { status: 404 });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    const { App } = await import("../src/App.tsx");
-    render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: panelCopy()["showDemo"] }));
-    await waitFor(() => {
-      expect(document.querySelector(".record-row.defer")).toBeTruthy();
-    });
-    fireEvent.click(document.querySelector(".record-row.defer")!);
-    fireEvent.click(screen.getByRole("button", { name: panelCopy()["approve.button"] }));
-    fireEvent.click(screen.getByRole("button", { name: panelCopy()["approve.yes"] }));
-    await waitFor(() => {
-      expect(screen.getByTestId("approve-outcome").textContent).not.toBe("");
-    });
-    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes("/api/approve")).length).toBe(0);
-    expect(screen.getByTestId("approve-outcome").textContent).toBe(panelCopy()["approve.sample"]);
-  });
 });

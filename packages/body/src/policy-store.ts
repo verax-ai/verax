@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadPolicy } from "@verax-ai/proxy";
+
+import { writeNamed } from "./atomic-write.ts";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
 
@@ -8,22 +10,19 @@ function snapshotPath(stateDir: string, hash: string): string {
   return join(stateDir, "policies", `${hash}.json`);
 }
 
-/** Write <stateDir>/policies/<policyHash>.json once; existing bytes are hash-checked. */
+/**
+ * Write <stateDir>/policies/<policyHash>.json once; existing bytes are hash-checked. The beginning of the
+ * right bytes and no more was cut short by a stop or a full disk, up to 0.13.1, and is written again.
+ */
 export function persistPolicySnapshot(stateDir: string, hash: string, document: unknown): void {
   if (!HASH_RE.test(hash)) {
     throw new Error(`policy-hash-invalid:${hash}`);
   }
-  const dir = join(stateDir, "policies");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = snapshotPath(stateDir, hash);
-  if (existsSync(path)) {
-    const existing = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (loadPolicy(existing, { unknownKeys: "ignore" }).hash !== hash) {
-      throw new Error(`policy-snapshot-mismatch:${hash}`);
-    }
-    return;
+  if (writeNamed(path, Buffer.from(`${JSON.stringify(document)}\n`))) return;
+  if (loadPolicy(JSON.parse(readFileSync(path, "utf8")) as unknown, { unknownKeys: "ignore" }).hash !== hash) {
+    throw new Error(`policy-snapshot-mismatch:${hash}`);
   }
-  writeFileSync(path, `${JSON.stringify(document)}\n`, { encoding: "utf8", mode: 0o600 });
 }
 
 export function readPolicySnapshots(

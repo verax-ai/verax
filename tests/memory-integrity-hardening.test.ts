@@ -598,7 +598,7 @@ describe("memory integrity hardening (H1-H22)", () => {
     }
   });
 
-  it("H17: a directory at the head path fail-closes; get never serves the old version", async () => {
+  it("H17: a directory at the head path: get never serves the old version, and no put goes on ahead of the head", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "verax-h17-"));
     const keys = testKeys();
     const opts = { stateDir, policyFile, recordSigner: keys, effectSigner: keys };
@@ -609,16 +609,14 @@ describe("memory integrity hardening (H1-H22)", () => {
       const headPath = memoryHeadPath(stateDir, resolveHeadDir(stateDir));
       rmSync(headPath);
       mkdirSync(headPath);
-      try {
-        await putFact(first, "n1", "fact-h17-v2");
-      } catch {
-        // put may throw or return; get must still fail-close.
-      }
+      // The signed commit is safe, and with it the put. The head is behind by it, as after a crash.
+      const v2 = await putFact(first, "n1", "fact-h17-v2");
+      assert.equal(v2.isError, false, JSON.stringify(v2.data));
+      await assert.rejects(() => putFact(first, "n1", "fact-h17-v3"), /^Error: storage-fault:[A-Z]+$/);
+      assert.equal(readFileSync(join(stateDir, "memory-commits.jsonl"), "utf8").trimEnd().split("\n").length, 2);
       const got = await getFact(first, "n1");
-      assert.equal(got.isError, true, JSON.stringify(got.data));
-      assert.equal(got.data.error, "memory-integrity-history-unavailable");
-      assert.notEqual((got.data.body as { fact?: string } | undefined)?.fact, "fact-h17-v1");
-      assert.notEqual((got.data.body as { fact?: string } | undefined)?.fact, "fact-h17-v2");
+      assert.equal(got.isError, false, JSON.stringify(got.data));
+      assert.equal((got.data.body as { fact?: string }).fact, "fact-h17-v2");
     } finally {
       if (existsSync(join(stateDir, "ledger.lock"))) first.ledger.close();
       rmSync(stateDir, { recursive: true, force: true });

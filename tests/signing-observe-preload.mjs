@@ -6,7 +6,7 @@
  */
 import { threadId } from "node:worker_threads";
 import crypto, { createHash, createPrivateKey, createPublicKey } from "node:crypto";
-import { mkdirSync, openSync, writeSync } from "node:fs";
+import fs from "node:fs";
 import * as nodeModule from "node:module";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,6 +19,8 @@ import {
 } from "./signing-observe-decision.mjs";
 import { applyProxyDecisionInsertions } from "./signing-observe-insert.mjs";
 
+// Taken before a test can put others in their place: what a test does to the disk is not done to this log.
+const { mkdirSync, openSync, writeSync } = fs;
 const { registerHooks, syncBuiltinESMExports } = nodeModule;
 // `module.register` runs its hooks in another thread and does not see a module
 // loaded with `require`, so a writer could be missed without a word.

@@ -16,7 +16,7 @@ import { sha256Canonical } from "./hash.ts";
 import { CLASSIC_PROFILE, type SigningProfile } from "./signing-profile.ts";
 import type { DecisionInputs } from "./types.ts";
 import { LedgerRepeatedMemberError } from "./ledger.ts";
-import { ledgerLineVerdict, readLedgerLines, splitLedgerLines } from "./ledger-lines.ts";
+import { finishedLines, ledgerLineVerdict, readFileIfThere, splitLedgerLines } from "./ledger-lines.ts";
 import { readLedgerManifest, requireLedgerPiecePath } from "./ledger-manifest.ts";
 import type { LedgerEffect } from "./types.ts";
 
@@ -312,19 +312,24 @@ export function parseChannelJsonl(text: string): ChannelRow[] {
   return rows;
 }
 
-/** Read-only: does not take ledger.lock. */
-function decisionPaths(dir: string): string[] {
+type LogFile = { path: string; closed: boolean };
+
+/** The files of one log over all pieces, oldest first. Read-only: does not take ledger.lock. */
+function logFiles(dir: string, log: "decisions" | "effects" | "inputs"): LogFile[] {
   const manifest = readLedgerManifest(dir);
-  if (manifest && Array.isArray(manifest.pieces) && manifest.pieces.length > 0) {
-    return manifest.pieces
-      .map((p) => requireLedgerPiecePath(dir, p.decisions))
-      .filter((p) => existsSync(p));
-  }
-  const tek = join(dir, "decisions.jsonl");
-  return existsSync(tek) ? [tek] : [];
+  const files =
+    manifest && Array.isArray(manifest.pieces) && manifest.pieces.length > 0
+      ? manifest.pieces.map((p) => ({ path: requireLedgerPiecePath(dir, p[log]), closed: p.closed === true }))
+      : [{ path: join(dir, `${log}.jsonl`), closed: false }];
+  return files.filter((file) => existsSync(file.path));
 }
 
-type DecisionClaims = { ref?: unknown; requestHash?: unknown; inputsHash?: unknown };
+/** Half a row at the end is one that is being written. A closed piece has no such row: there it is damage. */
+function rowsOf(text: string, file: LogFile): string {
+  return file.closed ? text : finishedLines(text);
+}
+
+type DecisionClaims = { ref?: unknown; requestHash?: unknown; inputsHash?: unknown; policyHash?: unknown };
 
 function ledgerRel(dir: string, path: string): string {
   return relative(dir, path).replaceAll("\\", "/");
@@ -347,15 +352,15 @@ function noteDecisionClaim(line: string, claims: DecisionClaims[]): void {
 
 function readDecisionLines(stateDir: string): DecisionClaims[] {
   const claims: DecisionClaims[] = [];
-  for (const path of decisionPaths(stateDir)) {
+  for (const file of logFiles(stateDir, "decisions")) {
     let text: string;
     try {
-      text = reconcileFs.readFileSync(path, "utf8") as string;
+      text = reconcileFs.readFileSync(file.path, "utf8") as string;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
       throw err;
     }
-    walkTextLinesSync(text, (line) => {
+    walkTextLinesSync(rowsOf(text, file), (line) => {
       noteDecisionClaim(line, claims);
     });
   }
@@ -364,10 +369,10 @@ function readDecisionLines(stateDir: string): DecisionClaims[] {
 
 async function readDecisionLinesAsync(stateDir: string): Promise<DecisionClaims[]> {
   const claims: DecisionClaims[] = [];
-  for (const path of decisionPaths(stateDir)) {
-    const text = await readBindingText(path);
+  for (const file of logFiles(stateDir, "decisions")) {
+    const text = await readBindingText(file.path);
     if (text === null) continue;
-    await walkTextLines(text, (line) => {
+    await walkTextLines(rowsOf(text, file), (line) => {
       noteDecisionClaim(line, claims);
     });
   }
@@ -380,10 +385,39 @@ async function readDecisionLinesAsync(stateDir: string): Promise<DecisionClaims[
  * approving stops on that name before the loaders run.
  */
 export async function approvalRowBoundOnDisk(stateDir: string, row: ApprovalRow): Promise<boolean> {
-  const requestHashes = await loadDecisionRequestHashesFromDir(stateDir);
-  const forwardedHashes = await loadSignedForwardedHashesFromDir(stateDir);
-  const signed = requestHashes.get(row.ref);
-  return typeof signed === "string" && signed !== "" && approvalArgsBound(row, signed, forwardedHashes.get(row.ref));
+  return (await signedHoldsFromDir(stateDir))(row) !== null;
+}
+
+/** Whether the inputs a decision signed name this row's agent. Two missing names are not the same agent. */
+function namesAgent(signed: unknown, row: ApprovalRow): boolean {
+  return typeof signed === "string" && signed !== "" && signed === row.brain;
+}
+
+/** What the signed defer says about a held call beyond the call itself, and whether it says who asked. */
+export type SignedHold = { policyHash: string | null; principalBound: boolean };
+
+/**
+ * Reads the decision and inputs files once each; the returned check is per
+ * row, and null when the signed defer does not name the row. The request hash
+ * covers the tool and its arguments and not who asked, so the agent on the
+ * row is held to the principal of the inputs the defer signed. A decision
+ * that names no inputs hash signed no agent: its row is held to the request
+ * alone, and `principalBound` is false. No release has written one.
+ */
+export async function signedHoldsFromDir(stateDir: string): Promise<(row: ApprovalRow) => SignedHold | null> {
+  const claims = await readDecisionLinesAsync(stateDir);
+  const requestHashes = requestHashesOf(claims);
+  const policyHashes = new Map(claims.map((claim) => [claim.ref, claim.policyHash]));
+  const agents = new Map<string, unknown>();
+  const forwardedHashes = await forwardedHashesOfAsync(claims, stateDir, agents);
+  return (row) => {
+    const signed = requestHashes.get(row.ref);
+    if (typeof signed !== "string" || signed === "") return null;
+    if (agents.has(row.ref) && !namesAgent(agents.get(row.ref), row)) return null;
+    if (!approvalArgsBound(row, signed, forwardedHashes.get(row.ref))) return null;
+    const policyHash = policyHashes.get(row.ref);
+    return { policyHash: typeof policyHash === "string" ? policyHash : null, principalBound: agents.has(row.ref) };
+  };
 }
 
 async function readBindingText(path: string): Promise<string | null> {
@@ -505,7 +539,7 @@ export async function approvalDiskBinding(
 ): Promise<ApprovalDiskBinding> {
   let requestHash: string | undefined;
   let inputsHash: string | undefined;
-  for (const path of decisionPaths(stateDir)) {
+  for (const { path } of logFiles(stateDir, "decisions")) {
     const text = await readBindingText(path);
     if (text === null) continue;
     const repeated = await walkBindingLines(text, (line) => {
@@ -521,7 +555,7 @@ export async function approvalDiskBinding(
   }
   let matched: DecisionInputs | undefined;
   let found = false;
-  for (const path of inputPaths(stateDir)) {
+  for (const { path } of logFiles(stateDir, "inputs")) {
     const text = await readBindingText(path);
     if (text === null) continue;
     const repeated = await walkBindingLines(text, (line) => {
@@ -547,7 +581,10 @@ export async function approvalDiskBinding(
     }
   }
   const bound =
-    typeof requestHash === "string" && requestHash !== "" && approvalArgsBound(row, requestHash, forwarded, profile);
+    typeof requestHash === "string" &&
+    requestHash !== "" &&
+    (!matched || namesAgent(matched.principal?.brain, row)) &&
+    approvalArgsBound(row, requestHash, forwarded, profile);
   let signed: ApprovalDiskBinding["signed"] = null;
   const deferInputsHash = defer.inputsHash ?? inputsHash;
   if (deferInputsHash === undefined) {
@@ -563,7 +600,7 @@ export async function approvalBindingOnDisk(stateDir: string, row: ApprovalRow):
 }
 
 export async function assertApprovalBindingLines(stateDir: string): Promise<void> {
-  for (const path of decisionPaths(stateDir)) {
+  for (const { path } of logFiles(stateDir, "decisions")) {
     const text = await readBindingText(path);
     if (text === null) continue;
     const line = await firstRepeatedMemberLine(text);
@@ -571,7 +608,7 @@ export async function assertApprovalBindingLines(stateDir: string): Promise<void
       throw new LedgerRepeatedMemberError(`ledger-line-repeated-member:${ledgerRel(stateDir, path)}:${line}`);
     }
   }
-  for (const path of inputPaths(stateDir)) {
+  for (const { path } of logFiles(stateDir, "inputs")) {
     const text = await readBindingText(path);
     if (text === null) continue;
     const line = await firstRepeatedMemberLine(text);
@@ -580,17 +617,6 @@ export async function assertApprovalBindingLines(stateDir: string): Promise<void
       throw new LedgerRepeatedMemberError(`inputs-line-repeated-member:${rel === "" ? "inputs.jsonl" : rel}:${line}`);
     }
   }
-}
-
-function inputPaths(dir: string): string[] {
-  const manifest = readLedgerManifest(dir);
-  if (manifest && Array.isArray(manifest.pieces) && manifest.pieces.length > 0) {
-    return manifest.pieces
-      .map((p) => requireLedgerPiecePath(dir, p.inputs))
-      .filter((p) => existsSync(p));
-  }
-  const tek = join(dir, "inputs.jsonl");
-  return existsSync(tek) ? [tek] : [];
 }
 
 /** The inputs files are read only when some decision names an inputs hash. */
@@ -608,6 +634,7 @@ function noteForwardedHash(
   wanted: ReadonlyMap<string, string>,
   found: Set<string>,
   out: Map<string, string | null>,
+  agents?: Map<string, unknown>,
 ): void {
   if (ledgerLineVerdict(line) === "leave-out") return;
   const row = JSON.parse(line) as { ref?: unknown; inputs?: DecisionInputs };
@@ -616,6 +643,7 @@ function noteForwardedHash(
   if (expected === undefined || row.inputs === undefined) return;
   if (sha256Canonical(row.inputs) !== expected) return;
   found.add(row.ref);
+  agents?.set(row.ref, row.inputs.principal?.brain);
   const hash = row.inputs.dataClasses?.forwardedHash;
   if (typeof hash === "string" && hash !== "") out.set(row.ref, hash);
 }
@@ -648,16 +676,17 @@ function forwardedHashesOf(
 async function forwardedHashesOfAsync(
   claimsList: readonly DecisionClaims[],
   stateDir: string,
+  agents?: Map<string, unknown>,
 ): Promise<Map<string, string | null>> {
   const wanted = wantedInputsHashes(claimsList);
   const out = new Map<string, string | null>();
   if (wanted.size === 0) return out;
   const found = new Set<string>();
-  for (const path of inputPaths(stateDir)) {
-    const text = await readBindingText(path);
+  for (const file of logFiles(stateDir, "inputs")) {
+    const text = await readBindingText(file.path);
     if (text === null) continue;
-    await walkTextLines(text, (line) => {
-      noteForwardedHash(line, wanted, found, out);
+    await walkTextLines(rowsOf(text, file), (line) => {
+      noteForwardedHash(line, wanted, found, out, agents);
     });
   }
   return finishForwardedHashes(wanted, found, out);
@@ -714,12 +743,20 @@ export async function loadDecisionRequestHashesFromDir(stateDir: string): Promis
 }
 
 export function loadEffectsFromDir(stateDir: string): LedgerEffect[] {
-  try {
-    return effectsOfLines(readLedgerLines(join(stateDir, "effects.jsonl")).lines);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw err;
+  return effectsOfLines(readLog(stateDir, "effects").lines);
+}
+
+/** One log's rows over all pieces, and how many lines were left out. */
+function readLog(stateDir: string, log: "decisions" | "effects"): { lines: string[]; unread: number } {
+  const lines: string[] = [];
+  let unread = 0;
+  for (const file of logFiles(stateDir, log)) {
+    const read = splitLedgerLines(rowsOf(readFileIfThere(file.path), file));
+    unread += read.unread;
+    // Same limit as readDecisionLines: one piece can be larger than a spread allows.
+    for (const line of read.lines) lines.push(line);
   }
+  return { lines, unread };
 }
 
 /** What `verax reconcile` reads from a ledger directory. */
@@ -742,31 +779,18 @@ export type ReconcileLedger = {
  * before it approves.
  */
 export function loadReconcileLedgerFromDir(stateDir: string, opts: { approvals?: boolean } = {}): ReconcileLedger {
-  let unreadLines = 0;
-  const decisionLines: string[] = [];
-  for (const path of decisionPaths(stateDir)) {
-    const read = readLedgerLines(path);
-    unreadLines += read.unread;
-    // Same limit as readDecisionLines: one piece can be larger than a spread allows.
-    for (const line of read.lines) decisionLines.push(line);
-  }
-  const claims = claimsOfLines(decisionLines);
+  // Effects first: a decision is written before its effect, so each effect read here finds its decision.
+  const effectLines = readLog(stateDir, "effects");
+  const decisionLines = readLog(stateDir, "decisions");
+  let unreadLines = effectLines.unread + decisionLines.unread;
+  const claims = claimsOfLines(decisionLines.lines);
   const decisionForwardedHashes = forwardedHashesOf(claims, function* () {
-    for (const path of inputPaths(stateDir)) {
-      let text: string;
-      try {
-        text = readFileSync(path, "utf8");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-        throw err;
-      }
-      const read = splitLedgerLines(text);
-      unreadLines += read.unread;
+    for (const file of logFiles(stateDir, "inputs")) {
+      const text = rowsOf(readFileIfThere(file.path), file);
+      unreadLines += splitLedgerLines(text).unread;
       yield text;
     }
   });
-  const effectLines = readLedgerLines(join(stateDir, "effects.jsonl"));
-  unreadLines += effectLines.unread;
   let approvals: ApprovalRow[] = [];
   if (opts.approvals === true) {
     const read = loadApprovalLinesFromDir(stateDir);
@@ -908,21 +932,13 @@ export function reconcile(
   const toleranceMs = opts?.toleranceMs ?? 60_000;
   const decisionRefs = opts?.decisionRefs ?? new Set<string>();
   const decided = (effect: LedgerEffect): boolean => decisionRefs.has(effect.row.ref);
-  if (channelRows.length === 0) {
-    return {
-      scope: { channel: "", windowStartMs: 0, windowEndMs: 0, rowCount: 0 },
-      matched: [],
-      ghost: [],
-      unsent: effects.filter((e) => e.row.effectClass !== "spend").map((e) => e.row),
-      authorizedUnpaid: effects.filter((e) => e.row.effectClass === "spend").map((e) => e.row),
-      outOfScope: [],
-    };
-  }
-  const channel = channelRows[0]!.channel;
+  const channel = channelRows.length === 0 ? "" : channelRows[0]!.channel;
   const times = channelRows.map((r) => r.occurredAtMs);
   const explicit = opts?.window;
-  const windowStartMs = explicit ? explicit.startMs : Math.min(...times);
-  const windowEndMs = explicit ? explicit.endMs : Math.max(...times);
+  // No row and no window: nothing says what time the statement is for, and every effect is left over.
+  const anyTime = !explicit && times.length === 0;
+  const windowStartMs = explicit ? explicit.startMs : anyTime ? 0 : Math.min(...times);
+  const windowEndMs = explicit ? explicit.endMs : anyTime ? 0 : Math.max(...times);
   const used = new Set<number>();
   const matched: ReconcileReport["matched"] = [];
   const ghost: ChannelRow[] = [];
@@ -1051,7 +1067,9 @@ export function reconcile(
 
   const lo = windowStartMs - toleranceMs;
   const hi = windowEndMs + toleranceMs;
-  const leftover = effects.filter((e, i) => !used.has(i) && e.row.timestampMs >= lo && e.row.timestampMs <= hi);
+  const leftover = effects.filter(
+    (e, i) => !used.has(i) && (anyTime || (e.row.timestampMs >= lo && e.row.timestampMs <= hi)),
+  );
   const authorizedUnpaid = leftover.filter((e) => e.row.effectClass === "spend").map((e) => e.row);
   const unsent = leftover.filter((e) => e.row.effectClass !== "spend").map((e) => e.row);
 

@@ -4,15 +4,20 @@
 // Node does not run TypeScript out of node_modules, so a package whose entry
 // points at src/*.ts installs cleanly and then fails on first import.
 //
-// Run: node --experimental-strip-types scripts/pack-smoke.ts
+// Run: node --experimental-strip-types scripts/pack-smoke.ts [dir]
+// With a directory, the three tarballs in it are the ones tried and nothing is
+// packed: the release tries the files it is about to send.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
 
 import { defaultElevated } from "../packages/body/src/install.ts";
 import { packReportFiles } from "./pack-report.ts";
+import { readShipVersion } from "./sbom.ts";
 
 const PACKAGES = ["@verax-ai/inventory", "@verax-ai/proxy", "@verax-ai/body"] as const;
 
@@ -31,20 +36,27 @@ function check(ok: boolean, what: string, detail = ""): void {
 }
 
 const repo = process.cwd();
-const packDir = mkdtempSync(join(tmpdir(), "verax-pack-"));
+const shipVersion = readShipVersion(repo);
+const given = process.argv[2] ? resolvePath(process.argv[2]) : null;
+const packDir = given ?? mkdtempSync(join(tmpdir(), "verax-pack-"));
 const tarballs = new Map<string, string>();
+const shipped = new Map<string, string[]>();
 
 for (const name of PACKAGES) {
-  const packed = run("npm", ["pack", "-w", name, "--pack-destination", packDir, "--silent"], repo);
-  check(packed.status === 0, `npm pack ${name}`, packed.status === 0 ? "" : packed.out.slice(0, 400));
-  const file = readdirSync(packDir).find((f) => f.startsWith(name.replace("@", "").replace("/", "-")));
-  if (!file) {
-    check(false, `tarball for ${name}`);
+  if (!given) {
+    const packed = run("npm", ["pack", "-w", name, "--pack-destination", packDir, "--ignore-scripts=false", "--silent"], repo);
+    check(packed.status === 0, `npm pack ${name}`, packed.status === 0 ? "" : packed.out.slice(0, 400));
+  }
+  const file = `${name.replace("@", "").replace("/", "-")}-${shipVersion}.tgz`;
+  if (!existsSync(join(packDir, file))) {
+    check(false, `tarball for ${name}`, file);
     continue;
   }
   tarballs.set(name, join(packDir, file));
-  const listing = run("npm", ["pack", "--dry-run", "--json", "-w", name], repo);
+  // Read out of the tarball itself: the checkout can hold less than what was packed, or more.
+  const listing = run("npm", ["pack", "--dry-run", "--json", `./${file}`], packDir);
   const { files, why } = packReportFiles(listing.stdout, name);
+  shipped.set(name, files);
   check(files.length > 0, `${name}: npm lists the packed files`, why);
   check(!files.some((f) => /^(src|tests)\//.test(f)), `${name}: no sources or tests in the tarball`);
   check(
@@ -93,6 +105,25 @@ writeFileSync(
 const install = run("npm", ["install", "--silent", "--no-audit", "--no-fund"], consumer);
 check(install.status === 0, "clean install of the published packages", install.out.slice(0, 600));
 
+// The panel's page as it was installed: what the body serves is read from here.
+type PanelList = { version?: string; files?: Record<string, { file: string; type: string; sha256: string }> };
+const installedBody = join(consumer, "node_modules", "@verax-ai", "body");
+let panel: PanelList = {};
+try {
+  panel = JSON.parse(readFileSync(join(installedBody, "dist", "panel.json"), "utf8")) as PanelList;
+} catch {
+  // the check below says so
+}
+const panelFiles = Object.entries(panel.files ?? {});
+check(
+  panel.version === shipVersion && panelFiles.some(([path]) => path === "/") && panelFiles.some(([, row]) => row.file.endsWith(".js")),
+  "the body carries the panel's page, built for this version",
+  `version ${panel.version} files ${panelFiles.length}`,
+);
+const packedPage = (shipped.get("@verax-ai/body") ?? []).filter((f) => f.startsWith("dist/panel/")).sort();
+const listedPage = panelFiles.map(([, row]) => `dist/panel/${row.file}`).sort();
+check(packedPage.length > 0 && packedPage.join() === listedPage.join(), "the page's list names every file of it in the tarball, and no other");
+
 const help = run("npx", ["--no-install", "verax", "--help"], consumer);
 check(help.status === 0 && /Usage: verax/.test(help.out), "verax --help from the installed bin", help.out.slice(0, 300));
 
@@ -117,6 +148,16 @@ function spawnVerax(args: string[], env: NodeJS.ProcessEnv): ChildProcess {
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
+
+const freePort = (): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const probe = createServer();
+    probe.once("error", reject);
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as AddressInfo;
+      probe.close(() => resolve(port));
+    });
+  });
 
 function envFromState(stateDir: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -234,8 +275,17 @@ try {
 
   if (init.status === 0 && token.startsWith("eyJ")) {
     try {
-      const up = await listen(envFromState(stateDir));
+      const panelPort = await freePort();
+      const up = await listen({ ...envFromState(stateDir), VERAX_OPERATOR_PANEL_PORT: String(panelPort) });
       serving = up.child;
+      const wrong: string[] = [];
+      for (const [path, row] of panelFiles) {
+        const got = await fetch(`http://localhost:${panelPort}${path}`);
+        const digest = createHash("sha256").update(Buffer.from(await got.arrayBuffer())).digest("hex");
+        const guarded = got.headers.get("content-security-policy")?.startsWith("default-src 'none'") === true;
+        if (got.status !== 200 || got.headers.get("content-type") !== row.type || digest !== row.sha256 || !guarded) wrong.push(`${path} ${got.status}`);
+      }
+      check(panelFiles.length > 0 && wrong.length === 0, "the panel's listener serves every file of the page as it was built", wrong.join(" "));
       const health = await fetch(`http://127.0.0.1:${up.port}/healthz`);
       check(health.status === 200, "verax serve answers /healthz", `status ${health.status}`);
       await health.arrayBuffer();
@@ -305,10 +355,22 @@ check(
   nestedInit.out.slice(0, 400),
 );
 
+// Last, because it damages the installed copy. Asked for a panel whose page is
+// not the one that was built, the body says so and does not start.
+const script = panelFiles.find(([, row]) => row.file.endsWith(".js"))?.[1].file;
+if (script && nestedInit.status === 0) {
+  appendFileSync(join(installedBody, "dist", "panel", script), " ");
+  const refused = await listen({ ...envFromState(initDir), VERAX_OPERATOR_PANEL_PORT: String(await freePort()) }).then(
+    async (up) => (await stopChild(up.child), "it started"),
+    (err: Error) => err.message,
+  );
+  check(/^exit 78: .*the operator panel's page cannot be read/s.test(refused), "a changed page stops the start with exit 78", refused);
+}
+
 // Windows releases file handles a moment after a process exits.
 const cleanup = { recursive: true, force: true, maxRetries: 10, retryDelay: 200 } as const;
 rmSync(stateDir, cleanup);
-rmSync(packDir, cleanup);
+if (!given) rmSync(packDir, cleanup);
 rmSync(consumer, cleanup);
 
 process.stdout.write(`\npack-smoke: ${failures.length === 0 ? "green" : `${failures.length} failed`}\n`);

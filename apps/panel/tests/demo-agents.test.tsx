@@ -5,7 +5,7 @@ import type { PendingApproval, RailAction } from "../src/rail/types.ts";
 import { rememberToken } from "../src/session.ts";
 import { setLang } from "./with-lang.ts";
 
-const ledgerBody = { decisions: [], effects: [], policies: {}, inputs: {}, approvals: [] };
+const ledgerBody = { decisions: [], effects: [], policies: {}, inputs: {}, readAtMs: Date.now(), approvals: [] };
 
 afterEach(() => {
   cleanup();

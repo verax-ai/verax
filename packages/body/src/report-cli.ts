@@ -29,6 +29,7 @@ import { checkpointHash, type SignedCheckpoint } from "@cedulon/checkpoint";
 import { canonical, decisionRecordHash, type SignedDecisionRecord } from "@cedulon/core";
 import {
   approvalRowsOf,
+  isTakeUp,
   listPieceFiles,
   readAnchors,
   terminalLines,
@@ -49,13 +50,14 @@ import {
   readKeyFile,
   uniqueSortedSha256,
 } from "./reader-options.ts";
+import { parseReportDate, reportWindow } from "./report-window.ts";
 import { completeVerify, EX_VERIFY_FAILED, readStateAtOneMoment, verdictLine } from "./verify-cli.ts";
+
+export { parseReportDate };
 
 export const EX_USAGE = 64;
 /** Same code `verax verify` uses for an unreadable state directory. */
 export const EX_STATE_UNREADABLE = EX_ELEVATION;
-
-const DAY_MS = 86_400_000;
 
 const COUNTS_UNAVAILABLE_REASON =
   "the ledger did not verify; nothing is counted from unverified records (see the verification problem classes)";
@@ -152,6 +154,12 @@ export type PeriodReport = {
      * withoutSubject[kind] === total[kind].
      */
     withoutSubject: DecisionCounts | null;
+    /**
+     * Records that an approval was used. They decide about no call, so no count
+     * above holds them. Absent when there is none, as in every ledger from
+     * before 0.14.0: the report of such a ledger keeps its bytes.
+     */
+    takeUps?: number;
   };
   approvals: {
     approved: number | null;
@@ -214,20 +222,6 @@ function usage(): string {
   ].join("\n");
 }
 
-/** UTC midnight for a calendar date, or null when the string is not YYYY-MM-DD. */
-export function parseReportDate(raw: string): number | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
-  if (!m) return null;
-  const year = Number(m[1]);
-  const month = Number(m[2]);
-  const day = Number(m[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  const ms = Date.UTC(year, month - 1, day);
-  const d = new Date(ms);
-  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) return null;
-  return ms;
-}
-
 function emptyCounts(): DecisionCounts {
   return { allow: 0, deny: 0, defer: 0 };
 }
@@ -269,6 +263,7 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "approval signatures could not be read",
   "approval signatures",
   "approval-signatures-unreadable",
+  "approval-taken-up-twice",
   "approvals-malformed",
   "approvals-unreadable",
   "anchors-not-all-verified",
@@ -300,6 +295,7 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "effect hash does not match its decision",
   "effect is not an effect row",
   "effect with no decision",
+  "effect-without-take-up",
   "halted effect does not match an allowed decision",
   "index could not be read",
   "index line",
@@ -975,12 +971,17 @@ async function periodReportAt(
   const total = emptyCounts();
   const withoutSubject = emptyCounts();
   const byToolMap = new Map<string, DecisionCounts>();
+  let takeUps = 0;
   let firstRecordMs: number | null = null;
   let lastRecordMs: number | null = null;
   for (const row of inWindow) {
     const ts = row.claims.timestampMs as number;
     if (firstRecordMs === null || ts < firstRecordMs) firstRecordMs = ts;
     if (lastRecordMs === null || ts > lastRecordMs) lastRecordMs = ts;
+    if (isTakeUp(row.claims)) {
+      takeUps += 1;
+      continue;
+    }
     const decision = row.claims.decision;
     if (typeof decision !== "string") continue;
     bump(total, decision);
@@ -1073,7 +1074,7 @@ async function periodReportAt(
       verification,
       countsUnavailableReason: null,
       unsignedApprovalsNote,
-      decisions: { total, byTool, withoutSubject },
+      decisions: { total, byTool, withoutSubject, ...(takeUps > 0 ? { takeUps } : {}) },
       approvals,
       checkpoints,
       whatThisReportDoesNotShow: WHAT_NOT_SHOWN,
@@ -1136,6 +1137,7 @@ export function serializePeriodReport(report: PeriodReport): string {
           .map((tool) => `${JSON.stringify(tool)}:${jsonCounts(report.decisions.byTool![tool]!)}`)
           .join(",")}}`;
   const withoutSubjectJson = jsonCounts(report.decisions.withoutSubject);
+  const takeUpsJson = report.decisions.takeUps === undefined ? "" : `,"takeUps":${report.decisions.takeUps}`;
   const problemsJson = `[${report.verification.problems.map((p) => JSON.stringify(p)).join(",")}]`;
   const optionsJson = report.verification.options === undefined ? "" : `,"options":${jsonOptions(report.verification.options)}`;
   const a = report.approvals;
@@ -1152,7 +1154,7 @@ export function serializePeriodReport(report: PeriodReport): string {
       `"verification":{"ok":${report.verification.ok},"verdict":${JSON.stringify(report.verification.verdict)},"problems":${problemsJson}${optionsJson}}`,
       `"countsUnavailableReason":${JSON.stringify(report.countsUnavailableReason)}`,
       `"unsignedApprovalsNote":${JSON.stringify(report.unsignedApprovalsNote)}`,
-      `"decisions":{"total":${jsonCounts(report.decisions.total)},"byTool":${byToolJson},"withoutSubject":${withoutSubjectJson}}`,
+      `"decisions":{"total":${jsonCounts(report.decisions.total)},"byTool":${byToolJson},"withoutSubject":${withoutSubjectJson}${takeUpsJson}}`,
       `"approvals":{"approved":${jsonNum(a.approved)},"withOperatorSignatureFieldPresent":${jsonNum(a.withOperatorSignatureFieldPresent)},"withoutOperatorSignatureField":${jsonNum(a.withoutOperatorSignatureField)},"closedWithoutAllow":${jsonNum(a.closedWithoutAllow)},"stillHeld":${jsonNum(a.stillHeld)},"unmatched":${jsonNum(a.unmatched)},"terminalsWithoutBoundInputs":${jsonNum(a.terminalsWithoutBoundInputs)},"heldWithoutBoundAnswer":${jsonNum(a.heldWithoutBoundAnswer)},"heldPossiblyAnsweredByUnbound":${jsonNum(a.heldPossiblyAnsweredByUnbound)},"unavailableReason":${JSON.stringify(a.unavailableReason)}}`,
       `"checkpoints":{"count":${jsonNum(c.count)},"withAnchorVerified":${jsonNum(c.withAnchorVerified)},"anchorRowsPresentNotChecked":${jsonNum(c.anchorRowsPresentNotChecked)},"anchorUnavailableReason":${JSON.stringify(c.anchorUnavailableReason)}}`,
       `"whatThisReportDoesNotShow":${JSON.stringify(report.whatThisReportDoesNotShow)}`,
@@ -1180,6 +1182,10 @@ function shown(n: number | null): string {
 
 function shownCounts(c: DecisionCounts | null): string {
   return c === null ? "not available" : `allow ${c.allow}, deny ${c.deny}, defer ${c.defer}`;
+}
+
+function takeUpsLine(takeUps: number): string {
+  return `${takeUps} record(s) that an approval was used: the caller came back for the call. They are not counted above`;
 }
 
 function unavailableSentence(report: PeriodReport): string {
@@ -1246,6 +1252,7 @@ export function renderReportHtml(report: PeriodReport, digest: string): string {
     "<table><thead><tr><th>Tool</th><th>Allow</th><th>Deny</th><th>Defer</th></tr></thead>",
     `<tbody>${toolRows}</tbody></table>`,
     `<p>No usable subject: ${shownCounts(report.decisions.withoutSubject)}.</p>`,
+    ...(report.decisions.takeUps === undefined ? [] : [`<p>${esc(takeUpsLine(report.decisions.takeUps))}.</p>`]),
     "<h2>Approvals</h2>",
     `<p>Approved held calls: ${shown(a.approved)} (${shown(a.withOperatorSignatureFieldPresent)} with an operator signature field present, ${shown(a.withoutOperatorSignatureField)} without; signature field present is not a verified signature here). Closed without an allow: ${shown(a.closedWithoutAllow)}. Still held: ${shown(a.stillHeld)}. Unmatched: ${shown(a.unmatched)}. Held, and no bound answer found: ${shown(a.heldWithoutBoundAnswer)}. Terminals without bound inputs: ${shown(a.terminalsWithoutBoundInputs)}. Held record(s) that could have been answered by an unbound record: ${shown(a.heldPossiblyAnsweredByUnbound)}.${approvalsReason}</p>`,
     "<p>Approved means the first signed bound answer after the defer, naming it and agreeing on request hash and tool, is an allow. Closed without an allow means that first answer is a deny (expired or otherwise). Still held means no signed bound answer exists and no later unbound record could have answered the defer; when a held defer could have been answered by an unbound record anywhere after it, still held is not established. Unmatched means the defer has no usable reference, shares it with another defer, or its bound answers disagree on request hash or tool.</p>",
@@ -1288,6 +1295,7 @@ export function renderReportText(report: PeriodReport, digest: string): string {
     }
   }
   lines.push(`no usable subject  ${shownCounts(report.decisions.withoutSubject)}`);
+  if (report.decisions.takeUps !== undefined) lines.push(`approvals used  ${takeUpsLine(report.decisions.takeUps)}`);
   lines.push(
     `approvals     approved ${shown(a.approved)} (signature field present ${shown(a.withOperatorSignatureFieldPresent)}, absent ${shown(a.withoutOperatorSignatureField)}), closed without an allow ${shown(a.closedWithoutAllow)}, still held ${shown(a.stillHeld)}, unmatched ${shown(a.unmatched)}`,
   );
@@ -1449,25 +1457,44 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   if (from === undefined || to === undefined) {
     return { ok: false, message: "report: --from and --to are required (YYYY-MM-DD)" };
   }
-  const fromMs = parseReportDate(from);
-  const toStart = parseReportDate(to);
-  if (fromMs === null || toStart === null) {
-    return { ok: false, message: "report: --from and --to must be YYYY-MM-DD calendar dates" };
-  }
-  if (fromMs > toStart) {
-    return { ok: false, message: "report: --from must not be after --to" };
+  const window = reportWindow(from, to);
+  if (!window.ok) {
+    return {
+      ok: false,
+      message:
+        window.reason === "reversed"
+          ? "report: --from must not be after --to"
+          : "report: --from and --to must be YYYY-MM-DD calendar dates",
+    };
   }
   return {
     ok: true,
     dir: positionals[0]!,
     from,
     to,
-    fromMs,
-    toExclusive: toStart + DAY_MS,
+    fromMs: window.fromMs,
+    toExclusive: window.toExclusive,
     json,
     outPath,
     pins,
   };
+}
+
+/** The report of a window. One that a fault stopped is a report too: it says so, and counts nothing. */
+export async function makeReport(
+  asked: { dir: string; from: string; to: string; fromMs: number; toExclusive: number; pins: ReportVerifyPins },
+  opts?: { throwDuringBuild?: boolean },
+): Promise<PeriodReport> {
+  try {
+    if (opts?.throwDuringBuild) throw new Error("ledger-unreadable");
+    return await buildPeriodReport(asked.dir, asked.from, asked.to, asked.fromMs, asked.toExclusive, asked.pins);
+  } catch (err) {
+    return withRecordedOptions(
+      unverifiedReport(asked.from, asked.to, classOfThrown(err, "ledger-unreadable")),
+      asked.pins,
+      null,
+    );
+  }
 }
 
 export async function runReport(
@@ -1488,25 +1515,7 @@ export async function runReport(
     return EX_USAGE;
   }
 
-  let report: PeriodReport;
-  try {
-    if (opts?.throwDuringBuild) throw new Error("ledger-unreadable");
-    report = await buildPeriodReport(
-      parsed.dir,
-      parsed.from,
-      parsed.to,
-      parsed.fromMs,
-      parsed.toExclusive,
-      parsed.pins,
-    );
-  } catch (err) {
-    report = withRecordedOptions(
-      unverifiedReport(parsed.from, parsed.to, classOfThrown(err, "ledger-unreadable")),
-      parsed.pins,
-      null,
-    );
-  }
-
+  const report = await makeReport(parsed, opts);
   const json = serializePeriodReport(report);
   const digest = reportDigest(json);
 

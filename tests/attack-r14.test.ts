@@ -24,12 +24,12 @@ import {
   planInstall,
   planUninstall,
   refuseWritableCode,
-  runInstall,
   runUninstall,
   systemToolName,
   veraxCodeDirectories,
   type PlanOp,
 } from "../packages/body/src/install.ts";
+import { runInstall } from "./run-install.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER } from "../packages/proxy/tests/helpers.ts";
 
 function ownerDir(prefix: string): string {

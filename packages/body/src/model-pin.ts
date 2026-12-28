@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync, appendFileSync, type Stats } from "node:fs";
+import { createReadStream, chmodSync, readFileSync, readdirSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { canonical } from "@cedulon/core";
 import { parseInventory, type Inventory, type InventoryModel } from "@verax-ai/inventory";
-import { sha256Canonical } from "@verax-ai/proxy";
+import { appendLine, makeDirs, sha256Canonical } from "@verax-ai/proxy";
+import { writeFileAtomic, writeNamed } from "./atomic-write.ts";
 import { escapeOperatorLine } from "./downstream-pin.ts";
 import { raiseModelIncident } from "./model-incident.ts";
 
@@ -215,21 +216,12 @@ function writeManifest(inventoryFile: string, manifest: ModelManifest): { ok: tr
   const digest = sha256Canonical(manifest);
   const folder = join(dirname(inventoryFile), "models");
   const dest = join(folder, `${digest}.json`);
-  mkdirSync(folder, { recursive: true, mode: 0o755 });
+  makeDirs(folder, 0o755);
   chmodSync(folder, 0o755);
   try {
-    writeFileSync(dest, bytes, { encoding: "utf8", flag: "wx", mode: 0o644 });
+    if (!writeNamed(dest, Buffer.from(bytes), 0o644)) return { ok: false, reason: `model-manifest-conflict:${digest}` };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") return { ok: false, reason: errorText(err) };
-    let existing: Buffer;
-    try {
-      existing = readFileSync(dest);
-    } catch (readErr) {
-      return { ok: false, reason: errorText(readErr) };
-    }
-    if (!existing.equals(Buffer.from(bytes, "utf8"))) {
-      return { ok: false, reason: `model-manifest-conflict:${digest}` };
-    }
+    return { ok: false, reason: errorText(err) };
   }
   chmodSync(dest, 0o644);
   return { ok: true, digest };
@@ -428,7 +420,7 @@ export function createModelGate(opts: {
 
   function writePointer(): void {
     if (opts.inventoryFile.includes("\n") || opts.inventoryFile.includes("\r")) return;
-    mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+    makeDirs(opts.stateDir);
     writeFileSync(join(opts.stateDir, POINTER), `${opts.inventoryFile}\n`, { encoding: "utf8", mode: 0o600 });
   }
 
@@ -447,11 +439,7 @@ export function createModelGate(opts: {
   }
 
   function writePinState(brain: string, state: PinState): void {
-    const path = pinStatePath(brain);
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${randomUUID()}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(state)}\n`, { flag: "wx", mode: 0o600 });
-    renameSync(tmp, path);
+    writeFileAtomic(pinStatePath(brain), `${JSON.stringify(state)}\n`);
   }
 
   async function note(brain: string, code: string, pinned: string, measured: string | null): Promise<void> {
@@ -460,11 +448,8 @@ export function createModelGate(opts: {
     noted.add(key);
     const atMs = now();
     try {
-      mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
-      appendFileSync(join(opts.stateDir, "model-findings.jsonl"), `${JSON.stringify({ code, brain, atMs })}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
-      });
+      makeDirs(opts.stateDir);
+      appendLine(join(opts.stateDir, "model-findings.jsonl"), JSON.stringify({ code, brain, atMs }));
     } catch (err) {
       const text = err instanceof Error && err.message !== "" ? err.message : "model-finding-failed";
       process.stderr.write(`verax: model-incident: ${text.replace(/[\r\n]+/g, " ").slice(0, 300)}\n`);

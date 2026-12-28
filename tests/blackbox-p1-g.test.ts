@@ -23,9 +23,9 @@ import { canonical } from "@cedulon/core";
 import { ALARM_HISTORY, ALARM_OUTBOX_DIR, ALARM_OUTBOX_RECORD } from "../packages/body/src/alarm-outbox.ts";
 import { resumeBody } from "../packages/body/src/halt.ts";
 import { INCIDENT_RECORD, INCIDENTS_DIR } from "../packages/body/src/incidents.ts";
-import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { listen } from "../packages/body/src/server.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const audience = "http://127.0.0.1/verax-test";
 const policyFile = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "proxy", "policy", "default.json");
@@ -255,7 +255,7 @@ describe("black box P1-g: halt-first, configured keys, durable outbox and legacy
       await withBody(
         url,
         async (b) => {
-          loadOrCreateSigners(b.state, join(b.state, "keys"));
+          giveKeys(b.state);
           await b.stop();
           tamper(b.state, b.fact("n3"));
           await b.start();

@@ -24,7 +24,11 @@
 // keeping it alive can be read. If any remain after the grace, the file
 // fails and the line names the file and those handles. A file whose runner
 // never reaches that point is killed after a silence longer than the
-// longest test timeout in the tree (five minutes).
+// longest test timeout in the tree (ten minutes).
+//
+// Node 22 also holds a describe to --test-timeout, for all its tests together;
+// Node 24 holds each test to it. A describe of many tests needs more time than
+// one test does, so on Node 22 the limit is longer.
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { globSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -39,9 +43,9 @@ import { ensureObserveMaps } from "../tests/signing-observe-maps.ts";
 const nodeMajor = Number(process.versions.node.split(".")[0]);
 const isolationNone = nodeMajor >= 23 ? "--test-isolation=none" : "--experimental-test-isolation=none";
 
-const DEFAULT_TEST_TIMEOUT_MS = 120_000;
+const DEFAULT_TEST_TIMEOUT_MS = nodeMajor === 22 ? 600_000 : 120_000;
 const DEFAULT_EXIT_GRACE_MS = 120_000;
-const SILENCE_MS = 360_000;
+const SILENCE_MS = 660_000;
 
 function discover(): string[] {
   return [
@@ -107,6 +111,7 @@ function stopTree(child: ChildProcess): void {
 
 function runFile(
   file: string,
+  ports: string,
   extra: string[],
   graceMs: number,
   testTimeoutMs: number,
@@ -116,6 +121,7 @@ function runFile(
     const env = withObserveEnv({ ...process.env });
     delete env.NODE_TEST_CONTEXT;
     env.VERAX_UNIT_FILE = file;
+    env.VERAX_TEST_PORTS = ports;
     env.VERAX_UNIT_EXIT_GRACE_MS = String(graceMs);
     const child = spawn(
       process.execPath,
@@ -180,21 +186,21 @@ async function runBatch(
 ): Promise<number> {
   if (batch.length === 0) return 0;
   console.log(`run-unit-tests: ${label} (${batch.length} file(s))`);
+  const workers = Math.max(1, Math.min(concurrency, batch.length));
   let status = 0;
   let cursor = 0;
-  const worker = async (): Promise<void> => {
+  const worker = async (_: unknown, part: number): Promise<void> => {
     for (;;) {
       const index = cursor;
       cursor += 1;
       if (index >= batch.length) return;
       const file = batch[index];
       if (file === undefined) return;
-      const code = await runFile(file, extra, graceMs, testTimeoutMs, guard);
+      const code = await runFile(file, `${part}/${workers}`, extra, graceMs, testTimeoutMs, guard);
       if (code !== 0) status = 1;
     }
   };
-  const workers = Math.max(1, Math.min(concurrency, batch.length));
-  await Promise.all(Array.from({ length: workers }, () => worker()));
+  await Promise.all(Array.from({ length: workers }, worker));
   return status;
 }
 

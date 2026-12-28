@@ -81,9 +81,15 @@ https://docs.npmjs.com/cli/v11/using-npm/config#fund).
 - Provenance attestations cannot be checked on a host that cannot reach
   the registry. Run `npm audit signatures` on the connected host that
   builds the bundle, then move the bundle.
-- This path is `npm install` of the three packages. It is not
+- This path is `npm install` of the three packages. It is not an elevated
   `verax install`, which still talks to the registry and writes an
-  administrator-owned service.
+  administrator-owned service. In a terminal that is not elevated,
+  `verax install` sets Verax up in your own account from the package that is
+  already here and asks no registry. When an administrator's install is
+  already on the machine, `verax panel` in a window that is not elevated
+  opens that panel; if `verax` is not on PATH, use the
+  administrator-owned copy (`%ProgramFiles%\verax-cli\verax.cmd` on Windows,
+  `/opt/verax-cli/bin/verax` on Linux and macOS).
 - The cache is npm's. Produce the bundle on a machine close to the
   isolated host (same OS family) if a dependency ever ships a native
   addon.

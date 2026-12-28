@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { generateKeyPairSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -213,6 +213,30 @@ describe("the pin command, hardened", { timeout: 60_000 }, () => {
       }
     });
   }
+
+  it("finishes a manifest that a full disk cut short, and leaves one with other bytes", async () => {
+    const dir = temp();
+    const file = join(dir, "downstream.json");
+    writeFileSync(file, JSON.stringify({ prefix: "rea", url: await child([tool("a")]) }), "utf8");
+    const pinned = async (): Promise<[code: number, said: string]> => {
+      const said: string[] = [];
+      return [await runDownstreamPin({ file, prefix: "rea" }, { out: (line) => said.push(line), ask: async () => "yes" }), said.join("")];
+    };
+    assert.equal((await pinned())[0], 0);
+    const manifest = join(dir, "definitions", readdirSync(join(dir, "definitions"))[0]!);
+    const whole = readFileSync(manifest);
+    for (const length of [0, 20]) {
+      writeFileSync(manifest, whole.subarray(0, length));
+      const [code, said] = await pinned();
+      assert.equal(code, 0, said);
+      assert.deepEqual(readFileSync(manifest), whole);
+    }
+    writeFileSync(manifest, "{}");
+    const [code, said] = await pinned();
+    assert.notEqual(code, 0);
+    assert.match(said, /downstream-manifest-conflict:[0-9a-f]{64}/);
+    assert.equal(readFileSync(manifest, "utf8"), "{}");
+  });
 
   it("writes a manifest the body's account can read (POSIX)", { skip: process.platform === "win32" }, async () => {
     const dir = temp();

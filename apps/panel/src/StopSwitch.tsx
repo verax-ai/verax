@@ -1,9 +1,14 @@
 import { useState } from "react";
+import { NO_ANSWER, NOT_SENT } from "./approve-ceremony.ts";
 import { panelCopy, readLang } from "./copy.ts";
 import { fillCopy } from "./fill.ts";
+import { shownText } from "./records/shown-text.ts";
 
-/** What GET /api/halt answers. `since` is absent when the switch predates the history file. */
-export type HaltState = { halted: boolean; since?: { atMs: number; by: string; via: "cli" | "http" } };
+/**
+ * What GET /api/halt answers. `since` is absent when the switch predates the history file. `switch` says why no tool
+ * runs although no switch is seen.
+ */
+export type HaltState = { halted: boolean; since?: { atMs: number; by: string; via: "cli" | "http" }; switch?: "unwritten" | "unreadable" };
 
 export type SwitchOutcome = { ok: true; state: HaltState } | { ok: false; error: string };
 
@@ -41,9 +46,14 @@ export function StopSwitch({
   const copy = panelCopy();
   const [asking, setAsking] = useState(false);
   const [sending, setSending] = useState(false);
-  const [said, setSaid] = useState<string | null>(null);
+  // What was said of a press holds for the state it was made in. The next state speaks for itself.
+  const [heard, setHeard] = useState<{ text: string; halted: boolean } | null>(null);
+
+  if (heard !== null && state !== null && heard.halted !== state.halted) setHeard(null);
 
   if (state === null) return null;
+  const said = heard?.text ?? null;
+  const setSaid = (text: string | null) => setHeard(text === null ? null : { text, halted: state.halted });
 
   const press = (action: () => Promise<SwitchOutcome>) => {
     setSending(true);
@@ -52,7 +62,10 @@ export function StopSwitch({
       (out) => {
         setSending(false);
         setAsking(false);
-        if (!out.ok) setSaid(fillCopy(copy["stop.failed"], { reason: out.error }));
+        if (out.ok) return;
+        if (out.error === NOT_SENT) setSaid(copy["stop.notSent"]);
+        else if (out.error === NO_ANSWER) setSaid(copy["stop.noAnswer"]);
+        else setSaid(fillCopy(copy["stop.failed"], { reason: out.error }));
       },
       (err: unknown) => {
         setSending(false);
@@ -89,7 +102,8 @@ export function StopSwitch({
   return (
     <div className="stop-switch halted" role="alert" data-testid="stop-halted" title={copy["stop.halted.explain"]}>
       <p className="stop-title">{copy["stop.halted"]}</p>
-      {state.since && <p>{fillCopy(copy["stop.halted.by"], { who: state.since.by, when: when(state.since.atMs) })}</p>}
+      {state.switch && <p>{copy[state.switch === "unwritten" ? "stop.halted.unwritten" : "stop.halted.unreadable"]}</p>}
+      {state.since && <p>{fillCopy(copy["stop.halted.by"], { who: shownText(state.since.by), when: when(state.since.atMs) })}</p>}
       {said !== null && <p className="stop-said">{said}</p>}
       {!canResume ? (
         <p className="muted">{copy["stop.resume.needApprove"]}</p>

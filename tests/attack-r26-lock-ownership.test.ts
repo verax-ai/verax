@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { FileLedger, lockHolderAlive } from "@verax-ai/proxy";
+import { FileLedger, lockHolderAlive, terminalText } from "@verax-ai/proxy";
 
 import { runUnlock } from "../packages/body/src/unlock.ts";
 import { watchLock } from "../packages/proxy/src/ledger.ts";
@@ -265,7 +265,7 @@ describe("R26 a held lock beats", { timeout: 120_000 }, () => {
       assert.equal(await firstLine(holder, 30_000), "held");
       const err: string[] = [];
       assert.equal(runUnlock(dir, (s) => err.push(s)), 1);
-      assert.match(err.join(""), /^lock-not-beating: .*verax unlock --force/m);
+      assert.ok(err.some((line) => line.startsWith("lock-not-beating: ") && line.endsWith(`run verax unlock --force "${terminalText(dir)}"\n`)), err.join(""));
       assert.equal(runUnlock(dir, () => {}, { force: true }), 0);
       assert.equal(existsSync(join(dir, "ledger.lock")), false);
       const rows = readFileSync(join(dir, "unlocks.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));

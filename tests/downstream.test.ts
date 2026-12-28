@@ -151,7 +151,11 @@ describe("downstream attach", { timeout: 60_000 }, () => {
     assert.throws(() => parseDownstreamJson("["), /downstream-json-invalid/);
     assert.throws(() => parseDownstreamJson("[]"), /downstream-json-not-object/);
     assert.throws(() => parseDownstreamJson(JSON.stringify({ prefix: "echo", command: "node", env: { K: 1 } })), /downstream-env-invalid/);
-    assert.throws(() => parseDownstreamJson(JSON.stringify({ prefix: "echo", command: "node", timeoutMs: 0 })), /downstream-timeout-invalid/);
+    // The last one is over what a timer holds: Node would fire it at once, and no child could ever attach.
+    for (const timeoutMs of [0, -1, 1.5, "400", 2_147_483_648]) {
+      assert.throws(() => parseDownstreamJson(JSON.stringify({ prefix: "echo", command: "node", timeoutMs })), /downstream-timeout-invalid/, String(timeoutMs));
+    }
+    assert.equal(parseDownstreamJson(JSON.stringify({ prefix: "echo", url: "http://127.0.0.1:1/mcp", timeoutMs: 2_147_483_647 })).timeoutMs, 2_147_483_647);
   });
 
   it("refuses a bare extra name that is not prefix.childName", () => {

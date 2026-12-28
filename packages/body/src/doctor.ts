@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
@@ -105,7 +106,11 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
         detail: "non-loopback bind without VERAX_TLS_TERMINATED=1",
       });
     }
-  } else if (loaded.reason.includes("non-loopback") || loaded.reason.includes("loopback bind")) {
+  } else if (
+    loaded.reason.includes("non-loopback") ||
+    loaded.reason.includes("loopback bind") ||
+    loaded.reason.startsWith("VERAX_OPERATOR_")
+  ) {
     checks.push({ id: "bind", level: "fail", detail: loaded.reason });
   } else {
     checks.push({ id: "bind", level: "warn", detail: "bind not judged; issuer triple incomplete" });
@@ -145,20 +150,23 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
       });
     }
     const lockPath = join(stateDir, "ledger.lock");
-    if (existsSync(lockPath)) {
-      const existing = readLockFile(lockPath);
-      // Watched once: a still lock takes five beats to read.
-      const state = existing ? lockState(lockPath, existing) : null;
+    let atWork = false;
+    const existing = lockThere(lockPath);
+    // Watched once: a still lock takes five beats to read.
+    const state = existing ? lockState(lockPath, existing) : null;
+    if (existing !== undefined && state !== "gone") {
       if (!existing) {
         checks.push({ id: "ledger-lock", level: "fail", detail: "ledger.lock is unreadable" });
       } else if (state === "quiet") {
+        atWork = true;
         checks.push({
           id: "ledger-lock",
           level: "warn",
-          detail: `ledger.lock names live pid ${existing.pid} but has not moved; if no body is running: verax unlock --force ${stateDir}`,
+          detail: `ledger.lock names live pid ${existing.pid} but has not moved; if no body is running: verax unlock --force "${stateDir}"`,
         });
       } else if (state !== "stale") {
         const own = existing.pid === process.pid;
+        atWork = !own;
         checks.push(
           own
             ? { id: "ledger-lock", level: "ok", detail: `ledger.lock is this process (${existing.pid})` }
@@ -168,13 +176,29 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
         checks.push({
           id: "ledger-lock",
           level: "fail",
-          detail: `ledger.lock is held by dead pid ${existing.pid}; run: verax unlock ${stateDir}`,
+          detail: `ledger.lock is held by dead pid ${existing.pid}; run: verax unlock "${stateDir}"`,
         });
       }
     }
     // Every ledger line doctor left out, once each however often it was read.
     const leftOut: LeftOut = new Map();
-    checks.push(...evidenceChecks(stateDir, env, leftOut));
+    let found: DoctorCheck[] = [];
+    let moved = false;
+    const look = (): void => {
+      const before = movedOf(stateDir);
+      found = evidenceChecks(stateDir, env, leftOut);
+      moved = movedOf(stateDir) !== before;
+    };
+    look();
+    // What a body at work has half done is done at another look. What is wrong stays wrong. It may have started since the
+    // lock was looked at, and then the lock is its own, or have come and gone while the files were read.
+    const until = Date.now() + LOOK_AGAIN_MS;
+    const lockOfOther = (): boolean => existsSync(lockPath) && readLockFile(lockPath)?.pid !== process.pid;
+    while ((atWork || moved || lockOfOther()) && found.some(({ level }) => level === "fail") && Date.now() < until) {
+      nap();
+      look();
+    }
+    checks.push(...found);
     checks.push(...modelIncidentChecks(stateDir, env.VERAX_KEYS_DIR));
     checks.push(...anchorChecks(stateDir, env, leftOut));
     const headPath = memoryHeadPath(
@@ -268,7 +292,7 @@ export function runDoctor(env: NodeJS.ProcessEnv, argv: readonly string[], opts:
   // VERAX_DEV_SCOPE cannot put verax:audit on the agent file or on a session
   // that has not passed a passkey. The panel reads the ledger with that session.
   if (tokenScope !== null) {
-    const parts = tokenScope.split(/\s+/).filter((s) => s !== "");
+    const parts = tokenScope.split(" ");
     if (parts.includes("verax:audit")) {
       checks.push({
         id: "dev-token-audit",
@@ -659,7 +683,14 @@ function keyCustodyCheck(
     }
     return { id: "key-custody", level: "warn", detail: `record key could not be checked: ${code ?? "error"}` };
   }
-  if (elevated()) {
+  let isElevated: boolean;
+  try {
+    isElevated = elevated();
+  } catch (err) {
+    if (!(err instanceof SystemToolError)) throw err;
+    return { id: "key-custody", level: "warn", detail: `record key could not be checked: ${err.message}` };
+  }
+  if (isElevated) {
     return {
       id: "key-custody",
       level: "warn",
@@ -728,35 +759,44 @@ function leftOutChecks(stateDir: string, headPath: string, leftOut: LeftOut): Do
   ];
 }
 
+/** `unread`: the file could not be read, and how many lines it has is not known. */
+type Counted = { lines: number; fault: string; digest: string; unread?: true };
+
+const unreadFault = (err: unknown): string => `could not be read (${(err as NodeJS.ErrnoException).code ?? "error"})`;
+
 /**
- * Non-empty lines, and whether one does not parse. A line with a repeated
- * member name is still a line of the file, so the counts that compare files
- * keep it, but it is not parsed: it goes into `leftOut`.
+ * Non-empty lines, and what keeps the file from being compared. A line with a
+ * repeated member name is still a line of the file, so the counts that compare
+ * files keep it, but it is not parsed: it goes into `leftOut`. The digest is
+ * that of the first `upTo` lines.
  */
-function countJsonl(path: string, leftOut: LeftOut): { lines: number; corrupt: boolean } {
-  if (!existsSync(path)) return { lines: 0, corrupt: false };
+function countJsonl(path: string, leftOut: LeftOut, upTo = Infinity): Counted {
+  let text = "";
   try {
-    const text = readFileSync(path, "utf8");
-    let lines = 0;
-    const all = text.split("\n");
-    for (let i = 0; i < all.length; i += 1) {
-      const line = all[i]!;
-      if (line === "") continue;
-      lines += 1;
-      if (ledgerLineVerdict(line) === "leave-out") {
-        noteLeftOut(leftOut, path, i + 1);
-        continue;
-      }
-      try {
-        JSON.parse(line);
-      } catch {
-        return { lines, corrupt: true };
-      }
-    }
-    return { lines, corrupt: false };
-  } catch {
-    return { lines: 0, corrupt: true };
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return { lines: 0, fault: unreadFault(err), digest: "", unread: true };
   }
+  const digest = createHash("sha256");
+  let lines = 0;
+  let fault = "";
+  const all = text.split("\n");
+  for (let i = 0; i < all.length; i += 1) {
+    const line = all[i]!;
+    if (line === "") continue;
+    lines += 1;
+    if (lines <= upTo) digest.update(`${line}\n`);
+    if (ledgerLineVerdict(line) === "leave-out") {
+      noteLeftOut(leftOut, path, i + 1);
+      continue;
+    }
+    try {
+      JSON.parse(line);
+    } catch {
+      fault = "is corrupt";
+    }
+  }
+  return { lines, fault, digest: digest.digest("hex") };
 }
 
 function heartbeatMaxMs(env: NodeJS.ProcessEnv): number {
@@ -874,6 +914,44 @@ function modelIncidentChecks(stateDir: string, keysDir: string | undefined): Doc
   });
 }
 
+/** How long doctor looks again at files that a body at work is writing. */
+const LOOK_AGAIN_MS = 2_000;
+
+const nap = (): unknown => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+
+/** The lock, once it says whose it is: whoever starts makes the file first. Null when it does not, undefined without one. */
+function lockThere(lockPath: string): ReturnType<typeof readLockFile> | undefined {
+  for (let tries = 0; existsSync(lockPath); tries += 1) {
+    const lock = readLockFile(lockPath);
+    if (lock) return lock;
+    if (tries === 100) return null;
+    nap();
+  }
+  return undefined;
+}
+
+/** Another text when a body has started, ended, written a pulse or a decision, or closed a piece. */
+function movedOf(stateDir: string): string {
+  return ["ledger-manifest.json", "index.jsonl", "heartbeat.json"]
+    .map((name) => {
+      try {
+        const { ino, size, mtimeNs } = statSync(join(stateDir, name), { bigint: true });
+        return `${ino} ${size} ${mtimeNs}`;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code;
+      }
+    })
+    .join();
+}
+
+/**
+ * What the files of the ledger say of each other. A body adds a row to its
+ * piece first, and then to the copy and to the index. So the pieces are read
+ * before those two and again after them: a copy or an index is short when it
+ * has less than its piece had before, and says too much when it has more than
+ * its piece has after. A piece that could not be read at one of the two looks
+ * is told as that: nothing is compared with it.
+ */
 function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftOut): DoctorCheck[] {
   const checks: DoctorCheck[] = [];
   let pieces: ReturnType<typeof listPieceFiles>;
@@ -883,61 +961,43 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
     checks.push({ id: "ledger-manifest", level: "fail", detail: (err as Error).message });
     return checks;
   }
-  const srcLines = pieces.reduce((s, p) => s + countJsonl(p.decisions, leftOut).lines, 0);
-  const decisionN = pieces.reduce((s, p) => s + (p.closed ? p.n : countJsonl(p.decisions, leftOut).lines), 0);
-  let closedOff: { id: string; lines: number; n: number } | null = null;
-  for (const piece of pieces) {
-    if (!piece.closed) continue;
-    const lines = countJsonl(piece.decisions, leftOut).lines;
-    if (lines !== piece.n) {
-      closedOff = { id: piece.id, lines, n: piece.n };
-      break;
-    }
+  const count = (path: string, upTo?: number): Counted => countJsonl(path, leftOut, upTo);
+  const before = pieces.map((piece) => ({ decisions: count(piece.decisions), effects: count(piece.effects) }));
+  let cov: ReturnType<typeof indexCoverage> = null;
+  let indexFault = "";
+  try {
+    cov = indexCoverage(stateDir);
+  } catch (err) {
+    indexFault = unreadFault(err);
   }
-  if (closedOff) {
-    checks.push({
-      id: "ledger-index",
-      level: "fail",
-      detail: `piece ${closedOff.id} has ${closedOff.lines} decision line(s), the manifest says ${closedOff.n}`,
-    });
-  } else if (decisionN > 0) {
-    const known = new Set(pieces.map((p) => p.id));
-    const cov = indexCoverage(stateDir);
-    for (const n of cov?.unreadAt ?? []) noteLeftOut(leftOut, join(stateDir, "index.jsonl"), n);
-    if (cov === null) {
-      checks.push({
-        id: "ledger-index",
-        level: "fail",
-        detail: `index names 0 of ${decisionN} decisions; the next open rebuilds it, a running body holds them in memory`,
-      });
-    } else {
-      const ghost = [...cov.pieces].find((id) => !known.has(id));
-      if (ghost !== undefined) {
-        checks.push({
-          id: "ledger-index",
-          level: "fail",
-          detail: `index names piece ${ghost} that the manifest does not`,
-        });
-      } else if (cov.refs === decisionN) {
-        checks.push({
-          id: "ledger-index",
-          level: "ok",
-          detail: `index names ${decisionN} of ${decisionN} decisions`,
-        });
-      } else if (cov.refs < decisionN) {
-        checks.push({
-          id: "ledger-index",
-          level: "fail",
-          detail: `index names ${cov.refs} of ${decisionN} decisions; the next open rebuilds it, a running body holds them in memory`,
-        });
-      } else {
-        checks.push({
-          id: "ledger-index",
-          level: "fail",
-          detail: `index names ${cov.refs} of ${decisionN} decisions; the next open does not rebuild an index that names more than the pieces hold`,
-        });
-      }
-    }
+  const copies = pieces.map((piece) => ({ decisions: count(piece.copyDecisions), effects: count(piece.copyEffects) }));
+  const again = (at: number, kind: "decisions" | "effects"): Counted =>
+    before[at]![kind].unread ? before[at]![kind] : count(pieces[at]![kind], copies[at]![kind].lines);
+  const after = pieces.map((_, at) => ({ decisions: again(at, "decisions"), effects: again(at, "effects") }));
+  const least = pieces.reduce((sum, piece, at) => sum + (piece.closed ? piece.n : before[at]!.decisions.lines), 0);
+  const most = pieces.reduce((sum, piece, at) => sum + (piece.closed ? piece.n : after[at]!.decisions.lines), 0);
+  const index = (detail: string, level: DoctorCheck["level"] = "fail"): unknown => checks.push({ id: "ledger-index", level, detail });
+  const unread = after.findIndex(({ decisions }) => decisions.unread);
+  const off = pieces.flatMap(({ id, closed, n, effectN }, at) =>
+    ([["decision", after[at]!.decisions, n], ["effect", after[at]!.effects, effectN]] as const)
+      .filter(([, { lines, unread }, said]) => closed && !unread && lines !== said)
+      .map(([kind, { lines }, said]) => ({ kind, says: `piece ${id} has ${lines} ${kind} line(s), the manifest says ${said}` })),
+  );
+  if (unread !== -1) index(`source decisions.jsonl on piece ${pieces[unread]!.id} ${after[unread]!.decisions.fault}`);
+  else if (off[0] !== undefined) index(off[0].says);
+  // What is wrong with the index itself is told whatever the pieces are like. Without a file it names none.
+  const refs = cov?.refs ?? 0;
+  const known = new Set(pieces.map((p) => p.id));
+  const ghost = [...(cov?.pieces ?? [])].find((id) => !known.has(id));
+  for (const n of cov?.unreadAt ?? []) noteLeftOut(leftOut, join(stateDir, "index.jsonl"), n);
+  if (indexFault !== "") index(`index.jsonl ${indexFault}`);
+  else if (ghost !== undefined) index(`index names piece ${ghost} that the manifest does not`);
+  // A piece with a line that is no JSON is told below, and how many decisions it holds is not known. Nor is it when the
+  // manifest says another number of them.
+  else if (unread === -1 && off.every(({ kind }) => kind !== "decision") && after.every(({ decisions }) => decisions.fault === "") && (most > 0 || refs > 0)) {
+    if (refs < least) index(`index names ${refs} of ${least} decisions; the next open rebuilds it, a running body holds them in memory`);
+    else if (refs > most) index(`index names ${refs} of ${most} decisions; the next open does not rebuild an index that names more than the pieces hold`);
+    else index(`index names ${refs} of ${refs} decisions`, "ok");
   }
   const hbPath = join(stateDir, "heartbeat.json");
   let hb: { atMs?: unknown; lastDecisionN?: unknown } | null = null;
@@ -948,7 +1008,7 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
       hb = null;
     }
   }
-  if (srcLines > 0 || hb || existsSync(hbPath)) {
+  if (after.some(({ decisions }) => decisions.lines > 0) || hb || existsSync(hbPath)) {
     if (!hb || typeof hb.atMs !== "number") {
       checks.push({
         id: "heartbeat",
@@ -981,57 +1041,37 @@ function evidenceChecks(stateDir: string, env: NodeJS.ProcessEnv, leftOut: LeftO
   let fail: DoctorCheck | null = null;
   let decisionLines = 0;
   let effectLines = 0;
-  for (const piece of pieces) {
-    const src = countJsonl(piece.decisions, leftOut);
-    const srcEffects = countJsonl(piece.effects, leftOut);
-    const copy = countJsonl(piece.copyDecisions, leftOut);
-    const copyEffects = countJsonl(piece.copyEffects, leftOut);
-    decisionLines += src.lines;
-    effectLines += srcEffects.lines;
-    const pieceAnything =
-      src.lines > 0 ||
-      srcEffects.lines > 0 ||
-      copy.lines > 0 ||
-      copyEffects.lines > 0 ||
-      src.corrupt ||
-      srcEffects.corrupt ||
-      copy.corrupt ||
-      copyEffects.corrupt;
+  for (const [at, piece] of pieces.entries()) {
+    const copy = copies[at]!;
+    const src = after[at]!;
+    decisionLines += copy.decisions.lines;
+    effectLines += copy.effects.lines;
+    const pieceAnything = [src.decisions, src.effects, copy.decisions, copy.effects].some(({ lines, fault }) => lines > 0 || fault !== "");
     if (!pieceAnything) continue;
     anything = true;
     if (fail) continue;
-    if (src.corrupt || srcEffects.corrupt) {
-      const file = src.corrupt ? "decisions.jsonl" : "effects.jsonl";
-      fail = {
-        id: "evidence-copy",
-        level: "fail",
-        detail: `source ${file} on piece ${piece.id} is corrupt`,
-      };
-    } else if (copy.corrupt || copyEffects.corrupt) {
-      fail = {
-        id: "evidence-copy",
-        level: "fail",
-        detail: `evidence-copy piece ${piece.id} ${copy.corrupt ? "decisions" : "effects"}.jsonl is corrupt`,
-      };
-    } else if (copy.lines < src.lines) {
-      fail = {
-        id: "evidence-copy",
-        level: "fail",
-        detail: `evidence copy is stale on piece ${piece.id}: ${copy.lines} lines behind source ${src.lines}`,
-      };
-    } else if (copyEffects.lines < srcEffects.lines) {
-      fail = {
-        id: "evidence-copy",
-        level: "fail",
-        detail: `evidence copy is stale on piece ${piece.id} effects: ${copyEffects.lines} effect line(s) behind source ${srcEffects.lines}`,
-      };
-    } else if (copy.lines > src.lines || copyEffects.lines > srcEffects.lines) {
-      fail = {
-        id: "evidence-copy",
-        level: "fail",
-        detail: `source is shorter than its evidence copy on piece ${piece.id}`,
-      };
+    const faulty = (
+      [
+        [src.decisions, `source decisions.jsonl on piece ${piece.id}`],
+        [src.effects, `source effects.jsonl on piece ${piece.id}`],
+        [copy.decisions, `evidence-copy piece ${piece.id} decisions.jsonl`],
+        [copy.effects, `evidence-copy piece ${piece.id} effects.jsonl`],
+      ] as const
+    ).find(([{ fault }]) => fault !== "");
+    let detail = "";
+    if (faulty) {
+      detail = `${faulty[1]} ${faulty[0].fault}`;
+    } else if (copy.decisions.lines < before[at]!.decisions.lines) {
+      detail = `evidence copy is stale on piece ${piece.id}: it has ${copy.decisions.lines} of ${before[at]!.decisions.lines} decision line(s)`;
+    } else if (copy.effects.lines < before[at]!.effects.lines) {
+      detail = `evidence copy is stale on piece ${piece.id}: it has ${copy.effects.lines} of ${before[at]!.effects.lines} effect line(s)`;
+    } else if (copy.decisions.lines > src.decisions.lines || copy.effects.lines > src.effects.lines) {
+      detail = `source is shorter than its evidence copy on piece ${piece.id}`;
+    } else if (copy.decisions.digest !== src.decisions.digest || copy.effects.digest !== src.effects.digest) {
+      const kind = copy.decisions.digest !== src.decisions.digest ? "decision" : "effect";
+      detail = `evidence copy on piece ${piece.id} has as many ${kind} lines as its source, and they do not say the same`;
     }
+    if (detail !== "") fail = { id: "evidence-copy", level: "fail", detail };
   }
   if (anything) {
     checks.push(

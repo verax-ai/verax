@@ -1,7 +1,6 @@
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -12,6 +11,7 @@ import { listen } from "../packages/body/src/server.ts";
 import { elevatedRunner, refusedAsElevated } from "./elevated-refusal.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
 import { privateTempDir } from "./private-temp.ts";
+import { freePorts } from "./loopback-ports.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const cli = join(here, "..", "packages", "body", "src", "cli.ts");
@@ -19,22 +19,6 @@ const desktopEntry = join(here, "desktop-entry.ts");
 const fakeBrowser = join(here, "..", "packages", "body", "tests", "fixtures", "fake-browser.mjs");
 const fakeBrowserExit = join(here, "..", "packages", "body", "tests", "fixtures", "fake-browser-exit.mjs");
 const policyFile = join(here, "..", "packages", "proxy", "policy", "default.json");
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") {
-        server.close(() => reject(new Error("free-port")));
-        return;
-      }
-      const port = addr.port;
-      server.close(() => resolve(port));
-    });
-    server.once("error", reject);
-  });
-}
 
 async function waitUntil(pred: () => Promise<boolean>, ms: number): Promise<boolean> {
   const start = Date.now();
@@ -122,11 +106,7 @@ describe("verax desktop CLI", () => {
     async () => {
       const stateDir = privateTempDir("verax-desktop-");
       const pidPath = join(stateDir, "fake-browser.pid");
-      const [issuerPort, bodyPort, panelPort] = await Promise.all([
-        freePort(),
-        freePort(),
-        freePort(),
-      ]);
+      const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {
@@ -261,7 +241,7 @@ describe("verax desktop CLI", () => {
         tlsTerminated: false,
       });
       const bodyPort = (server.address() as { port: number }).port;
-      const [issuerPort, panelPort] = await Promise.all([freePort(), freePort()]);
+      const [issuerPort, panelPort] = (await freePorts(2)) as [number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {
@@ -338,11 +318,7 @@ describe("verax desktop CLI", () => {
         policyFile,
         tlsTerminated: false,
       });
-      const [issuerPort, wrongBodyPort, panelPort] = await Promise.all([
-        freePort(),
-        freePort(),
-        freePort(),
-      ]);
+      const [issuerPort, wrongBodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {
@@ -395,11 +371,7 @@ describe("verax desktop CLI", () => {
     { timeout: 180_000 },
     async () => {
       const stateDir = privateTempDir("verax-desktop-early-");
-      const [issuerPort, bodyPort, panelPort] = await Promise.all([
-        freePort(),
-        freePort(),
-        freePort(),
-      ]);
+      const [issuerPort, bodyPort, panelPort] = (await freePorts(3)) as [number, number, number];
       const sink = { text: "" };
       let child: ChildProcess | undefined;
       try {

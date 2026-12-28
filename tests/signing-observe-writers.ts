@@ -13,32 +13,37 @@ export type DecisionWriterRule = {
 export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   {
     recordType: "tool-decision",
-    writers: ["packages/proxy/src/proxy.ts:381", "packages/proxy/src/proxy.ts:371"],
+    writers: ["packages/proxy/src/proxy.ts:440", "packages/proxy/src/proxy.ts:430"],
     hasResultOf: false,
   },
   {
     recordType: "result-decision",
-    writers: ["packages/proxy/src/proxy.ts:381"],
+    writers: ["packages/proxy/src/proxy.ts:440"],
     hasResultOf: true,
   },
   {
     recordType: "approval-allow",
-    writers: ["packages/proxy/src/approvals.ts:886"],
+    writers: ["packages/proxy/src/approvals.ts:910"],
     hasResultOf: false,
   },
   {
     recordType: "approval-expired-deny",
-    writers: ["packages/proxy/src/approvals.ts:749"],
+    writers: ["packages/proxy/src/approvals.ts:772"],
     hasResultOf: false,
   },
   {
     recordType: "approval-model-refusal",
-    writers: ["packages/proxy/src/approvals.ts:828"],
+    writers: ["packages/proxy/src/approvals.ts:851"],
+    hasResultOf: false,
+  },
+  {
+    recordType: "approval-taken-up",
+    writers: ["packages/proxy/src/take-up.ts:48"],
     hasResultOf: false,
   },
   {
     recordType: "halt-resume-control",
-    writers: ["packages/proxy/src/control-sync.ts:502"],
+    writers: ["packages/proxy/src/control-sync.ts:517"],
     hasResultOf: false,
   },
   {
@@ -48,12 +53,12 @@ export const DECISION_WRITER_TABLE: readonly DecisionWriterRule[] = [
   },
   {
     recordType: "revoke-control",
-    writers: ["packages/proxy/src/revoke-sync.ts:211"],
+    writers: ["packages/proxy/src/revoke-sync.ts:214"],
     hasResultOf: false,
   },
   {
     recordType: "taint-clear-decision",
-    writers: ["packages/proxy/src/session-taint.ts:335"],
+    writers: ["packages/proxy/src/session-taint.ts:349"],
     hasResultOf: false,
   },
 ];
@@ -67,7 +72,7 @@ export function defaultDecisionWriterFor(recordType: string | null): DecisionWri
   if (rule) {
     return { kind: "product", writer: rule.writers[0]!, hasResultOf: rule.hasResultOf };
   }
-  return { kind: "product", writer: "packages/proxy/src/proxy.ts:381", hasResultOf: false };
+  return { kind: "product", writer: "packages/proxy/src/proxy.ts:440", hasResultOf: false };
 }
 
 export function matchesDecisionWriterRule(

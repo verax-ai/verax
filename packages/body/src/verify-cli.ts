@@ -174,10 +174,10 @@ const CONTROL_NOT_CHECKED: ControlSignatureReport = {
 
 /**
  * The line a reader stops at. A bare VERIFIED reads as "not tampered with", so
- * it is kept for a run that checked what that takes: every key from the reader,
- * a checkpoint reaching the newest record, and a receipt from a service someone
- * else runs, since only a checkpoint held elsewhere detects a rollback of the
- * files. Anything less names what is missing. A conditional guarantee is named
+ * no run prints it: the files alone never show that a newer checkpoint was
+ * taken away together with its records and its receipt. The line names the first
+ * thing that was not checked: a key that came from the files, records after the
+ * newest checkpoint, and last the rollback. A conditional guarantee is named
  * on every VERIFIED line, `conditional: <first code>[ and N more]`. The exit
  * code and `--json` are unchanged.
  */
@@ -189,13 +189,9 @@ export function verdictLine(
 ): string {
   if (!r.ok) return "NOT VERIFIED";
   const codes = conditionCodes(r);
-  const named = [
-    unverifiedPart(r, approval, control),
-    codes.length === 0
-      ? null
-      : `conditional: ${codes[0]}${codes.length > 1 ? ` and ${codes.length - 1} more` : ""}`,
-  ].filter((part): part is string => part !== null);
-  return named.length === 0 ? "VERIFIED" : `VERIFIED (${named.join("; ")})`;
+  const conditional =
+    codes.length === 0 ? "" : `; conditional: ${codes[0]}${codes.length > 1 ? ` and ${codes.length - 1} more` : ""}`;
+  return `VERIFIED (${unverifiedPart(r, approval, control)}${conditional})`;
 }
 
 /** Distinct condition codes, in the order the result lists them. */
@@ -203,12 +199,12 @@ function conditionCodes(r: VerifyResult): string[] {
   return [...new Set((r.conditions ?? []).map((c) => c.code))];
 }
 
-/** What a VERIFIED run did not check, or null when it checked all of it. */
+/** The first thing a VERIFIED run did not check. */
 function unverifiedPart(
   r: VerifyResult,
   approval: ApprovalSignatureReport,
   control: ControlSignatureReport,
-): string | null {
+): string {
   const fromFiles =
     [r.trust, r.effectTrust, r.witnessTrust, r.checkpointTrust].some((trust) => trust?.source === "in-ledger") ||
     approval.trustSource === "in-ledger" ||
@@ -216,13 +212,15 @@ function unverifiedPart(
   if (fromFiles || r.trust.source !== "pinned") return "internal consistency only";
   const { checkpoint } = r.tail;
   if (!checkpoint) return "tail not covered: no checkpoint";
-  if (checkpoint.receiptCount === null || checkpoint.ledgerHoldsRecord !== true) {
-    return "tail not covered: the newest checkpoint does not reach a known record";
-  }
-  const after = r.decisions - checkpoint.receiptCount;
+  if (checkpoint.covers === null) return "tail not covered: the newest checkpoint does not reach a known record";
+  const after = r.decisions - checkpoint.covers;
   if (after > 0) return `tail not covered: ${after} record(s) after the newest checkpoint`;
-  if (r.anchors.verified === 0) return "rollback not checked: no anchored checkpoint";
-  return null;
+  if (r.anchors.verified === 0) {
+    return r.anchors.receipts > 0 && !r.anchors.checked
+      ? "rollback not checked: anchor receipts not checked"
+      : "rollback not checked: no anchored checkpoint";
+  }
+  return "rollback not checked: the anchor service was not asked for a newer checkpoint";
 }
 
 /**
@@ -418,6 +416,9 @@ export function renderVerify(
       `deferred      ${r.effectsDeferred.length} allow(s) with no effect row yet, within the boundary allowance of the newest record (boundary-deferred, a warning): ${r.effectsDeferred.join(", ")}`,
     );
   }
+  if (r.approvalsUnused !== undefined) {
+    lines.push(`approvals     ${r.approvalsUnused.length} approved call(s) not used, so their tool never started (--json lists them)`);
+  }
   lines.push(`signatures    ${r.signaturesValid} verify, ${r.signaturesInvalid} do not`);
   lines.push(`chain         ${r.chainBreakAt === null ? "unbroken" : `breaks at record ${r.chainBreakAt}`}`);
   lines.push(
@@ -489,10 +490,7 @@ export function renderVerify(
         : r.tail.checkpoint.ledgerHoldsRecord
           ? "ledger holds that record"
           : "ledger does not hold that record";
-    const covered =
-      r.tail.checkpoint.receiptCount === null
-        ? "no record count"
-        : `${r.tail.checkpoint.receiptCount} record(s)`;
+    const covered = r.tail.checkpoint.covers === null ? "no known record" : `${r.tail.checkpoint.covers} record(s)`;
     lines.push(`checkpoint    newest covers ${covered}, head ${head}, ${holds}`);
   }
   lines.push(r.tail.line);

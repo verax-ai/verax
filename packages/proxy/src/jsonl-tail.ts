@@ -1,5 +1,4 @@
-// A JSON-lines file read from its end. The ledger files are append-only and
-// in time order, so what a reader usually wants (the last day, the last N
+// A JSON-lines file read from its end. The ledger files are append-only, so what a reader usually wants (the last day, the last N
 // rows) sits at the end, and reading the whole file to get there costs the
 // whole file: measured on 17 Sep 2026, a 100k-decision ledger answered a
 // 24-hour window in 1.5 s, 40% of the time it took to answer everything.
@@ -8,9 +7,8 @@
 // first, which says take, skip or stop. What was taken comes back in file
 // order. A chunk is cut at its first newline: what lies before it is the tail
 // of a row that continues further up and is carried to the next chunk; what
-// lies after it is whole rows, decoded together and split. Newlines are
-// single bytes that never occur inside a multibyte character, so a chunk
-// boundary inside one changes nothing.
+// lies after it is whole rows. Newlines are single bytes that never occur
+// inside a multibyte character, so a chunk boundary inside one changes nothing.
 
 import { open as fsOpen } from "node:fs/promises";
 
@@ -33,20 +31,24 @@ export type TailOpts = {
    * not cross every later row.
    */
   endOffset?: number;
+  /** Walk no further up than this byte, the start of a row, instead of the file's top. */
+  startOffset?: number;
   /**
    * Unset, every line is parsed. Set, a line
    * with a repeated member name is not parsed: `readJsonlTail` calls this
    * once for each such line it reaches and goes on, and
    * `seekOffsetByTimestamp` passes over it as it passes over a blank line.
    */
-  leftOut?: (line: string) => void;
+  leftOut?: (line: string, start: number) => void;
+  /** Pass over half a row at the end of the file: one that is being written, or was never finished. */
+  passHalf?: boolean;
 };
 
 const NEWLINE = 0x0a;
 
 export async function readJsonlTail<T>(
   path: string,
-  visit: (row: T) => TailVisit,
+  visit: (row: T, start: number) => TailVisit,
   opts: TailOpts = {},
 ): Promise<T[]> {
   const chunkBytes = Math.max(1, Math.floor(opts.chunkBytes ?? 64 * 1024));
@@ -61,31 +63,45 @@ export async function readJsonlTail<T>(
   // Newest first while reading; reversed once at the end.
   const taken: T[] = [];
   let stopped = false;
-  const emitLines = (text: string): void => {
-    const lines = text.split("\n");
-    for (let i = lines.length - 1; i >= 0 && !stopped; i -= 1) {
-      const line = lines[i]!;
+  // Only the first line the walk meets, the last of the file, can be without its newline.
+  let mayBeHalf = opts.passHalf === true;
+  // The whole rows of `data`, whose first byte stands at `base` in the file.
+  const emitRows = (data: Buffer, base: number): void => {
+    for (let end = data.length; end > 0 && !stopped; ) {
+      const newline = data.lastIndexOf(NEWLINE, end - 1);
+      const line = data.toString("utf8", newline + 1, end);
+      const half = mayBeHalf;
+      mayBeHalf = false;
+      end = newline;
       if (line.trim() === "") continue;
       if (opts.leftOut !== undefined && ledgerLineVerdict(line) === "leave-out") {
-        opts.leftOut(line);
+        opts.leftOut(line, base + newline + 1);
         continue;
       }
-      const row = JSON.parse(line) as T;
-      const verdict = visit(row);
+      let row: T;
+      try {
+        row = JSON.parse(line) as T;
+      } catch (err) {
+        if (half) continue;
+        throw err;
+      }
+      const verdict = visit(row, base + newline + 1);
       if (verdict === "take") taken.push(row);
       if (verdict === "stop") stopped = true;
     }
+    mayBeHalf = false;
   };
   try {
     const { size } = await fh.stat();
     const end =
       opts.endOffset === undefined ? size : Math.min(size, Math.max(0, Math.floor(opts.endOffset)));
+    const top = Math.min(end, Math.max(0, Math.floor(opts.startOffset ?? 0)));
     let pos = end;
     // The bytes before the first newline of the chunk just read: the tail of
     // a row whose head is still further up the file.
     let carry: Buffer = Buffer.alloc(0);
-    while (pos > 0 && !stopped) {
-      const len = Math.min(chunkBytes, pos);
+    while (pos > top && !stopped) {
+      const len = Math.min(chunkBytes, pos - top);
       pos -= len;
       const buf = Buffer.allocUnsafe(len);
       let got = 0;
@@ -98,15 +114,15 @@ export async function readJsonlTail<T>(
       const first = data.indexOf(NEWLINE);
       if (first === -1) {
         // No row ends in this chunk: all of it belongs to a row further up,
-        // unless this is the top of the file, where it is the first row.
-        if (pos === 0) emitLines(data.toString("utf8"));
+        // unless this is the top, where it is the first row.
+        if (pos === top) emitRows(data, pos);
         else carry = Buffer.from(data);
         continue;
       }
-      emitLines(data.toString("utf8", first + 1));
+      emitRows(data.subarray(first + 1), pos + first + 1);
       if (stopped) break;
-      if (pos === 0) {
-        if (first > 0) emitLines(data.toString("utf8", 0, first));
+      if (pos === top) {
+        if (first > 0) emitRows(data.subarray(0, first), pos);
         carry = Buffer.alloc(0);
       } else {
         carry = Buffer.from(data.subarray(0, first));
@@ -118,10 +134,56 @@ export async function readJsonlTail<T>(
   return taken.reverse();
 }
 
+/** The byte after the last newline that stands before `end`: where the whole rows of a file end. */
+export async function endOfRows(path: string, end: number, openFile: typeof fsOpen = fsOpen): Promise<number> {
+  return onFile(path, openFile, 0, async (fh, size) => {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (let pos = Math.min(size, end); pos > 0; ) {
+      const len = Math.min(buf.length, pos);
+      pos -= len;
+      const { bytesRead } = await fh.read(buf, 0, len, pos);
+      const newline = buf.subarray(0, bytesRead).lastIndexOf(NEWLINE);
+      if (newline !== -1) return pos + newline + 1;
+    }
+    return 0;
+  });
+}
+
+/** Whether a row can start at `offset`: at the top of the file, or right after a newline in it. */
+export async function isRowStart(path: string, offset: number, openFile: typeof fsOpen = fsOpen): Promise<boolean> {
+  if (offset === 0) return true;
+  return onFile(path, openFile, false, async (fh, size) => {
+    if (offset > size) return false;
+    const { buffer, bytesRead } = await fh.read(Buffer.alloc(1), 0, 1, offset - 1);
+    return bytesRead === 1 && buffer[0] === NEWLINE;
+  });
+}
+
+async function onFile<R>(
+  path: string,
+  openFile: typeof fsOpen,
+  absent: R,
+  read: (fh: Awaited<ReturnType<typeof fsOpen>>, size: number) => Promise<R>,
+): Promise<R> {
+  let fh: Awaited<ReturnType<typeof fsOpen>>;
+  try {
+    fh = await openFile(path, "r");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return absent;
+    throw err;
+  }
+  try {
+    return await read(fh, (await fh.stat()).size);
+  } finally {
+    await fh.close();
+  }
+}
+
 /**
- * The start of the first row whose stamp is at or after `targetMs`, or the
- * file size when none is. Rows are treated as time-ordered (one writer, the
- * clock's `now()`); a 60 s slack on the caller covers a clock set back.
+ * The start of a row whose stamp is at or after `targetMs`, or the end
+ * (`endOffset`, else the file's) when the search meets none. In a file whose stamps only grow it is the first
+ * such row. Where the clock was set back it is one of them: what a caller may
+ * say of the rows after it depends on how far back the clock went.
  * Each probe reads from the mid offset until the first complete line.
  */
 export async function seekOffsetByTimestamp<T>(
@@ -140,7 +202,7 @@ export async function seekOffsetByTimestamp<T>(
     throw err;
   }
   try {
-    const { size } = await fh.stat();
+    const size = Math.min((await fh.stat()).size, opts.endOffset ?? Number.MAX_SAFE_INTEGER);
     if (size === 0) return 0;
 
     const readRange = async (from: number, len: number): Promise<Buffer> => {
@@ -267,6 +329,7 @@ export async function readLedgerTailLines<T>(
   let unread = 0;
   const rows = await readJsonlTail<T>(path, visit, {
     ...opts,
+    passHalf: true,
     leftOut: () => {
       unread += 1;
     },

@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import { userInfo } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+
+import { verifyDecisionRecord, type SignedDecisionRecord } from "@cedulon/core";
 import {
   approvalDispatchArgs,
   approvePending,
@@ -13,6 +14,7 @@ import {
   loadApprovalsFromDir,
   loadPolicy,
   DISPLAY_ESCAPE_CLASS,
+  terminalText,
   type ApprovalRow,
   type Policy,
 } from "@verax-ai/proxy";
@@ -20,8 +22,9 @@ import { boundOnDisk } from "./approval-bound.ts";
 import { EX_CONFIG } from "./config.ts";
 import { heldSpend, type HeldSpend } from "./held-spend.ts";
 import { cliCodeCheckPassedAlready, defaultElevated, directoryAccess, elevatedCommandCodeRefusal, elevatedStateDirRefusal, readWindowsMachineRoots, stateDirFor, SystemToolError, unreadableSentence, windowsProgramDataRefusal, type ToolExec, type WindowsMachineRoots } from "./install.ts";
-import { loadOrCreateSigners } from "./keys.ts";
+import { assertRecordKeyTrust, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
 import { modelIdentityFromState } from "./model-pin.ts";
+import { actAsOwner, invokedBy } from "./state-owner.ts";
 
 function policyFromSnapshot(stateDir: string, policyHash: string): Policy | null {
   const snap = join(stateDir, "policies", `${policyHash}.json`);
@@ -53,15 +56,6 @@ function policyForApprove(stateDir: string, policyHash: string, env: NodeJS.Proc
     }
   }
   return policyFromSnapshot(stateDir, policyHash);
-}
-
-function operatorName(): string {
-  try {
-    const name = userInfo().username;
-    return name.length > 0 ? name : "unknown";
-  } catch {
-    return "unknown";
-  }
 }
 
 export function resolveApproveRef(
@@ -180,6 +174,20 @@ export type ApproveHooks = {
   windowsMachineRoots?: WindowsMachineRoots;
 };
 
+/** A line written before 0.8.0 has no inputsHash; the approval then reads it from the signed line. */
+function indexNamesHold(ledger: FileLedger, ref: string, hold: SignedDecisionRecord): boolean {
+  const row = ledger.lookupByRef(ref);
+  return (
+    row !== null &&
+    row.decision === hold.claims.decision &&
+    row.requestHash === hold.claims.requestHash &&
+    row.subject === hold.claims.subject &&
+    row.policyHash === hold.claims.policyHash &&
+    row.timestampMs === hold.claims.timestampMs &&
+    (row.inputsHash === undefined || row.inputsHash === hold.claims.inputsHash)
+  );
+}
+
 export async function runApprove(
   argv: string[],
   writeErr: (s: string) => void = (s) => process.stderr.write(s),
@@ -251,6 +259,11 @@ export async function runApprove(
       writeErr(`${owned}\n`);
       return 78;
     }
+  }
+  const kept = actAsOwner(stateDir);
+  if (kept) {
+    writeErr(`approve-failed:${kept}\n`);
+    return 1;
   }
   if (directoryAccess(stateDir) === "unreadable") {
     writeErr(`${unreadableSentence(stateDir, "approve")}\n`);
@@ -331,29 +344,66 @@ export async function runApprove(
   }
   // The record key is the ledger's: it is read when the ledger opens, and the
   // approval itself never holds it. It is read only after the lock is taken,
-  // so a queued approval neither creates nor reads a key.
+  // so a queued approval neither creates nor reads a key. A held call was
+  // signed, so its key exists: one that is not found is not made here. An
+  // approved spend writes its effect row too, and that row is signed as well.
   let ledger: FileLedger;
+  let recordPublicKeyPem = "";
   try {
+    let effectSigner: FileLedger["effectSigner"];
     ledger = new FileLedger(stateDir, {
-      loadRecordSigner: () => loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR).recordSigner,
+      loadRecordSigner: () => {
+        const keysDir = resolveKeysDir(stateDir, env.VERAX_KEYS_DIR);
+        if (!existsSync(join(keysDir, "record.private.pem"))) {
+          throw new Error(
+            `record-key-missing: ${terminalText(keysDir)} holds no record key. If the body keeps its keys in another directory, set VERAX_KEYS_DIR to it.`,
+          );
+        }
+        const signers = loadOrCreateSigners(stateDir, env.VERAX_KEYS_DIR);
+        recordPublicKeyPem = assertRecordKeyTrust({
+          stateDir,
+          ...(env.VERAX_KEYS_DIR !== undefined ? { keysDir: env.VERAX_KEYS_DIR } : {}),
+          recordSigner: signers.recordSigner,
+        });
+        effectSigner = signers.effectSigner;
+        return signers.recordSigner;
+      },
     });
+    ledger.effectSigner = effectSigner;
   } catch (err) {
+    const failed = (msg: string): number => {
+      writeErr(`approve-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
+      return 1;
+    };
     const msg = err instanceof Error ? err.message : "";
-    if (msg.startsWith("ledger-locked")) {
-      enqueueApprovalCommand(stateDir, { ref, approverId: operatorName(), atMs: Date.now(), via });
-      writeOut("approve-queued\n");
-      return 0;
+    if (!msg.startsWith("ledger-locked")) return failed(msg);
+    try {
+      enqueueApprovalCommand(stateDir, { ref, approverId: invokedBy(), atMs: Date.now(), via });
+    } catch (queueErr) {
+      return failed(terminalText((queueErr as Error).message));
     }
-    writeErr(`approve-failed:${msg.split("\n")[0] ?? "unknown"}\n`);
-    return 1;
+    writeOut("approve-queued\n");
+    return 0;
   }
   try {
     const approvals = approvalsLogFor(ledger);
     const decisions = await ledger.decisions();
-    const defer = decisions.find((d) => d.claims.ref === ref && d.claims.decision === "defer");
+    const named = decisions.filter((d) => d.claims.ref === ref);
+    const defer = named.find((d) => d.claims.decision === "defer");
     if (!defer) {
       writeErr("approve-unknown-ref\n");
       return 78;
+    }
+    // The approval goes by the ref's index row, which is not signed and names
+    // the last line of the ref. So no line of it may be another key's, and the
+    // row has to say what the signed hold says.
+    if (!named.every((record) => verifyDecisionRecord(record, recordPublicKeyPem))) {
+      writeErr("approve-record-key-mismatch: the record key here did not sign this hold, so nothing was approved\n");
+      return 1;
+    }
+    if (!indexNamesHold(ledger, ref, defer)) {
+      writeErr("approve-index-mismatch: index.jsonl does not say what the signed hold says, so nothing was approved\n");
+      return 1;
     }
     const policy = policyForApprove(stateDir, defer.claims.policyHash, env, isElevated);
     const waitingSubject = rows.find((row) => row.ref === ref)?.subject;
@@ -367,7 +417,7 @@ export async function runApprove(
       now: () => Date.now(),
       nonce: () => crypto.randomUUID(),
       ref,
-      approverId: operatorName(),
+      approverId: invokedBy(),
       via,
       policyHash: defer.claims.policyHash,
       approvals,
@@ -386,6 +436,6 @@ export async function runApprove(
     writeErr(`approve-failed:${err instanceof Error ? err.message : "unknown"}\n`);
     return 1;
   } finally {
-    ledger.close();
+    await ledger.close();
   }
 }

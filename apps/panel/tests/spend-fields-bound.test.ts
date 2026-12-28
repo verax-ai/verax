@@ -57,7 +57,7 @@ describe("spendFields", () => {
   it("an unbound row says the amount and payee were not measured", () => {
     const fields = spendFields(copy, action, [row({ bound: false })], null, "en");
     assert.ok(fields);
-    assert.equal(fields.amount, "Amount: not measured");
+    assert.equal(fields.money, "Amount: not measured");
     assert.equal(fields.payee, "Payee: not measured");
   });
 
@@ -75,8 +75,13 @@ describe("spendFields", () => {
       "en",
     );
     assert.ok(fields);
-    assert.match(fields.amount, /10[.,]00/);
-    assert.equal(/50[.,]00/.test(fields.amount), false);
+    assert.match(fields.money, /10[.,]00/);
+    assert.equal(/50[.,]00/.test(fields.money), false);
     assert.equal(fields.payee, "Payee: ads-platform");
+  });
+
+  it("writes a payee's hidden characters out, and takes none of it for a pattern", () => {
+    const fields = spendFields(copy, action, [row({ payee: "a$&b\u202ec\\u202e" })], null, "en");
+    assert.equal(fields?.payee, "Payee: a$&b\\u202ec\\\\u202e");
   });
 });

@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Observatory } from "../src/observatory/Observatory.tsx";
 import type { PendingApproval } from "../src/rail/types.ts";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 afterEach(() => {
   cleanup();
@@ -16,6 +16,9 @@ const row: PendingApproval = {
   inputsSummary: { count: 0, ids: [] },
   amount: 10,
   payee: "ads",
+  bound: true,
+  principalBound: true,
+  args: { id: "x", amount: 10, payee: "ads" },
   expiresAtMs: 9_999,
   status: "pending",
   brain: "brain-1",
@@ -23,6 +26,7 @@ const row: PendingApproval = {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
 });
 
 describe("pending approvals", () => {
@@ -35,11 +39,12 @@ describe("pending approvals", () => {
         pending={[row]}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const list = screen.getByTestId("pending-approvals");
     expect(list.textContent).toMatch(/d1/);
     expect(list.textContent).toMatch(/Writes need operator approval/);
-    expect(list.textContent).toMatch(/ads/);
+    // Not a payment: an amount and a payee here are the tool's own words, and stand with its arguments.
+    expect(list.textContent).not.toMatch(/ads/);
     expect(document.body.textContent).not.toMatch(/hepsini onayla/i);
     expect(document.body.textContent).not.toMatch(/approve all/i);
     expect(document.querySelector("[data-approve-all]")).toBeNull();
@@ -65,7 +70,7 @@ describe("pending approvals", () => {
         ]}
       />,
     );
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     const list = screen.getByTestId("pending-approvals");
     // 125050 is the stored minor amount. This screen used to print it beside
     // the currency, which states a sum a hundred times too large, and this

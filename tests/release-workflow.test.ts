@@ -1,5 +1,8 @@
 import { strict as assert } from "node:assert";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -76,7 +79,8 @@ describe("release.yml, the only path that publishes to npm from this repository"
 
   it("publishes the three packages in dependency order", () => {
     const send = namedStep(yml, "send them in dependency order");
-    assert.match(send, new RegExp(`for p in ${PUBLISH_ORDER.join(" ")}; do`), "the publish loop is not inventory, proxy, body");
+    assert.match(send, new RegExp(`for p in ${PUBLISH_ORDER.join(" ")}; do`), "the loop that picks what to publish is not inventory, proxy, body");
+    assert.match(send, /for p in \$missing; do/);
     // npm reads `release-tarballs/x.tgz` as a GitHub owner/repo spec and runs
     // git ls-remote on it; the 0.8.0 publish failed there. ./ makes it a file.
     assert.match(send, /npm publish "\.\/release-tarballs\/verax-ai-\$p-\$v\.tgz"/, "publish does not send the packed tarball as a ./ path");
@@ -112,6 +116,64 @@ describe("release.yml, the only path that publishes to npm from this repository"
     assert.match(namedStep(yml, "pack the three tarballs"), /sha256sum \.\/\*\.tgz > SHA256SUMS/, "the packed tarballs are not hashed");
   });
 
+  it("tries and describes the tarballs the build job kept, not ones packed again", () => {
+    assert.match(job(yml, "build"), /^      - run: npm run pack:smoke -- release-tarballs$/m);
+    const sbom = job(yml, "sbom");
+    assert.match(sbom, /^    needs: \[build\]$/m);
+    const steps = [
+      /^        uses: actions\/download-artifact@/m,
+      /^          \(cd release-tarballs && sha256sum -c SHA256SUMS\)$/m,
+      /^          npm run sbom -- release-tarballs$/m,
+    ].map((line) => sbom.search(line));
+    assert.ok(steps.every((at) => at >= 0) && steps.join() === [...steps].sort((a, b) => a - b).join(), steps.join());
+  });
+
+  it("skips a package npm already has only when npm has the bytes of this run", { skip: process.platform === "win32" && "the step is a bash script" }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-release-step-"));
+    try {
+      const step = namedStep(yml, "send them in dependency order");
+      const script = step.slice(step.indexOf("run: |\n") + 7).split("\n  verify:")[0]!.split("\n  # Reads the release")[0]!.replaceAll("${{ needs.build.outputs.version }}", "1.2.3");
+      mkdirSync(join(dir, "release-tarballs"));
+      const bytes = (p: string) => `the ${p} of this run`;
+      for (const p of PUBLISH_ORDER) writeFileSync(join(dir, "release-tarballs", `verax-ai-${p}-1.2.3.tgz`), bytes(p));
+      // An npm that answers dist.integrity from a file and writes down what it is told to send.
+      writeFileSync(
+        join(dir, "npm"),
+        '#!/bin/sh\nif [ "$1" = view ]; then n="${2#@verax-ai/}"; f="${n%@*}.integrity"; [ "$3" = dist.integrity ] || exit 9\n' +
+          'if [ -e down ]; then echo "npm error code ECONNREFUSED" >&2; exit 1; fi\n' +
+          'if [ -e "$f" ]; then cat "$f"; exit 0; fi; echo "npm error code E404" >&2; exit 1; fi\necho "$1 $2" >> sent\n',
+        { mode: 0o755 },
+      );
+      const send = (onNpm: Record<string, string>) => {
+        rmSync(join(dir, "sent"), { force: true });
+        for (const p of PUBLISH_ORDER) {
+          rmSync(join(dir, `${p}.integrity`), { force: true });
+          if (onNpm[p] !== undefined) writeFileSync(join(dir, `${p}.integrity`), onNpm[p] && `sha512-${createHash("sha512").update(onNpm[p]).digest("base64")}\n`);
+        }
+        const ran = spawnSync("bash", ["-e", "-c", script], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+        const sent = existsSync(join(dir, "sent")) ? readFileSync(join(dir, "sent"), "utf8").trim().split("\n") : [];
+        return { status: ran.status, out: ran.stdout, sent: sent.map((line) => line.replace(/^publish \.\/release-tarballs\/verax-ai-(.*)-1\.2\.3\.tgz$/, "$1")) };
+      };
+      assert.deepEqual(send({}).sent, PUBLISH_ORDER);
+      const rest = send({ inventory: bytes("inventory") });
+      assert.deepEqual([rest.status, rest.sent], [0, ["proxy", "body"]]);
+      // Nothing goes out when one of the three is wrong, the last one too; an answer without a digest is wrong.
+      for (const p of PUBLISH_ORDER) {
+        for (const there of [`the ${p} of another run`, ""]) {
+          const other = send({ [p]: there });
+          assert.deepEqual([other.status, other.sent], [1, []]);
+          assert.ok(other.out.includes(`@verax-ai/${p}@1.2.3 is on npm with other contents than this run packed`), other.out);
+        }
+      }
+      writeFileSync(join(dir, "down"), "");
+      const down = send({});
+      assert.deepEqual([down.status, down.sent], [1, []]);
+      assert.match(down.out, /ECONNREFUSED[^]*npm did not say whether it has @verax-ai\/inventory@1\.2\.3/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("proves the tree before anything is sent: the suite and pack:smoke come before publish", () => {
     const suite = yml.indexOf("npm test");
     const smoke = yml.indexOf("npm run pack:smoke");
@@ -132,7 +194,7 @@ describe("release.yml, the only path that publishes to npm from this repository"
     assert.match(gate, /status=success/, "the gate does not ask for a passed run");
     assert.match(gate, /exit 1/, "the gate cannot refuse");
     const needs = job(yml, "publish").match(/^    needs: \[(.*)\]\s*$/m)?.[1] ?? "";
-    assert.ok(needs.split(", ").includes("platforms-passed"), "publish does not wait for the gate");
+    assert.deepEqual(needs.split(", ").sort(), ["build", "platforms-passed", "sbom"], "publish does not wait for the gate, the tests and the SBOM");
     assert.doesNotMatch(job(yml, "platforms-passed"), /actions\/checkout@/, "the gate runs repository code");
   });
 

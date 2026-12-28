@@ -11,8 +11,9 @@ import { approvalsLogFor, approvePending, assertApprovalBindingLines, createAppr
 import { boundOnDisk } from "./approval-bound.ts";
 import { approvalChallenge, gateApprovalSignature } from "./approval-signature.ts";
 import { gateControlSignature, nextControlChallenge } from "./control-signature.ts";
-import { haltBody, readHalt, resumeBody } from "./halt.ts";
+import { haltBody, haltShown, type HaltState, resumeBody } from "./halt.ts";
 import { MAX_BODY_BYTES, readJsonBody, send } from "./http-io.ts";
+import type { Audience } from "./operator-audience.ts";
 import { readCredentials } from "./operator-credentials.ts";
 import { readRpConfig } from "./rp-config.ts";
 import type { createBodyServices } from "./wiring.ts";
@@ -30,6 +31,12 @@ export type OperatorRequest = {
   refuseStale: () => Promise<boolean>;
   /** Where the passkey relying party is read from. */
   env: NodeJS.ProcessEnv;
+  /** Whose passkeys may sign here. Unnamed, the ones that are not the panel's. */
+  audience?: Audience;
+  /** Approve and resume need a passkey here even if the credentials file has gone since the session opened. */
+  signed?: boolean;
+  /** Set when a halt went through without the signature it came with. */
+  signatureRefused?: boolean;
 };
 
 async function signedDefer(
@@ -63,12 +70,12 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     send(res, 200, {
       ...nextControlChallenge(stateDir, resuming ? "resume" : "halt"),
       rpId: rp.config.rpID,
-      allowCredentials: readCredentials(stateDir).map((row) => ({ id: row.id, type: "public-key" as const })),
+      allowCredentials: readCredentials(stateDir, ctx.audience).map((row) => ({ id: row.id, type: "public-key" as const })),
     });
     return;
   }
   if (req.method === "GET") {
-    send(res, 200, readHalt(stateDir));
+    send(res, 200, haltShown(stateDir));
     return;
   }
   const parsed = await readJsonBody(req, MAX_BODY_BYTES);
@@ -85,6 +92,8 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     env: ctx.env,
     action: resuming ? "resume" : "halt",
     assertion: (asked as { assertion?: unknown }).assertion,
+    audience: ctx.audience,
+    signed: ctx.signed,
   });
   // A refused resume writes nothing. A halt is never refused for its
   // signature: it stops unsigned, and the answer says what was refused.
@@ -94,20 +103,19 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
   }
   const signature = gated.ok ? gated.signature : undefined;
   const refused = !parsed.ok ? "bad-body" : gated.ok ? undefined : gated.error;
+  if (refused) ctx.signatureRefused = true;
   const by = ctx.subject;
   if (!resuming) {
-    let state;
+    let state: HaltState;
     try {
-      state = {
-        ...haltBody(stateDir, by, "http", Date.now(), signature),
-        ...(refused ? { signatureRefused: refused } : {}),
-      };
+      state = haltBody(stateDir, by, "http", Date.now(), signature);
     } catch (err) {
       const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+      process.stderr.write(`verax: halt: ${terminalText(message)}\n`);
       send(res, 500, { error: "halt-failed", reason: message.slice(0, 300) });
       return;
     }
-    if (!readHalt(stateDir).halted) {
+    if (state.switch !== undefined) {
       send(res, 500, { error: "halt-failed", reason: "switch-unwritable" });
       return;
     }
@@ -117,10 +125,13 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
       const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
       process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
     }
-    send(res, 200, state);
+    send(res, 200, { ...haltShown(stateDir), ...(refused ? { signatureRefused: refused } : {}) });
     return;
   }
-  const state = resumeBody(stateDir, by, "http", Date.now(), signature, services.keysDir);
+  if (resumeBody(stateDir, by, "http", Date.now(), signature, services.keysDir).halted) {
+    send(res, 500, { error: "resume-failed", reason: "switch-unreadable" });
+    return;
+  }
   try {
     await services.proxy.syncControlRecords();
   } catch (err) {
@@ -128,7 +139,7 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
     process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
   }
-  send(res, 200, state);
+  send(res, 200, haltShown(stateDir));
 }
 
 export async function handleApproveChallenge(ctx: OperatorRequest): Promise<void> {
@@ -156,7 +167,7 @@ export async function handleApproveChallenge(ctx: OperatorRequest): Promise<void
       deferRecordHash: decisionRecordHash(deferRecord),
     }),
     rpId: rp.config.rpID,
-    allowCredentials: readCredentials(stateDir).map((row) => ({ id: row.id, type: "public-key" as const })),
+    allowCredentials: readCredentials(stateDir, ctx.audience).map((row) => ({ id: row.id, type: "public-key" as const })),
   });
 }
 
@@ -238,9 +249,14 @@ export async function handleApprove(ctx: OperatorRequest): Promise<void> {
     const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
     process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
   }
+  // Everything above took its time on the disk. The session is asked about
+  // once more here, and what follows is decided by the signature.
+  if (await ctx.refuseStale()) return;
   const gated = await gateApprovalSignature({
     stateDir,
     env: ctx.env,
+    audience: ctx.audience,
+    signed: ctx.signed,
     assertion: asked.assertion,
     ref,
     requestHash: deferRecord.claims.requestHash,

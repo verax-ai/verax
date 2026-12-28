@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { approvePending } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy } from "../src/policy.ts";
@@ -55,6 +56,66 @@ describe("inputs binding", () => {
     assert.equal(out.isError, true);
     assert.match(out.content[0]?.text ?? "", /denied:input-invalid:inv-1/);
     assert.equal((await ledger.effects()).length, 0);
+  });
+
+  describe("an input that cannot be looked up", () => {
+    const cited = [{ id: "note-1", versionHash: "a".repeat(64) }];
+    const caller = { brain: "brain-1", scopes: new Set(["verax:read"]) };
+    function world() {
+      const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
+      const disk = { fails: true };
+      const ran: string[] = [];
+      const proxy = createProxy({
+        policy: loadPolicy({
+          version: 1,
+          default: "deny",
+          rules: [
+            { id: "get", tool: "memory.get", requires: ["verax:read"], text: "Reads are allowed." },
+            { id: "put", tool: "memory.put", requires: ["verax:read"], mode: "approve", text: "A write waits for the operator." },
+          ],
+        }),
+        effectSigner: EFFECT_SIGNER,
+        ledger,
+        now: tickingNow(),
+        nonce: ((n) => () => `n-${(n += 1)}`)(0),
+        resolveInput: async () => {
+          if (disk.fails) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO", syscall: "read" });
+          return { versionHash: "a".repeat(64), validFromMs: 0, validUntilMs: 9_999 };
+        },
+        inner: async (call) => {
+          ran.push(call.name);
+          return { content: [{ type: "text", text: "ran" }], isError: false };
+        },
+      });
+      const said = async (name: string, args: Record<string, unknown>) =>
+        (await proxy.call({ name, arguments: { ...args, _inputs: cited } }, caller)).content[0]?.text;
+      const reasons = async () => (await ledger.decisions()).map(({ claims }) => `${claims.decision} ${claims.reasonCode}`);
+      return { ledger, proxy, disk, ran, said, reasons };
+    }
+
+    it("refuses the call on record, and says neither that it is gone nor that it changed", async () => {
+      const { disk, ran, said, reasons } = world();
+      assert.equal(await said("memory.get", { id: "x" }), "denied:input-unreadable:n-1");
+      assert.deepEqual([ran, await reasons()], [[], ["deny input-unreadable"]]);
+      disk.fails = false;
+      assert.equal(await said("memory.get", { id: "x" }), "ran");
+    });
+
+    it("refuses the retry of an approved call the same way, and leaves the approval as it is", async () => {
+      const { ledger, proxy, disk, ran, said, reasons } = world();
+      disk.fails = false;
+      const put = { id: "n", body: "b", source: { k: 1 }, validUntilMs: 9_999, _ref: "r-1" };
+      assert.equal(await said("memory.put", put), "deferred:approval-required:r-1");
+      const held = (await ledger.decisions())[0]!.claims;
+      const { approvals, inputsLog } = proxy;
+      const by = { approverId: "op", via: "cli", policyHash: held.policyHash } as const;
+      assert.equal((await approvePending({ ledger, now: () => 100, nonce: () => "yes", ref: held.ref!, approvals, inputsLog, ...by })).ok, true);
+      disk.fails = true;
+      assert.match((await said("memory.put", put)) ?? "", /^denied:input-unreadable:/);
+      assert.deepEqual([ran, (await reasons()).at(-1)], [[], "deny input-unreadable"]);
+      disk.fails = false;
+      assert.equal(await said("memory.put", put), "ran");
+    });
   });
 
   it("d: a tampered inputs.jsonl is an explain finding", async () => {

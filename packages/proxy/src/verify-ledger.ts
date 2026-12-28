@@ -107,6 +107,13 @@
  * warning `halted-deny-without-halt-record <ref>` and does not change `ok`.
  * A ledger with no control record says so, and that sentence is not a violation.
  *
+ * An approval is taken up once. The operator's allow of a held call says that
+ * the proxy signs a `verax.approval` record before the call starts. A row
+ * that says the tool ran without that record is `effect-without-take-up <ref>`,
+ * and a second record for one allow is `approval-taken-up-twice <ref>`; either
+ * makes `ok` false. An allow with neither record nor row was not used, and its
+ * call never started: it is in `approvalsUnused` and is not a violation.
+ *
  * And a fourth, which matters most and is the easiest to fudge: **which key**.
  * A ledger checked against the key sitting next to it is internally
  * consistent and nothing more — whatever could write the file could write
@@ -139,7 +146,7 @@ import {
 import { decisionModelFrom } from "./model-record.ts";
 import type { DecisionModel } from "./types.ts";
 import type { SignedDecisionRecord } from "@cedulon/core";
-import { coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
+import { coseDecodeRefusalHex, coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { effectExtractShapeRefusal, verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
 
 import { anchorEntryHash, anchorsPath, readAnchors } from "./anchors.ts";
@@ -148,6 +155,7 @@ import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
 import { sha256Canonical } from "./hash.ts";
 import { CLASSIC_PROFILE, fitsProfile, type SigningProfile } from "./signing-profile.ts";
+import { isTakeUp } from "./take-up.ts";
 import { readCheckpointStatement } from "./signed-statement.ts";
 import { verifyCcfReceipt, verifyReceipt } from "./transparency-receipt.ts";
 import {
@@ -202,6 +210,12 @@ export type VerifyResult = {
    * allow with no row is the problem `decision-without-effect <ref>`.
    */
   effectsDeferred: string[];
+  /**
+   * Refs of an operator's allows that no caller used: the held call never
+   * started, and the chain would say if it had. Not a problem. Absent when
+   * there is none.
+   */
+  approvalsUnused?: string[];
   trust: VerifyTrust;
   /** Which key answered for `self` effect rows. Same honesty rules as `trust`. */
   effectTrust: VerifyTrust;
@@ -325,6 +339,12 @@ export type VerifyTail = {
   line: string;
   /** Newest signed checkpoint, or null when the file has none. */
   checkpoint: {
+    /**
+     * The records up to and including the last one that a checkpoint names, by its place in the chain: each record
+     * holds the hash of the one before it. Null when the ledger does not hold that record.
+     */
+    covers: number | null;
+    /** The records it counted in its own window. */
     receiptCount: number | null;
     chainHeadHash: string | null;
     /** True when some decision's hash is the checkpoint head. Null when the checkpoint carries no head. */
@@ -1388,19 +1408,27 @@ export const DEFAULT_BOUNDARY_ALLOWANCE_MS = 300_000;
  * the allowance of the newest attested record may still be in flight; that
  * one is `boundary-deferred` and does not change `ok`. An older allow with no
  * row is `decision-without-effect`.
+ *
+ * An operator's allow of a held call lets it start later, when its caller
+ * comes back. The allow says when that is recorded (`approver.takeUp`), and
+ * then its row is expected from the time of the `verax.approval` record on.
+ * While there is none the call has not started: the ref is in `unused`, for as
+ * long as it takes. An older allow does not say so and is held to its own time.
  */
 function allowsWithoutEffect(
   attested: readonly SignedDecisionRecord[],
   rowRefs: ReadonlySet<string>,
   allowanceMs: number,
-  resultRefs: ReadonlySet<string> = new Set(),
-): { findings: string[]; deferred: string[] } {
+  resultRefs: ReadonlySet<string>,
+  takeUps: TakeUps,
+): { findings: string[]; deferred: string[]; unused: string[] } {
   let newest = -Infinity;
   for (const r of attested) {
     if (typeof r.claims.timestampMs === "number" && r.claims.timestampMs > newest) newest = r.claims.timestampMs;
   }
   const findings: string[] = [];
   const deferred: string[] = [];
+  const unused: string[] = [];
   const seen = new Set<string>();
   for (const r of attested) {
     const ref = r.claims.ref;
@@ -1408,11 +1436,46 @@ function allowsWithoutEffect(
     seen.add(ref);
     if (resultRefs.has(ref)) continue;
     if (rowRefs.has(ref)) continue;
-    const t = r.claims.timestampMs;
+    if (takeUps.expected.has(ref) && !takeUps.at.has(ref)) {
+      unused.push(ref);
+      continue;
+    }
+    const t = takeUps.at.get(ref) ?? r.claims.timestampMs;
     if (typeof t === "number" && newest - t <= allowanceMs) deferred.push(ref);
     else findings.push(ref);
   }
-  return { findings, deferred };
+  return { findings, deferred, unused };
+}
+
+/** `expected`: the allows that say their take-up is recorded. `at`: when the approval of an allow was taken up. */
+type TakeUps = { expected: ReadonlySet<string>; at: ReadonlyMap<string, number> };
+
+/**
+ * A record of a take-up is found by the digest it signs, so an inputs row that
+ * is gone cannot make a used approval look unused. One approval lets one call
+ * start: a second record of it is a problem.
+ */
+function takeUpsOf(
+  attested: readonly SignedDecisionRecord[],
+  inputsByRef: ReadonlyMap<string, Record<string, unknown>>,
+  problems: string[],
+): TakeUps {
+  const signedAt = new Map<string, number[]>();
+  for (const { claims } of attested) {
+    if (isTakeUp(claims)) signedAt.set(claims.requestHash, [...(signedAt.get(claims.requestHash) ?? []), claims.timestampMs]);
+  }
+  const expected = new Set<string>();
+  const at = new Map<string, number>();
+  for (const { claims } of attested) {
+    if (claims.decision !== "allow" || typeof claims.ref !== "string") continue;
+    const approver = inputsByRef.get(claims.ref)?.approver as { resolves?: unknown; takeUp?: unknown } | undefined;
+    if (typeof approver?.resolves !== "string") continue;
+    if (approver.takeUp === "recorded") expected.add(claims.ref);
+    const [first, second] = signedAt.get(sha256Canonical({ allow: claims.ref, hold: approver.resolves })) ?? [];
+    if (first !== undefined) at.set(claims.ref, first);
+    if (second !== undefined) problems.push(`approval-taken-up-twice ${claims.ref}`);
+  }
+  return { expected, at };
 }
 
 export type ResultRecordMeta = {
@@ -1451,14 +1514,15 @@ export function resultRecordIsMismatch(
   );
 }
 
-/** Decisions whose inputs say they are about a result, not a new allow. */
-function resultRecordMetaByRef(
+/** The inputs rows `wanted` picks, by ref, each one bound to a record by the `inputsHash` it signs. */
+function boundInputs(
   cut: LedgerMoment,
   paths: readonly string[],
   records: readonly SignedDecisionRecord[],
   problems: string[],
-): Map<string, ResultRecordMeta> {
-  const rowsByRef = new Map<string, { hash: string; resultOf: string; resultClasses: unknown }[]>();
+  wanted: (inputs: Record<string, unknown>) => boolean,
+): Map<string, Record<string, unknown>> {
+  const rowsByRef = new Map<string, { hash: string; inputs: Record<string, unknown> }[]>();
   for (const path of paths) {
     for (const row of readJsonl(cut, path, problems)) {
       if (!row || typeof row !== "object" || Array.isArray(row)) continue;
@@ -1466,8 +1530,7 @@ function resultRecordMetaByRef(
       if (typeof ref !== "string" || inputs === null || typeof inputs !== "object" || Array.isArray(inputs)) {
         continue;
       }
-      const resultOf = (inputs as { resultOf?: unknown }).resultOf;
-      if (typeof resultOf !== "string") continue;
+      if (!wanted(inputs as Record<string, unknown>)) continue;
       let hash: string;
       try {
         hash = sha256Canonical(inputs);
@@ -1475,11 +1538,11 @@ function resultRecordMetaByRef(
         continue;
       }
       const list = rowsByRef.get(ref) ?? [];
-      list.push({ hash, resultOf, resultClasses: (inputs as { resultClasses?: unknown }).resultClasses });
+      list.push({ hash, inputs: inputs as Record<string, unknown> });
       rowsByRef.set(ref, list);
     }
   }
-  const map = new Map<string, ResultRecordMeta>();
+  const map = new Map<string, Record<string, unknown>>();
   for (const rec of records) {
     const ref = rec.claims.ref;
     const expected = rec.claims.inputsHash;
@@ -1488,7 +1551,7 @@ function resultRecordMetaByRef(
     if (!rows) continue;
     const hit = rows.find((row) => row.hash === expected);
     if (!hit) continue;
-    map.set(ref, { resultOf: hit.resultOf, resultClasses: hit.resultClasses });
+    map.set(ref, hit.inputs);
   }
   return map;
 }
@@ -1559,27 +1622,34 @@ function tailStatement(
   const verified: VerifiedCheckpoint[] = [];
   const attestedRows: SignedCheckpoint[] = [];
   const attestedAt: number[] = [];
+  const places = rows.length === 0 ? new Map<string, number>() : placesOf(records);
+  // One of an empty window names no record. What the ones before it covered stays covered.
+  let reaches: number | null = 0;
+  const covers: (number | null)[] = [];
   noteEd25519(key, problems);
   for (let i = 0; i < rows.length; i += 1) {
-    if (!checkpointRowVerifies(rows[i]!, key)) {
+    const verifies = checkpointRowVerifies(rows[i]!, key);
+    const { chainHeadHash } = rows[i]!.claims;
+    if (verifies && typeof chainHeadHash === "string") reaches = places.has(chainHeadHash) ? places.get(chainHeadHash)! + 1 : null;
+    covers.push(reaches);
+    if (!verifies) {
       problems.push(`checkpoint signature does not verify: checkpoint ${i}`);
       continue;
     }
     attestedRows.push(rows[i]!);
     attestedAt.push(i);
     try {
-      const count = rows[i]!.claims.receiptCount;
       const endMs = rows[i]!.claims.endMs;
       verified.push({
         hash: checkpointHash(rows[i]!),
-        receiptCount: typeof count === "number" ? count : null,
+        covers: covers[i]!,
         endMs: typeof endMs === "number" ? endMs : null,
         keyPem: key ?? "",
       });
     } catch {
       // A row that verified but cannot be hashed cannot be anchored either.
     }
-    for (const problem of checkpointCountProblems(rows[i]!, records, attested)) {
+    for (const problem of checkpointCountProblems(rows[i]!, records, attested, places)) {
       problems.push(`${problem}: checkpoint ${i}`);
     }
   }
@@ -1607,16 +1677,7 @@ function tailStatement(
   const claims = newest.claims;
   const receiptCount = typeof claims.receiptCount === "number" ? claims.receiptCount : null;
   const chainHeadHash = typeof claims.chainHeadHash === "string" ? claims.chainHeadHash : null;
-  let ledgerHoldsRecord: boolean | null = null;
-  if (chainHeadHash) {
-    ledgerHoldsRecord = records.some((rec) => {
-      try {
-        return decisionRecordHash(rec) === chainHeadHash;
-      } catch {
-        return false;
-      }
-    });
-  }
+  const ledgerHoldsRecord = chainHeadHash === null ? null : places.has(chainHeadHash);
   if (receiptCount !== null && records.length < receiptCount) {
     problems.push(
       `checkpoint covers ${receiptCount} record(s); the ledger holds ${records.length}`,
@@ -1625,19 +1686,33 @@ function tailStatement(
   if (ledgerHoldsRecord === false) {
     problems.push("newest checkpoint names a record the ledger no longer holds");
   }
-  const after = receiptCount === null ? null : records.length - receiptCount;
+  const upTo = covers[covered.length - 1]!;
   const line =
-    after === null
-      ? "tail: newest checkpoint carries no record count to compare"
-      : `tail: ${after < 0 ? 0 : after} record(s) after the newest checkpoint are not covered`;
+    upTo === null
+      ? "tail: the ledger does not hold the record that the newest checkpoint names last"
+      : `tail: ${records.length - upTo} record(s) after the newest checkpoint are not covered`;
   return {
-    tail: { line, checkpoint: { receiptCount, chainHeadHash, ledgerHoldsRecord } },
+    tail: { line, checkpoint: { covers: upTo, receiptCount, chainHeadHash, ledgerHoldsRecord } },
     checkpointTrust,
     problems,
     conditions,
     verified,
     attestedRows,
   };
+}
+
+/** Where each record stands in the chain, by its hash. */
+function placesOf(records: readonly SignedDecisionRecord[]): Map<string, number> {
+  const places = new Map<string, number>();
+  for (const [at, record] of records.entries()) {
+    try {
+      const hash = decisionRecordHash(record);
+      if (!places.has(hash)) places.set(hash, at);
+    } catch {
+      // What cannot be hashed is the head of no checkpoint.
+    }
+  }
+  return places;
 }
 
 /**
@@ -1713,7 +1788,7 @@ function linksTo(row: SignedCheckpoint, prev: SignedCheckpoint): boolean {
 }
 
 /** `keyPem` is the key the checkpoint verified under, which also signs its Signed Statement. */
-type VerifiedCheckpoint = { hash: string; receiptCount: number | null; endMs: number | null; keyPem: string };
+type VerifiedCheckpoint = { hash: string; covers: number | null; endMs: number | null; keyPem: string };
 
 /**
  * How long after its window ends a checkpoint may be unanchored. The witness
@@ -1785,7 +1860,7 @@ function anchorStatement(
   const byHash = new Map(checkpoints.map((c) => [c.hash, c]));
   const anchoredHashes = new Set<string>();
   let verified = 0;
-  let newestCount: number | null = null;
+  let reaches: number | null = null;
   for (const row of read.rows) {
     const short = row.checkpointHash.slice(0, 12);
     const checkpoint = byHash.get(row.checkpointHash);
@@ -1833,12 +1908,10 @@ function anchorStatement(
     }
     verified += 1;
     anchoredHashes.add(row.checkpointHash);
-    if (checkpoint.receiptCount !== null && (newestCount === null || checkpoint.receiptCount > newestCount)) {
-      newestCount = checkpoint.receiptCount;
-    }
+    if (checkpoint.covers !== null) reaches = Math.max(reaches ?? 0, checkpoint.covers);
   }
   problems.push(...requireAnchoredProblems(checkpoints, anchoredHashes, required));
-  const covers = newestCount === null ? "" : `; the newest anchored checkpoint covers ${newestCount} record(s)`;
+  const covers = reaches === null ? "" : `; the furthest anchored checkpoint covers ${reaches} record(s)`;
   return {
     line:
       verified === receipts
@@ -1967,6 +2040,7 @@ function checkpointCountProblems(
   row: SignedCheckpoint,
   records: readonly SignedDecisionRecord[],
   attested: readonly SignedDecisionRecord[],
+  places: ReadonlyMap<string, number>,
 ): string[] {
   const claims = row.claims;
   const { startMs, endMs, receiptCount } = claims;
@@ -1975,14 +2049,8 @@ function checkpointCountProblems(
   let counted: SignedDecisionRecord[] = [];
   let headRecord: SignedDecisionRecord | null = null;
   if (typeof claims.chainHeadHash === "string") {
-    const at = records.findIndex((r) => {
-      try {
-        return decisionRecordHash(r) === claims.chainHeadHash;
-      } catch {
-        return false;
-      }
-    });
-    if (at < 0) return ["checkpoint names a head the ledger does not hold"];
+    const at = places.get(claims.chainHeadHash);
+    if (at === undefined) return ["checkpoint names a head the ledger does not hold"];
     headRecord = records[at]!;
     const upTo = new Set(records.slice(0, at + 1));
     counted = attested.filter((r) => upTo.has(r) && inWindow(r));
@@ -2188,6 +2256,14 @@ export function haltedBindsToSameAllow(
   return false;
 }
 
+/** Said beside the signature that fails, so that the reader does not take it for a changed row alone. */
+const TOO_LARGE_NOTE =
+  ": it is too large to be read back, as a record of a body before 0.14.0 is for a tool name of about 8,000 bytes or more";
+
+function tooLargeToRead(rec: SignedDecisionRecord): boolean {
+  return typeof rec.coseHex === "string" && coseDecodeRefusalHex(rec.coseHex) === "cbor-too-large";
+}
+
 export async function verifyLedger(dir: string, opts: VerifyOptions = {}): Promise<VerifyResult> {
   try {
     const { cut } = opts;
@@ -2301,7 +2377,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
     } else {
       signaturesInvalid += 1;
       const ref = typeof rec.claims?.ref === "string" ? rec.claims.ref : "?";
-      problems.push(`signature does not verify: record ${i} (ref ${ref})`);
+      problems.push(`signature does not verify: record ${i} (ref ${ref})${tooLargeToRead(rec) ? TOO_LARGE_NOTE : ""}`);
     }
   }
 
@@ -2425,6 +2501,8 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
   let effectsOrphaned = 0;
   const boundPrimaryRefs = new Set<string>();
   const primarySeen = new Set<string>();
+  /** Refs whose row says that the tool ran. */
+  const ran = new Set<string>();
   const duplicateSeen = new Set<string>();
   const answered: AnsweredRow[] = [];
   const classOf = (e: EffectOnDisk): AnsweredRow["witnessClass"] =>
@@ -2486,7 +2564,10 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
       problems.push(`ref ${ref} has more than one effect row`);
       continue;
     }
-    if (ref !== null) primarySeen.add(ref);
+    if (ref !== null) {
+      primarySeen.add(ref);
+      if (!effectClass.endsWith(":halted")) ran.add(ref);
+    }
     if (scopeMismatch) {
       effectsOrphaned += 1;
       problems.push(`extract-scope-mismatch: line ${located.line}`);
@@ -2572,14 +2653,31 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
     statements,
   );
 
-  const resultMeta = resultRecordMetaByRef(cut, files.inputs, records, problems);
+  const said = boundInputs(
+    cut,
+    files.inputs,
+    records,
+    problems,
+    ({ approver, resultOf }) => typeof resultOf === "string" || (approver !== null && typeof approver === "object"),
+  );
+  // Decisions whose inputs say they are about a result, not a new allow.
+  const resultMeta = new Map<string, ResultRecordMeta>();
+  for (const [ref, { resultOf, resultClasses }] of said) {
+    if (typeof resultOf === "string") resultMeta.set(ref, { resultOf, resultClasses });
+  }
+  const takeUps = takeUpsOf(attested, said, problems);
   const unbound = allowsWithoutEffect(
     attested,
     primarySeen,
     opts.boundaryAllowanceMs ?? DEFAULT_BOUNDARY_ALLOWANCE_MS,
     new Set(resultMeta.keys()),
+    takeUps,
   );
   problems.push(...unbound.findings.map((ref) => `decision-without-effect ${ref}`));
+  // The record is signed before the tool starts, so it is missing here, not late.
+  for (const ref of takeUps.expected) {
+    if (ran.has(ref) && !takeUps.at.has(ref)) problems.push(`effect-without-take-up ${ref}`);
+  }
   const resultHashByRef = new Map<string, string>();
   const effectClassByRef = new Map<string, string>();
   for (const e of effectRows) {
@@ -2644,8 +2742,9 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
       : null,
   );
 
+  const unused = new Set(unbound.unused);
   const allowExpectsRow = attested.some(
-    (rec) => rec.claims.decision === "allow" && typeof rec.claims.ref === "string" && !resultMeta.has(rec.claims.ref),
+    ({ claims: { decision, ref } }) => decision === "allow" && typeof ref === "string" && !resultMeta.has(ref) && !unused.has(ref),
   );
   const complete = completenessOf(allowExpectsRow);
   const scopeMatters = allowExpectsRow || effectRows.some((row) => row.receipt !== undefined);
@@ -2674,6 +2773,7 @@ async function verifyLedgerUnchecked(dir: string, opts: VerifyOptions, cut: Ledg
     effectsBound,
     effectsOrphaned,
     effectsDeferred: unbound.deferred,
+    ...(unbound.unused.length > 0 ? { approvalsUnused: unbound.unused } : {}),
     trust,
     effectTrust,
     witnessTrust,

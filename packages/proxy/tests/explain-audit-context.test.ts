@@ -3664,7 +3664,7 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
       const fl = new FileLedger(dir, { recordSigner: KEY_R });
       try {
         let clock = 1_000;
-        const nonces = ["d1", "a1", "r-try-1", "r-try-2"];
+        const nonces = ["d1", "used-1", "r-try-1", "r-try-2"];
         let runs = 0;
         const proxy = createProxy({
           policy: dupPolicy,
@@ -3718,10 +3718,13 @@ describe("P0d: explain holds the ledger's own effect rows to the signed decision
           oneRowVerify.problems.join("; "),
         );
 
-        // Because FileLedger keys duplicate-effect refusal on class name alone, a second retry writes a second row for a1.
+        // No row of this class counts as the call's own. The chain says that the approval was taken up.
         const secondRun = await proxy.call({ name: "duplicate-effect", arguments: { kind: "ok", _ref: "d1" } }, PRINCIPAL);
-        assert.equal(secondRun.isError, false);
-        assert.equal(runs, 2);
+        assert.match(secondRun.content[0]?.text ?? "", /^denied:outcome-unknown:/);
+        assert.equal(runs, 1);
+
+        // FileLedger keys the refusal of a second row on the class name alone, so it takes one for a1.
+        await fl.appendEffect((await fl.effects())[0]!.row, "self", "0".repeat(64));
         const effectsAfter = await fl.effects();
         assert.equal(effectsAfter.filter((e) => e.row.ref === "a1").length, 2);
 

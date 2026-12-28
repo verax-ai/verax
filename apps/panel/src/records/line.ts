@@ -3,15 +3,18 @@ import { readLang, type Lang } from "../lang.ts";
 import { formatMinor } from "./money.ts";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { approvalForRef, resolutionOf } from "./approval-state.ts";
+import { shownText } from "./shown-text.ts";
+import { isTakeUp } from "./take-up.ts";
 
-export type RecordKind = "allow" | "deny" | "defer" | "threw" | "halted" | "expired";
+export type RecordKind = "allow" | "deny" | "defer" | "threw" | "halted" | "expired" | "closed" | "used";
 
 export function kindOf(action: RailAction, approvals: readonly PendingApproval[] = []): RecordKind {
+  if (isTakeUp(action)) return "used";
   if (action.effect?.row.effectClass.endsWith(":threw")) return "threw";
   if (action.effect?.row.effectClass.endsWith(":halted")) return "halted";
   const resolution = resolutionOf(action, approvals);
   if (resolution === "waiting") return "defer";
-  if (resolution === "expired") return "expired";
+  if (resolution === "expired" || resolution === "closed") return resolution;
   return action.record.claims.decision === "deny" ? "deny" : "allow";
 }
 
@@ -20,7 +23,9 @@ export function statusWord(copy: Copy, kind: RecordKind): string {
   if (kind === "deny") return copy["status.deny"];
   if (kind === "defer") return copy["status.defer"];
   if (kind === "expired") return copy["status.expired"];
+  if (kind === "closed") return copy["status.closed"];
   if (kind === "halted") return copy["status.halted"];
+  if (kind === "used") return copy["status.used"];
   return copy["status.threw"];
 }
 
@@ -61,13 +66,13 @@ function asked(action: RailAction, approvals: readonly PendingApproval[], lang: 
   const ref = action.record.claims.ref;
   const snap = approvalForRef(approvals, ref) ?? null;
   if (subject === "spend" && snap && snap.payee !== undefined) {
-    const payee = String(snap.payee);
+    const payee = shownText(snap.payee);
     // The snapshot carries minor units. An unreadable amount is left out of
     // the line rather than printed raw: a wrong number reads as a true one.
     const money = formatMinor(snap.amount, snap.currency, lang);
     return money !== null ? `${subject} ${money} → ${payee}` : `${subject} → ${payee}`;
   }
-  return subject;
+  return shownText(subject);
 }
 
 export function recordLine(

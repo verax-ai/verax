@@ -4,7 +4,7 @@ import { Observatory } from "../src/observatory/Observatory.tsx";
 import { localClock } from "../src/records/time.ts";
 import type { PendingApproval, RailAction } from "../src/rail/types.ts";
 import type { ReconcileCardReport } from "../src/ReconcileCard.tsx";
-import { setLang } from "./with-lang.ts";
+import { openAt, setLang } from "./with-lang.ts";
 
 afterEach(() => {
   cleanup();
@@ -94,6 +94,7 @@ const reconcile: ReconcileCardReport = {
 
 beforeEach(() => {
   setLang("tr");
+  openAt("records");
 });
 
 describe("10 TRY spend record", () => {
@@ -208,7 +209,7 @@ describe("a resolved defer on the screen", () => {
     expect((screen.getByTestId("detail-result").textContent ?? "").trim()).toBe(outcome);
     // Status does not repeat the list or the detail. The two that remain,
     // the row and the detail pane, already agreed above.
-    fireEvent.click(screen.getByRole("tab", { name: "Genel durum" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Sistem durumu" }));
     expect(screen.queryByTestId("rail-records")).toBeNull();
     expect(document.querySelector(".detail-pane")).toBeNull();
     expect(screen.queryByTestId("detail-result")).toBeNull();
