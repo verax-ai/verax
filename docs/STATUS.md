@@ -26,45 +26,45 @@ what that test covers, not a wider claim.
 
 | Capability | Since | What it does | What it does not do | Guard |
 | --- | --- | --- | --- | --- |
-| Policy gate | 0.1.0; unknown keys refused 0.5.0 | Every `tools/call` passes a fail-closed policy and leaves a signed decision record before anything runs. A refusal is recorded the same way as an allow. Since 0.5.0 a policy file that carries a key the parser does not know, or a `spend` block on a rule that is not the `spend` tool, does not load; a snapshot already on disk is still read. | Filter prompt injection. The policy reads arguments in two places: `spend` (currency, cap per call, payee list, daily limit) and the recipient host of `message.send` (egress allow-list). Otherwise it sees the tool name and the token's scopes, not the argument text or a tool result. | `policy-fixtures`, `deny-no-effect`, `policy-unknown-keys` |
-| Effect record | 0.1.0 | A call that ran leaves an effect row bound to its decision by `effectHash`, including a call that threw. | Stop a tool server from writing outside the effect it declared. The row states what the body was told. | `effect-hash-contract`, `record-and-extract` |
-| Operator approval | 0.1.0; one winner 0.1.2; signed HTTP approval 0.4.2; the operator door and the wider display class 0.6.0 | A call the policy holds becomes `defer`; `verax approve` on this machine, or the panel after a passkey sign-in (`POST /api/approve`, which needs `verax:approve`), resolves it. Since 0.14.0 `verax install` in a person's own account opens that panel (row *Setup in your own account*). An administrator's install opens its own panel; in a window that is not elevated, `verax panel` prints that address and opens it when this account's record matches (row *Panel listener*). On an administrator's install a held call is approved with the CLI at the machine, the panel after a passkey, or, since 0.6.0, through the operator door from another device, which is off unless the operator names an origin for it (row *Operator door*). Either way the approver's operator id is bound into the record by hash. Since 0.1.2 four parallel approvals of one request leave one allow and the losers answer `already-resolved`. Since 0.4.2 an HTTP approval requires a passkey assertion when an operator is registered. The challenge is the SHA-256 of a canonical document bound to that defer record, so the assertion cannot be reused for another request. `verax verify` checks each signed approval again against the operator's public key without asking the body. A CLI approval stays unsigned. The panel button asks for a passkey assertion and posts it with the approval. `verax desktop` is still not released. A test produces an assertion with Chromium's virtual authenticator and checks it with the body's verifier. Since 0.6.0 the `verax approve` prompt writes every code point of `DISPLAY_ESCAPE_CLASS` in a held call as an escape: controls and format characters as before, and also the characters that draw nothing (variation selectors, default-ignorable code points, the braille blank, spaces other than U+0020), combining marks, and unassigned, private-use and surrogate code points. In 0.5.1 the prompt escaped only controls and format characters, so a held spend's `reference` could carry text the operator did not see; payee and amount were shown exactly, and the payee list is matched exactly. | Approve without an operator. There is no auto-approve path. A remote approval needs the operator door, an enrolled passkey and an assertion for that request. Sign a CLI approval. Refuse a held call for the characters it carries: the spend gate's refusal class is unchanged, and the prompt shows more without refusing anything new. Release `verax desktop`. Click the panel button in Chromium; the virtual-authenticator test signs on its own page. | `approval-queue`, `admission` (d), `operator-passkey`, `signed-approval`, `webauthn-browser`, `attack-r6` (R6-1b), `operator-door` |
-| Operator door | 0.6.0; enroll says it replaced a live code 0.6.1 | A second listener for approving from another device, off unless `VERAX_OPERATOR_DOOR` names an origin: HTTPS, or `http://localhost:<port>` for a trial on the machine, a name and not an IP address. `verax install --operator-door <origin>` and `verax init --local <stateDir> --operator-door <origin>` write it, refusing at install an origin the body would refuse at start and a port that is taken. Behind an HTTPS origin it binds loopback (`VERAX_OPERATOR_BIND`, default `127.0.0.1:8788`); the TLS endpoint in front of it is the operator's. Since 0.14.0 an `http://localhost:<port>` origin is opened on that port, on `127.0.0.1` and on `[::1]`, and a port someone else holds on either stops the start; a host with no IPv6 loopback holds `127.0.0.1` alone. Up to 0.13.1 the door listened where `VERAX_OPERATOR_BIND` said, 8788 by default, whatever port that origin named. It answers fourteen API routes (sign-in, sign-out, the waiting list, the approval and its challenge, halt and resume and their challenges, enrolment, the update check) and its own page (`GET /`, `/door.js`, `/door.css`), and `404` to everything else, `/mcp`, `/api/ledger` and `/healthz` included. Sign-in is a passkey assertion from a credential in `operator-credentials.json` over a challenge the door made for its own origin; a challenge is stateless, good once and for two minutes. A session is a random value the body keeps in memory for ten minutes, so a restart ends every session. A session does not approve: each approval needs an assertion over that request's challenge, and a resume needs one too; a halt is taken unsigned when the passkey does not answer. While no passkey is enrolled every API route but enrolment answers `403 no-operator`; the page loads, because the screen that takes a pairing code comes before anyone is enrolled. Enrolment takes a one-time pairing code from `verax operator enroll` at the machine: good for five minutes and one enrolment; a new code replaces a live one, and `enroll` says so on stderr; five wrong tries across both enrolment routes end it, and every refusal is one answer, `pairing-refused`. Enrolment asks for no attestation and refuses one. The two listeners take none of each other's tokens. The door answers for its own name or its own loopback address, and refuses an `Origin` that is not its own, and a `POST` without one. Before anything is proved a body is at most 16 KiB, at most 32 are read at once, and one slower than five seconds is dropped; every answer closes its connection. The page loads only its own two files (`default-src 'none'`, `frame-ancestors 'none'`, Trusted Types), keeps the session in memory, writes every value as text, escapes the characters `verax approve` escapes, and lays an agent's text out left to right whatever its script. A held spend is listed with its payee, amount, currency and reference, read by the same function the CLI uses. Install end to end on Windows, Linux and macOS enrols a software passkey through the installed door, signs in and reads the waiting list. | Terminate TLS: the door speaks plain HTTP on loopback. Limit connections or request rate: that belongs at the operator's TLS endpoint, and a caller who keeps the 32 busy can delay a sign-in. Check what device holds a passkey: the pairing code is what vouches for it. Keep a pairing code open against a caller who can reach the door: one who keeps guessing can keep an enrolment from happening, and enrols nobody. Refresh the page by itself: the list is as old as the last request, and an approval for a request that has changed under its reference answers `409 stale`. Have the operator type the amount back, or refuse a spend whose amount cannot be read, as `verax approve` does: the page shows such an amount as unreadable. Hide the summaries from whoever terminates TLS. Protect against the administrator of the host. Reach a body that is off or cut from the network. The door has had code reviews; it has not had an independent attack round. The page has been driven in Chromium with a virtual authenticator, and used from one Android phone to enrol a passkey and approve one held spend; it has not been opened on an iPhone. | `operator-door`, `operator-door-localhost`, `operator-door-page-browser`, `webauthn-registration`, `install-e2e`, `init-local` |
-| Panel listener | 0.14.0 | `verax install` in a person's own account sets it up and opens it; `verax init --local --panel-port N` writes its port. An administrator's install opens it at 8790, or at the next free port, unless `--no-panel` is given, or unless `--operator-door` names `localhost`; `--panel-port N` names another port. The invoking account reads `panel.json` and cannot change it. In a window that is not elevated, `verax panel` prints the address in that record, asks what answers there, on `127.0.0.1` and on `[::1]`, to sign a fresh number with the key the record names, and opens the address only when the signature holds. A pairing code is good for five minutes; while no passkey of the panel is in use, an install at a terminal shows one, and an install whose output goes elsewhere shows the command that makes one. With `VERAX_OPERATOR_PANEL_PORT` (1024 to 65535) set, the body opens a listener at `http://localhost:<port>`, on `127.0.0.1` and on `[::1]`, for a browser on the machine itself. On a host with no IPv6 loopback it holds `127.0.0.1` alone. It is the operator door opened a second time, with sessions, sign-in and enrolment challenges and passkeys of its own; the challenge for an approval is made from the held call's row in the ledger, the one for a halt or a resume from the last row of the halt history, and it is the same at every listener. It answers the door's API routes and the reads the main listener gives an audit token (`GET /api/ledger`, `/api/inventory`, `/api/agents`, `POST /api/contest/<ref>`), with the same answers, also on a body in local mode, whose main listener gives them to nobody. It also answers `GET /api/session`, `GET /api/health` and, to any caller, `GET /healthz`, which says `{"ok":true}` and no more. `/api/health` has the ledger's counts, the time of its last decision, whether the body holds its lock, and the products attached behind the gate; when a line with a member named twice keeps it from counting, it is `503`, names the line and has no counts. It also says how the body was set up (`mode`: `installed` after an administrator's `verax install`, `local` after `verax init --local` and after `verax install` in a person's own account, else null) and what an agent on this machine needs (`connect`): the address the body listens on, only when it is a loopback address and the one its tokens are made for, and the token's file as the setup command named it in `VERAX_AGENT_TOKEN_FILE`. The body does not open that file. A body set up before 0.14.0 has no such line, and `connect.tokenFile` is null. `GET /api/report?from=<YYYY-MM-DD>&to=<YYYY-MM-DD>&format=html|json`, with each of the three once and no other, answers with the bytes `verax report` gives for the same days, UTC, with no option: the page of `--out` as a file to save, or the line of `--json`. A report that does not verify is a `200` that says so. It is made by a process of its own, which gets the state directory and the days on its standard input, none of the body's settings, and only reads; the body goes on answering meanwhile. There is one at a time: another caller gets `503` `busy`. It ends when the caller hangs up, when the session that asked for it ends, when the body closes, and after 10 minutes (`503` `report-too-slow`; `verax report` at the machine has no such limit). A process that ended without a whole report is `500` `report-failed`, with the reason in the body's own log. At `/` it serves the panel's page, to any caller, from the installed package: the files `dist/panel.json` lists, by their exact paths and with nothing resolved, read into memory at start. When one is missing or is not the file that was built, the body does not start, says which, and exits 78. Asked for at `127.0.0.1` or `[::1]`, the page is a `302` to the same path at `localhost`, the one name its passkeys work at. The page enrolls a passkey with the pairing code, signs in with it, and keeps the session's token in memory only. It marks its own polling with `x-verax-poll`, and leaves the mark out for what a person did and for the next read after a click, a key, a scroll or a touch. It says two minutes ahead that the session is ending. When the session ends, by the clock, by sign-out or because its passkey was taken out of use, the page takes everything it read from the ledger off the screen and asks for the sign-in. It counts the time left on the careful side, from when it asked and two seconds short, so that with a browser that keeps its timers it is not later than the body; a slow answer makes it earlier, and what is pressed in the last seconds can come too late. The page loads its script, style, pictures and fonts from its own origin and asks no other for anything, under a content security policy that allows nothing else. Everything else is `404`, `/mcp` and the door's page included. `verax operator enroll --state <dir> --panel` gives the pairing code for it. The code and the passkey carry `for: "panel"` in their files. The door, the main listener and the development issuer refuse both, and the panel refuses theirs, so a passkey used at the door is enrolled again at the panel. A code tried at the wrong listener counts as a wrong try. A session ends 15 minutes after the last answer with a status below 400 went out, or after a report was asked for, and 8 hours after sign-in in any case. `GET /api/session`, a request with `x-verax-poll: 1` and a halt whose signature was refused do not lengthen it. A restart ends every session. Each approval and each resume needs the passkey, also when the credentials file goes away while a session is open. The body does not start when the port is held by someone else on either address, when it is the main listener's or the door's, or when the door is at `localhost` too. | Tell use from a page left open: `x-verax-poll` is the page's own word, and the limit that does not rest on it is the 8 hours. Keep other programs on the machine from reaching the port: without a passkey or a pairing code they get `/healthz`, a sign-in challenge and the ids of the passkeys enrolled here. Limit connections or request rate. Protect against the administrator of the host, who can change the page and its list together. Hold against an administrator of the same machine: the record and the key are files that account can replace. On Windows, while an upgrade is running, the state directory is not locked against a leftover process of the service account. Take back what left the page before the session ended: a file that was saved, a screenshot, a copy, or what the browser's memory still holds. In a container it is the container's own `localhost`, which a browser on the host does not reach. It has not had an independent attack round. | `panel-listener`, `panel-report`, `panel-connect`, `panel-page`, `panel-signin-browser`, `apps/panel` suite |
+| Policy gate | 0.1.0; unknown keys refused 0.5.0 | No tool runs before a fail-closed policy has allowed the call and that decision is signed and on the disk. A refusal by the policy is recorded the same way. A repeated `_ref` can be answered from the record of its first run, and what is refused before the policy is asked, such as a request without a valid token or a body over 1 MiB, leaves no decision. Since 0.5.0 a policy file that carries a key the parser does not know, or a `spend` block on a rule that is not the `spend` tool, does not load; a snapshot already on disk is still read. | Filter prompt injection. The policy reads arguments only where it is told to: `spend` (currency, cap per call, payee list, daily limit), the recipient host of `message.send` (egress allow-list), the argument that a rule's `amount` names, and all of them with `dataClasses`. It reads results with `resultClasses` and `media`. Otherwise it sees the tool name and the token's scopes. | `policy-fixtures`, `deny-no-effect`, `policy-unknown-keys` |
+| Effect record | 0.1.0 | A call that ran leaves an effect row that names its decision: by `effectHash`, and by ref and effect class when the tool threw, for that row has a hash of its own. When the row cannot be written the caller is told `effect-unrecorded`, and `verax verify` names the allow without an effect. | Stop a tool server from writing outside the effect it declared. The row states what the body was told. | `effect-hash-contract`, `record-and-extract` |
+| Operator approval | 0.1.0; one winner 0.1.2; signed HTTP approval 0.4.2; the operator door and the wider display class 0.6.0 | A call the policy holds becomes `defer`; `verax approve` on this machine, or the panel after a passkey sign-in (`POST /api/approve`, which needs `verax:approve`), resolves it. Since 0.14.0 `verax install` in a person's own account opens that panel (row *Setup in your own account*). An administrator's install opens its own panel; in a window that is not elevated, `verax panel` prints that address and opens it when this account's record matches (row *Panel listener*). On an administrator's install a held call is approved with the CLI at the machine, the panel after a passkey, or, since 0.6.0, through the operator door from another device, which is off unless the operator names an origin for it (row *Operator door*). Either way the approver's operator id is bound into the record by hash. Since 0.1.2 four parallel approvals of one request leave one allow and the losers answer `already-resolved`. Beside a running body `verax approve` answers `approve-queued`, the body decides at a later call, and what became of a queued approval is on its stderr and in `approval-commands.applied.jsonl`. Since 0.4.2 an HTTP approval requires a passkey assertion when an operator is registered. The challenge is the SHA-256 of a canonical document bound to that defer record, so the assertion cannot be reused for another request. `verax verify` checks each signed approval again against the operator's public key without asking the body. A CLI approval stays unsigned. The panel button asks for a passkey assertion and posts it with the approval. `verax desktop` is still not released. A test produces an assertion with Chromium's virtual authenticator and checks it with the body's verifier. Since 0.6.0 the `verax approve` prompt writes every code point of `DISPLAY_ESCAPE_CLASS` in a held call as an escape: controls and format characters as before, and also the characters that draw nothing (variation selectors, default-ignorable code points, the braille blank, spaces other than U+0020), combining marks, and unassigned, private-use and surrogate code points. In 0.5.1 the prompt escaped only controls and format characters, so a held spend's `reference` could carry text the operator did not see; payee and amount were shown exactly, and the payee list is matched exactly. | Approve without an operator. There is no auto-approve path. A remote approval needs the operator door, an enrolled passkey and an assertion for that request. Sign a CLI approval. Refuse a held call for the characters it carries: the spend gate's refusal class is unchanged, and the prompt shows more without refusing anything new. Release `verax desktop`. Click the panel button in Chromium; the virtual-authenticator test signs on its own page. | `approval-queue`, `admission` (d), `operator-passkey`, `signed-approval`, `webauthn-browser`, `attack-r6` (R6-1b), `operator-door` |
+| Operator door | 0.6.0; enroll says it replaced a live code 0.6.1 | A second listener for approving from another device, off unless `VERAX_OPERATOR_DOOR` names an origin: HTTPS, or `http://localhost:<port>` for a trial on the machine, a name and not an IP address. `verax install --operator-door <origin>` and `verax init --local <stateDir> --operator-door <origin>` write it, refusing at install an origin the body would refuse at start and a port that is taken. Behind an HTTPS origin it binds loopback (`VERAX_OPERATOR_BIND`, default `127.0.0.1:8788`); the TLS endpoint in front of it is the operator's. Since 0.14.0 an `http://localhost:<port>` origin is opened on that port, on `127.0.0.1` and on `[::1]`, and a port someone else holds on either stops the start; a host with no IPv6 loopback holds `127.0.0.1` alone. Up to 0.13.1 the door listened where `VERAX_OPERATOR_BIND` said, 8788 by default, whatever port that origin named. It answers fourteen API routes (sign-in, sign-out, the waiting list, the approval and its challenge, halt and resume and their challenges, enrolment, the update check) and its own page (`GET /`, `/door.js`, `/door.css`), and `404` to everything else, `/mcp`, `/api/ledger` and `/healthz` included. Sign-in is a passkey assertion from a credential in `operator-credentials.json` over a challenge the door made for its own origin; a challenge is stateless, good once and for two minutes. A session is a random value the body keeps in memory for ten minutes, so a restart ends every session. Eight are kept at most, and one more ends the oldest. A session does not approve: each approval needs an assertion over that request's challenge, and a resume needs one too; a halt is taken unsigned when the passkey does not answer. While no passkey is enrolled every API route but enrolment answers `403 no-operator`; the page loads, because the screen that takes a pairing code comes before anyone is enrolled. Enrolment takes a one-time pairing code from `verax operator enroll` at the machine: good for five minutes and one enrolment; a new code replaces a live one, and `enroll` says so on stderr; five wrong tries across both enrolment routes end it, and a code that does not hold gets one answer, `pairing-refused`, whatever is wrong with it. Behind a code that holds, `enroll-refused` says why the passkey was not taken. Enrolment asks for no attestation and refuses one. The two listeners take none of each other's tokens. The door answers for its own name or its own loopback address, and refuses an `Origin` that is not its own, and a `POST` without one. Before anything is proved a body is at most 16 KiB, at most 32 are read at once, and one slower than five seconds is dropped; every answer closes its connection. The page loads only its own two files (`default-src 'none'`, `frame-ancestors 'none'`, Trusted Types), keeps the session in memory, writes every value as text, escapes the characters `verax approve` escapes, and lays an agent's text out left to right whatever its script. A held spend is listed with its payee, amount, currency and reference, read by the same function the CLI uses. Install end to end on Windows, Linux and macOS enrols a software passkey through the installed door, signs in and reads the waiting list. | Terminate TLS: the door speaks plain HTTP on loopback. Limit connections or request rate: that belongs at the operator's TLS endpoint, and a caller who keeps the 32 busy can delay a sign-in. Check what device holds a passkey: the pairing code is what vouches for it. Keep a pairing code open against a caller who can reach the door: one who keeps guessing can keep an enrolment from happening, and enrols nobody. Refresh the page by itself: the list is as old as the last request, and an approval for a request that has changed under its reference answers `409 stale`. Have the operator type the amount back, or refuse a spend whose amount cannot be read, as `verax approve` does: the page shows such an amount as unreadable. Hide the summaries from whoever terminates TLS. Protect against the administrator of the host. Reach a body that is off or cut from the network. The door has had code reviews; it has not had an independent attack round. The page has been driven in Chromium with a virtual authenticator, and used from one Android phone to enrol a passkey and approve one held spend; it has not been opened on an iPhone. | `operator-door`, `operator-door-localhost`, `operator-door-page-browser`, `webauthn-registration`, `install-e2e`, `init-local` |
+| Panel listener | 0.14.0 | `verax install` in a person's own account sets it up and opens it; `verax init --local --panel-port N` writes its port. An administrator's install opens it at 8790, or at the next free port, unless `--no-panel` is given, or unless `--operator-door` names `localhost`; `--panel-port N` names another port. The invoking account reads `panel.json` and cannot change it. In a window that is not elevated, `verax panel` prints the address in that record, asks what answers there, on `127.0.0.1` and on `[::1]`, to sign a fresh number with the key the record names, and opens the address only when the signature holds. A pairing code is good for five minutes; while no passkey of the panel is in use, an install at a terminal shows one, and an install whose output goes elsewhere shows the command that makes one. With `VERAX_OPERATOR_PANEL_PORT` (1024 to 65535) set, the body opens a listener at `http://localhost:<port>`, on `127.0.0.1` and on `[::1]`, for a browser on the machine itself. On a host with no IPv6 loopback it holds `127.0.0.1` alone. It is the operator door opened a second time, with sessions, sign-in and enrolment challenges and passkeys of its own; the challenge for an approval is made from the held call's row in the ledger, the one for a halt or a resume from the last row of the halt history, and it is the same at every listener. It answers the door's API routes and the reads the main listener gives an audit token (`GET /api/ledger`, `/api/inventory`, `/api/agents`, `POST /api/contest/<ref>`), with the same answers, also on a body in local mode, whose main listener gives them to nobody. It also answers `GET /api/session`, `GET /api/health` and, to any caller, `GET /healthz`, which says `{"ok":true}` and no more. `/api/health` has the ledger's counts, the time of its last decision, whether the body holds its lock, and the products attached behind the gate; when a line with a member named twice keeps it from counting, it is `503`, names the line and has no counts. It also says how the body was set up (`mode`: `installed` after an administrator's `verax install`, `local` after `verax init --local` and after `verax install` in a person's own account, else null) and what an agent on this machine needs (`connect`): the address the body listens on, only when it is a loopback address and the one its tokens are made for, and the token's file as the setup command named it in `VERAX_AGENT_TOKEN_FILE`. The body does not open that file. A body set up before 0.14.0 has no such line, and `connect.tokenFile` is null. `GET /api/report?from=<YYYY-MM-DD>&to=<YYYY-MM-DD>&format=html|json`, with each of the three once and no other, answers with the bytes `verax report` gives for the same days, UTC, with no option: the page of `--out` as a file to save, or the line of `--json`. A report that does not verify is a `200` that says so. It is made by a process of its own, which gets the state directory and the days on its standard input, none of the body's settings, and only reads; the body goes on answering meanwhile. There is one at a time: another caller gets `503` `busy`. It ends when the caller hangs up, when the session that asked for it ends, when the body closes, and after 10 minutes (`503` `report-too-slow`; `verax report` at the machine has no such limit). A process that ended without a whole report is `500` `report-failed`, with the reason in the body's own log. At `/` it serves the panel's page, to any caller, from the installed package: the files `dist/panel.json` lists, by their exact paths and with nothing resolved, read into memory at start. When one is missing or is not the file that was built, the body does not start, says which, and exits 78. Asked for at `127.0.0.1` or `[::1]`, the page is a `302` to the same path at `localhost`, the one name its passkeys work at. The page enrolls a passkey with the pairing code, signs in with it, and keeps the session's token in memory only. It marks its own polling with `x-verax-poll`, and leaves the mark out for what a person did and for the next read after a click, a key, a scroll or a touch. It says two minutes ahead that the session is ending. When the session ends, by the clock, by sign-out or because its passkey was taken out of use, the page takes everything it read from the ledger off the screen and asks for the sign-in. It counts the time left on the careful side, from when it asked and two seconds short, so that with a browser that keeps its timers it is not later than the body; a slow answer makes it earlier, and what is pressed in the last seconds can come too late. The page loads its script, style, pictures and fonts from its own origin and asks no other for anything, under a content security policy that allows nothing else. `POST /api/identity` signs a nonce with the panel key of this install, so that `verax panel` knows the panel before it opens it; a panel without that key does not have the route. Everything else is `404`, `/mcp` and the door's page included. `verax operator enroll --state <dir> --panel` gives the pairing code for it. The code and the passkey carry `for: "panel"` in their files. The door, the main listener and the development issuer refuse both, and the panel refuses theirs, so a passkey used at the door is enrolled again at the panel. A code tried at the wrong listener counts as a wrong try. A session ends 15 minutes after the last answer with a status below 400 went out, or after a report was asked for, and 8 hours after sign-in in any case. Eight are kept at most, and one more ends the oldest. `GET /api/session`, a request with `x-verax-poll: 1` and a halt whose signature was refused do not lengthen it. A restart ends every session. Each approval and each resume needs the passkey, also when the credentials file goes away while a session is open. The body does not start when the port is held by someone else on either address, when it is the main listener's or the door's, or when the door is at `localhost` too. | Tell use from a page left open: `x-verax-poll` is the page's own word, and the limit that does not rest on it is the 8 hours. Keep other programs on the machine from reaching the port: without a passkey or a pairing code they get `/healthz`, a sign-in challenge and the ids of the passkeys enrolled here. Limit connections or request rate. Protect against the administrator of the host, who can change the page and its list together. Hold against an administrator of the same machine: the record and the key are files that account can replace. On Windows, while an upgrade is running, the state directory is not locked against a leftover process of the service account. Take back what left the page before the session ended: a file that was saved, a screenshot, a copy, or what the browser's memory still holds. In a container it is the container's own `localhost`, which a browser on the host does not reach. It has not had an independent attack round. | `panel-listener`, `panel-report`, `panel-connect`, `panel-page`, `panel-signin-browser`, `apps/panel` suite |
 | Operator passkeys | 0.6.0 | `verax operator list --state <dir>` prints the enrolled passkeys in the order they were enrolled, each `in use` or `removed`; `verax operator remove --state <dir> --id <id>` takes one out of use. A removal files a mark under `operator-removed/`, named by the SHA-256 of the passkey's id, and deletes nothing: `verax verify` reads earlier approvals back under the public key the credentials file keeps. The body leaves a marked passkey out of the sign-in list, the session check on each request and the lookup behind an approval, so a session it opened ends at its next request. With every passkey removed the credentials file stays, so the body does not go back to approving without one; a new pairing code enrols the next. Removals made at the same moment all hold: each is its own file. The ledger keeps an account of the directory: a new mark becomes one signed deny `passkey-removed`, a mark taken away one `passkey-removal-undone` (subject `verax.operator`, effect class `verax.control`, an inputs row naming the mark), written when the body opens, on the next call that reaches the proxy, before an approval over HTTP, and on a halt or resume. `verax verify` follows that account in chain order: an approval, halt or resume whose record the ledger holds after that passkey's removal record, with no `passkey-removal-undone` for it in between, is `signed-after-removal` and is not verified, whenever the passkey made the signature; one whose record comes before the removal record, or after an undo, still verifies. | Write the record at the instant the command returns. Name who removed it: the record names the mark, and `by` is `unknown`. Say which device holds which passkey; the list gives only the order of enrolment. Stop a signature check that passed before a removal landed from writing its approval; when that approval reaches the ledger after the removal record, `verify` names it. Tell when the passkey signed: the order is the ledger's. End a token of the development issuer (the panel behind the unreleased `verax desktop`) before it expires. Read a directory that cannot be listed as "no marks": it leaves no passkey in use until it is put right. | `operator-door` (D28–D30, D33, D34), `operator-cli`, `operator-removal-ledger`, `operator-removal-sync` |
-| Tenant boundary | 0.1.0; read order fixed 0.1.2; claims that are not text 0.14.0 | Memory and inbox live under `tenants/<tenantKey>/`, where the key is SHA-256 of `{ iss, sub }` plus a `tenant` or `org` claim when present. With both, `tenant` decides and `org` is not in the key. Since 0.14.0 a token whose claim is not text, such as a number, is refused (*Upgrading from 0.13.1*). Another tenant's id is answered with a signed deny and no body. `_ref` keys are per tenant. Before 0.1.2 a `memory.get` looked at the foreign record first, so a second tenant writing the same id could hide the caller's own row. | Separate two customers on one host any further: same disk, same process, same operator, and one count for the rate, daily and spend limits, so one customer's calls can use them up for another. Read the customer from a claim with another name, such as `org_id`: the issuer has to put it in `tenant`. Unproven until two live customers share one body. | `tenant`, `tenant-claim`, `concurrency-audit` (V-05) |
-| Retry and idempotency | 0.1.0; re-evaluation 0.1.2; crash mark 0.1.3; throw replay 0.1.4; the use of an approval on the ledger 0.14.0 | Eight parallel calls carrying one `_ref` run the tool once and replay the rest. A retry is evaluated against the policy and scopes in force now, not the ones that held when the call was first approved. A run is marked on disk before the tool is called and the mark is removed once the effect is written, so a body that restarts mid-run answers `outcome-unknown` rather than running an approved call a second time. Since 0.14.0 the ledger also records that an approval is used, before its tool starts, and that answer does not rest on the mark (section *When an approval is used*). A replay whose recorded effect ends in `:threw` answers `threw:<ref>` with `isError: true`, so the wire says what the ledger says rather than `allowed:`. | Tell a run that reached the tool from one that crashed before it did anything: both answer `outcome-unknown`, so an approved call can end up never running and needing a fresh approval. For a call no operator approved: protect a ledger with no directory (`MemoryLedger`), where the mark cannot be written, or survive a disk that loses the mark. | `admission` (b), `concurrency-audit` (V-06), `crash-between-allow-and-effect`, `approval-taken-up` |
+| Tenant boundary | 0.1.0; read order fixed 0.1.2; claims that are not text 0.14.0 | Memory and inbox live under `tenants/<tenantKey>/`, where the key is SHA-256 of `{ iss, sub }` plus a `tenant` or `org` claim when present. With both, `tenant` decides and `org` is not in the key. Since 0.14.0 a token is refused when the claim that decides the key is there and not text, such as a number (*Upgrading from 0.13.1*); `null` counts as not there. Another tenant's id is answered with a signed deny and no body. `_ref` keys are per tenant. Before 0.1.2 a `memory.get` looked at the foreign record first, so a second tenant writing the same id could hide the caller's own row. | Separate two customers on one host any further: same disk, same process, same operator, and one count for the rate, daily and spend limits, so one customer's calls can use them up for another. Read the customer from a claim with another name, such as `org_id`: the issuer has to put it in `tenant`. Unproven until two live customers share one body. | `tenant`, `tenant-claim`, `concurrency-audit` (V-05) |
+| Retry and idempotency | 0.1.0; re-evaluation 0.1.2; crash mark 0.1.3; throw replay 0.1.4; the use of an approval on the ledger 0.14.0 | Eight parallel calls carrying one `_ref` run the tool once and replay the rest. A retry that would run the tool is evaluated against the policy and scopes in force now, not the ones that held when the call was first approved; a call that ran, or was denied, is answered from its record. A run is marked on disk before the tool is called and the mark is removed once the effect is written, so a body that restarts mid-run answers `outcome-unknown` rather than running the call a second time. An approved call does not run when that mark cannot be written; another call does. Since 0.14.0 the ledger also records that an approval is used, before its tool starts, and that answer does not rest on the mark (section *When an approval is used*). A replay whose recorded effect ends in `:threw` answers `threw:<ref>` with `isError: true`, so the wire says what the ledger says rather than `allowed:`. | Tell a run that reached the tool from one that crashed before it did anything: both answer `outcome-unknown`, so an approved call can end up never running and needing a fresh approval. For a call no operator approved: protect a ledger with no directory (`MemoryLedger`), where the mark cannot be written, or survive a disk that loses the mark. | `admission` (b), `concurrency-audit` (V-06), `crash-between-allow-and-effect`, `approval-taken-up` |
 | Rate and daily bounds | 0.1.0; parallel-safe 0.1.2 | Rate and daily counters are taken inside the admission lock, so eight parallel calls under a limit of one write one allow. A counter that cannot be read fails closed. | Bound anything across processes or bodies. The counters are this body's. | `bounds`, `admission` (a), `concurrency-audit` (V-01) |
-| Spend authorization | 0.1.0; budget re-check 0.1.2; scoped statement ref 0.4.5; raw statement ref 0.4.6; card amounts bound to the signed request 0.6.1 | `spend` is capped by payee, amount, currency and a daily limit, always defers, and re-checks the daily budget at approval time against today's approved total. Since 0.13.0 an approved spend keeps counting after its approval TTL; only a pending row expires. The day is UTC unless the spend rule sets `dayOffsetMinutes` (integer, −720..840; 180 is UTC+3). Card CSV reconcile names matched, ghost and authorized-but-unpaid rows. Card amounts come only from a queue row bound to the signed request. Since 0.4.5 a statement `verax:` ref in the scoped form `<tenantKey>:<_ref>`, which a hold gets when the agent supplies its own `_ref` under a token with an issuer, tenant or org, is read whole; before, it was cut at the colon and the payment read as ghost. Since 0.4.6 a statement that carries the agent's own `_ref` (the form the agent is answered with) reaches that scoped hold when exactly one tenant holds the ref with an authorization; two or more are ghost `ref-ambiguous`. Before, such a row read as ghost and its payment stayed authorized-but-unpaid, while the same row with no ref matched. | Move money. The body records an authorization; a human or another system pays. | `spend`, `reconcile`, `reconcile-tenant-ref`, `concurrency-audit` (V-03) |
-| Witness | 0.1.0; automatic anchoring 0.5.0; separate extract key 0.14.0 | `verax witness` is a second process holding its own keys: `keys/witness.private.pem` / `keys/witness.public.pem` sign checkpoints and are the key the anchoring path registers, and `keys/witness-extract.private.pem` / `keys/witness-extract.public.pem` sign every effect extract it answers (the per-row Effect Extract and the COSE attestation). The witness signs checkpoints under one key and effect extracts under another. Both are held by the Decider's operator: a second key, not a second trust domain. A same-org row's guarantee is therefore conditional (decision profile -04, MUST-DP-9). A start with only one of the two extract files is refused (`witness-extract-keys-partial`), and so is an extract key equal to the checkpoint key or to a body record or effect key the witness can read in `<stateDir>/keys` or in `VERAX_KEYS_DIR` when it is set for the witness (`witness-extract-key-not-separate`); a body key it cannot read is not compared and does not stop the start. The listen file names the extract key as `extractPublicKeyPem`, and the body checks each answer under it; a listen file without it, from an older witness, is checked under `publicKeyPem`. When it answers, the effect row is `same-org` and a durable checkpoint is signed. When it does not, the class stays `self` and the fallback is recorded. Since 0.5.0, with `VERAX_ANCHOR_SERVICE` set, it registers each checkpoint with that transparency service after answering; a failed registration is an `anchor-failed` row, is retried with the next checkpoint, and does not delay the body. | Be a third-party witness. The second process runs on the same host under the same operator, so its two keys are separate keys, not a separate trust domain. `third-party` and `regulated` are type values nothing writes. | `witness-process`, `witness-extract-key`, `auto-anchor` |
-| Halt and revoke | 0.1.0; resume 0.4.1; signed control records 0.4.2; operator-signed resume and revocation records 0.4.4; calls that wait 0.14.0 | `verax halt` turns every further call into a signed deny. A request with a revoked token id is refused before any record is written. Since 0.14.0 a call that was waiting in the body when its token was revoked or ran out does not run either (*Calls that wait while a token or the disk goes*). Since 0.4.1 `verax resume` lifts a halt, and the panel's stop switch calls `POST /api/halt` (any operator session, `verax:audit` or `verax:approve`) and `POST /api/resume` (`verax:approve` only; the agent token carries neither). `GET /api/halt` answers whether the body is halted and who halted it. Who and when go to `halt-history.jsonl` beside the switch; the resume line is written before the halt is lifted, so a resume that cannot be recorded leaves the body halted. Since 0.4.2 a history line that names a valid action, time and actor is also copied into the ledger as a control record (subject `verax.halt` or `verax.resume`, effect class `verax.control`) signed by the body's record key, when the body opens, after `POST /api/halt` or `POST /api/resume`, or on the next call. `verax verify` then reports each halt window and fails on any allow inside one other than these control records. The "who" in that record is what the history line names: the operator session over HTTP, the OS user for the CLI, `unknown` for a switch file made or removed by hand; a halt or resume that lands while the body is reading the switch and the history can also leave one such `via: "file"` record next to its own. Before 0.4.4 the operator does not sign it. A CLI halt is absent from the ledger until the body opens or the next call. The panel reaches an installed body only through `verax desktop`, which is not released, so on an install the switch is the CLI and these doors; since 0.6.0 the operator door, when an origin is named for it, serves the same halt and resume routes to a signed-in passkey (row *Operator door*). Since 0.4.4 a halt or resume over HTTP can carry the operator's passkey assertion. The challenge is the SHA-256 of a canonical document naming the action and the SHA-256 of the newest history line (`GET /api/halt/challenge`, `GET /api/resume/challenge`), so the assertion fits only the line appended after that tail. Once an operator is registered, `POST /api/resume` without a valid assertion is refused (`resume-signature-required`, `control-signature-invalid`) and nothing is written; the panel's resume button asks for the passkey. A halt is never refused for its signature: with none it stops unsigned, and with one that does not verify it stops unsigned and answers `signatureRefused`. The assertion is kept on the history line and copied into the control record, and `verax verify` checks it against the operator public key, requiring that its tail is the line hash of the control record before it and that each challenge is used once (`control signatures signed-verified · signed-failed · unsigned-http · cli · file`; `signed-failed` above zero is not verified). Also since 0.4.4, each change to `revoked-jti.jsonl` whose id is at most 256 characters long (UTF-16 code units, so 😀 counts as two) is copied into the ledger as a signed deny with subject `verax.revoke` and effect class `verax.control`: `token-revoked` for a jti that appeared, `revoke-removed` for one that is gone from the file, which lets that token in again. The development issuer's `POST /revoke` writes the revoking session's subject and the time on the line; a line without them is recorded as `unknown`, `via: "file"`. These records are denies, so a halt window is unchanged and a verifier from 0.4.3 reads them as ordinary denies. Like a CLI halt, a revocation reaches the ledger when the body opens, after the halt doors, or on the next call that reaches the proxy. | Reach a body it cannot see. Halt is a file on this state directory. Interrupt a tool call that is already running when the switch is pressed. Record a CLI halt or resume in the ledger at the instant the command returns, or carry the operator's own signature on it; `halt-history.jsonl` itself stays a plain append-only file. Make a halt wait for a passkey. Stop someone who can write the state directory from appending an unsigned line or removing a signed one; `verify` names lines as unsigned, it does not say one was required. Halt or resume over the main listener in local mode, where operator scopes are refused; the CLI does it there, and the operator door does when one is named. Record a revocation at the instant `POST /revoke` returns; a call made with the revoked token is refused before the proxy and does not sync. | `halt-cli`, `signed-halt`, `revoke-jti`, `signed-control`, `revoke-sync`, `queued-calls` |
+| Spend authorization | 0.1.0; budget re-check 0.1.2; scoped statement ref 0.4.5; raw statement ref 0.4.6; card amounts bound to the signed request 0.6.1 | `spend` is capped by payee, amount and currency, and by a daily limit when its rule sets `dailyMaxMinor`. A spend inside these always defers and one outside them is denied. The daily limit is checked again at approval time against today's approved total. Since 0.13.0 an approved spend keeps counting after its approval TTL; only a pending row expires. The day is UTC unless the spend rule sets `dayOffsetMinutes` (integer, −720..840; 180 is UTC+3). Card CSV reconcile names matched, ghost and authorized-but-unpaid rows. Card amounts come only from a queue row bound to the signed request. Since 0.4.5 a statement `verax:` ref in the scoped form `<tenantKey>:<_ref>`, which a hold gets when the agent supplies its own `_ref` under a token with an issuer, tenant or org, is read whole; before, it was cut at the colon and the payment read as ghost. Since 0.4.6 a statement that carries the agent's own `_ref` (the form the agent is answered with) reaches that scoped hold when exactly one tenant holds the ref with an authorization; two or more are ghost `ref-ambiguous`. Before, such a row read as ghost and its payment stayed authorized-but-unpaid, while the same row with no ref matched. | Move money. The body records an authorization; a human or another system pays. | `spend`, `reconcile`, `reconcile-tenant-ref`, `concurrency-audit` (V-03) |
+| Witness | 0.1.0; automatic anchoring 0.5.0; separate extract key 0.14.0 | `verax witness` is a second process holding its own keys: `keys/witness.private.pem` / `keys/witness.public.pem` sign checkpoints and are the key the anchoring path registers, and `keys/witness-extract.private.pem` / `keys/witness-extract.public.pem` sign every effect extract it answers (the per-row Effect Extract and the COSE attestation). The witness signs checkpoints under one key and effect extracts under another. Both are held by the Decider's operator: a second key, not a second trust domain. A same-org row's guarantee is therefore conditional (decision profile -04, MUST-DP-9). A start with only one of the two extract files is refused (`witness-extract-keys-partial`), and so is an extract key equal to the checkpoint key or to a body record or effect key the witness can read in `<stateDir>/keys` or in `VERAX_KEYS_DIR` when it is set for the witness (`witness-extract-key-not-separate`); a body key it cannot read is not compared and does not stop the start. The listen file names the extract key as `extractPublicKeyPem`, and the body checks each answer under it; a listen file without it, from an older witness, is checked under `publicKeyPem`. When it answers, the effect row is `same-org`. When it does not, the class stays `self` and the fallback is recorded. A checkpoint is another matter: the body asks for one when a piece of the ledger closes, and a piece whose request fails has none. Since 0.5.0, with `VERAX_ANCHOR_SERVICE` set, it registers each checkpoint with that transparency service after answering; a failed registration is an `anchor-failed` row, is retried with the next checkpoint, and does not delay the body. | Be a third-party witness. The second process runs on the same host under the same operator, so its two keys are separate keys, not a separate trust domain. `third-party` is written for the signed receipt of a downstream tool and never for the witness; `regulated` is a type value nothing writes. | `witness-process`, `witness-extract-key`, `auto-anchor` |
+| Halt and revoke | 0.1.0; resume 0.4.1; signed control records 0.4.2; operator-signed resume and revocation records 0.4.4; calls that wait 0.14.0 | `verax halt` turns every further call into a signed deny. A request with a revoked token id is refused before any record is written. Since 0.14.0 a call that was waiting in the body when its token was revoked or ran out does not run either (*Calls that wait while a token or the disk goes*). Since 0.4.1 `verax resume` lifts a halt, and the panel's stop switch calls `POST /api/halt` (any operator session, `verax:audit` or `verax:approve`) and `POST /api/resume` (`verax:approve` only; the agent token carries neither). `GET /api/halt` answers whether the body is halted and who halted it. Who and when go to `halt-history.jsonl` beside the switch; the resume line is written before the halt is lifted, so a resume that cannot be recorded leaves the body halted. Since 0.4.2 a history line that names a valid action, time and actor is also copied into the ledger as a control record (subject `verax.halt` or `verax.resume`, effect class `verax.control`) signed by the body's record key, when the body opens, after `POST /api/halt` or `POST /api/resume`, or on the next call. `verax verify` then reports each halt window and fails on any allow inside one other than these control records. The "who" in that record is what the history line names: the operator session over HTTP, the OS user for the CLI, `unknown` for a switch file made or removed by hand; a halt or resume that lands while the body is reading the switch and the history can also leave one such `via: "file"` record next to its own. Before 0.4.4 the operator does not sign it. A CLI halt is absent from the ledger until the body opens or the next call. On an install the switch is the CLI, these doors and, since 0.14.0, the install's own panel after a passkey (row *Panel listener*); since 0.6.0 the operator door, when an origin is named for it, serves the same halt and resume routes to a signed-in passkey (row *Operator door*). Since 0.4.4 a halt or resume over HTTP can carry the operator's passkey assertion. The challenge is the SHA-256 of a canonical document naming the action and the SHA-256 of the newest history line (`GET /api/halt/challenge`, `GET /api/resume/challenge`), so the assertion fits only the line appended after that tail. Once an operator is registered, `POST /api/resume` without a valid assertion is refused (`resume-signature-required`, `control-signature-invalid`) and nothing is written; the panel's resume button asks for the passkey. A halt is never refused for its signature: with none it stops unsigned, and with one that does not verify it stops unsigned and answers `signatureRefused`. The assertion is kept on the history line and copied into the control record, and `verax verify` checks it against the operator public key, requiring that its tail is the line hash of the control record before it and that each challenge is used once (`control signatures signed-verified · signed-failed · unsigned-http · cli · file`; `signed-failed` above zero is not verified). Also since 0.4.4, each change to `revoked-jti.jsonl` whose id is at most 256 characters long (UTF-16 code units, so 😀 counts as two) is copied into the ledger as a signed deny with subject `verax.revoke` and effect class `verax.control`: `token-revoked` for a jti that appeared, `revoke-removed` for one that is gone from the file, which lets that token in again. The development issuer's `POST /revoke` writes the revoking session's subject and the time on the line; a line without them is recorded as `unknown`, `via: "file"`. These records are denies, so a halt window is unchanged and a verifier from 0.4.3 reads them as ordinary denies. Like a CLI halt, a revocation reaches the ledger when the body opens, after the halt doors, or on the next call that reaches the proxy. | Reach a body it cannot see. Halt is a file on this state directory. Interrupt a tool call that is already running when the switch is pressed. Record a CLI halt or resume in the ledger at the instant the command returns, or carry the operator's own signature on it; `halt-history.jsonl` itself stays a plain append-only file. Make a halt wait for a passkey. Stop someone who can write the state directory from appending an unsigned line or removing a signed one; `verify` names lines as unsigned, it does not say one was required. Halt or resume over the main listener in local mode, where operator scopes are refused; the CLI does it there, and the operator door does when one is named. Record a revocation at the instant `POST /revoke` returns; a call made with the revoked token is refused before the proxy and does not sync. | `halt-cli`, `signed-halt`, `revoke-jti`, `signed-control`, `revoke-sync`, `queued-calls` |
 | Egress allow-list | 0.1.0; mark required 0.5.0 | Under a rule marked `egress: true`, `message.send` reaches only hosts the policy names; an unlisted host is `egress-blocked` and a missing host is `egress-host-missing`. Up to 0.4.8 a `message.send` rule without the mark loads and its host is not checked; since 0.5.0 such a rule does not load, and neither does a host list no rule is marked for. | Restrict what a downstream tool server does once a call is allowed. | `egress`, `attack-r26-egress-unused` |
-| Inputs document | 0.1.0 | A `_inputs` declaration is bound into the record by `inputsHash`, on deny as well as allow. `policy.requireInputs` makes a call with no declaration a signed `deny inputs-required`. | Require declarations by default: the flag is off on the shipped policy, so a call with no `_inputs` stores `inputs: []`. | `inputs-binding`, `require-inputs` |
-| Ledger rotation | 0.1.2; append-only repair of an older index 0.13.1 | The ledger closes into pieces with a chain handoff, a persistent ref index rebuilt from the pieces when it falls short, and lifetime `/healthz` counts. A window that starts inside a piece seeks by timestamp. `/api/ledger` answers at most 5,000 rows, 1,000 when no limit is asked. Since 0.14.0 it also answers by place: `before=end` is the newest page, `older` in the answer names what to ask `before` next, and `newer` what to ask `after` for what is written from then on. The panel asks this way, so a clock that was set back, or two calls written out of order, hide no row from it. A window by `from` / `to` is exact on the open piece and on every piece closed since 0.14.0, whose manifest row says how far its clock went back. Since 0.13.1 an open appends an effect line for each primary effect whose decision the index holds but does not mark; that repair rewrites no line, while a missing or short index is still rebuilt. A stamp, `index-format.json`, records the index length, the SHA-256 of those bytes and the newest closed piece read. While the index still starts with those bytes, an open reads the effects of only the closed pieces after that one; otherwise it reads every closed piece's effects. A closed piece the open reads whose effects cannot be read, or are missing while the manifest counts them, fails the open as `ledger-effects-unreadable`. | Answer an unbounded read. A reader that wants more pages back with `before`. In a piece closed before 0.14.0 whose clock was set back by more than a minute and was past its first stamp again at the end, a window by `from` / `to` can miss a row. `inputs.jsonl` rows carry no stamp, so a past window's inputs are still read from the end of a piece. | `ledger-rotation`, `ledger-page`, `ledger-window`, `jsonl-tail`, `index-format` |
-| Portable verification | 0.1.4; approval signatures 0.4.2; inputs rows, checkpoint counts and anchors 0.4.3; every allow held to an effect row and third-party effect rows 0.4.4; non-object index lines named 0.4.5; unknown options refused, `--require-anchored` and `--require-signed-starts` 0.5.0; escaped output, start manifests and the removal order 0.6.0; a ledger that is being written to, and approvals nobody used, 0.14.0 | `verax verify <stateDir>` reads a ledger directory with no body running and nothing on the network, and states four things separately: how many signatures verify, whether the record chain is unbroken, whether each effect is bound to a decision, and **which key** answered. It also states the tail: every ref in `index.jsonl`, when that file exists, must still be a decision, and a signed checkpoint's covered count is held against the ledger; records after the newest checkpoint are named as not covered. Since 0.4.5 a line of `index.jsonl` that is JSON but not an object (`null`, an array, a number, a string) is named as `index line N is not a JSON object`; before, `null` ended the run with an exception and the others were skipped with nothing named. `--key` pins the record key the reader holds; `--effect-key` pins the effect key for `self` rows, and without it one key taken from the first `self` row is used for those rows. `same-org` rows are checked under a witness key: `--witness-key` when the reader pins one, otherwise one key taken from the first `same-org` row, and that line says agreement is not trust (`witnessTrust` in `--json`). `--witness-key` is repeatable: each `same-org` row must verify under one of the pinned keys. The witness signs effect extracts under `keys/witness-extract.public.pem` and checkpoints under `keys/witness.public.pem`; a ledger written across that change holds rows under the old shared key and rows under the extract key, and verifies with both pinned. Unpinned, two keys are taken from the rows only when the rows switch once from the first to the second, the first is the key of a checkpoint that verified and the second is no record, effect or checkpoint key (section *Extract roots, the guarantee and effect completeness*). Pinning `--effect-key` when any `same-org` row is present requires `--witness-key` too, and pinning `--witness-key` when any `self` row is present requires `--effect-key` too; otherwise verify does not pass. Every checkpoint row verifies under one witness key: `--checkpoint-key` when the reader pins one, otherwise one key taken from the checkpoint file, and the `prevCheckpointHash` chain is checked. The tail uses only checkpoints that verified. `--json` prints the same result for a pipeline; the exit code is 0 only when it verifies. Since 0.4.2 it also states approval signatures (`signed-verified`, `signed-failed`, `unsigned-http`, `cli`). An HTTP allow that carries an operator assertion is checked again against the operator public key, with user verification and the RP ID hash, and counts only when the allow is for the same request as the defer it resolves and is the first signed allow for that defer; `signed-failed` above zero is not verified. The origin each signature was made at is printed, not judged: the body checked it against the RP origins when it took the approval. The key is `operator-credentials.json` in the state directory unless `--operator-credentials` pins another file, and a key taken from the directory is named as agreement, not trust. A CLI approval is counted and stays unsigned. Since 0.4.3 each record that carries an `inputsHash` must find an inputs row under its ref whose canonical SHA-256 is that hash, and a missing or different row is not verified, because the approver of an approval lives in that row; an inputs row with no record is the crash case and is not named. For each checkpoint that verified, its head must be a record the ledger holds, and the verified records in its window up to that head must be its `receiptCount` ending at the head, with its allow, deny and defer totals, as the decision profile states; a record appended later with a time in the window is not counted. Approval signatures are read only from the inputs row whose hash the allow record signed, so an appended row cannot stand in for it. `test-vectors/` holds 20 frozen ledgers with the first failing stage of each negative, one of them (`valid-anchored`) with a receipt from the public capsule-anchor instance; `verax verify` 0.4.4 and 0.4.3 reach all 20; of the first 17, 0.4.2 reaches 15, missing the inputs and totals checks, and passes `valid-anchored` without reading its receipt. Since 0.4.3 `verax anchor <stateDir> --service <url>` registers each checkpoint with a SCITT Transparency Service someone else runs, sending only the checkpoint hash (`POST /register`), and keeps the RFC 9162 COSE Receipt in `checkpoint-anchors.jsonl`; `--service-key` refuses a receipt that does not verify. `verax verify --anchor-key <pem>` checks every receipt offline: it must name a checkpoint that verified, carry the leaf entry the route defines, and verify over the root its inclusion proof rebuilds. A receipt carries no key id, so without `--anchor-key` the receipts are counted and said to be unchecked. Since 0.4.4 every attested allow is held to an effect row without reading the unsigned `index.jsonl`: an allow with no row is `decision-without-effect`, and one within five minutes of the newest record is reported as `boundary-deferred`, a warning that does not change the verdict. Since 0.14.0 an approval nobody used is listed and is no problem, a call that ran on an approval with no record of its use is `effect-without-take-up`, and a second record is `approval-taken-up-twice` (section *When an approval is used*). Since 0.4.4 a `third-party` effect row, signed by a downstream server's own key, binds only under a key the reader pins with `--third-party-key` (repeatable); a key equal to the record, effect or a witness key (every pinned one and every one the `same-org` rows carry) is refused, and the row's `resultHash` is not attested. A receipt produced by action-state-group/capsule-anchor verifies in the test suite, and the receipt code reaches the expected result on the in-scope scitt-cose `vectors-ietf126` vectors (`interop/`). Since 0.5.0 an option `verify` does not know is refused instead of dropped, `--require-anchored` names a checkpoint past its grace with no receipt that verifies, and `--require-signed-starts` names a start row that is not signed. Since 0.6.0 every printed line writes the code points of `DISPLAY_ESCAPE_CLASS` that a ledger carries as escapes, each line on its own, so text from the ledger (a ref in the unsigned `index.jsonl`, a prefix in a start row) cannot clear the screen, set the window title or start a line of its own; `--json` stays JSON that parses to the same values. In 0.5.1 a ref placed in `index.jsonl` reached the terminal raw, and one with line breaks printed a `VERIFIED` line above the real `NOT VERIFIED`. Since 0.6.0 each signed start row's downstream manifests are checked (row *Downstream MCP*), and an approval or control record the ledger holds after its passkey's removal record, while that removal stands, is `signed-after-removal` and not verified (row *Operator passkeys*). The order is the ledger's, not the time the passkey signed. Since 0.14.0 a body or a witness may go on writing while `verify` reads: the ledger files, the operator's passkeys and the start rows are read as they were at one moment, and read again when one of them was replaced or cut short meanwhile. Before, a call recorded while `verify` read could be named as a row removed or added, and a sound ledger was `NOT VERIFIED`. When no such moment is found the answer is `NOT VERIFIED` with `ledger-unsettled`, and `verify` can be run again. Each last line with no newline is given a moment to be finished, within one limit for all of them, and is then read as it stands. An index or anchor file that is there and cannot be looked at is named as not read; before, it was taken for one that is not there. A ledger file that is a symbolic link is not opened for the operator's signatures either. | Notice every file that someone rewrites in place while it reads: a body appends to a ledger file or replaces it, and when it starts it cuts a torn last line off the index. Say that a key deserves trust. Checking against the key carried in the records proves the files agree with each other, not that the key was ever yours — the answer says so every time rather than hiding it behind a flag. Notice a ledger that was deleted rather than altered: absence is not a chain break, and a directory with no ledger answers `NOT VERIFIED` rather than passing quietly. Someone who can rewrite the files can roll the checkpoint file back to an older valid prefix together with the records after it; only a checkpoint held elsewhere (published, the witness's own copy, or a Transparency Service's log) detects that; an anchor receipt kept in the same directory can be removed with the checkpoint, and `verify` does not ask the service. Accept an unsigned duplicate-effect row: ledgers written by 0.3.x contain unsigned duplicate-effect rows, and `verify` from this version reports them as unsigned. Verify a sound ledger that changes between any two of 200 looks at its files: no moment of it is found, and it is `NOT VERIFIED`. Notice that a disk is late to say how long a file has become, as a network share can be: the rows it does not count yet are taken for rows that were not written yet. | `verify-ledger`, `verify-cli`, `signed-approval`, `verify-inputs-totals`, `test-vectors`, `anchor`, `decision-without-effect`, `third-party-effect`, `index-null-line`, `auto-anchor`, `attack-r26-verify-unknown-flag`, `attack-r26-unsigned-starts`, `verify-foreign-text`, `downstream-pins-record`, `verify-while-writing`, `approval-taken-up`, `approval-used-readers` |
-| Disk-low refusal | 0.1.0; one answer 0.5.0; calls that wait and the count 0.14.0 | A call is refused as `ledger-disk-low` when the state directory has less free space than the policy's `diskFreeBytes` (64 MiB unless it says otherwise). Since 0.14.0 this is looked at again when the call's turn comes. When a deny cannot be appended, the call is refused with HTTP 507 rather than running unrecorded, and a `disk_deny_unrecorded` metric in `metrics.json` counts it. Since 0.14.0 a count that cannot be written is in the file after the next one that can, unless the body stops before, and none is lost to another that comes at the same moment. Before, requests without a token that came together could take away counts that were there, this one too. Since 0.5.0 the 507 is the only write on that response and the connection stays open. | Free disk or rotate for you. | `disk-unrecorded`, `disk-unrecorded-one-answer`, `queued-calls`, `metrics-counts` |
+| Inputs document | 0.1.0 | A `_inputs` declaration whose references all hold is bound into the record by `inputsHash`, on deny as well as allow. When one does not hold, or the declaration cannot be read, the call is a signed deny (`input-invalid`, `input-unreadable`) and its record has an empty list: it does not say what was declared. `policy.requireInputs` makes a call with no declaration a signed `deny inputs-required`. | Require declarations by default: the flag is off on the shipped policy, so a call with no `_inputs` stores `inputs: []`. | `inputs-binding`, `require-inputs` |
+| Ledger rotation | 0.1.2; append-only repair of an older index 0.13.1 | The ledger closes into pieces with a chain handoff, a persistent ref index rebuilt from the pieces when it falls short, and lifetime `/healthz` counts. A window that starts inside a piece seeks by timestamp. `/api/ledger` answers at most 5,000 decisions, 1,000 when no limit is asked, and their effect rows with them. Since 0.14.0 it also answers by place: `before=end` is the newest page, `older` in the answer names what to ask `before` next, and `newer` what to ask `after` for what is written from then on. The panel asks this way, so a clock that was set back, or two calls written out of order, hide no row from it. A window by `from` / `to` is exact on the open piece and on every piece closed since 0.14.0, whose manifest row says how far its clock went back. Since 0.13.1 an open appends an effect line for each primary effect whose decision the index holds but does not mark; that repair rewrites no line, while a missing or short index is still rebuilt. A stamp, `index-format.json`, records the index length, the SHA-256 of those bytes and the newest closed piece read. While the index still starts with those bytes, an open reads the effects of only the closed pieces after that one; otherwise it reads every closed piece's effects. A closed piece the open reads whose effects cannot be read, or are missing while the manifest counts them, fails the open as `ledger-effects-unreadable`. | Answer an unbounded read. A reader that wants more pages back with `before`. In a piece closed before 0.14.0 whose clock was set back by more than a minute and was past its first stamp again at the end, a window by `from` / `to` can miss a row. `inputs.jsonl` rows carry no stamp, so a past window's inputs are still read from the end of a piece. | `ledger-rotation`, `ledger-page`, `ledger-window`, `jsonl-tail`, `index-format` |
+| Portable verification | 0.1.4; approval signatures 0.4.2; inputs rows, checkpoint counts and anchors 0.4.3; every allow held to an effect row and third-party effect rows 0.4.4; non-object index lines named 0.4.5; unknown options refused, `--require-anchored` and `--require-signed-starts` 0.5.0; escaped output, start manifests and the removal order 0.6.0; a ledger that is being written to, and approvals nobody used, 0.14.0 | `verax verify <stateDir>` reads a ledger directory with no body running and nothing on the network, and states four things separately: how many signatures verify, whether the record chain is unbroken, whether each effect is bound to a decision, and **which key** answered. It also states the tail: every ref in `index.jsonl`, when that file exists, must still be a decision, and a signed checkpoint's covered count is held against the ledger; records after the newest checkpoint are named as not covered. Since 0.4.5 a line of `index.jsonl` that is JSON but not an object (`null`, an array, a number, a string) is named as `index line N is not a JSON object`; before, `null` ended the run with an exception and the others were skipped with nothing named. `--key` pins the record key the reader holds; `--effect-key` pins the effect key for `self` rows, and without it one key taken from the first `self` row is used for those rows. `same-org` rows are checked under a witness key: `--witness-key` when the reader pins one, otherwise one key taken from the first `same-org` row, and that line says agreement is not trust (`witnessTrust` in `--json`). `--witness-key` is repeatable: each `same-org` row must verify under one of the pinned keys. The witness signs effect extracts under `keys/witness-extract.public.pem` and checkpoints under `keys/witness.public.pem`; a ledger written across that change holds rows under the old shared key and rows under the extract key, and verifies with both pinned. Unpinned, two keys are taken from the rows only when the rows switch once from the first to the second, the first is the key of a checkpoint that verified and the second is no record, effect or checkpoint key (section *Extract roots, the guarantee and effect completeness*). Pinning `--effect-key` when any `same-org` row is present requires `--witness-key` too, and pinning `--witness-key` when any `self` row is present requires `--effect-key` too; otherwise verify does not pass. Every checkpoint row verifies under one witness key: `--checkpoint-key` when the reader pins one, otherwise one key taken from the checkpoint file, and the `prevCheckpointHash` chain is checked. The tail uses only checkpoints that verified. `--json` prints the same result for a pipeline; the exit code is 0 only when it verifies. Since 0.4.2 it also states approval signatures (`signed-verified`, `signed-failed`, `unsigned-http`, `cli`). An HTTP allow that carries an operator assertion is checked again against the operator public key, with user verification and the RP ID hash, and counts only when the allow is for the same request as the defer it resolves and is the first signed allow for that defer; `signed-failed` above zero is not verified. The origin each signature was made at is printed, not judged: the body checked it against the RP origins when it took the approval. The key is `operator-credentials.json` in the state directory unless `--operator-credentials` pins another file, and a key taken from the directory is named as agreement, not trust. A CLI approval is counted and stays unsigned. Since 0.4.3 each record that carries an `inputsHash` must find an inputs row under its ref whose canonical SHA-256 is that hash, and a missing or different row is not verified, because the approver of an approval lives in that row; an inputs row with no record is the crash case and is not named. For each checkpoint that verified, its head must be a record the ledger holds, and the verified records in its window up to that head must be its `receiptCount` ending at the head, with its allow, deny and defer totals, as the decision profile states; a record appended later with a time in the window is not counted. Approval signatures are read only from the inputs row whose hash the allow record signed, so an appended row cannot stand in for it. `test-vectors/` holds 20 frozen ledgers with the first failing stage of each negative, one of them (`valid-anchored`) with a receipt from the public capsule-anchor instance; `verax verify` 0.4.4 and 0.4.3 reach all 20; of the first 17, 0.4.2 reaches 15, missing the inputs and totals checks, and passes `valid-anchored` without reading its receipt. Since 0.4.3 `verax anchor <stateDir> --service <url>` registers each checkpoint with a SCITT Transparency Service someone else runs, sending only the checkpoint hash (`POST /register`), and keeps the RFC 9162 COSE Receipt in `checkpoint-anchors.jsonl`; `--service-key` refuses a receipt that does not verify. `verax verify --anchor-key <pem>` checks every receipt offline: it must name a checkpoint that verified, carry the leaf entry the route defines, and verify over the root its inclusion proof rebuilds. A receipt carries no key id, so without `--anchor-key` the receipts are counted and said to be unchecked. Since 0.4.4 every attested allow of a call is held to an effect row without reading the unsigned `index.jsonl`: an allow with no row is `decision-without-effect`, and one within five minutes of the newest record is reported as `boundary-deferred`, a warning that does not change the verdict. For an approval the five minutes count from the record of its use. A record about a tool's result is no allow of a call. Since 0.14.0 an approval nobody used is listed and is no problem, a call that ran on an approval with no record of its use is `effect-without-take-up`, and a second record is `approval-taken-up-twice` (section *When an approval is used*). Since 0.4.4 a `third-party` effect row, signed by a downstream server's own key, binds only under a key the reader pins with `--third-party-key` (repeatable); a key equal to the record, effect or a witness key (every pinned one and every one the `same-org` rows carry) is refused, and the row's `resultHash` is not attested. A receipt produced by action-state-group/capsule-anchor verifies in the test suite, and the receipt code reaches the expected result on the in-scope scitt-cose `vectors-ietf126` vectors (`interop/`). Since 0.5.0 an option `verify` does not know is refused instead of dropped, `--require-anchored` names a checkpoint past its grace with no receipt that verifies, and `--require-signed-starts` names a start row that is not signed. Since 0.6.0 every printed line writes the code points of `DISPLAY_ESCAPE_CLASS` that a ledger carries as escapes, each line on its own, so text from the ledger (a ref in the unsigned `index.jsonl`, a prefix in a start row) cannot clear the screen, set the window title or start a line of its own; `--json` stays JSON that parses to the same values. In 0.5.1 a ref placed in `index.jsonl` reached the terminal raw, and one with line breaks printed a `VERIFIED` line above the real `NOT VERIFIED`. Since 0.6.0 each signed start row's downstream manifests are checked (row *Downstream MCP*), and an approval or control record the ledger holds after its passkey's removal record, while that removal stands, is `signed-after-removal` and not verified (row *Operator passkeys*). The order is the ledger's, not the time the passkey signed. Since 0.14.0 a body or a witness may go on writing while `verify` reads: the ledger files, the operator's passkeys and the start rows are read as they were at one moment, and read again when one of them was replaced or cut short meanwhile. Before, a call recorded while `verify` read could be named as a row removed or added, and a sound ledger was `NOT VERIFIED`. When no such moment is found the answer is `NOT VERIFIED` with `ledger-unsettled`, and `verify` can be run again. Each last line with no newline is given a moment to be finished, within one limit for all of them, and is then read as it stands. An index or anchor file that is there and cannot be looked at is named as not read; before, it was taken for one that is not there. A ledger file that is a symbolic link is not opened for the operator's signatures either. | Notice every file that someone rewrites in place while it reads: a body appends to a ledger file or replaces it, and when it starts it cuts a torn last line off the index. Say that a key deserves trust. Checking against the key carried in the records proves the files agree with each other, not that the key was ever yours — the answer says so every time rather than hiding it behind a flag. Notice a ledger that was deleted rather than altered: absence is not a chain break, and a directory with no ledger answers `NOT VERIFIED` rather than passing quietly. Someone who can rewrite the files can roll the checkpoint file back to an older valid prefix together with the records after it; only a checkpoint held elsewhere (published, the witness's own copy, or a Transparency Service's log) detects that; an anchor receipt kept in the same directory can be removed with the checkpoint, and `verify` does not ask the service. Accept an unsigned duplicate-effect row: ledgers written by 0.3.x contain unsigned duplicate-effect rows, and `verify` from this version reports them as unsigned. Verify a sound ledger that changes between any two of 200 looks at its files: no moment of it is found, and it is `NOT VERIFIED`. Notice that a disk is late to say how long a file has become, as a network share can be: the rows it does not count yet are taken for rows that were not written yet. | `verify-ledger`, `verify-cli`, `signed-approval`, `verify-inputs-totals`, `test-vectors`, `anchor`, `decision-without-effect`, `third-party-effect`, `index-null-line`, `auto-anchor`, `attack-r26-verify-unknown-flag`, `attack-r26-unsigned-starts`, `verify-foreign-text`, `downstream-pins-record`, `verify-while-writing`, `approval-taken-up`, `approval-used-readers` |
+| Disk-low refusal | 0.1.0; one answer 0.5.0; calls that wait and the count 0.14.0 | A call is refused as `ledger-disk-low` when the state directory has less free space than the policy's `diskFreeBytes` (64 MiB unless it says otherwise). Since 0.14.0 this is looked at again when the call's turn comes. When a full disk does not take that deny either, the call is refused with HTTP 507 rather than running unrecorded, and a `disk_deny_unrecorded` metric in `metrics.json` counts it. Any other decision that cannot be written is a fault (HTTP 500), and its tool does not run. Since 0.14.0 a count that cannot be written is in the file after the next one that can, unless the body stops before, and none is lost to another that comes at the same moment. Before, requests without a token that came together could take away counts that were there, this one too. Since 0.5.0 the 507 is the only write on that response and the connection stays open. | Free disk or rotate for you. | `disk-unrecorded`, `disk-unrecorded-one-answer`, `queued-calls`, `metrics-counts` |
 | Panel | in `@verax-ai/body` from 0.14.0 | A page that reads one body's signed ledger: overview, records, black box and status, over a session whose token stays in memory. The overview comes first and answers four questions with a sentence each, and what the sentence rests on is under "Details". Is it working: a stop comes before anything else, and a body that does not answer is said to be silent, with the age of what was read last. Are the records intact: nothing is said until a person presses "Check now"; the body then makes its period report for the day, which checks the whole ledger, and only a report that verifies and names no problem is called consistent. The time of the check stands beside it, and that rows came since. What waits for a yes: the three held calls that run out first, each with its agent, its amount or the start of its arguments, and a yes only for a row the ledger's answer holds under the same ref and request hash. What happened today: the decisions of the reader's own day, those whose agent could not be read included. A ledger without a decision gets the text that connects an agent instead, which names the token's file and never holds the token, and the first call shows by itself. The page saves the period report for the days a person gives, and the audit pack, which holds only the rows the page has loaded. The page in the package signs in with a passkey at the panel's own listener (the "Panel listener" row above); the one a developer serves with Vite uses an issuer's code flow. The status tab names the products attached behind the gate — prefix, transport and tool count — or says none are; a body too old to answer leaves the section undrawn rather than claiming none. When ledger lines cannot be read the records list says how many it met at least, instead of calling the ledger empty. Before a yes it shows who asked and the arguments as they will be sent, with the characters the operator door writes out written out too; a held row that no longer matches its signed request, the agent's name included, gets no approve button, and neither does one from a body that does not say whether it matches. The answer of a body before 0.14.0, which does not say when it read the held calls, is not read, and the page says so. The rule's words are read from the policy the signed record names. A build of it on sample data is served at `verax-ai.com/panel/?demo=1`; it has no body behind it, asks none for anything, and its `BUILD.json` names the commit it was built from. The body's package carries the page built, under `dist/panel`, so nothing more is downloaded and no build tool runs on the machine. Code of React, React DOM, Scheduler and SimpleWebAuthn Browser is inside it, and the DM Sans and Manrope fonts: `dist/panel/THIRD-PARTY-LICENSES.md` and the OFL files beside the fonts carry their licenses, and the release SBOM lists them inside the body. | Read several bodies. A fleet view is designed in `docs/design/fleet.md` and is not implemented. The published sample is not a deployment and carries no customer ledger; because it has no body, its agents table is counted from the sample's own rows, and its overview offers no check and no report. Refuse a held call: one that gets no yes does not run, and leaves the list when its time is up. Take it off the list to the second: it can stand there for as long as the body's answer was on its way, and the body refuses a yes that comes after its time. Say that no record is missing or that the ledger was not rolled back: the check uses the keys kept beside the records, and the overview says so under "Details". | `apps/panel` suite, `panel-page`, `panel-signin-browser` |
-| Downstream MCP | 0.1.3; hostile-child bounds 0.1.4; stdio trust ack 0.2.0; `tools` list, message bound and no child schema run 0.5.0; pinned definitions and an escaped start refusal 0.6.0 | `VERAX_DOWNSTREAM` names a document of child MCP servers, each reached either by `command` (stdio, the body spawns it) or by `url` (Streamable HTTP, already running), never both. `listen()` attaches them before the door opens, HTTP `tools/list` publishes their tools as `prefix.childName` carrying the child's own description and schema, and a forwarded call passes the same gate and leaves the same signed decision and effect row under that name. Attach is bounded: the connect and the tool list carry the same timeout as a call, at most 256 tools of at most 64 KiB each are accepted, and a redirect is refused so a child cannot send the body to a host its operator never wrote. Driven against a live Conarium over HTTP: four of its tools appeared behind the gate, one with a rule ran and wrote an effect row, one without a rule was denied `no-rule` and never reached the child. A stdio child does not open unless the document says `"trust": "same-user"`; `verax doctor` names each stdio child. Since 0.5.0 the document may name the child tools to attach (`tools`), one message from a child is at most 10 MiB and a larger one detaches the child (`downstream-message-too-large`), and the body runs no schema a child sends. Since 0.6.0 a spec may carry `pins: "sha256:<digest>"`, naming a manifest `definitions/<digest>.json` beside the document that holds each tool entry as the body parses it. With pins the body checks that the manifest's bytes hash to the digest, that its prefix and selection are the spec's, and that every tool the child lists now has the pinned definition; a tool added, dropped or changed, or a manifest missing, edited or made for another prefix, stops the start with its own code (`downstream-definition-changed`, `downstream-tool-unpinned`, `downstream-tool-missing`, `downstream-manifest-mismatch` and others). The manifest is copied into the state directory before the signed start row is written, and that row names each child's manifest; `verax verify` checks each named manifest is there, hashes to its name and belongs to the row's prefix, and prints which definitions each start ran with. `verax downstream pin --file <doc> --prefix <p>` lists the child once, prints every entry in full with the characters that draw nothing written as escapes, writes the manifest of exactly what it printed after the operator types `yes`, and prints the `pins` line to add; it never edits the document and refuses to start a stdio child from an elevated account. `verax doctor` names a child with no pins, and an `npx` or `uvx` command whose package has no exact version. The downstream part of the tool list is sorted by name and each republished schema has its keys sorted. Since 0.6.0 a start the downstream document stops is one line on stderr, the child's own text in it written as escapes, and exit 78; before, the child's error text reached the terminal raw through Node's uncaught-exception printer, with a stack trace (0.5.1). A document that cannot be read is `downstream-document-unreadable`. Since 0.14.0 at most 64 connections to a child over HTTP stay open whose call is over. One more closes the oldest of them, and with it whatever the child would still have sent there; the broken stream of such a call is taken up again at most 16 times. At most 64 messages that nothing waits for, which are the cancellation of a call and the answer to a request of the child's own such as `ping`, wait for the child to take them; until it takes one, no more of these are sent. Before, none of these had a bound, so a child that did not finish could keep a connection open for every call and for every `ping` of its own. The stream the body listens on does not count; it stays as long as the child is attached. A `timeoutMs` over 2147483647 is refused (`downstream-timeout-invalid`); before, no child could attach under it. | Read a pinned description for meaning: a pinned definition can still carry an instruction, which the operator saw when pinning. Cover a child's error text or a tool result unless the policy sets `resultClasses` or `media` (docs/design/data-classes.md, "Results and audio"); without them, both reach the brain unchanged. Follow `notifications/tools/list_changed`: a change is seen at the next start. Read a tool list past its first page (`nextCursor`): a tool on a later page is not attached, and nothing says so. Pass on `structuredContent`: a result that has it and no content block reaches the brain as empty text. Protect a document the agent can write (THREAT_MODEL, a brain with a shell). Refuse only the child whose definitions changed: a change stops the whole start, as every attach error does. Merge anything: the child stays its own server in its own process. Match a rule by wildcard: a policy rule names the prefixed tool exactly. Come up half-attached: a child the document names but cannot open stops the body. Refresh a child's tool list while running, or attach one after start. Treat the child's URL as an egress host: egress is for destinations the brain picks, and this one is the operator's document. Publish a child's address: `/healthz` names the prefix, the transport and the tool names to an operator session and nothing else, because a URL can carry the child's token. Mark which ledger rows came from a child — the prefixed subject is the only signal. Isolate a stdio child from the body's keys. The ack does not close that bound; it only writes the operator's acceptance into the document. | `downstream`, `downstream-served`, `downstream-http`, `downstream-http-open-calls`, `downstream-visible`, `downstream-trust`, `downstream-tools`, `attack-r26-child-message-bound`, `attack-r26-child-output-schema`, `downstream-pins`, `downstream-pins-record`, `downstream-pins-cli`, `downstream-pins-hardening`, `downstream-pin-backslash`, `stderr-foreign-text`, `apps/panel` suite |
+| Downstream MCP | 0.1.3; hostile-child bounds 0.1.4; stdio trust ack 0.2.0; `tools` list, message bound and no child schema run 0.5.0; pinned definitions and an escaped start refusal 0.6.0; an answer checked piece by piece 0.14.0 | `VERAX_DOWNSTREAM` names a document of child MCP servers, each reached either by `command` (stdio, the body spawns it) or by `url` (Streamable HTTP, already running), never both. `listen()` attaches them before the door opens, HTTP `tools/list` publishes their tools as `prefix.childName` carrying the child's own description and schema, and a forwarded call passes the same gate and leaves the same signed decision and effect row under that name. Attach is bounded: the connect and the tool list carry the same timeout as a call, at most 256 tools of at most 64 KiB each are accepted, and a redirect is refused so a child cannot send the body to a host its operator never wrote. Driven against a live Conarium over HTTP: four of its tools appeared behind the gate, one with a rule ran and wrote an effect row, one without a rule was denied `no-rule` and never reached the child. A stdio child does not open unless the document says `"trust": "same-user"`; `verax doctor` names each stdio child. Since 0.5.0 the document may name the child tools to attach (`tools`), one message from a child is at most 10 MiB and a larger one detaches the child (`downstream-message-too-large`), and the body runs no schema a child sends. Since 0.6.0 a spec may carry `pins: "sha256:<digest>"`, naming a manifest `definitions/<digest>.json` beside the document that holds each tool entry as the body parses it. With pins the body checks that the manifest's bytes hash to the digest, that its prefix and selection are the spec's, and that every tool it takes from the child now has the pinned definition; such a tool added, dropped or changed, or a manifest missing, edited or made for another prefix, stops the start with its own code (`downstream-definition-changed`, `downstream-tool-unpinned`, `downstream-tool-missing`, `downstream-manifest-mismatch` and others). The manifest is copied into the state directory before the signed start row is written, and that row names each child's manifest; `verax verify` checks each named manifest is there, hashes to its name and belongs to the row's prefix, and prints which definitions each start ran with. `verax downstream pin --file <doc> --prefix <p>` lists the child once, prints every entry in full with the characters that draw nothing written as escapes, writes the manifest of exactly what it printed after the operator types `yes`, and prints the `pins` line to add; it never edits the document and refuses to start a stdio child from an elevated account. `verax doctor` names a child with no pins, and an `npx` or `uvx` command whose package has no exact version. The downstream part of the tool list is sorted by name and each republished schema has its keys sorted. Since 0.6.0 a start the downstream document stops is one line on stderr, the child's own text in it written as escapes, and exit 78; before, the child's error text reached the terminal raw through Node's uncaught-exception printer, with a stack trace (0.5.1). A document that cannot be read is `downstream-document-unreadable`. Since 0.14.0 at most 64 connections to a child over HTTP stay open whose call is over. One more closes the oldest of them, and with it whatever the child would still have sent there; the broken stream of such a call is taken up again at most 16 times. At most 64 messages that nothing waits for, which are the cancellation of a call and the answer to a request of the child's own such as `ping`, wait for the child to take them; until it takes one, no more of these are sent. Before, none of these had a bound, so a child that did not finish could keep a connection open for every call and for every `ping` of its own. The stream the body listens on does not count; it stays as long as the child is attached. A `timeoutMs` over 2147483647 is refused (`downstream-timeout-invalid`); before, no child could attach under it. | Read a pinned description for meaning: a pinned definition can still carry an instruction, which the operator saw when pinning. Cover a child's error text or a tool result unless the policy sets `resultClasses` or `media` (docs/design/data-classes.md, "Results and audio"); without them nothing is taken out of either. An error text has `downstream-call-failed:` and the tool's name ahead of it, and a block that is neither text nor image nor audio reaches the brain as JSON text. Follow `notifications/tools/list_changed`: a change is seen at the next start. Read a tool list past its first page (`nextCursor`): a tool on a later page is not attached, and nothing says so. Pass on `structuredContent`: a result that has it and no content block reaches the brain as empty text. Protect a document the agent can write (THREAT_MODEL, a brain with a shell). Refuse only the child whose definitions changed: a change stops the whole start, as every attach error does. Merge anything: the child stays its own server in its own process. Match a rule by wildcard: a policy rule names the prefixed tool exactly. Come up half-attached: a child the document names but cannot open stops the body. Refresh a child's tool list while running, or attach one after start. Treat the child's URL as an egress host: egress is for destinations the brain picks, and this one is the operator's document. Publish a child's address: `/healthz` names the prefix, the transport and the tool names to an operator session and nothing else, because a URL can carry the child's token. Mark which ledger rows came from a child — the prefixed subject is the only signal. Isolate a stdio child from the body's keys. The ack does not close that bound; it only writes the operator's acceptance into the document. | `downstream`, `downstream-served`, `downstream-http`, `downstream-http-open-calls`, `downstream-visible`, `downstream-trust`, `downstream-tools`, `attack-r26-child-message-bound`, `attack-r26-child-output-schema`, `downstream-pins`, `downstream-pins-record`, `downstream-pins-cli`, `downstream-pins-hardening`, `downstream-pin-backslash`, `stderr-foreign-text`, `apps/panel` suite |
 | Local issuer | 0.3.0; under an `npm install -g` layout 0.4.8; renewal 0.14.0 | `VERAX_JWKS_FILE` points at a JWKS file the body reads once at start, and only on a loopback bind. `verax init --local` writes one ES256 key, one agent token that can read and write memory, and `verax.env`, and `verax serve --env-file` loads that file before the body listens. A setup that `verax install` made in a person's own account renews its token at a start: once less than 7 days are left, or for a token made for less than 14 days less than half of them, a new one is written with the same key, agent, scope and length. A token that was revoked, or that this setup's key did not make for its agent, is left as it is and named. | Be an authorization server: one key, one agent token, one machine, no refresh for the agent, no login. A leaked token file is a working credential until it expires or is revoked with the existing jti revoke. Hold against an agent that has a shell as the same OS user; see THREAT_MODEL, a brain with a shell. | `init-local`, `jwks-file`, `local-run` |
 | Setup in your own account | 0.14.0 | `verax install` in a terminal that is not elevated, with no flag or with `--port`, `--panel-port` and `--days` alone, sets Verax up under `~/.verax/local` after one Enter, runs the body in that terminal, prints the panel's address and the pairing code, and opens the address in the default browser. Typing `code` there gives a new code, also for another passkey. Typed again, or as `verax panel`, it starts the same setup; while that body runs, it opens its panel. Without a person at the terminal it answers as before, `verax install needs an elevated shell (Administrator / root)` and 77, and `verax panel` 78. What is not a whole setup (a file missing, linked or of another account, settings that point elsewhere, a key that does not fit, a passkey row that cannot be read) is named and left as it is, 78. When an administrator's install is on the machine, neither command writes a setup in this account: they open the recorded panel when its identity holds, and otherwise say why and exit 78. `--port`, `--panel-port` and `--days` with `install` then say those flags are for a new setup and leave the service unchanged, 78. A personal setup already there is left as it is. A lock left by a process that is gone is cleared; one that stands still while its process number is in use only after a typed `yes`, which goes to `unlocks.jsonl`. Of two that start at one moment one sets up and the other opens it. Ctrl+C, a termination signal and a closed window close the ledger. | Be a boundary against an agent that runs in the same account: it can read the keys and approve its own calls. For that, an administrator installs it. Run in the background or start with the machine: it stops with its window. Show the pairing code to anyone but the terminal: it is in no file and no log, only its hash is. Know that the browser came up: the address is printed as well, and over SSH no browser is opened. | `local-run`, `two-at-once` |
 | Demo | 0.2.1; with Conarium 0.2.2; under an `npm install -g` layout 0.4.8; the amount question printed 0.5.1 | `verax demo` starts a loopback body with a temporary ledger, records an allow, a signed refuse and a held spend through the real `/mcp` path, and can leave the directory for `verax verify`. In a terminal it asks whether to approve the spend and, after `y`, for the amount; from 0.4.0 to 0.5.0 it read that amount without printing the question, so `y` followed by Enter ended in `approve-amount-mismatch`. `--with-conarium` (0.2.2) has `npx` download `@conarium-ai/core` and run it as a child: the gate allows `conarium.query`, Conarium masks the customer rows or refuses `public.secrets`, and a downstream tool with no rule is refused before the child sees the call. | Show a real database: the rows are Conarium's samples. Run `--with-conarium` with no network. Verify Conarium's own audit chain. Reconcile a card statement (needs a real statement). | `demo`, `demo-conarium` |
-| Isolated install | 0.4.0 | `verax install` (elevated) refuses a Node that a standard user can change (on macOS the remedy extracts the official tarball as root into `/opt/verax-node`, root:wheel and not group- or other-writable; on Linux the same place, root:root, which SELinux labels `usr_t`), installs `@verax-ai/body` from the npm registry into an administrator-owned directory after `npm audit signatures` (asked up to three times, since npm calls an attestation invalid whatever kept it from checking it; without one clean answer the install ends and takes away what it had put there; tarballs given with `--from-tarballs` are not asked about), writes `MANIFEST.sha256` from those bytes, puts the state directory under the dedicated local user `verax-svc` on Windows, the `verax` system user on Linux, or the hidden `_verax` user on macOS, writes the agent token only in the invoking user's profile, and registers an autostart task, systemd unit, or launch daemon that runs that Node. `verax doctor` reports the code directory, a `MANIFEST.sha256` mismatch by file name, a state ACL or mode that is wider than that account, an owner other than Administrators or SYSTEM on Windows or other than the service account on Linux and macOS, and whether autostart is present. `verax approve` with no state directory uses that installed state when it exists. A state directory the process cannot read exits 77 instead of a stack trace. After a crash the ledger lock is stale and is never taken over automatically (THREAT_MODEL, directory lock). The service's restart attempts fail with `ledger-locked-stale` until an administrator runs `verax unlock <stateDir>`. On SELinux systems install requires Node labelled `bin_t` or `usr_t` (distribution Node is; a tarball under `/usr/local/lib` is not) and prints the one-line fix; the service then runs in `unconfined_service_t`; isolation is the service account and file permissions. Since 0.4.1 every `node_modules` directory on a module search path of npm or the installed body (each ancestor up to the drive root, for example a user-made `C:\node_modules`) is judged as an object when it exists, and so is `Program Files\WindowsPowerShell\Modules`, which PowerShell 5.1 puts in front of the pinned `PSModulePath`; the elevated CLI's code list carries the same ancestors, and an elevated command refuses a set `NODE_PATH`. `scripts/optional-require-guard.mjs` fails when a production package try-requires a name the shipped tree does not contain, outside a reviewed list whose packages the body is checked not to load. Since 0.4.2, on macOS and Linux, a path these checks judge is also refused when an extended ACL lets a user other than its owner, root or (macOS) the admin group write it: one `ls -lde` on macOS, and on Linux `ls -ld` then `getfacl` for paths that show `+`; the refusal names the writer. On Linux a path that shows `+` when `getfacl` cannot be run is refused (install acl or remove the ACL). The same check runs for the desktop directory and the code it launches. Since 0.6.0 `verax install --operator-door <origin>` turns the operator door on for the service (row *Operator door*). Since 0.6.0 a stderr that cannot be written no longer stops the body: launchd gives the installed body a file for stderr, and on a disk that stops taking writes the failure arrived as a stream error that ended the process on its first line; the line is lost and the body keeps answering. An error the CLI does not expect is written as its name and message and its stack frames, escaped, and exits 1 (a downstream start refusal exits 78); the process ends by itself, or after three seconds if a listener it opened is still up. Since 0.11.0, on Windows, install applies an administrator owner, a service read-execute grant, and an ACL read-back to each parent `node_modules` on the resolution path, whether that folder already existed or this install creates it. Install moves each new folder into place with a protected security descriptor and without replacing an existing path. A parent folder that already exists or appears during creation must pass the reparse-point, emptiness and ACL checks before its owner or grants are changed. Install repeats the checks after the ACL write. Rollback removes only empty parent folders created by that install. The service refuses to start when such a directory is a reparse point, is not empty, is not administrator-owned, or a non-administrator can change it, including through an inheritable allow; that start check uses the machine's registered ProgramFiles and ProgramData roots for the installed service code directory. A scheduled task named `Verax Body` is refused when the code directory does not exist yet and the task is already present, marker or no marker. Registration never passes `-Force`, on a first install or after uninstall, so a task created after the missing check is refused by registration itself. If start fails, rollback tries to delete the task this install registered and reports it when the task remains or its removal cannot be confirmed. On Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after npm, and a `find` in the restricted system-tool environment then refuses an entry that root does not own or that group or others can write. A symbolic link's own mode is not that test. Elevated install, approve, and uninstall refuse `NODE_OPTIONS`, preload flags, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, and `NODE_COMPILE_CACHE`. | Protect against an administrator or root. Keep a line a full disk refused: it is dropped. Cover `verax demo`, which starts its body without `main()`. Read a macOS deny entry as a reason to refuse; deny entries are ignored. Stop the operator's own elevated terminal from being driven by the agent if the operator leaves an elevated shell open to it. A parent `node_modules` created after the service process has already started is seen at the next start. The install lock is what keeps that directory from being one the agent can write before the process imports modules. | `install`, `install-e2e`, `module-search-trust`, `install-hardening`, `optional-require-guard`, `attack-r25-acl`, `stderr-unwritable`, `stderr-foreign-text` |
-| Heartbeat and watch | 0.4.7; signed start rows 0.5.0 | The running body rewrites `heartbeat.json` every 10 seconds, idle included, and appends a `start` row naming the gap since the last beat, unsigned up to 0.4.8 and signed by the record key since 0.5.0. `verax watch <stateDir>` treats an absent, stale or future beat as silence and by default halts the body through the existing halt switch. | Attest uptime or a measured outage; tell silence from nothing happened when one host stops both the only copy and its watcher; tell a start row whose signature was taken off from one written before signing, unless the reader passes `--require-signed-starts`; halt from a remote watcher. | `heartbeat-watch`, `watch-exec`, `signed-starts` |
-| Ledger lock | 0.5.0 | A held lock is touched every 2 seconds and records that beat. The body, `verax unlock` and `verax doctor` watch a lock for five beats: one that moves is held, whatever pid it names; one that does not is judged by its pid and start time, so the lock a restarted container left under PID 1 is stale instead of held. A still lock under a live pid is `lock-not-beating` and only `verax unlock --force` removes it. | Decide in under about 10 seconds that a lock is stale. Keep a body frozen for longer than five beats from losing its lock to an operator in another container. Cover the witness's listen file or the unreleased desktop launcher. | `stale-lock-pid-reuse`, `attack-r26-lock-ownership` |
+| Isolated install | 0.4.0 | `verax install` (elevated) refuses a Node that a standard user can change (on macOS the remedy extracts the official tarball as root into `/opt/verax-node`, root:wheel and not group- or other-writable; on Linux the same place, root:root, which SELinux labels `usr_t`), installs `@verax-ai/body` from the npm registry into an administrator-owned directory after `npm audit signatures` (asked up to three times, since npm calls an attestation invalid whatever kept it from checking it; without one clean answer the install ends and takes away what it had put there; tarballs given with `--from-tarballs` are not asked about), writes `MANIFEST.sha256` from those bytes, puts the state directory under the dedicated local user `verax-svc` on Windows, the `verax` system user on Linux, or the hidden `_verax` user on macOS, writes the agent token only in the invoking user's profile, and registers an autostart task, systemd unit, or launch daemon that runs that Node. `verax doctor` reports the code directory, a `MANIFEST.sha256` mismatch by file name, a state ACL or mode that is wider than that account, an owner other than Administrators or SYSTEM on Windows or other than the service account on Linux and macOS, and whether autostart is present. `verax approve` with no state directory uses that installed state when it exists. A state directory the process cannot read exits 77 instead of a stack trace. After a crash the ledger lock is stale. The service that `verax install` set up clears it at its next start and records that (*Stale lock after a container restart*); a body that is started in another way refuses with `ledger-locked-stale` until `verax unlock <stateDir>` is run (THREAT_MODEL, directory lock). On SELinux systems install requires Node labelled `bin_t` or `usr_t` (distribution Node is; a tarball under `/usr/local/lib` is not) and prints the one-line fix; the service then runs in `unconfined_service_t`; isolation is the service account and file permissions. Since 0.4.1 every `node_modules` directory on a module search path of npm or the installed body (each ancestor up to the drive root, for example a user-made `C:\node_modules`) is judged as an object when it exists, and so is `Program Files\WindowsPowerShell\Modules`, which PowerShell 5.1 puts in front of the pinned `PSModulePath`; the elevated CLI's code list carries the same ancestors, and an elevated command refuses a set `NODE_PATH`. `scripts/optional-require-guard.mjs` fails when a production package try-requires a name the shipped tree does not contain, outside a reviewed list whose packages the body is checked not to load. Since 0.4.2, on macOS and Linux, a path these checks judge is also refused when an extended ACL lets a user other than its owner, root or (macOS) the admin group write it: one `ls -lde` on macOS, and on Linux `ls -ld` then `getfacl` for paths that show `+`; the refusal names the writer. On Linux a path that shows `+` when `getfacl` cannot be run is refused (install acl or remove the ACL). The same check runs for the desktop directory and the code it launches. Since 0.6.0 `verax install --operator-door <origin>` turns the operator door on for the service (row *Operator door*). Since 0.6.0 a stderr that cannot be written no longer stops the body: launchd gives the installed body a file for stderr, and on a disk that stops taking writes the failure arrived as a stream error that ended the process on its first line; the line is lost and the body keeps answering. An error the CLI does not expect is written as its name and message and its stack frames, escaped, and exits 1 (a downstream start refusal exits 78); the process ends by itself, or after three seconds if a listener it opened is still up. Since 0.11.0, on Windows, install applies an administrator owner, a service read-execute grant, and an ACL read-back to each parent `node_modules` on the resolution path, whether that folder already existed or this install creates it. Install moves each new folder into place with a protected security descriptor and without replacing an existing path. A parent folder that already exists or appears during creation must pass the reparse-point, emptiness and ACL checks before its owner or grants are changed. Install repeats the checks after the ACL write. Rollback removes only empty parent folders created by that install. The service refuses to start when such a directory is a reparse point, is not empty, is not administrator-owned, or a non-administrator can change it, including through an inheritable allow; that start check uses the machine's registered ProgramFiles and ProgramData roots for the installed service code directory. A scheduled task named `Verax Body` is refused when the code directory does not exist yet and the task is already present, marker or no marker. Registration never passes `-Force`, on a first install or after uninstall, so a task created after the missing check is refused by registration itself. If start fails, rollback tries to delete the task this install registered and reports it when the task remains or its removal cannot be confirmed. On Linux the code tree is `chown -R root:root` and `chmod -R u=rwX,go=rX` after npm, and a `find` in the restricted system-tool environment then refuses an entry that root does not own or that group or others can write. A symbolic link's own mode is not that test. Elevated install, approve, and uninstall refuse `NODE_OPTIONS`, preload flags, `NODE_PATH`, `NODE_REPL_EXTERNAL_MODULE`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `OPENSSL_CONF`, `OPENSSL_MODULES`, `OPENSSL_ENGINES`, and `NODE_COMPILE_CACHE`. | Protect against an administrator or root. Keep a line a full disk refused: it is dropped. Cover `verax demo`, which starts its body without `main()`. Read a macOS deny entry as a reason to refuse; deny entries are ignored. Stop the operator's own elevated terminal from being driven by the agent if the operator leaves an elevated shell open to it. A parent `node_modules` created after the service process has already started is seen at the next start. The install lock is what keeps that directory from being one the agent can write before the process imports modules. | `install`, `install-e2e`, `module-search-trust`, `install-hardening`, `optional-require-guard`, `attack-r25-acl`, `stderr-unwritable`, `stderr-foreign-text` |
+| Heartbeat and watch | 0.4.7; signed start rows 0.5.0 | The running body rewrites `heartbeat.json` every 10 seconds, idle included, and appends a `start` row naming the gap since the last beat, unsigned up to 0.4.8 and signed by the record key since 0.5.0. `verax watch <stateDir>` treats a beat that is absent, stale or more than a minute in the future as silence and by default halts the body through the existing halt switch. | Attest uptime or a measured outage; tell silence from nothing happened when one host stops both the only copy and its watcher; tell a start row whose signature was taken off from one written before signing, unless the reader passes `--require-signed-starts`; halt from a remote watcher. | `heartbeat-watch`, `watch-exec`, `signed-starts` |
+| Ledger lock | 0.5.0 | A held lock is touched every 2 seconds and records that beat. The body, `verax unlock` and `verax doctor` watch a lock for five beats: one that moves is held, whatever pid it names; one that does not is judged by its pid and start time, so the lock a restarted container left under PID 1 is stale instead of held. A still lock under a live pid is `lock-not-beating`, and `verax unlock --force` removes it, as does the start of a service that `verax install` set up. | Decide in under about 10 seconds that a lock is stale. Keep a body frozen for longer than five beats from losing its lock to an operator in another container. Cover the witness's listen file or the unreleased desktop launcher. | `stale-lock-pid-reuse`, `attack-r26-lock-ownership` |
 | Key custody check | 0.5.0 | `verax doctor` opens the record key as the user who runs it. When that works and the session is not elevated, or when it is refused but that user owns the file, `key-custody` fails: an agent running as that user can sign records as the body. | Move the key out of a file. Judge an elevated session, which is outside the model. Tell apart an owner whose rights an OWNER RIGHTS entry narrowed. | `key-custody-doctor`, `attack-r26-key-custody-owner` |
 | Hosted anchoring client | 0.9.0 | `verax anchor … --token-file <file>` and `verax witness` with `VERAX_ANCHOR_TOKEN_FILE` send the file's content as a Bearer token to an anchoring service; the token is never taken on the command line. A receipt carries a signed time. | Publish the service itself: `@verax-ai/anchor-service` is private and not on npm. | `anchor-service`, `anchor` |
 | SCRAPI registration | 0.9.0 | With an x5chain, `verax anchor` and `verax witness` register each checkpoint over SCRAPI as a Signed Statement (RFC 9943) and keep the receipt. | Resolve the did:x509 in `verify`; the service does when it registers. Only one SCRAPI service has been tried, with a permissive registration policy. | `anchor-scrapi`, `signed-statement`, `ccf-receipt` |
-| Period report | 0.9.0; a ledger that is being written to 0.14.0 | `verax report <stateDir> --from --to` reads a ledger offline and counts only what `verax verify` attested, for a stated window. A record that an approval was used is counted apart. | Show argument values, payee names, amounts, prompts or operator names. | `report`, `verify-while-writing`, `approval-used-readers` |
+| Period report | 0.9.0; a ledger that is being written to 0.14.0 | `verax report <stateDir> --from YYYY-MM-DD --to YYYY-MM-DD` reads a ledger offline and counts only what `verax verify` attested, for a stated window. A record that an approval was used is counted apart. | Show argument values, payee names, amounts, prompts or operator names. | `report`, `verify-while-writing`, `approval-used-readers` |
 | RS256 agent tokens | 0.9.0 | An agent token may be RS256 as well as ES256 or EdDSA; an RSA key under 2048 bits, HS256, PS256, RS256 against an EC key and `alg: none` are refused. An audience that is not an http(s) URL gets a 401 with a plain Bearer challenge. | Change operator credentials, which stay a passkey or the CLI at the machine. | `auth-rs256-audience` |
-| Canary | 0.10.0 | `verax canary add` creates a credential-shaped value (an API key, a bearer token, a password, or a 16-digit number that does not pass the Luhn check the card detector uses), stores it in `canaries.json` with owner-only permissions, and prints the value once. `verax canary list` prints the id, the label and the creation time, and does not print the value. `verax canary remove` retires one. `verax canary plant memory` writes it through the memory store as an ordinary note. The body must be stopped: while it holds the ledger lock the command refuses with `canary-plant-body-running` and writes nothing. Before a tool runs, the gate compares every active canary with the call arguments, which are also the body `message.send` is about to queue, an egress call is about to hand off, and a downstream call is about to forward. It matches the exact value, and that value written as hex in any letter case, as base64 or base64url at any of the three byte alignments (including a longer run). Percent-encoding is decoded up to three times (an invalid `%` sequence left as it is, and `+` read as a space). The hex and base64 forms are searched in each decoded form, and in that form with whitespace and line breaks removed, so a percent-encoded space or line break does not hide an encoding. A JSON number is read as its decimal digits. Ordinary text is allowed only inside that scan. With one active canary, 1,000,001 characters, three 400 KB fields, or an object 33 levels deep is a signed deny `canary-unscanned` and does not halt. The raw value is still searched past that limit, and a value that is found halts. A match is a signed deny `canary-exfiltration`, a local finding file naming the canary id and the place in the call, and, unless the policy sets `canary` to `deny`, the same halt switch `verax halt` writes. The finding file's purpose is `verax.canary-finding.v1`. It is not signed and no alarm is sent. The decision and the finding file do not contain the value. A later call is a signed deny `halted`. | Catch a secret that was not planted. See a value that was hashed, encrypted, or changed by more than those encodings. Stop a tool that has already returned. Print the value again from `canary list`, or copy it into the decision. A canary catches exfiltration of the canary itself, not of every secret. | `canary`, `canary-perf` |
-| Session taint | 0.10.0 | After a tool labelled `reads-untrusted` returns, the gate holds an egress call in the same tenant and JWT `jti` for an operator. The decision names the source record, and `verax taint clear` queues a clear that the body signs at its next sync. | Carry taint across sessions or through stored memory; hold an egress call decided before the untrusted call returns. | `session-taint`, `session-taint-http` |
-| Policy rehearsal | 0.10.0 | `verax policy rehearse --policy <file>` reads the ledger and re-evaluates each recorded decision under that policy. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does, 2 on usage or a read error. `held` is the ledger's defer. When the rehearsed policy's hash is the hash on the record, the decision is unchanged. Otherwise a decision the rehearsal cannot reproduce is counted as not rehearsable, never as changed or unchanged: a rule that needs an argument, a counter, free space or text the record does not keep; a data-class policy, because the proxy refuses arguments deeper than 64 before any rule and the record does not keep them; a higher disk limit than the recorded policy, which the proxy checks before any rule; an allow or a hold whose recorded policy snapshot is missing or unreadable; a deny for memory.get or audit.explain that would become an allow or a hold, because the tenant gate reads arguments the record does not keep; or a timestamp outside -8.64e15..8.64e15. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
+| Canary | 0.10.0 | `verax canary add` creates a credential-shaped value (an API key, a bearer token, a password, or a 16-digit number that does not pass the Luhn check the card detector uses), stores it in `canaries.json` with owner-only permissions, and prints the value once. `verax canary list` prints the id, the label and the creation time, and does not print the value. `verax canary remove` retires one. `verax canary plant memory` writes it through the memory store as an ordinary note. The body must be stopped: while it holds the ledger lock the command refuses with `canary-plant-body-running` and writes nothing. Before a tool runs, the gate compares every active canary with the call arguments, which are also the body `message.send` is about to queue, an egress call is about to hand off, and a downstream call is about to forward. It matches the exact value, and that value written as hex in any letter case, as base64 or base64url at any of the three byte alignments (including a longer run). Percent-encoding is decoded up to three times (an invalid `%` sequence left as it is, and `+` read as a space). The hex and base64 forms are searched in each decoded form, and in that form with whitespace and line breaks removed, so a percent-encoded space or line break does not hide an encoding. A JSON number is read as its decimal digits. Ordinary text is allowed only inside that scan. With one active canary, more than 1,000,000 characters or an object 33 levels deep is a signed deny `canary-unscanned` and does not halt; a request over 1 MiB is refused before that with HTTP 413 and leaves no decision. The raw value is still searched past that limit, and a value that is found halts. A match is a signed deny `canary-exfiltration`, a local finding file naming the canary id and the place in the call, and, unless the policy sets `canary` to `deny`, the same halt switch `verax halt` writes. The finding file's purpose is `verax.canary-finding.v1`. It is not signed and no alarm is sent. The decision and the finding file do not contain the value. A later call is a signed deny `halted`. | Catch a secret that was not planted. See a value that was hashed, encrypted, or changed by more than those encodings. Stop a tool that has already returned. Print the value again from `canary list`, or copy it into the decision. A canary catches exfiltration of the canary itself, not of every secret. | `canary`, `canary-perf` |
+| Session taint | 0.10.0 | After a tool labelled `reads-untrusted` returns, the gate holds an egress call in the same tenant and JWT `jti` for an operator, or denies it when the policy says `"sessionTaint": "deny"`. The decision names the source record, and `verax taint clear` queues a clear that the body signs at the next call of a tool with a label. | Carry taint across sessions or through stored memory; hold an egress call decided before the untrusted call returns. | `session-taint`, `session-taint-http` |
+| Policy rehearsal | 0.10.0 | `verax policy rehearse --policy <file> <stateDir>` reads the ledger and asks that policy about the recorded decisions. It writes nothing and runs no tool. Exit 0 when no rehearsed decision changes, 1 when one does or a line of the ledger was left out as unreadable, 2 on usage or a read error. `held` is the ledger's defer. When the rehearsed policy's hash is the hash on the record, the decision is unchanged. Otherwise a decision the rehearsal cannot reproduce is counted as not rehearsable, never as changed or unchanged: a rule that needs an argument, a counter, free space or text the record does not keep; a data-class policy, because the proxy refuses arguments deeper than 64 before any rule and the record does not keep them; a higher disk limit than the recorded policy, which the proxy checks before any rule; an allow or a hold whose recorded policy snapshot is missing or unreadable; a deny for memory.get or audit.explain that would become an allow or a hold, because the tenant gate reads arguments the record does not keep; or a timestamp outside -8.64e15..8.64e15. | Say what a call that was never made would do. Recover arguments, totals or free space the record does not keep, or treat a halt, an approval or a result record as a fresh policy verdict. | `policy-rehearsal` |
 | HTTP downstream credential | 0.10.0 | On attach and on `verax doctor --env-file`, one MCP `initialize` is sent to each HTTP child with no configured headers, using the protocol version the real connection sends, and after a refusal, since 0.14.0, one `tools/list` and one `tools/call` for a tool that does not exist. The probe reads the stream as it arrives and counts only the message whose `id` is that request. A body with no JWKS file refuses; a body with a JWKS file refuses when `VERAX_INSTALLED=1` (written by an administrator's `verax install`). It refuses a child with no credential header, one that returns a JSON-RPC result (`"error": null` counts), or a 2xx the probe cannot read (timeout after the headers, 1 MiB cap, or bytes that are not that message) as `downstream-http-credential-required`. Any other outcome is `downstream-http-credential-undecided`: a status other than 401 or 403, a JSON-RPC `error`, a connection error, or a timeout before the headers. Only 401 and 403, to each of them, allow attach when a header is set. An acknowledgement on the child allows attach, is stored in the pin, and is a doctor warning. `verax doctor --env-file` loads the file the way `verax serve --env-file` does and does not open `verax.env` on its own. Local mode (`verax init --local`, and `verax install` in a person's own account) only warns, including one line on stderr at attach. | Verax can check that the downstream refuses an unauthenticated call; it cannot check where else the downstream's own credential is stored. A stdio child is not probed. A non-empty header counts as a credential; the probe is what decides the call. | `downstream-http-credential` |
 | Tool description scan | 0.11.0 | When `verax downstream pin` lists a child, and again when a downstream attaches, the body scans each selected tool's name, description, and every key and string value in its input schema against rule list 1 (`docs/design/tool-pinning.md`). The list flags phrases that address the model (`ignore`, `instead`, `before using`, `do not tell`, `system prompt`, `you must`, `always call`), another tool's name from this child or another child (at pin time from their configured tool lists or manifests whose digest checks, at attach the tools actually attached), `.ssh`, `.env`, `id_rsa`, `credentials`, a URL, an e-mail address, and a description longer than 2048 UTF-8 bytes. Characters the pin screen escapes are removed before the match, except tab, line breaks and space separators. Every rule reads one normal form. For a phrase, a secret path and a shadow name, a removed mark is nothing between the letters of a word and an optional space at a word boundary, so a mark in both places does not hide a phrase. A phrase gap is any whitespace run (tab, line break, NBSP, U+3000, U+2028, or more than one ordinary space), that optional space, or `_`. The finding keeps the original span and the pin prints it escaped. A URL and an e-mail read that same normal form with the removed marks deleted, and the span is mapped back to the original text, so one mark does not hide the address or shorten it. A URL or an e-mail is found from `://` or `@` on that deleted text, extended a bounded distance on each side. On either side of a phrase or a secret path, a word is an ASCII letter or digit, so `_` does not hide the match. The `i` flag also folds U+212A to `k` and U+017F to `s`. A URL scheme starts at the first letter whose previous character is not a letter. An e-mail may start at `_` and ends at a valid domain; `_` after it, or a digit run after a letter TLD, does not swallow the address. A dotted numeric host is not an address. A shadow name skips a run of `_` or `-` on either side and is a hit unless a letter or digit follows that run. Each string is matched only through its first 64 KiB. When a tool has more than 32 findings, it keeps 32, at least one of each rule, and adds a last line, `N more`, whose id is a digest of the ids the cap skipped. Findings and `descriptionRules` (`"1"`) are written into the pin manifest, and a later pin prints a finding the named manifest did not have. `"toolDescriptionFindings": "refuse"` on the policy stops the body's start unless each child's `ackFindings` lists every finding id. Absent, or `record`, the body attaches, writes one stderr line per child with the finding count and ids, and records that count on the child's start line when it is not zero. | Prove a description is safe. The list is fixed: other words for the same instruction are not flagged, and annotations, titles, `_meta`, tool results and error text are not scanned. A name shorter than 3 characters is not a shadow hit. It does not refuse unless the operator sets `refuse`. Hits past the 32 are not listed on their own. The `more` line names their count. A rule that already has a kept finding can be among them. Pattern matching stops at 64 KiB of a string; the length rule still counts the whole description. | `tool-description-scan` |
 | Model pin | 0.11.0 | `verax model pin --file <roster> --brain <id>` hashes that brain's weights file, shows the digest, the size and the path, and writes a content-addressed manifest beside the roster only after the operator types `yes`. Verax hashes a pinned weights file when it starts, and again on a later check when the file's identity, size, modification time or change time differs from its last measurement. If the file is missing or cannot be read, changes while it is hashed, or its bytes no longer match the pin, or the pin manifest does not match the declaration, Verax writes a signed `verax.model-incident.v1` envelope with the record key and refuses that brain's decisions until the operator pins again. A mismatch already present at start stops the start, as `downstream-definition-changed` does; before that, Verax tries to write the signed envelope, and when it is written and an alarm webhook is set, puts it in the alarm outbox and tries one delivery. When model pinning is in use, a roster file that exists and cannot be read, is not JSON, or does not parse stops the start with `model-roster-invalid`. `verax verify` and `verax doctor` read each model incident and say whether its signature verifies. | It does not hash the file on every decision while its identity, size, modification time and change time are unchanged. A hosted model has no weights file, so the pin records the identifier only. It does not halt the other brains. This is not a `verax.incident.v1` record: that purpose stays a global memory-integrity halt. The envelope does not carry the weights path, memory contents, or a tool argument. | `model-pin` |
 | Cryptographic inventory | 0.12.0 | `verax crypto` prints one inventory of this process. The observer is the Node version, the OpenSSL version and this body's package version. The rows are profiles of algorithms the code names, metadata from a state directory (`--state`, otherwise `VERAX_STATE_DIR`) or from `--env-file`, and at most one stored decision header, one stored checkpoint header and one stored anchor receipt header. A stored header is the algorithm id in one file tail. The default is text on stdout. `--json` prints the same report. `--format cbom` prints CycloneDX 1.6 JSON on stdout (`bomFormat` CycloneDX, `specVersion` 1.6); a shell redirect stores that stream as a file. A row whose algorithm is named and whose status is measured, configured or supported is also a cryptographic-asset component. `X25519MLKEM768` is that hybrid and, as further assets, ML-KEM-768 and X25519, with a dependency from the hybrid to them. A version row, and a row with no algorithm, stay metadata only. `--probe-tls` opens a direct TLS connection to each configured HTTPS target, at most 16 targets and four handshakes at a time, and records the negotiated key-exchange group, the TLS version, the cipher and the peer certificate's public key. The group is read only from the authorized socket. `X25519MLKEM768` is the one hybrid name; other ML-KEM group names stay unclassified. The peer key is the type, curve or modulus from the certificate's public key. On TLS 1.3, P-256, P-384 and P-521 are named by the CertificateVerify scheme (ECDSA-P256, ECDSA-P384, ECDSA-P521); any other protocol version keeps the bare curve. The probe sends no HTTP request. A handshake that fails still exits 0. Without the flag the command opens no connection. `--env-file` is applied to a copy of the environment, and `--state` replaces the state directory on that copy. A state directory that cannot be listed exits 77. An env file that cannot be read exits 78. An argument the command does not implement, or `--json` together with `--format cbom`, exits 64 and writes nothing on stdout. A symlink, a junction or another reparse point on a confined path is refused as `reparse-point`. An elevated process is refused by the same code check as the other commands, before anything is collected; `verax crypto --help` is answered first and is not refused. | Check the signature on a stored header, read the rest of the ledger, or say which process wrote the line. Hash the installed files: a hash or MAC row names the algorithm the code uses. Treat a code profile as evidence that this installation used that algorithm. Treat a public key file as evidence that the matching private key is present or that a service is using it; a file that is not an SPKI public key is `public-key-not-spki` and its bytes are not copied into the report. Read a private key. Read certificate key-usage bits, or walk the certificate DER. Describe the socket a Verax request uses. Observe inbound TLS: that row stays `not-measured` with `external-termination-unobserved`. Say that a service authenticates with a post-quantum algorithm. A hybrid group describes the key exchange of this probe's handshake. Discover an installed service, or judge installation readiness. Print an HTTPS target's host, a credential from the environment, or a PEM. Open a connection unless `--probe-tls` is set. Disable certificate checks: a bad trust anchor or the wrong host is rejected, including when the process environment would otherwise allow it. | `crypto-inventory`, `crypto-cbom`, `crypto-tls`, `crypto-cli` |
-| Amount condition | 0.13.0 | A rule may carry an `amount` block. It names the argument that holds the amount, a currency of three capital letters, and either a `currencyArgument` that must equal that currency or no currency argument, in which case the currency is fixed. `max` is a decimal string. At or below that maximum the rule's mode applies: `allow`, or `approve`, which holds the call. Above it the call is held when `above` is `approve` and refused when `above` is `deny`. The decision's reason is `amount-within` or `amount-above`. A missing, non-string or malformed amount, including an exponent, a sign, a thousands separator or a fraction longer than `max`, is `amount-invalid`. A currency that differs, or a missing currency argument, is `amount-currency`. When the rule names no `currencyArgument`, the currency is fixed only for a call that has no own `currency` property. An own `currency` whose value is not the rule's currency, or is not a string, is `amount-currency` as well. Those reasons do not take the allowing branch. The two decimals are compared as integers in the minor units of `max`. The block is refused on the `spend` tool, which keeps its own cap. The block is part of the policy hash: changing `max` changes the hash. A policy file with no `amount` key is unchanged, and its policy hash is the hash of that document. The condition reads the named arguments from the call's own properties. An amount or a currency that sits only on the object's prototype is missing, so the decision is `amount-invalid` or `amount-currency` and the tool does not run. A call above the maximum with `above` set to `deny` is `amount-above` and the tool does not run. A rehearsal of a tool that has one does not treat three empty probes as the verdict. | Move money. Apply the block to `spend`, which keeps its own cap. Treat a policy file with no `amount` key as a different document. Read an amount or a currency that is not the call's own property. Allow a call whose own `currency` differs from a fixed-currency rule. | `amount-rule` |
-| Shown reference | 0.13.0 | A hold with no `_ref` is stored under the nonce the body minted, and that nonce is what the caller is shown. The same string is indexed under the caller's tenant key, so the retry that sends it back finds the hold and the approval that names it. An approval releases that caller's call when the tool, the arguments digest and the policy hash match the held call. It is single use, including when the ledger has no directory. A pending hold expires on that clock. A retry is judged by the time the proxy stamps on it as it takes the call, before the call is queued; that is what "arrives" means here. A retry that arrives after the deadline runs nothing. A recorded effect replays and the tool does not run again, even when an expired record is bound to the hold, while the approvals snapshot names the allow. With the snapshot missing, an expired record bound to the hold is the answer. One approval runs the tool once: a retry looks at the effect again just before it would launch, so a run that finished while the retry was being checked is replayed. A retry that arrives while a run that started in time is still going waits for that run and replays its effect. An approved spend keeps counting against the daily budget for the day it was approved. An allow with no effect is expired, or `outcome-unknown` when the ledger says that its call was started, and the tool does not run; the approvals row stays approved. Only a pending row with no `allowRef` stored on it is marked expired. A signed expired record already bound to a hold with no recorded effect is expired on retry, the tool does not run, and a second expired record is not written. Another caller presenting that ref does not run the tool. The same ref with different arguments is `ref-reuse`. A second identical call replays the recorded effect and does not run the tool again. A client `_ref` that is already another caller's ref is `ref-reuse` and does not replace that row. A client `_ref` under an issuer stays stored as `<tenantKey>:<_ref>`, and another issuer's same raw `_ref` is a different hold. An issuer principal who presents a minted ref opens that separate hold. An issuer-less caller who presents the same minted ref is `ref-reuse` and does not run the tool. An issuer-less client `_ref` stays the raw string on the decision, on the approval file, and in `verax approve`. A second issuer-less caller that presents a raw `_ref` already stored is `ref-reuse` and does not run the tool. `verax approve` of a short ref that matches more than one pending row, exact or `:<ref>` suffix, prints `ambiguous-ref` and the full refs, and approves nothing. An issuer row stored as `<tenantKey>:pay-1` and an issuer-less row stored as `pay-1` are that case. Passing one full ref approves that row only. A lookup that names a tenant, against a ledger with no ref index, returns a row only when the row is stored as `<tenantKey>:<ref>` or an unscoped row's own `inputsHash` matches an inputs row whose principal has that tenant key. A decision with no `inputsHash`, and a decision whose `inputsHash` does not match its inputs row, are not returned. The release runs only when both of these name the caller's tenant key: the inputs row matched by the held decision's own `inputsHash`, and the principal on the operator's allow record, read from the inputs row that record's `inputsHash` matches. If either differs, or either cannot be shown, the decision is `principal-mismatch` and the tool does not run. Two issuer-less rows that share one unscoped ref under different tenant keys, as a 0.12.0 ledger can, do not prove which hold the operator approved. Neither caller's retry runs the tool. When the approvals snapshot is present, the deadline is that snapshot's `expiresAtMs`. When the snapshot is missing and this process's policy hash is the hold's, the deadline is the held decision's timestamp plus `approvalTtlMs`. When the snapshot is missing and the policy hash differs, the hold is past its deadline. After the deadline a matching allow with a primary effect is replayed and no expired record is written. A run still going is waited for first. A call that was started and has no effect on record is `outcome-unknown`. Anything else is `expired` and the tool does not run. Rebuilding a missing index reads every piece, so an effect or an inputs row in another piece is still found and the retry replays that effect. In 0.13.0 an index that 0.12.0 or earlier already rebuilt is kept as it is and can still miss such an effect; 0.13.1 appends the missing effect lines on its first open (row *Ledger rotation*). An approval is one instant: that instant is the deadline check, the budget day, and the timestamp on the allow and the spend effect. The deadline is checked again after the budget and model checks; a clock that passes it during those checks signs nothing. The allow is written after that second check and carries the approval instant, so its timestamp can be earlier than a decision written while the checks ran. A spend is recorded on the day the budget check used. A policy edit voids a pending approval that still has its snapshot: if this process's policy hash is not the hold's, the release is `policy-changed` and the tool does not run. The caller makes a fresh call. On an approval release the start mark is written before the tool runs. If it cannot be written the decision is `in-flight-unwritable` and the tool does not run. With no state directory a release that started and never recorded its effect is `outcome-unknown` on the next retry, and the tool does not run a second time. A call that is not an approval release still runs when the mark cannot be written. | Approve a short ref that matches more than one pending row. Release a hold for a caller who is not the tenant on the held inputs and on the operator's allow. Release either caller when two unscoped rows share one ref. Run a hold made under a different policy hash. Run the tool when the approval's start mark cannot be written, or run it a second time when a release recorded no effect. Tell which of two 0.12.0 unscoped rows an operator approved. Run the tool twice for one approval when the first run finishes while a second retry is being checked. Run a hold for a retry that arrives after its deadline. Sign an allow whose approval instant is past the deadline. Record a spend on a different day from the budget check. | `shown-ref-approval` |
+| Amount condition | 0.13.0 | A rule may carry an `amount` block. It names the argument that holds the amount, a currency of three capital letters, and either a `currencyArgument` that must equal that currency or no currency argument, in which case the currency is fixed. `max` is a decimal string. At or below that maximum the rule's mode applies: `allow`, or `approve`, which holds the call. Above it the call is held when `above` is `approve` and refused when `above` is `deny`. The decision's reason is `amount-within` or `amount-above`. A missing, non-string or malformed amount, including an exponent, a sign, a thousands separator or a fraction longer than `max`, is `amount-invalid`. A currency that differs, or a missing currency argument, is `amount-currency`. When the rule names no `currencyArgument`, a call with no own `currency` property is taken to be in the rule's currency, and one whose own `currency` is that currency passes too. Any other own `currency`, or one that is not a string, is `amount-currency` as well. Those reasons do not take the allowing branch. The two decimals are compared as integers in the minor units of `max`. The block is refused on the `spend` tool, which keeps its own cap. The block is part of the policy hash: changing `max` changes the hash. A policy file with no `amount` key is unchanged, and its policy hash is the hash of that document. The condition reads the named arguments from the call's own properties. An amount or a currency that sits only on the object's prototype is missing, so the decision is `amount-invalid` or `amount-currency` and the tool does not run. A call above the maximum with `above` set to `deny` is `amount-above` and the tool does not run. A rehearsal of a tool that has one does not treat three empty probes as the verdict. | Move money. Apply the block to `spend`, which keeps its own cap. Treat a policy file with no `amount` key as a different document. Read an amount or a currency that is not the call's own property. Allow a call whose own `currency` differs from a fixed-currency rule. | `amount-rule` |
+| Shown reference | 0.13.0 | A hold with no `_ref` is stored under the nonce the body minted, and that nonce is what the caller is shown. The same string is indexed under the caller's tenant key, so the retry that sends it back finds the hold and the approval that names it. An approval releases that caller's call when the tool, the arguments digest and the policy hash match the held call. It is single use, including when the ledger has no directory. A pending hold expires on that clock. A retry is judged by the time the proxy stamps on it as it takes the call, before the call is queued; that is what "arrives" means here. A retry that arrives after the deadline runs nothing. A recorded effect replays and the tool does not run again, even when an expired record is bound to the hold, while the approvals snapshot names the allow. With the snapshot missing, an expired record bound to the hold is the answer. One approval runs the tool once: a retry looks at the effect again just before it would launch, so a run that finished while the retry was being checked is replayed. A retry that arrives while a run that started in time is still going waits for that run and replays its effect. An approved spend keeps counting against the daily budget for the day it was approved. An allow with no effect is expired, or `outcome-unknown` when the ledger says that its call was started, and the tool does not run; the approvals row stays approved. Only a pending row with no `allowRef` stored on it is marked expired. A signed expired record already bound to a hold with no recorded effect is expired on retry, the tool does not run, and a second expired record is not written. Another caller presenting that ref does not run the tool. The same ref with different arguments is `ref-reuse`. A second identical call replays the recorded effect and does not run the tool again. A client `_ref` that is already another caller's ref is `ref-reuse` and does not replace that row. A client `_ref` under an issuer stays stored as `<tenantKey>:<_ref>`, and another issuer's same raw `_ref` is a different hold. An issuer principal who presents a minted ref opens that separate hold. An issuer-less caller who presents the same minted ref is `ref-reuse` and does not run the tool. An issuer-less client `_ref` stays the raw string on the decision, on the approval file, and in `verax approve`. A second issuer-less caller that presents a raw `_ref` already stored is `ref-reuse` and does not run the tool. `verax approve` of a short ref that matches more than one pending row, exact or `:<ref>` suffix, prints `ambiguous-ref` and the full refs, and approves nothing. An issuer row stored as `<tenantKey>:pay-1` and an issuer-less row stored as `pay-1` are that case. Passing one full ref approves that row only; one that is also the end of another waiting row's ref is `ambiguous-ref`, and nothing is approved. A lookup that names a tenant, against a ledger with no ref index, returns a row only when the row is stored as `<tenantKey>:<ref>` or an unscoped row's own `inputsHash` matches an inputs row whose principal has that tenant key. A decision with no `inputsHash`, and a decision whose `inputsHash` does not match its inputs row, are not returned. The release runs only when both of these name the caller's tenant key: the inputs row matched by the held decision's own `inputsHash`, and the principal on the operator's allow record, read from the inputs row that record's `inputsHash` matches. If either differs, or either cannot be shown, the decision is `principal-mismatch` and the tool does not run. Two issuer-less rows that share one unscoped ref under different tenant keys, as a 0.12.0 ledger can, do not prove which hold the operator approved. Neither caller's retry runs the tool. When the approvals snapshot is present, the deadline is that snapshot's `expiresAtMs`. When the snapshot is missing and this process's policy hash is the hold's, the deadline is the held decision's timestamp plus `approvalTtlMs`. When the snapshot is missing and the policy hash differs, the hold is past its deadline. After the deadline a matching allow with a primary effect is replayed and no expired record is written. A run still going is waited for first. A call that was started and has no effect on record is `outcome-unknown`. Anything else is `expired` and the tool does not run. Rebuilding a missing index reads every piece, so an effect or an inputs row in another piece is still found and the retry replays that effect. In 0.13.0 an index that 0.12.0 or earlier already rebuilt is kept as it is and can still miss such an effect; 0.13.1 appends the missing effect lines on its first open (row *Ledger rotation*). An approval is one instant: that instant is the deadline check, the budget day, and the timestamp on the allow and the spend effect. The deadline is checked again after the budget and model checks; when the clock passes it during those, a deny `expired` is signed and no allow. The allow is written after that second check and carries the approval instant, so its timestamp can be earlier than a decision written while the checks ran. A spend is recorded on the day the budget check used. A policy edit voids a pending approval that still has its snapshot: if this process's policy hash is not the hold's, the release is `policy-changed` and the tool does not run. The caller makes a fresh call. On an approval release the start mark is written before the tool runs. If it cannot be written the decision is `in-flight-unwritable` and the tool does not run. With no state directory a release that started and never recorded its effect is `outcome-unknown` on the next retry, and the tool does not run a second time. A call that is not an approval release still runs when the mark cannot be written. | Approve a short ref that matches more than one pending row. Release a hold for a caller who is not the tenant on the held inputs and on the operator's allow. Release either caller when two unscoped rows share one ref. Run a hold made under a different policy hash. Run the tool when the approval's start mark cannot be written, or run it a second time when a release recorded no effect. Tell which of two 0.12.0 unscoped rows an operator approved. Run the tool twice for one approval when the first run finishes while a second retry is being checked. Run a hold for a retry that arrives after its deadline. Sign an allow whose approval instant is past the deadline. Record a spend on a different day from the budget check. | `shown-ref-approval` |
 
 What stays unproven for every row above: none of it has run against a
 paying customer's production traffic. The pilot drills in
@@ -95,9 +95,10 @@ An absent or unreadable beat, a beat older than the threshold, or one more
 than 60 seconds in the future is silence. The default `--on-silence halt`
 uses the existing halt switch and history (`by: "verax-watch"`, `via: "cli"`),
 so subsequent calls are signed denies and a restart stays halted. Since 0.8.2
-a path that does not exist or a directory holding no ledger files answers
-`halt-failed` with exit 3 and nothing is created there; before that the switch
-was written to that path and the event reported `halted`. Recovery
+a path that does not exist, or a directory that holds other files and none of a
+ledger, answers `halt-failed` with exit 3 and nothing is created there; before
+that the switch was written to that path and the event reported `halted`. An
+empty directory is halted: a body that is started on it reads the switch. Recovery
 reports do not resume the body; the existing operator resume path applies,
 including the required passkey assertion for HTTP resume when registered.
 CLI resume retains its existing unsigned OS-user semantics.
@@ -106,7 +107,9 @@ CLI resume retains its existing unsigned OS-user semantics.
 `heartbeat.atMs` with an audit token from a file, never from argv. HTTPS
 is required except on loopback; redirects are refused. A remote watcher
 cannot halt the body: default silence handling reports it and exits
-non-zero. Remote halt is out of scope.
+non-zero. Remote halt is out of scope. The body must check tokens through a
+JWKS URL: one that reads `VERAX_JWKS_FILE`, as every local setup does, says
+on `/healthz` only that it is alive, and the watcher takes that for silence.
 
 `--on-silence exec --exec "<command>"` instead runs an operator-configured
 command once per silence episode, with the reason in `VERAX_WATCH_REASON`.
@@ -117,9 +120,9 @@ for a site's own network isolation script. Command stdout is discarded so
 watch stdout remains JSON lines. Failed commands are reported, and are not
 retried until a recovery and a new silence episode.
 
-`--once` exits 0 live, 3 silent and 2 on usage errors. Otherwise it polls
-every `max-silence/3`, printing one JSON line for each silence episode and
-each recovery. The watcher runs where the operator puts it; on the same
+`--once` exits 0 live, 3 silent and 2 on usage errors. Otherwise it looks
+again `max-silence/3` after it has dealt with what it saw, printing one JSON
+line for each silence episode and each recovery. The watcher runs where the operator puts it; on the same
 host it shares the operator's trust. It is not an installed external service.
 Silence on a single-host ledger still cannot be told from nothing happened
 if that host removes or stops both the only copy and its watcher. Start
@@ -206,8 +209,8 @@ process started, and, on Linux, it does not record a different boot id
 (written into the lock from `/proc/sys/kernel/random/boot_id`). The body
 then refuses with `ledger-locked-stale:1` and `verax unlock` removes the
 lock; measured in a container built from this tree. The same rule judges
-the witness's listen file and the doctor and desktop checks. A lock is
-still never taken over automatically.
+the witness's listen file and the doctor and desktop checks. Only the start
+of a service that `verax install` set up takes a lock over by itself (below).
 
 That rule read a pid and a wall clock, and two states defeated it (R26):
 a lock naming this pid with a start time in the future, left behind when
@@ -273,9 +276,9 @@ with: anchoring, not anchoring, or checkpoints still pending with the last
 failure. `/healthz` reads the witness class from the last signed or fallback
 row, past checkpoint and anchor rows.
 
-`verax verify --anchor-key <pem> --require-anchored [--anchor-grace-ms N]`
-names `checkpoint-not-anchored <hash>` for every verified checkpoint whose
-window ended more than the grace ago (default ten minutes) and has no
+`verax verify <stateDir> --anchor-key <pem> --require-anchored [--anchor-grace-ms N]`
+names `checkpoint-not-anchored` with the first 12 characters of its hash for
+every verified checkpoint whose window ended more than the grace ago (default ten minutes) and has no
 receipt verifying under that key, so a receipt deleted from the directory no
 longer passes quietly. `--require-anchored` without `--anchor-key` does not
 verify.
@@ -358,8 +361,8 @@ signed one is a problem, and the ledger does not verify. So is a row that
 carries `v`, `sig` or `prevStartHash` and is not a well-formed v2 row,
 a line that no longer parses included: it is named `signed start row is
 malformed`. Any other line that is not a start row is a problem as well
-(`starts.jsonl line N is not a start row`): every line of the file is a row
-the body wrote, and telling a tampered signed row from other damage by the
+(`starts.jsonl line N is not a start row`, or `is unreadable after a signed
+start`), but for an empty one: every line of the file is a row the body wrote, and telling a tampered signed row from other damage by the
 fields it still shows is a guess the writer of the file can defeat. Up to
 0.4.8 such a line was a warning and the ledger verified. A line of spaces
 is such a line. A signed row is accepted in one spelling, the one the body
@@ -385,8 +388,9 @@ written before signing, and a reader cannot tell the two apart (R26). The
 default therefore stays: such a file is counted, named `unsigned (not
 verified)`, and verifies. `verax verify --require-signed-starts` is for a
 reader who knows the ledger was written by a body that signs its starts:
-every unsigned row is `start-row-unsigned: starts.jsonl line N`, a line that
-cannot be read is `start-row-unreadable`, a ledger with no start row is
+every unsigned row ahead of the first signed one is `start-row-unsigned:
+starts.jsonl line N` (behind one it is a problem as it always is), a line that
+cannot be read there is `start-row-unreadable`, a ledger with no start row is
 `start-rows-missing`, signed rows with no record key to check them under are
 `start-rows-not-checked`, and the ledger does not verify. A ledger that
 began under 0.4.8 or earlier keeps its unsigned rows and does not pass under
@@ -417,7 +421,11 @@ group may own a file there. A caller refused the file's security descriptor
 is read as not its owner; an owner whose own rights were narrowed by an
 OWNER RIGHTS entry to rewriting the ACL without reading it is not told
 apart. When the owner cannot be read the line is a warning. On Windows that read starts PowerShell once, and only when the open
-was refused. Moving the key out of a file is designed
+was refused. Whether a session on Windows is elevated is what `net session` says and, when it
+does not say so, `whoami /groups`. Every command of `verax` but help and the
+version asks them first. Each has 30 seconds. When `whoami` has not answered by then, the command says so and ends with
+exit code 78. Up to 0.13.1 it waited for as long as that took and said nothing.
+Moving the key out of a file is designed
 in `docs/design/key-custody.md` and not built; Windows CNG on 26H2 has no
 Ed25519 (measured), AWS KMS does.
 
@@ -425,7 +433,7 @@ Guards: `key-custody-doctor`, `attack-r26-key-custody-owner`. Published in 0.5.0
 
 ## Unrecorded disk deny answered once — since 0.5.0
 
-When a deny cannot be appended the body answers HTTP 507 itself. The MCP
+When a full disk does not take a deny the body answers HTTP 507 itself. The MCP
 transport then wrote its own answer to the same response: the second header
 write threw, its adapter printed the stack on stderr and destroyed the
 socket. The client still read the 507, but the connection that carried it
@@ -532,9 +540,10 @@ Pending deliveries live in `<stateDir>/alarm-outbox/<eventId>.json` (temp,
 fsync, rename). A 2xx first appends a durable `alarm-history.jsonl` line
 (fsync) and only then deletes the outbox file; a readable delivery line
 for that eventId stops a second send. The body retries the same `eventId`
-every `alarmRetryMs` and resumes pending files on open. A filesystem or
-network error inside the sender is written as one stderr line; the
-pending file stays and the next tick retries. Closing the body aborts
+every `alarmRetryMs` and resumes pending files on open. A filesystem
+error inside the sender is written as one stderr line. A receiver that cannot
+be reached, or does not answer 2xx, is not named there. Either way the pending
+file stays, and a later tick tries it again. Closing the body aborts
 the active POST, clears the timeout, waits for the running tick, and
 does not change outbox or history after that. Alarm delivery is not a
 tool an agent can call.
@@ -637,9 +646,11 @@ and audio blocks in a result (`media`; audio may be `transcribe`, with a
 command the operator runs on this machine). The masker is
 `@conarium-ai/mask`, pinned to an exact version (0.3.5); transcripts use its
 `speech` pipeline, text results and a tool's error text its `text` pipeline.
-A call's signed decision carries the argument counts and a hash of what was
-forwarded; each gated result leaves its own chained signed decision with
-counts and a hash of what the agent received. Neither holds a value or a
+Where a class rule applies to a call that is allowed or held, its signed
+decision carries the argument counts and a hash of what is forwarded. A
+result that a rule changed, blocked or could not scan leaves its own chained
+signed decision with counts and a hash of what the agent received; a result
+that goes through unchanged leaves none. Neither holds a value or a
 transcript, and `verax verify` holds a result record to the call's effect
 row. Rule by rule,
 what is in the tree is `docs/design/data-classes.md` ("What is in the tree"
@@ -708,54 +719,69 @@ file while the install ran, it says so and leaves the file as it is. The policy 
 ledger, the record keys, and the passkeys stay. `--force` issues a new local issuer key and agent token, so
 clients that use the local token reconnect with the new one. The new token is good for
 30 days: if you chose another length with `--days`, give it again. An organisation
-issuer is left as it is: the install does not place a local agent token.
+issuer is left as it is: the install places no local agent token in your account.
 
-The settings file is checked before anything is changed: a setting the body would
-refuse is named, and so is a `VERAX_POLICY_FILE` or `VERAX_JWKS_FILE` that is not a
-file on this computer. `uninstall --keep-state` removes nothing when it finds a file of
-your own, or one that you changed, under the code directory, because it takes that
-directory away whole: move the file, and if `verax.env` names it, write its new path
-there. What you put there while it runs goes with the directory.
-It stops as well at settings that the install after it would refuse whatever
-its flags. A setting that a flag puts right does not stop it, so run `verax install`
-first: it names everything while the service still runs. Type it once more with the
-flags you mean to use, those in the printed command as well: they are checked with it.
+The settings file is checked before anything is changed: a setting the body would refuse is
+named, and so is a `VERAX_POLICY_FILE`, `VERAX_DOWNSTREAM` or `VERAX_JWKS_FILE` that is not
+a file on this computer. Two files may be missing, because the install makes them: the
+policy at its own path and the local issuer's JWKS. `uninstall --keep-state` removes
+nothing when it finds a file of your own, or one that you changed, under the code
+directory, because it takes that directory away whole: move the file, and if `verax.env`
+names it, write its new path there. It looks once more when the service has stopped, and
+ends there for a file that came meanwhile. What you put there after that goes with the
+directory. The list of the install's files is `MANIFEST.sha256`. Where that is gone or cut
+short, nobody can tell which files are yours, and the whole directory is moved beside its
+place, under its name and eight more characters; stderr names it. Verax writes that list
+and its records under another name first, which has a process number, 16 hex digits and
+`.tmp` at its end: a file with such a name is taken for Verax's own, whatever is in it. On
+macOS the code directory is `/Library/Verax/code`: a file of your own beside it stays, also
+after a full `verax uninstall`, and the next `verax install` then asks for `--force`. An
+install gives `/Library/Verax` itself to `root:wheel` with the mode `0755`, also one that
+was there before. `uninstall --keep-state` stops as well at settings that the install after
+it would refuse whatever its flags. A setting that a flag puts right does not stop it, so
+run `verax install` first: it names everything while the service still runs. Type it once
+more with the flags you mean to use, those in the printed command as well: they are checked
+with it.
 
 On Linux and macOS the kept directory belongs to root while the install runs. A file
 in it that has a second name (a hard link) stops the install, because giving the
 directory back would give the other name away too. On Windows the install gives the
-kept files their rights anew, and a link in it, to a file or to a directory, stops it
-for the same reason.
+kept files their rights anew, and takes away those of an account that is gone, which up
+to 0.13.1 stayed on the state directory. A link in it, to a file or to a directory, stops
+the install for the same reason.
 
 If either command stops half way, run both again. On Linux and macOS a full
 `verax uninstall` keeps the marker until its last step, so one that stopped can be
 run again and still knows the account it made; an account it cannot read is reported
 and is not taken for one that is gone.
 
-On Windows, `uninstall --keep-state` still removes the invoking account's
-`agent-token` directory. Copy a token you placed there yourself before you start.
+On Windows, `uninstall --keep-state` still removes `agent.token` and `panel.json` from the
+invoking account's `agent-token` directory, and the directory when nothing of yours is
+left in it. Copy a token you placed there yourself before you start. When Windows does not
+say which account calls, they stay: stderr says so, the exit code is 1, and the same
+command takes them when you type it again.
 
-`verax install` refuses a code directory that already exists, prints the two
-commands, and changes nothing. A flagless upgrade leaves the panel as the kept
-settings had it: shut stays shut. `--panel-port` opens it. Where the panel is shut and
-no door is set at `localhost`, the second of the printed commands has that flag in it:
-put `--no-panel` in its place to keep the panel shut, which also removes
-`panel.json` and `panel-identity.pem`. A first install that failed part of the
-way can be typed again. After one that was stopped, by a closed window or a
-power cut, the same command goes on, or names what comes first: `verax
-uninstall`, or the removal of an empty directory or of an account that nothing
-yet says is Verax's. install-e2e runs the two-command
-upgrade on Windows, Linux and macOS, from the same version and from 0.13.1, and
-once over an install that was killed half way. It also installs with the panel,
-asks it for its signature, and opens and shuts the panel in upgrades. On Windows
-that job is elevated, so the check of a normal window calls the function with
-the opener and the terminal given to it, not the full `verax panel` command. On
-Linux and macOS `verax panel` runs under a virtual terminal with
-`SSH_CONNECTION` set, so no browser is opened. The service definition carries `--clear-stale-lock`. On Windows the task
-no longer has the default limits that stopped the service after three days and
-on battery, and it tries a start every five minutes. The upgrade is not a
-boundary against an administrator of the same machine. On Windows it does not
-lock the state directory against a leftover process of the service account.
+`verax install` refuses a code directory that already exists and changes nothing. It
+prints the two commands, unless the version that stands there is newer than its own. A
+flagless upgrade leaves the panel as the kept settings had it: shut stays shut.
+`--panel-port` opens it. Where the panel is shut and no door is set at `localhost`, the
+second of the printed commands has that flag in it, with the first port that is free:
+put `--no-panel` in its place to keep the panel shut, which also removes `panel.json`
+and `panel-identity.pem`. A first install that failed part of the way can be typed
+again, unless stderr names a command that comes first. After one that was stopped, by a
+closed window or a power cut, the same command goes on, or names what comes first: an
+uninstall, or the removal of an empty directory or of an account that nothing yet says
+is Verax's. install-e2e runs the two-command upgrade on Windows, Linux and macOS, from
+the same version and from 0.13.1, and once over an install that was killed half way. It
+also installs with the panel, asks it for its signature, and opens and shuts the panel
+in upgrades. On Windows that job is elevated, so the check of a normal window calls the
+function with the opener and the terminal given to it, not the full `verax panel`
+command. On Linux and macOS `verax panel` runs under a virtual terminal with
+`SSH_CONNECTION` set, so no browser is opened. The service definition carries
+`--clear-stale-lock`. On Windows the task no longer has the default limits that stopped
+the service after three days and on battery, and it tries a start every five minutes.
+The upgrade is not a boundary against an administrator of the same machine. On Windows
+it does not lock the state directory against a leftover process of the service account.
 
 ### Known limits in 0.8.0
 
@@ -799,10 +825,12 @@ x5chain, leaf first. Only the checkpoint hash leaves the machine, as before;
 the chain travels with it. The statement is sent as
 `POST /entries?api-version=2026-03-26`. Only the entry id is read from the
 Location of the 303; the entry is then asked of the same service
-(`GET /entries/{id}`, 302 while pending) until it answers with the receipt.
+(`GET /entries/{id}`, 302 or 202 while pending), once a second and at most 30
+times, until it answers with the receipt.
 The row (`v: 2`, `route: "entries"`) keeps the statement, the entry id and
-the receipt. A refusal names the service's concise problem detail, for
-example `HTTP 400: COSE_Sign1 is not tagged`. Without a chain the digest
+the receipt. A refusal names the HTTP status and, when the service sent
+concise problem details, their detail or title, for example
+`HTTP 400: COSE_Sign1 is not tagged`. Without a chain the digest
 route and its `v: 1` rows stay as they were.
 
 Verax does not issue certificates. The operator issues a leaf for
@@ -819,9 +847,10 @@ cat leaf.pem ca.pem > chain.pem
 ```
 
 A chain of one certificate, or one whose leaf holds another key, stops the
-witness with exit 64 and is refused by `verax anchor` with exit 64.
+witness with exit 64. `verax anchor` refuses it with exit 64 as well, once a
+checkpoint waits; with nothing to anchor it does not read the chain.
 
-`verax verify --anchor-key <pem>` reads a `v: 2` row offline. The statement
+`verax verify <stateDir> --anchor-key <pem>` reads a `v: 2` row offline. The statement
 must name the checkpoint, verify under the key the checkpoint verified under
 and carry that key in its x5chain leaf. The receipt must be a CCF receipt
 (vds 2, CCF_LEDGER_SHA256) whose leaf commits to the SHA-256 of the statement,
@@ -882,11 +911,14 @@ counted as present and not checked. Since 0.14.0 it accepts
 without them it verifies with default options only. With any of them, the
 JSON, HTML and text forms record what the reader stated: the bound,
 whether `legacy-checkpoint-epochs` was applied, and the SHA-256 of each
-stated key's SPKI DER. A run that states none of them is byte for byte
-the earlier report. A missing or malformed value, a repeated option other
-than `--witness-key`, or a key file that is unreadable, empty, or not
+stated key's SPKI DER. A run that states none of them keeps the
+earlier layout. What it says comes from this version's verification, so for
+the same ledger its bytes and its digest can differ from an earlier version's.
+A missing or malformed value, one of these options given twice (only
+`--witness-key` may be), or a key file that is unreadable, empty, or not
 exactly one Ed25519 `PUBLIC KEY` block, exits 64 and writes nothing; the
-message names the option and the reason, not the path or the file.
+message names the option and the reason, not the path or the file. When
+`--from` or `--to` is given twice, the last value counts.
 A signature field present on an approving record is reported
 as a field present, not as a verified operator signature.
 `approvals.jsonl` may be noted when malformed but never changes the
@@ -934,8 +966,9 @@ ledger directory. Verification problems are named by class only; run
 `verax verify` on the machine for the detail. A ledger that cannot be
 read still yields a report that says it does not verify. Argument values,
 payee names, amounts, prompts and operator names do not appear; tool
-names and counts only. Operator identity appears only as the hash the
-ledger already holds.
+names and counts only. An operator's identity does not appear as a hash
+either: the report counts the approvals that carry an operator signature
+field and those that do not.
 
 Guards: `report`.
 
@@ -960,8 +993,8 @@ Guards: `auth-rs256-audience`.
 
 ## Policy rehearsal — since 0.10.0
 
-Use `verax policy rehearse --policy <file>` to compare a proposed policy
-with decisions already recorded in the ledger.
+Use `verax policy rehearse --policy <file> <stateDir>` to compare a proposed
+policy with decisions already recorded in the ledger.
 
 Guard: `policy-rehearsal`.
 
@@ -1002,7 +1035,7 @@ Guard: `downstream-http-credential`.
 
 ## Session taint — since 0.10.0
 
-One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. The body refuses a token with none, so every call through the served body is tracked, and any other `jti` is a session. An in-process `proxy.call` without a `jti` is not tracked. The same `jti` under two tenants is two sessions, and one clear does not open both. After a call labelled `reads-untrusted` returns, an egress call in that session is held for an operator. The default labels are `message.read` (`reads-untrusted`), `message.send` and `spend` (`egress`); `memory.get`, `memory.put` and `audit.explain` have neither. An unlabelled downstream tool is both, unless the policy says `unlabelledDownstream: "neither"` or names the tool. `verax doctor` lists the unlabelled ones. The held or denied decision's inputs name the record id of the call that tainted the session. `verax explain` prints that source and the rule. `verax taint clear` appends a line the body signs on its next sync; a tool call cannot clear it.
+One session is the SHA-256 of the tenant key and the JWT `jti`. Session tracking applies to a call that carries a `jti`. The body refuses a token with none, so every call through the served body is tracked, and any other `jti` is a session. An in-process `proxy.call` without a `jti` is not tracked. The same `jti` under two tenants is two sessions, and one clear does not open both. After a call labelled `reads-untrusted` returns, an egress call in that session that the policy would allow is held for an operator, or refused when the policy says `sessionTaint: "deny"`. The default labels are `message.read` (`reads-untrusted`), `message.send` and `spend` (`egress`); `memory.get`, `memory.put` and `audit.explain` have neither. An unlabelled downstream tool is both, unless the policy says `unlabelledDownstream: "neither"` or names the tool. `verax doctor` lists the unlabelled ones; a downstream with no `tools` list is named by its prefix alone. The held or denied decision's inputs name the record id of the call that tainted the session. `verax explain` prints that source and the rule. `verax taint clear` appends a line the body signs on its next sync; a tool call cannot clear it.
 
 Taint follows sessions this body can see. An agent that splits work across sessions, or across tokens it controls, is outside this rule. Content a tainted session writes with `memory.put` does not carry the taint: a later session that reads it with `memory.get` starts clean. An egress call decided before the untrusted call returns is not held. A new `jti` starts clean. Restarting the process does not. The session that is tainted is the one that got the result: for a call an operator approved, that of the caller who came back for it. Up to 0.13.1, when the tool's server had signed the effect row, a restart tainted the session that had asked instead, and freed the other.
 
@@ -1027,7 +1060,9 @@ alarm is delivered. `verax verify` and `verax doctor` read it.
 This is not a `verax.incident.v1` record. That purpose stays a global
 memory-integrity halt: `scopeKind` `global`, `enforcementState`
 `halted`, an integrity `triggerCode`, and `keyId`. A model incident does
-not write `<stateDir>/halted` and does not stop other brains.
+not write `<stateDir>/halted`. While the body runs, it refuses that brain's
+decisions and no other's. A mismatch that is there at start stops the start,
+and with it every brain.
 
 The file is an envelope `{ payload, sig }`. `sig` is ed25519 over
 `canonical(payload)`, the record private key, the same construction the
@@ -1059,9 +1094,9 @@ check.
 
 A decision's model `digest` is a hash Verax computed, or null.
 `source` is `measured` only when the digest is the one Verax last
-computed for that file: when the process started, or when the file's
-size or modification time last changed (`verax approve` computes it
-each time).
+computed for that file: when the process started, or at the last check
+that found another file, size, modification time or change time
+(`verax approve` computes it each time).
 A model carried from an earlier row when the gate returns
 nothing is `declared` with `digest` null. A missing weights
 file is not stored as the pinned digest with `measured`.
@@ -1107,25 +1142,25 @@ Guards: `crypto-inventory`, `crypto-cbom`, `crypto-tls`, `crypto-cli`.
 
 ## Amount condition on a rule — since 0.13.0
 
-A rule may carry an `amount` block. It names the argument that holds the
-amount, a currency of three capital letters, and either a `currencyArgument`
-that must equal that currency or no currency argument, in which case the
-currency is fixed. `max` is a decimal string. At or below that maximum the
-rule's mode applies: `allow`, or `approve`, which holds the call. Above it
-the call is held when `above` is `approve` and refused when `above` is
-`deny`. The decision's reason is `amount-within` or `amount-above`. A
-missing, non-string or malformed amount, including an exponent, a sign, a
-thousands separator or a fraction longer than `max`, is `amount-invalid`.
-A currency that differs, or a missing currency argument, is
-`amount-currency`. When the rule names no `currencyArgument`, the currency
-is fixed only for a call that has no own `currency` property. An own
-`currency` whose value is not the rule's currency, or is not a string, is
-`amount-currency` as well. Those reasons do not take the allowing branch.
-The two decimals are compared as integers in the minor units of `max`. The
-block is refused on the `spend` tool, which keeps its own cap. The block is
-part of the policy hash: changing `max` changes the hash. A policy file
-with no `amount` key is unchanged, and its policy hash is the hash of that
-document, the same hash `origin/main` produces for it.
+A rule may carry an `amount` block. It names the argument that holds the amount,
+a currency of three capital letters, and either a `currencyArgument` that must
+equal that currency or no currency argument, in which case the currency is
+fixed. `max` is a decimal string. At or below that maximum the rule's mode
+applies: `allow`, or `approve`, which holds the call. Above it the call is held
+when `above` is `approve` and refused when `above` is `deny`. The decision's
+reason is `amount-within` or `amount-above`. A missing, non-string or malformed
+amount, including an exponent, a sign, a thousands separator or a fraction
+longer than `max`, is `amount-invalid`. A currency that differs, or a missing
+currency argument, is `amount-currency`. When the rule names no
+`currencyArgument`, a call with no own `currency` property is taken to be in the
+rule's currency, and one whose own `currency` is that currency passes too. Any
+other own `currency`, or one that is not a string, is `amount-currency` as well.
+Those reasons do not take the allowing branch. The two decimals are compared as
+integers in the minor units of `max`. The block is refused on the `spend` tool,
+which keeps its own cap. The block is part of the policy hash: changing `max`
+changes the hash. A policy file with no `amount` key is unchanged, and its
+policy hash is the hash of that document, the same hash `origin/main` produces
+for it.
 
 The condition reads the named arguments from the call's own properties. An
 amount or a currency that sits only on the object's prototype is missing, so
@@ -1181,7 +1216,9 @@ and does not run the tool.
 exact or `:<ref>` suffix, prints `ambiguous-ref` and the full refs, and
 approves nothing. An issuer row stored as `<tenantKey>:pay-1` and an
 issuer-less row stored as `pay-1` are that case. Passing one full ref
-approves that row only.
+approves that row only; one that is also the end of another waiting row's ref
+is `ambiguous-ref` as well. Settle the row with the longer ref first, and the
+shorter one names a single row.
 
 A lookup that names a tenant, against a ledger with no ref index, returns a
 row only when the row is stored as `<tenantKey>:<ref>` or an unscoped row's
@@ -1213,7 +1250,8 @@ missing, an expired record bound to the hold is the answer and the effect
 is not looked up. A run that started in time and is still going is waited for, and
 its effect is replayed. No expired record is written, and the approvals row is left as
 it is, so an approved spend keeps counting for the day it was approved.
-A call that was started and has no effect on record is `outcome-unknown`.
+A call that was started and has no effect on record is `outcome-unknown`, and
+so is one whose start mark cannot be read.
 Anything else is `expired` and the tool does not run: a still-pending
 hold, an allow nobody used, or a signed `expired` record already bound
 to a hold with no recorded effect. A second expired record is written only when none is already
@@ -1266,7 +1304,8 @@ a later spend was held as if that money had not been approved. An approved
 row now stays approved. Only a pending row with no `allowRef` stored on it is marked expired.
 A retry that arrives after the TTL runs nothing. A recorded effect replays. An approved spend
 keeps counting for the day it was approved. An allow with no effect is
-`expired` and the tool does not run.
+`expired`, or `outcome-unknown` when the ledger says that its call was
+started, and the tool does not run.
 
 A hold for which 0.12.0 already wrote a signed `expired` record, including
 a row whose status is `expired` and whose `allowRef` is still set, is
@@ -1290,7 +1329,8 @@ again.
 
 An approval is signed at one instant. That instant is the deadline check,
 the budget day, and the timestamp on the allow and the spend effect. A
-clock that passes the deadline while the budget check runs signs nothing.
+clock that passes the deadline while the budget check runs signs no allow:
+a signed deny, `expired`, closes the hold.
 A spend is recorded on the same day the budget check used.
 
 A pending approval is voided by a policy edit. If this process's policy
@@ -1307,8 +1347,10 @@ is not the rule's currency, as it does for a differing one.
 
 `verax approve <short-ref>` can now refuse as `ambiguous-ref` when that
 short ref matches more than one pending row, exact or as a `:<ref>`
-suffix. It prints the full refs and approves nothing. Passing one full
-ref approves that row only. An issuer row stored as `<tenantKey>:pay-1`
+suffix. It prints the full refs and approves nothing. Passing one full ref
+approves that row only; one that is also the end of another waiting row's ref
+is `ambiguous-ref` as well. Settle the row with the longer ref first, and the
+shorter one names a single row. An issuer row stored as `<tenantKey>:pay-1`
 and an issuer-less row stored as `pay-1` are that case.
 
 A 0.12.0 ledger with two callers sharing one unscoped ref no longer
@@ -1344,9 +1386,10 @@ needed. If the file cannot be written, the open goes on and says
 `index stamp not written`, and while the old stamp stays, the next open reads
 those pieces again.
 
-When an effect row in the active piece is on disk and the index does not
-mark it, every open writes that index line. The effect is then still found
-after the piece closes.
+When the effect of a decision that the index names is on disk in the active
+piece and the index does not mark it, every open writes that index line. The
+effect is then still found after the piece closes. A `duplicate-effect` row
+gets no line.
 
 A crash during an append can leave part of a line after the last newline of
 `index.jsonl`. When the open did not rebuild the index, 0.13.0 wrote the next
@@ -1370,27 +1413,29 @@ upgrade slower on a large ledger.
 
 ### Upgrading from 0.13.1
 
-No file is converted and no row is rewritten. The record format is the one
-0.13.1 wrote. Keep a copy of the state directory, with its keys, from before
-the upgrade, and of the directories that `VERAX_KEYS_DIR` and
-`VERAX_MEMORY_HEAD_DIR` name, where they are set. Make it while the body is
-stopped: for an installed service that is between the two commands. An older state
-directory beside a newer signed memory head leaves memory closed.
+No decision, effect or inputs row is rewritten, and the record format is the one
+0.13.1 wrote. An open can add to the evidence copies what they lack, and can
+write `index.jsonl` and its stamp again. Keep a copy of the state directory,
+with its keys, from before the upgrade, and of the directories that
+`VERAX_KEYS_DIR` and `VERAX_MEMORY_HEAD_DIR` name, where they are set. Make it
+while the body is stopped: for an installed service that is between the two
+commands. An older state directory beside a newer signed memory head leaves
+memory closed.
 
 **With an operator door on `http://localhost`,** the port in
-`VERAX_OPERATOR_DOOR` is now the port the door itself listens on, on both
-loopback addresses. Before you start 0.14.0, give that origin a port from 1024
-to 65535, and remove `VERAX_OPERATOR_BIND` or have it name the same port. Stop
-whatever passed that port on to the door: the body does not start while
-something else holds it. To keep a proxy in front of the door, use an HTTPS
-origin, which is read as before.
+`VERAX_OPERATOR_DOOR` is now the port the door itself listens on: on
+`127.0.0.1`, and on `[::1]` where the computer has it. Before you start 0.14.0,
+give that origin a port from 1024 to 65535, and remove `VERAX_OPERATOR_BIND` or
+have it name the same port. Stop whatever passed that port on to the door: the
+body does not start while something else holds it. To keep a proxy in front of
+the door, use an HTTPS origin, which is read as before.
 
-**With a downstream over HTTP that has `headers`,** pinned or not, run
-`verax doctor --env-file <verax.env>` of 0.14.0 while the older body still runs.
-0.13.1 sent such a child one request without its credential, the `initialize`;
-0.14.0 also sends a `tools/list` and a `tools/call`, and an installed body does
-not start unless each is answered with 401 or 403, or the entry says
-`"unauthenticated": "acknowledged"`. Where doctor reports
+**With a downstream over HTTP that has `headers`,** pinned or not, run `verax
+doctor --env-file <verax.env>` of 0.14.0 while the older body still runs. 0.13.1
+sent such a child one request without its credential, the `initialize`. When
+that is refused, 0.14.0 also sends a `tools/list` and a `tools/call`. An
+installed body does not start unless all three are answered with 401 or 403, or
+the entry says `"unauthenticated": "acknowledged"`. Where doctor reports
 `downstream-http-credential-undecided` or `downstream-http-credential-required`,
 change the child, or the proxy before it, first.
 
@@ -1399,8 +1444,9 @@ for example: such a token gets 401 `tenant-claim-not-text` or `org-claim-not-tex
 the body says the same word on stderr. 0.13.1 left the claim out in silence. Customers
 of that issuer with the same `sub` then had one memory, one inbox and one set of `_ref`
 names, and could read each other's items. Have the issuer send the value as text before
-you upgrade. Each customer then starts with an empty directory of its own; what they
-shared stays under the key of `{ iss, sub }`, and the body does not know whose it was.
+you upgrade. Each customer then has a directory of its own, empty unless one was there
+under that name. What they shared stays under the older key, `{ iss, sub }`, or with
+`org` where the token had one that is text, and the body does not know whose it was.
 `null` and an empty text name no customer, as before. An `org` of another kind changes
 nothing beside a `tenant` that is text and not empty; beside an empty one, or none, the
 token is refused.
@@ -1485,7 +1531,8 @@ guarantee and the index cross-check, and the last line can end in
 `conditional: …)`. `--json` adds `extractRoots`, `conditions`,
 `guarantee` and `completeness`. A condition changes the exit code only with
 `--require-unconditional`. `explain`, `reconcile` and `policy rehearse` exit 1
-and print how many lines they left out when a ledger line names a member twice.
+and print how many lines they left out when a line they read names a member
+twice. `policy rehearse` reads the decisions and the inputs, not the effects.
 An ordinary effect row whose class is not the one its decision allowed is now
 `effect-class-mismatch`.
 
@@ -1500,6 +1547,33 @@ return promises; await `close()` before the directory is opened again. A
 commands for it: that needs a `FileLedger`. An `inputsLog` of your own is
 written inside the ledger's queue turn and must not wait for another turn of the
 same ledger.
+
+**Where one of these is yours,** look at it too:
+
+- A disk that was full under 0.13.1. It could leave half a line in the middle of
+  `effects.jsonl`. The body that runs does not notice, and the next start, of either
+  version, can fail on it. Run `verax verify` of 0.14.0 on the state directory before
+  you stop the older body. 0.14.0 does not write such a line.
+- A body that keeps its keys outside `<stateDir>/keys`. It does not start without its
+  `VERAX_KEYS_DIR` once its directory holds signed records, and `verax approve` needs the
+  same setting while the body is stopped
+  ([A state directory whose keys are gone](#a-state-directory-whose-keys-are-gone--since-0140)).
+- A body that runs as root in a directory of another account, as in some containers. Set
+  `VERAX_ROOT_BODY=1` for the commands you type as root there
+  ([Commands typed as root](#commands-typed-as-root-beside-a-service--since-0140)).
+- A service file of your own, or a link, where the one of Verax goes, on Linux or macOS.
+  An install does not start while it stands there; 0.13.1 wrote over the file, and
+  through the link. Move it away. Where your link led to a service file of Verax, an
+  upgrade leaves a plain file in its place.
+- A call that waits for an approval across the upgrade. When its arguments are nested more
+  than 256 levels deep, it is refused when it is sent again. One that was started once on
+  its approval, and whose end is not on record, is answered `outcome-unknown` and not
+  started again: look at what the first run did, and ask for a new approval. In 0.13.1
+  `memory.put`, and a tool of your own with the name `duplicate-effect`, could run a second
+  time on one approval.
+- A program that reads `message.read`. A line of the inbox that is not JSON comes back in
+  its place as `{"error":"unreadable-line","line":3}`. Up to 0.13.1 one such line failed
+  the call.
 
 **Going back to 0.13.1.** It opens the directory. It verifies with one witness
 key, so it cannot verify a ledger with rows under both; its witness writes
@@ -1522,7 +1596,7 @@ over HTTP do not come back with that, on 0.13.1 either.
 ## When an approval is used — since 0.14.0
 
 An operator's approval signs an allow, and the held call runs when its
-caller sends it again. Up to 0.13.1 the ledger did not say whether that had
+caller sends it again before the deadline and the policy is still the same. Up to 0.13.1 the ledger did not say whether that had
 happened. An approval nobody came back for looked like a call whose effect
 row had been taken out, and `verax verify` named it
 `decision-without-effect` once the ledger held a record more than five minutes
@@ -1542,9 +1616,10 @@ that expects no effect. It refuses nothing, and the panel, `verax report`,
 - No record and no effect row: nobody used the approval, and the tool never
   started. `verax verify` lists the ref in `approvalsUnused` of `--json`,
   prints how many there are, and has no problem with it, however old it is.
-- A record and no effect row: the call was started, and its end is not on
-  record. `verify` holds the allow to an effect row from the time of the
-  record on. A retry is `outcome-unknown`, also after the deadline, and the
+- A record and no effect row: the approval was used, and nothing says what
+  became of the call. `verify` holds the allow to an effect row from the time of the
+  record on. A retry while the call still runs waits for it and gets its
+  answer. Any other is `outcome-unknown`, also after the deadline, and the
   tool does not run.
 - An effect row that says the tool ran, and no record:
   `effect-without-take-up <ref>`.
@@ -1552,10 +1627,13 @@ that expects no effect. It refuses nothing, and the panel, `verax report`,
 
 One approval runs one call because the ledger says that it was used. A start
 mark that is lost, or a ledger with no directory, does not let a second run
-through. When the record cannot be written, the tool does not run and the
-approval can still be used. When the record is safe and what goes with it is
-not (its line in `evidence-copy/`, the heartbeat), the tool does not run
-either, and the signed row `<tool>:halted` says so.
+through. In 0.13.1 the mark alone said it, and the mark was not synced: after a
+power cut an approved call could run a second time. When the record cannot be
+written, the tool does not run and the
+approval can still be used. When the record is safe and what goes with it
+(its line in `evidence-copy/`, the heartbeat) cannot be written, also not at a
+second try right before the tool would start, the tool does not run either, and
+the signed row `<tool>:halted` says so as soon as it can be written.
 
 Nobody comes back for a payment. The effect row of a `spend` is written with
 its allow, so that allow says nothing about a later use. When the disk takes
@@ -1568,8 +1646,9 @@ the end of the chain from the record of the use on, and take the effect row
 and the index lines out with it. A chain that is cut off at a record still
 links, so what is left looks like an approval nobody used. A checkpoint that
 covers the record and is held elsewhere shows it. An allow that an earlier version
-signed does not say that its use is recorded. It is held to its own time, as
-before, and one that nobody used is still named.
+signed does not say that its use is recorded. Without such a record it is held to its
+own time, as before, so one that nobody used is still named. When its call is started
+under this version, the record is written, and `verify` counts from that.
 
 `verax verify` 0.13.1 reads the record as an ordinary deny, and names an
 unused approval as it always did. A 0.13.1 body that is started again on such a
@@ -1615,7 +1694,8 @@ shares its key; it does not ask for independence. The conditions:
   extracts (decision profile -04 section 6.1). Under -04 a reader learns which
   allows should have a row from window extracts, and Verax writes none. So
   nothing signed says which allows should have a row: Verax holds every attested
-  allow to a row by a rule of its own, the allowance after the newest record,
+  allow to a row by a rule of its own, the allowance after the newest record
+  (an approval nobody used and a record about a result are not held to one),
   and the unsigned `index.jsonl` is not that statement. Raised only when the
   ledger holds an attested allow; the `effect completeness` line and the
   `completeness` member in `--json` say the same. The line that compares
@@ -1682,7 +1762,8 @@ taken from the rows keep `source: "in-ledger"` and `unauthenticated-extract`:
 internal consistency, not a statement that the keys are trusted.
 
 What stays unproven: no ledger Verax writes today that holds an attested allow
-reaches an unconditional guarantee, since its extracts are single-row. An
+with an effect row to expect reaches an unconditional guarantee, since its
+extracts are single-row. An
 independence statement is the reader's own file: the profile can name it but
 not prove it, and Verax does not check who wrote it.
 
@@ -1706,6 +1787,9 @@ in its answer, in the `checkpoint-refused` line of `witness-status.jsonl` and on
 checkpoint, and otherwise the code of the read that failed, such as `EACCES`. Put a file
 that is gone or damaged back from a copy. After a read that failed there is nothing to put
 back: the piece that was closing stays without a checkpoint, and the next one asks again.
+The same is so when no witness answers at that moment, or when the body ends between the
+close of a piece and its request: nothing asks for that piece later. Its records are
+covered by the next checkpoint, through the chain.
 Up to 0.13.1 the witness began a second chain where the file was gone. To begin a new chain on
 purpose, stop the body and the witness and move `checkpoints.jsonl`,
 `checkpoint-anchors.jsonl` and `witness-status.jsonl` out of the state directory
@@ -1726,7 +1810,7 @@ epoch-0 checkpoint.
 order, with two checks that both always run:
 
 - `checkpoint-epoch-gap: checkpoint N`: the first epoch must be 0 and each next
-  one the previous one plus one; N is the row's place in the file.
+  one the previous one plus one; N counts the checkpoint rows from 0.
 - `checkpoint-epoch-equivocation: epoch E`: two verified checkpoints under the
   checkpoint key carry epoch E with different hashes (Cedulon
   `findEquivocation`).
@@ -1772,7 +1856,9 @@ ends with code 1. It starts again when there is space. Up to 0.13.1 a file that
 such a start had left half written (the lock, the policy snapshot, the copy of a
 downstream manifest, a key in a directory of its own) kept it from starting until
 a person took the file away, and a start row that was cut short made `verify`
-fail; it goes to `starts.jsonl.torn` at the next start. The files of
+fail; it goes to `starts.jsonl.torn` at the next start. A manifest that
+`verax downstream pin` could write only half of is written again by the next one, which
+ended with `downstream-manifest-conflict` up to 0.13.1. The files of
 a new set of keys are written before the first one gets its name. Where a name needs
 space too, or a file system has no hard links, a full disk or a stop at that moment
 can still leave a key file that is missing or cut short. The next start finishes the
@@ -1806,7 +1892,8 @@ only the tool's later ownership check reads is answered `not-found`
 after the call's `allow` is written.
 
 A left-out revocation line still refuses every token, before any record is
-written. The refusal is named `revocation-unreadable`.
+written. The refusal is named `revocation-unreadable`. A call that had passed
+that check and was waiting its turn gets a signed deny with the same name.
 
 ## Calls that wait while a token or the disk goes — since 0.14.0
 
@@ -1827,7 +1914,8 @@ The items of one tenant are read and written one at a time, so an allowed `memor
 call does not run, its answer names the reason, and its allow is closed with a
 `memory.put:halted` or `memory.get:halted` row. That row is the same for each reason, and a
 retry with the same `_ref` is answered `not-run-halted`. When the row cannot be written, a
-later retry is answered `outcome-unknown`. A tool that is already at work, a downstream server's
+later retry is answered `outcome-unknown`, or `not-run-halted` if the row could be written
+after all. A tool that is already at work, a downstream server's
 too, is not interrupted.
 
 Guard: `queued-calls`.
@@ -1886,7 +1974,8 @@ that keeps its keys elsewhere and has notes, it planted nothing.
 ## Calls and answers that no signed record can cover — since 0.14.0
 
 A record covers what a call asked, and what it returned, by a digest over its canonical
-JSON. Some values have none: a string cut in the middle of a character, a number past the
+JSON. (A receipt that a downstream server signed itself does not cover the digest of what
+it returned.) Some values have none: a string cut in the middle of a character, a number past the
 range of a double such as `1e400`, and a value nested so deep that going down into it ends
 in an error. Up to 0.13.1 the body put no limit on the nesting. In a range of depths that
 differs between systems, somewhere from 1,500 to 2,600 levels in our runs, any agent with a valid
@@ -1912,7 +2001,8 @@ no record.
   answer. Where a policy for results then changes that answer and its record is written,
   `returnedHash` covers what the agent got.
 - An error a tool throws is repaired for the record alone. The caller gets it as it was,
-  unless a policy for results changes it.
+  unless a policy for results changes it. Of an error of the system the caller gets the
+  code only, `storage-fault:EIO`.
 
 While a canary is active, one call with a value nested 80,000 levels deep, about 160 KB, also
 kept the body from answering anyone for 41 seconds, because the search for the canary copied
@@ -1964,8 +2054,8 @@ full disk.
 `verax verify` reads the signed records. It does not answer `NOT VERIFIED` because of a
 change to one of these files, which someone who can write the state directory can make:
 
-- `approvals.jsonl`: the daily cap of `spend` is summed from its rows, so rows that are
-  taken away, or a file that is removed, count for nothing from the next start on. The
+- `approvals.jsonl`: the daily cap of `spend` is summed from its rows (one that still says
+  `pending` counts when the ledger holds the allow for it), so rows that are taken away, or a file that is removed, count for nothing from the next start on. The
   approvals themselves stay in the signed records.
 - `canaries.json`: a file that is removed is a body without canaries. One that cannot be
   read refuses every call (`canary-unreadable`).
@@ -1996,13 +2086,40 @@ state directory if you need a ledger that verifies.
 
 Guard: `tool-name-length`.
 
+## A message with very many parts — since 0.14.0
+
+The MCP library that the body uses goes through every part of a message that
+it knows, and has a text for each one that is wrong. Up to 0.13.1 a message
+inside every bound on bytes could hold the body, and every other agent with
+it, for seconds. With a library older than 1.32.3 one from a child could take
+all the memory of the process and end it. No call passed without a signed
+decision.
+
+The body now asks for 1.32.3 of `@modelcontextprotocol/sdk`, the first that
+stops at ten wrong entries of a list. That release still has a text for every
+name at the top of a message that it does not know, and it takes all the
+messages of a list in one go. The body counts both by itself while the
+message of an HTTP child arrives. More than 1,000 names at the top of one
+message, or of all the messages of a list together, are treated like a
+message over 10 MiB (see "One message from a child is bounded"): the call
+answers `downstream-message-too-large`, and the child is detached. The top of
+a message from a stdio child is not counted: such a child runs as the same
+user as the body.
+
+An event stream may hold any number of messages. The body takes it as the
+connection gives it, and between two pieces everybody else has a turn. An
+answer in good order is not counted either: one of 10 MiB with a very wide
+`structuredContent` can still hold the body for about two seconds.
+
+Guard: `wide-messages`.
+
 ## The receipt of a tool server — since 0.14.0
 
 A tool server with a pinned key (`effectKeyPem`) signs the effect rows of its own
 calls. Of what it sends, the ledger now keeps the signed body, the signature and
 the pinned key, and nothing else. A receipt whose signed body is over 4,096 bytes
-is refused like one whose signature does not hold: the body writes and signs the
-row itself, and a line on stderr gives the reason. Up to 0.13.1 anything the
+is refused like one whose signature does not hold: the body writes the row itself,
+signed as any other, and a line on stderr gives the reason. Up to 0.13.1 anything the
 server put beside these three went into the row. When that could not be written
 (a value nested thousands of levels deep, text with half of a character), the
 allow was left without an effect row, and `verax verify` answered `NOT VERIFIED`.
@@ -2031,12 +2148,12 @@ does a new `approvePending()`
 call, and a new `exclusive()` call from outside that work. Close first waits
 for the approval queue, the inputs logs and the memory writes, then for the
 decision and effect queue as it stands at that moment, and then once more for
-inputs writes started meanwhile. It does not wait for a decision or effect
-write that such work queues after that moment, nor for a write the work starts
-without awaiting it through a turn's `writer` or as an approval append: that
-write's lock check refuses it with `ledger-lost-lock` when the check comes
-after the lock is gone, and the write can still land when the check came
-first. A `writer` kept from an earlier turn is refused with
+inputs writes started meanwhile. A write that such work starts through a turn's
+`writer` is waited for, also when the work does not await it. It does not wait
+for a decision or effect write that such work queues after that moment, nor for
+an approval append the work starts without awaiting it: that write's lock check
+refuses it with `ledger-lost-lock` when the check comes after the lock is gone,
+and the write can still land when the check came first. A `writer` kept from an earlier turn is refused with
 `ledger-turn-over` once that turn has ended, before close and after it.
 
 A decision, effect, inputs or approval line that does not reach the disk
@@ -2047,6 +2164,7 @@ whole one. When the
 cut fails too, the ledger takes no new call until the body is started again.
 A new call is refused with `ledger-unsettled`, no tool runs, not for a call
 that was approved before either, and that line is on no page and in no answer.
+(A line of `approvals.jsonl` can already stand in the list of what waits.)
 The panel says so. `/api/health` answers its signed-in operator 503 with
 `ok: false` and `ledgerUnsettled: true`, and so does `/healthz` for a token
 with `verax:audit` when the issuer is remote. In local mode `/healthz` says
@@ -2071,8 +2189,9 @@ that text, which names the file by its full path.
 
 On Windows a program that opens a file and does not share it for writing keeps
 all others from writing to it. `copy`, a zip of the state directory and .NET's
-`File.ReadAllText` read files that way. A write waits two to three seconds for a
-file that is held like this, and only then does it fail. For a file that nobody
+`File.ReadAllText` read files that way. A write waits about two seconds for a
+file that is held like this (the witness's own status line half a second), and
+only then does it fail. For a file that nobody
 else may read, a read of the memory, the inbox, the revoked tokens, the passkeys
 or the ledger's lock waits the same way. Some of these waits hold up every
 other call. Those are not repeated for a file that stays blocked: each later try
@@ -2127,20 +2246,207 @@ moment went with what the upgrade had made, the ledger and the keys in it.
 
 A `verax init --local --force` that fails puts back what it had written over: the keys,
 the key set, the token and the settings. A `verax install` that fails puts back the
-settings, `install.json` and the service file. Settings that it wrote where there were
-none go again, unless somebody has changed them since: the next install would take its
-flags for yours. What every install makes anew for the
-service it sets up is not put back: the keys and the key set of the local issuer, the agent
-token, the key of the panel and the nonce of the health check. The service they belonged to
-is gone by then, and the next install makes its own. A file comes back with its bytes and
-its permission bits; an owner or an access list that you gave it by hand may not.
-A link comes back as the link it was, and nothing is read through it. Only the service file
-is written, and put back, through a link: some keep it in another place. What cannot be read,
-or is neither a file nor a link, is not written over, for nobody could put it back, and
-the command ends with that error. What did not come back is named on stderr. Up to
-0.13.1 only files that were new went away again. A `verax init --local --force` that
-stopped halfway could leave a new key beside the old key set, and a failed install its
-own service file in place of the one before.
+settings and `install.json`. (What stays when its service or its account does not go is
+said below.) What comes back is what stood there right before the step that took its
+place. What either command wrote where there was nothing goes again: settings that
+stayed would hand the flags of that install to the next one as yours. Only a policy that
+an install put into a state directory from before stays there. A file that somebody
+changed since is left as it is, and stderr names it.
+
+Run one such command at a time, and save nothing in these files while it runs, for
+nothing locks them. Each file is looked at right before the one step that takes its
+place, on the way there and on the way back. What another program saves between that
+look and that step is lost, whether the command fails or not. So is what it writes
+through a handle that it opened before that step, and what it saves in a state directory
+that is being taken away. A file with the same bytes as the command wrote is taken for
+the command's own: a second setup of the same directory that wrote the same settings, or
+kept the policy that the first one had put there, loses them when the first one fails.
+
+The directories that such a command made go again too, once nothing is left in them;
+`verax init` names on stderr one that stays. An empty one that somebody put in the place
+of one of them goes as well. The directory of the code goes with everything in it, on
+Linux `install.json` as well. An install that made the state directory takes it away.
+Settings that it finds in there and did not write are set beside the directories it
+made, and stderr says where. A service file that somebody changed while the install ran
+stays beside its place, under its name and eight more characters, and nothing starts it
+there.
+
+What every install makes anew for the service it sets up is not put back: the keys and
+the key set of the local issuer, the agent token, the key of the panel and the nonce of
+the health check. The service they belonged to is gone by then, and the next install
+makes its own. A file comes back with its bytes and its permission bits; an owner or an
+access list that you gave it by hand may not. A link comes back as the link it was, and
+nothing is read through it. What cannot be read, or is neither a file nor a link, is not
+written over, for nobody could put it back, and the command ends with that error. A
+directory that has the name of a file which an install or an uninstall takes away stays
+as well, and the command ends there; 0.13.1 took it away with everything in it. Only one
+in the place of the mark that an earlier `uninstall --keep-state` left beside the state
+directory does not end an install: that mark goes last, when the service answers, and
+stderr names what stays. What did not come back is named on stderr.
+
+An install does not start while anything stands where the service file goes, on Linux
+`/etc/systemd/system/verax.service` and on macOS
+`/Library/LaunchDaemons/com.verax-ai.body.plist`: a file, a directory or a link.
+`verax uninstall --keep-state` takes a file away that reads as Verax 0.8.1 or later wrote
+it. Any other file is yours, or you changed it: it is moved beside its place, under its
+name and eight more characters, and stderr names it. On Linux a link there that leads
+nowhere ends the command, for systemd does not disable it: remove it yourself. A file that
+appears while an install runs ends the install when it comes to that place, and stays.
+0.13.1 wrote over such a file, and through a link. On Linux an
+install does not start either while systemd has a unit `verax` of another program, whose
+place it would take, or while systemd does not answer whether it has one.
+
+An install that fails after it told the system to start the service takes the service
+away as an `uninstall` does, also when that start was the step that failed. When the
+service does not go, or its file does not, the other files of the install stay,
+`install.json` among them, for the service can run from them. stderr then names the
+command that goes on from there, `verax uninstall --keep-state`; it leaves the state
+directory, also one that this install made. The settings from before come back all the
+same. A state directory that stays is given back to root before the account that this
+install made is deleted, for it would be that of the next account with that number. When
+that fails the account stays as well, and stderr names both commands. Out of a state
+directory that goes, settings that somebody changed meanwhile are moved into a directory
+beside it, which on Linux and macOS only root can open; stderr names the place. An account
+that cannot be deleted stays, and the rest goes: stderr names the command that deletes it,
+and until that is done the next install refuses.
+
+An `uninstall` asks what runs the service, and does not go by its file: systemd with
+`systemctl show`, launchd with `launchctl print`, and the Windows scheduler for the task
+and what it runs. It stops the service and asks again, for up to 30 seconds, before it
+takes anything away. Then the service file goes, or the task, and on Linux and macOS it
+asks once more, for somebody can have started the service meanwhile; it is stopped again
+then. When the service still runs, or nothing answers, stderr says so and names the
+command that failed, if one did. The exit code is not 0 then, and the code, the state and
+the account stay: run the command again. The service file can be gone by that time, and
+the task disabled. To keep a service whose task was disabled, enable it: `schtasks /Change
+/TN "Verax Body" /ENABLE`. A service whose file is gone is stopped too. On Linux a unit
+`verax` that systemd took from another file is another program's: it is left alone, and so
+is a link to it in `/etc/systemd/system`. The names `com.verax-ai.body` on macOS and
+`Verax Body` on Windows are taken for Verax's own, whatever stands behind them. An account
+that could not be deleted is named, and the next run deletes it. On Linux `useradd` makes
+the account and a group of the same name, and makes neither when that group is there
+already: an install says so before it changes anything, and names the command for a group
+that a stopped install or uninstall has left. Where systemd does not run the machine, as
+in most containers, there is no service to stop.
+
+A service goes on when somebody deletes its files, and holds its port. An install then
+says that the service, its file or the scheduled task is there already, and names
+`verax uninstall --keep-state`, which stops it and takes it away. Up to 0.13.1 it said
+`port-busy` or, on Windows, that `verax install` had not made that task. What you changed
+in the task `Verax Body` goes with it.
+
+`install.json`, the mark beside the state directory and `panel.json` are Verax's when they
+read as its records. What has one of these names and does not is never written over or
+deleted outside the directory of the code: it stays, or it is moved beside its place and
+stderr says where. A full `verax uninstall` takes the directory of the code and that of
+the state away with everything in them, files of your own as well. Directories elsewhere
+that `VERAX_KEYS_DIR` or `VERAX_MEMORY_HEAD_DIR` names stay, and nothing names them then. On
+Linux and macOS give them to root before: the account goes, and one that is made later can
+get its number.
+
+Another program can have a directory or a service named `verax`. Where nothing shows an
+install of Verax (its record, its packages or the list of its files, its settings, its
+service), an uninstall leaves the directories and the service file where they are, and
+stderr names them. An install ends at such a directory of the code. An empty directory
+goes all the same. So does what an install that was stopped leaves in `/Library/Verax`
+on macOS: its working directory (`.install-tmp-` and 32 hex digits) and a record that it
+did not finish (`install.json.` with a process number, 16 hex digits and `.tmp`). A
+record alone can be of an install that is gone. So the directory of the code goes only
+when those packages or that list are in it, and that of the state only when one of them,
+the service file or `verax.env` in the state shows an install too: what you put there
+after an uninstall stays when you type `verax uninstall` again. So does a state that
+`verax uninstall --keep-state` left, and that has lost its `verax.env` since. Where
+something shows an install, a service file that is not of Verax is moved beside its
+place, as above, and its service is stopped. Up to 0.13.1 a full uninstall deleted both
+directories, whoever had made them.
+
+On Windows an uninstall does not go through a link to another directory, a junction or a
+symbolic link. Before its first step it looks at the directories that it takes away, at what
+is in them, and at those above them. Where one of these is a link it ends with exit 78, names
+the link and has removed nothing: move the link, then type the command again. Up to 0.13.1 it
+ended there half way, with the service gone. A link beside your agent token stays, as any
+file of yours there does. So does one in the place of a `node_modules` directory that an
+install had made above that of the code; up to 0.13.1 it was deleted.
+
+On Linux and macOS a full uninstall takes such a link away where it stands in the place of
+the directory of the code or of the state, for example because you moved it to another disk.
+What it leads to stays there, the keys and the records with it, and stderr names the place.
+Up to 0.13.1 it said `removed` and no more. An install does not go on with a link there.
+
+Where a disk is mounted at a directory that an uninstall takes away, or below it, what is on
+that disk is deleted too, and the command ends with exit 1: the directory cannot go while the
+disk is on it, and stderr says so. The account and the record stay until then. Take the disk
+off (`umount`), then type the same command again.
+Up to 0.13.1 Node 22 left what was on the disk, Node 24 deleted it, and stderr did not say
+what to do.
+
+On Linux and macOS a full uninstall gives every directory of the state to root alone before
+it goes through it, and so does an install that takes back the state that it made. A program
+that the service started, and that outlives it, could otherwise put a link in the place of a
+directory meanwhile and lead root out of the state. Where a directory cannot be had, on a
+disk that is mounted read-only for example, nothing of the state is deleted: the exit code is
+1, and stderr names the directory. Up to 0.13.1 root went through it as it was.
+
+On Windows an install and an uninstall do not end such a program. End what `verax-svc` still
+runs before you type them.
+
+On Linux and macOS the account of the service stays as long as a state that stays belongs to
+it, or anything in that state does, and with the account the link that leads there, for the
+next account with that number could read the keys. Both stay where such a link leads to
+nothing as well: the disk may only be not mounted. The exit code is not 0, and stderr says
+what to do. Delete the directory and the link, or give the directory to root with everything
+in it (stderr has the command), then type `verax uninstall` again. Up to 0.13.1 the account
+went.
+
+The record of an install says which account is its own. Where the record is gone or is not
+whole, the account stays, for it can be another program's, and a full uninstall names it on
+stderr. It also says so when it could not be read whether the account is there. Up to 0.13.1
+it was not named, and an uninstall that ended at a state directory which could not go had
+deleted the record by then.
+
+An install asks the system for the account and its group before its first step. Where it gets
+no answer it ends there with exit code 78 and says so, and nothing has changed: type the same
+command again. Up to 0.13.1 no answer was taken for no account. Does not: on Linux `getent`
+answers alike for an account that is not there and for one of a directory service that cannot
+be reached, and the install makes one of its own then. On macOS an account `_verax` that comes
+from a directory service is refused with exit code 78.
+
+An install takes an account only when a record of an install matches it, and on Linux and macOS
+only together with its group. Of any other on this machine it says which command deletes it,
+and changes nothing. On macOS up to 0.13.1 a group that was gone was made anew with the first free number.
+
+A file or a directory that the disk cannot look at for a moment is not taken for one
+that is gone. An install ends there and takes back what it made; an `uninstall` ends
+there, and goes on from there when you type it again. On macOS it takes from
+`/Library/Verax` what Verax put there, and the directory when nothing else is in it. Up
+to 0.13.1 the command took words such as `not found` in an error for a service or an
+account that is gone, a service without its file for none, and a file that the disk
+could not look at for one that is not there. It could remove the program of a service
+that ran, and leave the account, and on macOS it deleted `/Library/Verax` with
+everything in it.
+
+Up to 0.13.1 only files that were new went away again. A `verax init --local --force`
+that stopped halfway could leave a new key beside the old key set, and a failed install
+its own service file in place of the one before.
+
+A file that is replaced or is new is on the disk before it gets its name, and so is the name
+before the command or the body goes on: the keys of a first start, the passkeys, the mark of
+one that was taken out of use, the pairing code, the settings, the list of canaries, a halt.
+The same holds for the names of the directories that such a file stands in, also of those that
+were there before. They are those of the path as it is written: behind a symbolic link in it,
+the names on the way to the place the link leads to are not asked for, and `..` takes back the
+name before it, whatever a link there leads to. When the name of one of those cannot be brought to the disk, stderr says
+once `verax: the name of <directory> may not be on the disk: <error>`, the work goes on, and
+the next file tries it again. Each process asks for a directory once: one that you put in the
+place of another while a body runs is not asked for. A new directory whose own name cannot be
+brought to the disk goes again, with those that were made for it, and the work that needed it
+fails; stderr names one that stays. A halt writes its switch first and does
+not wait for that. A power cut right behind a resume can bring the halt back, and the body then
+stays stopped. Windows and some file systems cannot sync a directory, and an account cannot
+sync one that it may not open: there a name that is seconds old can still be lost, and nothing
+says so. Up to 0.13.1 none of these files was synced. A power cut within seconds could leave
+one of them empty, bring back a passkey that had just been removed or a code that had just been
+spent, or keep the rows of a first start and lose the keys that had signed them.
 
 The other files in the state directory that grow by a line are written in one
 way. A line begins on a line of its own, also behind one that was cut short, and is
@@ -2200,6 +2506,17 @@ one such write that failed left the allow without an effect row, that of a call 
 of a halt, and `verax verify` named it for good once the ledger held a record
 more than five minutes younger.
 
+A full piece closes behind everything else that is owed: each of its rows has its
+line in the copy by then, and no row goes into it later. A copy that somebody changed
+or took away meanwhile does not keep the piece open: `verax doctor` names it. The
+piece's files and its copy are synced first, then the names of the next piece's files, then the manifest and its
+name, and only then does a row go into the next piece. Up to 0.13.1 the manifest was
+not synced. A power cut soon after a piece had closed could leave an empty
+`ledger-manifest.json`, and the ledger did not open again. On a file system that keeps
+a name only once its directory is synced, it could bring back the manifest before, and
+the rows of the new piece were in no piece then. The lock is synced too: one that a
+power cut had emptied went only with `verax unlock --force`.
+
 A start, also the one after a crash or a power cut, looks at the end of these
 files first. A last line that was never finished goes to `<file>.torn` beside
 the file and is cut off, and one line on stderr says so. Nobody was told that
@@ -2247,7 +2564,8 @@ is more than five minutes younger, and goes on naming it.
 
 A held call has a signed decision and a row in `approvals.jsonl`, and the
 decision is written first. When the disk takes the decision and not the row,
-the call fails. Made again with the same `_ref` it is held again, and the row
+the call fails. Made again with the same `_ref` before the deadline and under
+the same policy it is held again, and the row
 is written then, with the deadline the hold was given; 0.13.1 answered
 `deferred` and left no row an operator could approve. When the disk takes the
 operator's signed answer and not the row that says so, the panel, the phone
@@ -2272,7 +2590,7 @@ of the first piece alone, so once a ledger had rotated, a call that did run
 could be reported as `ghost`. Half a row at the end of the open piece is one
 that is being written, and is passed over. A closed piece has none: there it
 is damage, and the command stops. A statement with no rows is compared with
-the effects of the window that is named. Up to 0.13.1 the window was dropped
+the effects of the window that is named, wider by the tolerance on both sides. Up to 0.13.1 the window was dropped
 then, and every effect of the ledger was listed as unpaid or unsent. With no
 rows and no window every effect is still listed.
 
@@ -2330,10 +2648,9 @@ the status can reach a client that is still sending. A body larger than that,
 or one still arriving after those 2 seconds, is not read further, and the
 socket is destroyed when the response has finished, or 2 seconds after the
 read stopped if it has not. Past the budget the status is best effort: a
-client that has already filled the socket can see a reset first. On these
-routes a revocation file that cannot be read or parsed is a 500 `fault` from
-the handler's error path, without this discard; `/healthz` answers 200 then,
-as before. A bearer that is revoked or goes stale while an accepted body is
+client that has already filled the socket can see a reset first. A revocation
+file that cannot be read or parsed is a 401 `revocation-unreadable`, with the
+same discard; `/healthz` answers 200 then, as before. A bearer that is revoked or goes stale while an accepted body is
 being read is refused after that read, which takes in up to the 1 MiB body
 limit (with no declared length, the chunk that crosses it too), on `/mcp` and
 on the operator routes. `POST /api/approve` asks once more after it has read
@@ -2378,14 +2695,15 @@ preloads `tests/signing-observe-preload.mjs` in every test process and
 passes that preload to child processes through `NODE_OPTIONS`. The
 preload wraps `node:crypto` `sign` and `verify`, `Sign.prototype.sign`,
 `Verify.prototype.verify`, and `crypto.subtle.sign` / `verify`. Each
-call records the algorithm, SHA-256 digests of the bytes and the
+call that returns records the algorithm, SHA-256 digests of the bytes and the
 signature, and the product stack, with `dist` frames mapped back to
 `packages/*/src`. jose signs through `crypto.subtle` after an await, so
 the preload records the repository call into jose with
 `AsyncLocalStorage` at the jose entry, and that record names the owner
 after the await. The owner frame is the innermost repository frame
 (`packages/*/src`, tests, scripts). A signature is a product signature
-when that owner is product source. A product owner must sit inside the
+when that owner is product source; for `sealDecision` one of the product's own
+decision writers must have built the claims as well. A product owner must sit inside the
 span of a scanned direct call.
 
 The record type comes from the bytes that were signed: COSE in CBOR,
@@ -2464,15 +2782,15 @@ of an already observed site inside a desktop child, and it does not
 catch a signing call that the static scan does not know and that runs
 only in a process without the preload.
 
-After the unit files finish, `tests/signing-observe-final.ts` compares
-the matrix with the observations both ways. Node 22 stops the ML-DSA
-probe at key generation, so `probeSign` in `crypto-inventory.ts` is not observed
-there; that difference is listed in `tests/signing-observe-runtime.ts`.
-On an elevated runner the CLI refuses this checkout's code, so the tests
-that reach the `witness-checkpoint` and `init-local-agent-jwt` verifiers
-skip; that difference is listed in `tests/signing-observe-environment.ts`.
-Any other difference fails. `hybrid required` still needs a named
-refusal of a classic-only record.
+After a run of all the unit files, `tests/signing-observe-final.ts` compares the
+matrix with the observations both ways. A run of named files leaves that out.
+Node 22 stops the ML-DSA probe at key generation, so `probeSign` in
+`crypto-inventory.ts` is not observed there; that difference is listed in
+`tests/signing-observe-runtime.ts`. On an elevated runner the CLI refuses this
+checkout's code, so the tests that reach the `witness-checkpoint` and
+`init-local-agent-jwt` verifiers skip; that difference is listed in
+`tests/signing-observe-environment.ts`. Any other difference fails. `hybrid
+required` still needs a named refusal of a classic-only record.
 
 The separate proxy run in `tests/signing-observe-proxy-policy.test.ts`
 writes its observations to a child directory and checks them there for
@@ -2483,8 +2801,10 @@ observations stay outside the main unit run directory that
 A second test reads each installed `@cedulon/*` export table with the
 TypeScript checker and compares it with the reviewed inventory in
 `tests/signing-coverage-cedulon-inventory.ts`, pinned to Cedulon 0.24.0.
-A new or unclassified signer, or a version change, fails until that
-inventory is updated. A moved call changes its line or column, so the
+It takes for a signer what an entry point exports under a name that starts with
+`sign` or `issue`, or with a `sign` member. A new or unclassified one, or a
+version change, fails until that inventory is updated; a signer under another
+name is not found this way. A moved call changes its line or column, so the
 matrix in `packages/body/src/signing-coverage.ts` is updated in the same
 change.
 
@@ -2557,15 +2877,31 @@ commands are not applied and are not written to the poison file
 
 Two commands that are the first in a new queue both stand in it. When the body takes the
 queue while `verax approve` writes, it may have read the queue before the command came, so
-the command is written once more. The body knows a command by its id, and one that comes
-twice has one effect. A queue that is taken each time ends the command as
-`approve-failed`, and the answer says that it may have been applied. Any other fault that
-keeps a command from being queued ends it as `approve-failed` too. Up to 0.13.1 a command
-could be lost in either way after `approve-queued`.
+the command is written once more. The body knows a command by its id and its ref together.
+One that comes twice has one answer, the first, also when that was a refusal or a failure;
+stderr says `verax-drain: <ref> came again; its first answer stands`. One that failed is asked
+again once its line is taken out of `approval-commands.poison.jsonl` and it is queued again,
+also while the body runs. While the answers
+given so far cannot be read, the queue waits, and stderr says why. A queue that is taken each time
+ends the command as `approve-failed`, and so does any other fault that keeps it from being
+queued. When the queue was open by then, the answer says that the command may have been
+written, and be applied. Up to 0.13.1 a command could be lost in either way after
+`approve-queued`.
+
+When another program has the queue open, its name may not be free to take. The drain ends
+then, stderr says `verax-drain: rename-busy`, and the next drain tries again. Reading a queue
+that was taken is tried for up to two seconds. One that still cannot be read is kept as
+`approval-commands.unreadable-*`, which stderr names, and the first drain after a start
+tries it again. Up to 0.13.1 nothing read it again.
 
 A command that fails in any other way goes to that file too, and stderr says
-`verax-drain: <ref> was not applied and is kept in
-approval-commands.poison.jsonl: <error>`. One that was applied, and whose line in
+`verax-drain: <ref> failed and is kept in approval-commands.poison.jsonl: <error>`.
+An approval that is signed stands, also when `approvals.jsonl` cannot say so: stderr says
+`verax: <ref> is approved, but approvals.jsonl does not say so yet: <error>`, the command
+counts as applied, and the row is written when the call is made again or the approval is
+given again. A payment is not authorized without that row, and its command is among the
+failed ones. It counts in that day's sum all the same, by its signed allow, so the limit can
+stop another payment earlier. A command that was applied, and whose line in
 `approval-commands.applied.jsonl` could not be written, does not. Stderr says
 `verax-drain: <ref> is done, but approval-commands.applied.jsonl could not be
 written: <error>`.
@@ -2665,9 +3001,10 @@ approval count and is separate from `ledgerUnreadLines`.
 
 `GET /api/agents` answers `totals` from 0.14.0: `allowed`, `denied` and
 `deferred`, over every decision of the window that was read, also one whose
-agent cannot be told, which is on no agent's row.
+agent cannot be told, which is on no agent's row. The record that an approval was
+taken up decides about no call and is in none of the three.
 
-Each row in `approvals` of that answer carries `bound` and, from 0.14.0,
+Each row in `approvals` of the answer to `GET /api/ledger` carries `bound` and, from 0.14.0,
 `principalBound`, both set by the body over whatever the row on disk says.
 `bound: false` is a row that does not match its signed decision. With
 `bound: true` the tool and the arguments match; `principalBound: true` adds
@@ -2700,9 +3037,10 @@ once for that line. A later clean halt or resume is still copied.
 The last control record in the ledger decides whether the switch needs one of
 its own: a switch that is still present writes no `via: "file"` halt while that
 record is a halt. The body's `lastHalt` passes over that line as well:
-`GET /api/halt` still answers `halted` from the switch file, and `since`
-names the newest clean halt line when no clean resume comes after it;
-otherwise it is left out.
+`GET /api/halt` still answers `halted` from the switch file, and also for a halt
+that this body could not write yet and for a switch that cannot be read. With the
+switch in its place, `since` names the newest clean halt line when no clean resume
+comes after it; otherwise it is left out.
 `historyTail` still hashes the raw newest line, so a signed halt or resume
 written right after a left-out line binds that line, which has no
 control record; `verax verify` counts that signature as `signed-failed`.
@@ -2718,7 +3056,8 @@ sync. The sync writes
 for that line. A jti named only on a clean line is still recorded as
 `token-revoked`. While any line is left out, the sync writes no
 `unrevoke`. The body already refuses every token while such a line is in
-the file: a token that verifies gets 401 `revocation-unreadable`. The
+the file: a token that verifies gets 401 `revocation-unreadable`, and `/healthz`
+answers it as it answers a caller without a token. The
 development issuer's `POST /revoke` answers 401 to every bearer with a
 non-empty string jti. An escaped repeated `jti` is left out the same
 way. After the left-out line is gone, a jti that is no longer in the
@@ -2726,19 +3065,19 @@ file is recorded as `unrevoke`.
 
 An id of more than 256 characters, counted as UTF-16 code units, is refused by the body like any other, but no
 `token-revoked` record is written for it. The sync says so once on stderr:
-`verax-proxy: revoke not recorded revoked-jti.jsonl:<line>`.
+`verax-proxy: revoke not recorded revoked-jti.jsonl:<line>: the id is longer than 256 characters`.
 
 A JSON line in `taint-clear.jsonl` that repeats a member name clears
 nothing. The clear sync writes
 `verax-proxy: taint-clear skipped taint-clear.jsonl:<line>` on stderr
 once for that line. A later clean line still clears the session it
-names.
+names: by its key, or by a `jti` that one tainted session alone has.
 
 A JSON line in `alarm-history.jsonl` that repeats a member name is not
-a delivery. The alarm it names is sent again if a readable envelope for
-it is still in the outbox or is written again, unless a readable
-delivery line names
-the same `eventId`. An envelope whose document repeats a member name
+a delivery. With a webhook configured, the alarm it names is sent again if a
+readable envelope for it is still in the outbox or is written again, unless a
+readable delivery line names the same `eventId`. Without one nothing is sent,
+and the envelope stays in the outbox. An envelope whose document repeats a member name
 reads as unreadable and is not sent from that file. With a webhook
 configured, `raiseMemoryIntegrityIncident` and `finishClosedPending` can
 write a fresh envelope for that `eventId`; `closeIncidentsOnResume` can
@@ -2764,51 +3103,46 @@ read `effects.jsonl`.
 
 ## Approval path binding, the command drain and queued command ids — since 0.14.0
 
-A decision or inputs line that repeats a member name stops approving.
-On a ledger with a state directory, `approvePending` runs that
-named-error check and the disk binding on every approval path,
-including `--from-script`, a queued command and a direct
-`approvePending` call.
-`approvalDiskBinding` reads each decision file and each inputs file
-once. Each of those reads is one
-`fs.promises.readFile`. The lines of the returned text are walked in
-batches of 256 KiB of UTF-8, counting the bytes of the text walked,
-line ends and empty lines included, and the walk returns to the event
-loop between batches. A line longer than a
-batch is still walked in one step. The processor cost of that walk
-still grows with the ledger. A repeated member name anywhere in those
-files throws `ledger-line-repeated-member:<file>:<line>` or
-`inputs-line-repeated-member:<file>:<line>`.
-`boundOnDisk` reads the decision files twice: once through
-`loadDecisionRequestHashesFromDir` and once through
-`loadSignedForwardedHashesFromDir`. Only `approvalDiskBinding` keeps
-one read per file. `loadDecisionRefsFromDir` and
-`loadEffectsFromDir` still read synchronously. Those four loaders leave
-such a line out. A list that reads those loaders
-still answers. The operator door's waiting list leaves a row unbound
-by that left-out line out. `/api/ledger` still lists the approval row
-and marks it unbound. The HTTP approval pre-check and `verax approve`
-await `assertApprovalBindingLines` and `boundOnDisk`. After the binding
-returns, `approvePending` checks halt, the row and a resolution again.
-The last check that the row is still pending,
-not resolved and not halted, the inputs append and the decision append
-run together in one turn of the ledger queue. The allow write reads the
-deadline again before it signs. The expired
-write and the model refusal write do not read the deadline again:
-`approvalWriteBlocked` checks halt, the row and a resolution. A retry that writes `deny`/`expired` looks
-the hold up again in that same turn before it appends. When that lookup returns an expired record, the
-retry appends no inputs row and no decision record. It still marks a
-pending approval row `expired`, and it answers with the bound ref after
-that update; an update that fails fails the call.
-`MemoryLedger` and `FileLedger` have both `lookupResolvedBy` and
-`noteResolution`. On a ledger object of another class the lookup can
-miss a bound expired record, and a second one is written. That happens
-without `lookupResolvedBy` when the two sides use different inputs logs
-or when the approver's ref equals the held ref, and with
-`lookupResolvedBy` but no `noteResolution` (`lookupHoldResolution`). An
-allow bound in between does not stop that expired write. A ledger with
-no `exclusive` method uses one serial queue kept per ledger object for
-those writes (`withResolutionWrite`).
+A decision or inputs line that repeats a member name stops approving. On a
+ledger with a state directory, `approvePending` runs that named-error check and
+the disk binding on every approval path, including `--from-script`, a queued
+command and a direct `approvePending` call. `approvalDiskBinding` reads each
+decision file and each inputs file once. Each of those reads is one
+`fs.promises.readFile`. The lines of the returned text are walked in batches of
+256 KiB of UTF-8, counting the bytes of the text walked, line ends and empty
+lines included, and the walk returns to the event loop between batches. A line
+longer than a batch is still walked in one step. The processor cost of that walk
+still grows with the ledger. A repeated member name anywhere in those files
+throws `ledger-line-repeated-member:<file>:<line>` or
+`inputs-line-repeated-member:<file>:<line>`. `boundOnDisk` and `heldOnDisk` read
+each decision file once and, when a decision names inputs, each inputs file
+once, through `signedHoldsFromDir`, which leaves such a line out. So do
+`loadDecisionRequestHashesFromDir` and `loadSignedForwardedHashesFromDir`, which
+the body no longer calls, and `loadDecisionRefsFromDir` and
+`loadEffectsFromDir`, which read synchronously. A list that rests on these
+readers still answers. The operator door's waiting list leaves a row unbound by
+that left-out line out. `/api/ledger` still lists the approval row and marks it
+unbound. The HTTP approval pre-check and `verax approve` at a prompt await
+`assertApprovalBindingLines` and `boundOnDisk`. With `--from-script` the command
+looks at neither; what applies the approval, the body or the command itself,
+checks the files then. After the binding returns, `approvePending` checks halt,
+the row and a resolution again. The last check that the row is still pending,
+not resolved and not halted, the inputs append and the decision append run
+together in one turn of the ledger queue. The allow write reads the deadline
+again before it signs. The expired write and the model refusal write do not read
+the deadline again: `approvalWriteBlocked` checks halt, the row and a
+resolution. A retry that writes `deny`/`expired` looks the hold up again in that
+same turn before it appends. When that lookup returns an expired record, the
+retry appends no inputs row and no decision record. It still marks a pending
+approval row `expired`, and it answers with the bound ref after that update; an
+update that fails fails the call. `MemoryLedger` and `FileLedger` have both
+`lookupResolvedBy` and `noteResolution`. On a ledger object of another class the
+lookup can miss a bound expired record, and a second one is written. That
+happens without `lookupResolvedBy` when the two sides use different inputs logs
+or when the approver's ref equals the held ref, and with `lookupResolvedBy` but
+no `noteResolution` (`lookupHoldResolution`). An allow bound in between does not
+stop that expired write. A ledger with no `exclusive` method uses one serial
+queue kept per ledger object for those writes (`withResolutionWrite`).
 
 The approval cost was measured on this change as it stood before its
 last round, which reorders the ledger's in-memory updates after a
@@ -2836,6 +3170,13 @@ event-loop test does not measure elapsed time: it asserts that the event
 loop turns between two consecutive batches of one binding walk
 (`tests/approval-event-loop.test.ts`). The 20 ms figure is
 the measured target above, not that assertion.
+
+Before an approval is signed, the decisions and the inputs of every piece of the ledger are
+read, as far as these files are there, for a repeated member name anywhere in them stops it.
+So it takes longer the more decisions there are. On one Windows machine with Node 24 the
+median was 17 ms behind 600 decisions, 98 ms behind 10,000 and 367 ms behind 40,000, and
+other calls waited for up to 67 ms meanwhile. A call that is made again after it was
+approved and ran reads all effects and all inputs: 125 ms behind 10,000 decisions.
 
 Synchronous work still on the approval path: `FileInputsLog.get`,
 `getMatching` and `readIndex` walk the inputs text after `readFile`;
@@ -2874,16 +3215,19 @@ a command that has no `id` member. It writes an `id` the caller gives
 unchanged. The drain gives a new id of
 that form to a queued line that has no `id` member. A present but
 invalid id stops the command with `command-id-invalid`. The decision
-ref of a queued approval is derived from the id. A second application
-is skipped only when the record's signed inputs resolve the same
-pending ref for the same subject and request. Otherwise
-`command-ref-conflict` stops it without a second record.
+ref of a queued approval is derived from the id. A command whose id and ref had
+their answer is not applied again. When the derived ref is already on record, the
+command takes over that record's outcome if its signed inputs resolve the same
+pending ref for the same subject and request; otherwise `command-ref-conflict`
+stops it. In neither case is there a second record.
 
-A queued command that the body does not approve is recorded in
-`approval-commands.applied.jsonl` with its result, and stderr says
+When the body has read a queued command and refuses it, stderr says
 `verax-drain: <ref> <result>`: `hash-mismatch`, `unknown-ref`, `expired`,
 `already-resolved`, `budget-exceeded`, `rule-missing`, `halted` or any other.
-Up to 0.13.1 neither said that the approval was not given.
+The command stands with that result in `approval-commands.applied.jsonl` as
+well, unless that file cannot be written, which stderr says too. A command that
+fails instead goes to `approval-commands.poison.jsonl`, as above. Up to 0.13.1
+nothing said that the approval was not given.
 
 The single read per file covers the disk binding. A command for an
 already resolved ref can return before that check. A queued command whose derived ref already
@@ -2910,8 +3254,9 @@ files in `readModelIncidents`.
 ## Update notice — since 0.14.0
 
 A request can leave only with `VERAX_UPDATE_CHECK=1`. The operator door
-page asks `GET /api/update` once after sign-in. The panel asks once per
-page load in a session that is not the demo. Asks that arrive while a
+page asks `GET /api/update` once after sign-in. The panel asks once each time it
+opens in a session that is not the demo, so whoever signs out and in again on the
+same page asks again. Asks that arrive while a
 check is running share its one registry request. Any caller with access
 to `GET /api/update` on either listener can ask. Each ask sends a
 registry request only when the cache is empty or stale (24 hours after
@@ -2949,9 +3294,12 @@ every non-empty line of `checkpoints.jsonl` gave a checkpoint (on both
 the signed path and `reportLeftOut`) does `audit` receive the combined
 key set in `issuerTrust`; otherwise `audit` receives the record keys
 alone, as before. A non-empty checkpoint line that gave no checkpoint
-stops the wider set without changing `unreadLines` or the CLI exit
-code, while the roles of the checkpoints that were read are still
-checked and named. An object that fails its role and verifies under a
+stops the wider set, while the roles of the checkpoints that were read
+are still checked and named. It does not change `unreadLines` or the CLI
+exit code, unless it repeats a member name: such a line counts in
+`unreadLines`, `verax explain` exits 1, and `audit.explain` and the
+operator contest stop at it (section *Ledger lines with a repeated member
+name*). An object that fails its role and verifies under a
 key of the other role produces `classic-key-role-mismatch` (`id`: the
 record's nonce or `epoch-<n>`), which makes every ref fail and sets
 `trustRoot.issuerMatches` to `false`.
@@ -3334,8 +3682,8 @@ Known gaps:
 
 The tree carries a 2D account-for rail: six golden actions, five
 English questions, and a Contest button that re-runs `explain`. The
-Vite proxy injects `VERAX_DEV_TOKEN` onto `/api` so the token does not
-reach the browser.
+Vite proxy put `VERAX_DEV_TOKEN` onto `/api` then, so that the token did not
+reach the browser; it no longer adds a token to any request.
 
 Known gaps:
 
@@ -3360,7 +3708,8 @@ Known gaps that still apply:
 - the panel has no frame-time gate since the galaxy was removed (16 Sep
   2026); `proxy-perf` times the body and, with no baseline recorded yet,
   prints its numbers without failing (`packages/proxy/perf/README.md`)
-- all witnesses remain self; reconciliation stays conditional
+- without `verax witness`, or a tool whose result comes with a signed receipt,
+  every effect is `self`; reconciliation stays conditional
 
 ## Galaxy (removed)
 
@@ -3402,7 +3751,7 @@ Each line is what the tree carries, then what stays open.
 - S2 — Spend: carries `spend` (cap / payee / daily / currency → always `defer`), authorize-once on retry (`spend-reauth-required`), card CSV reconcile (`matched` / `ghost` / `authorizedUnpaid`); the body does not move money. On 6 September 2026 a live card charge of 10.00 TRY, made by hand on an advertising platform after the rail deferred and an operator approved it, was reconciled against that ledger: one statement row, one spend effect, `matched 1 · ghost 0 · authorizedUnpaid 0 · mismatch 0`. Two limits of that run remain part of the claim, now narrowed only where the tree actually narrowed them. A card date with a time (`DD.MM.YYYY HH:MM` or `YYYY-MM-DD HH:MM`) uses a two-minute window and the report marks that row `datePrecision: "minute"` — but only when the run names the statement's UTC offset (`--tz-offset 180` for Istanbul), because a statement prints local wall-clock time and names no zone. Without that offset the printed time is not trusted: the row stays `datePrecision: "day"` on the three-day card window, as does a date-only row. The 6 September statement was date-only, so that run is still the wide window. When a spend rule carries optional `descriptors` and the statement has no `verax:` ref, a configured stamp must hit or the row is ghost `descriptor-mismatch`; stamps are not guessed. That 6 September row had no descriptors on the policy, so the weak amount/currency/class path still carried it. Still unproven for a statement holding several rows of the same amount, for a payee that carries the reference through, for a timed statement row in production, and for a settled rather than pending row. `spend-not-wired` remains for `pay` and for `spend` when no spend rule is present (policy fixtures replace the hard deny).
 - S3 — Bounds: carries priced-row reconcile refuse (`amount-unknown` when one side is priced and the other is not), host allow-list egress (`egress-blocked` / `egress-host-missing`; `message.send` `to` must contain `@` or the host is missing), a no-network `message.send` outbox stub, rate/daily counters (only `allow` and `defer` increment; unreadable counts fail closed; taken under the admission lock so parallel calls see the updated count), `ledger-disk-low` (HTTP 507 when the deny cannot append, counted as `disk_deny_unrecorded` if that file can be written), `verax halt` (`deny halted`, still signed), and `jti` revoke (401, no decision record). A ledger with no `.dir` (MemoryLedger) leaves halt and disk limits inactive; `createProxy` writes a warning. The suite now also locks halt-before-disk when both fire. Spend approval re-checks `spend.dailyMaxMinor` against today's approved total (`budget-exceeded` keeps the snapshot pending). Carries an admission lock and an in-flight registry: one allow per limit window, one execution per ref, one approval per request, current policy re-evaluated on retry. Measured under a crash between the record and the effect: a body that restarts mid-run finds the durable start mark and answers `outcome-unknown` instead of running an approved call twice (`crash-between-allow-and-effect`). It cannot tell that run from one that crashed before the tool did anything, so an approved call can end up never running.
 - S4 — Tenant: carries a tenant key of SHA-256(`{ iss, sub }` plus `tenant` / `org` when present; not `aud`), memory and inbox under `tenants/<tenantKey>/`, signed `deny tenant-mismatch` (no body) when `memory.get` names another tenant's id and this tenant has no file of its own, a `verax doctor` warning on legacy flat `memory/` (reads do not merge it), and a per-tenant `_ref` namespace so one tenant cannot close another's key. The ledger, the approvals snapshot and the resolution index key on `<tenantKey>:<_ref>`; the brain is answered with the raw `_ref` it sent, so its retry carries the same key back. `verax approve` accepts a raw `_ref` when exactly one pending row ends with `:<_ref>`; two hits list the candidates and exit `ambiguous-ref`. `audit.explain` (the brain tool only) denies another tenant's ref with a signed `tenant-mismatch` row and no record body; the operator `explain()` / panel contest path is unchanged. A missing memory id is still answered `not-found` over its allow row. Another tenant's id writes `deny tenant-mismatch` and is spoken as the `not-found` family (`spokenReason`, one table); the recorded code is never rewritten. The operator `explain()` / panel contest path still shows the full reason. The brain still owns both records and can tell them apart through `audit.explain`. Card reconcile reads descriptors from the newest `policies/<hash>.json` snapshot and names that hash on `report.scope.policyHash`. Two subjects on one issuer were driven over HTTP against one body: the second read the first's id and got a signed `deny tenant-mismatch` with no body. Unproven until two live customers share one body.
-- S5 — Session: carries local PKCE and an operator scope on the audit doors: `GET /api/ledger` and `POST /api/contest/{ref}` hand out every tenant's decisions, the inputs documents that name their principals and the approval snapshots that carry spend arguments, so they now require `verax:audit`, which a brain token does not hold (the development issuer mints one token for both roles and does hold it). Unproven until a production authorization server is pinned in PRM. The panel holds the access token in memory (not `localStorage`, not the bundle) and refuses a code that comes back without the `state` that tab sent. A refresh runs `authorize` again. Vite may still inject `VERAX_DEV_TOKEN` for desktop MCP brains and tests when the request has no Authorization header; that path is not the panel session.
+- S5 — Session: carries local PKCE and an operator scope on the audit doors: `GET /api/ledger` and `POST /api/contest/{ref}` hand out every tenant's decisions, the inputs documents that name their principals and the approval snapshots that carry spend arguments, so they now require `verax:audit`, which a brain token does not hold (the development issuer mints one token for both roles and does hold it). Unproven until a production authorization server is pinned in PRM. The panel holds the access token in memory (not `localStorage`, not the bundle) and refuses a code that comes back without the `state` that tab sent. A refresh runs `authorize` again. Vite adds no token to a request: one that arrives without an Authorization header leaves without it.
 - S6 — Spoken reason: `spokenReason` maps `tenant-mismatch` to `not-found` on the brain-facing string only. `memory.get` and `audit.explain` therefore answer another tenant's id/ref and a missing id/ref with the same `not-found` family; the ledger row stays `deny`/`tenant-mismatch` vs `allow`. Operator `explain()` and `/api/*` are unmasked. A brain that explains the two records it owns can still tell them apart. `/healthz` counts now require `verax:audit` (a brain `verax:read` token is `{ ok: true }` only). The development issuer refuses an unlisted `redirect_uri` and caps `codes` at 100. Unproven until two live customers share one body.
 - S7 — Inputs required: carries optional `policy.requireInputs` on the document root (`version: 1` stays). When it is `true`, a call with no `_inputs` key is a signed `deny inputs-required` (`effectHash: null`, no body). An empty array is a declaration and is not that deny. A broken declaration stays `input-invalid`. `inputs-required` is not masked. `DecisionInputRow` still names `validFromMs` / `validUntilMs`; optional `source` is additive. The panel reads `authorization_servers` from resource metadata before a session; an unreadable document is a visible rail error (last-resort issuer named, no silent redirect). `verax doctor` warns when the panel port is off the issuer redirect allow-list, when the panel last-resort issuer differs from `VERAX_ISSUER`, or when the development token scope lacks `verax:audit`. Doctor only reports. Unproven until brains declare `_inputs` on every production call.
 
@@ -3413,19 +3762,26 @@ Each line is what the tree carries, then what stays open.
 decision profile -04 A.2) `keys/witness-extract.private.pem`, which signs
 each effect row it answers over loopback HTTP; before that one key signed both.
 The body never loads either file (`loadOrCreateSigners` still only has
-record + effect). A reachable witness writes `witnessClass: "same-org"`
-and a `witness-status.jsonl` `signed` row. An unreachable witness leaves
-the class `self` and records `self-fallback` / `unreachable`. That is
+record + effect). An answer that holds the receipt and the attestation, under the
+key the witness announced, gives `witnessClass: "same-org"` and a
+`witness-status.jsonl` `signed` row. An unreachable witness, or an answer without
+them, leaves the class `self` and records `self-fallback` / `unreachable`; an
+answer under another key records `self-fallback` / `witness-key-mismatch`. That is
 not a third-party witness. The same process signs a durable checkpoint
 onto `checkpoints.jsonl`; `explain` then evaluates window-coverage
 instead of listing it as notApplicable. FileLedger also appends each
 decision/effect line to `evidence-copy/` and writes `heartbeat.json`
-(`alive` + last row n). `verax doctor` is the speaker: a stale
+(when, by which process, since when it runs, and the numbers of the last decision
+and the last effect). `verax doctor` is the speaker: a stale
 heartbeat is `heartbeat` / silent; a copy that is short, corrupt or, since
-0.14.0, says something else is `evidence-copy`. Beside a running body doctor reads
-the pieces before the copy and the index and once more after them, and looks again
-for up to two seconds, so a row that is being written is not named (up to 0.13.1 it
-could be, as a source that is shorter than its copy). The panel is a session UI and is not
+0.14.0, says something else is `evidence-copy`. Doctor reads the pieces before the copy
+and the index and once more after them. When it finds a fault while a body holds the lock
+or has changed the files meanwhile, it looks again for up to two seconds. That
+is enough for a row that is being written, which up to 0.13.1 it could name as a source
+that is shorter than its copy, and for a body that starts or stops at that moment. A body
+that stands still for longer between a row and its copy is named. Since 0.14.0 it
+also names a closed piece that has not as many effects as the manifest says, and an index
+that names decisions when the pieces hold none. The panel is a session UI and is not
 watching this.
 A body that ended between a row and its copy leaves the copy short. Since
 0.14.0 the lines that a copy lacks are added when the ledger is opened again, and
@@ -3433,7 +3789,9 @@ stderr says so. Up to 0.13.1 the next rows went behind such a gap, and it stayed
 the first start of 0.14.0 fills it. Lines are added only when nothing that the
 copy says is lost by that: each of its rows stands in the piece's file, in the same
 order. For a closed piece that file must also have at least as many lines as the piece
-was closed with, and the copy must still be there. What stands in the copy and is no row,
+was closed with, and the copy must still be there. One that is as long as its file is not
+read: it was synced before the piece closed. Up to 0.13.1 it was not, and a power cut
+could leave zeros in it, which `verax doctor` names. What stands in the copy and is no row,
 such as a last line that was never finished, goes to `<file>.torn` beside it first. A copy
 that cannot be read does not keep the body from starting, nor does one of a closed piece
 that cannot be completed; stderr names it.
@@ -3448,15 +3806,18 @@ full disk, silenced copy). They are tests, not a live body.
 Remaining gaps, still open:
 
 - `_inputs` is optional unless `policy.requireInputs` is `true`; without that flag a call with no declaration still stores `inputs: []`. The flag is off on the default policy. Production brains have not been required to declare yet.
-- ledger rotation carries pieces and a ref index (`docs/design/ledger-rotation.md`); `/api/ledger` is capped at 5,000 rows, so a reader that wants more pages back with `before`; `inputs.jsonl` rows carry no stamp, so the inputs of a past window are still read from the end of the piece. A multi-body panel stays designed (`docs/design/fleet.md`) and is not implemented
+- ledger rotation carries pieces and a ref index (`docs/design/ledger-rotation.md`); `/api/ledger` gives at most 5,000 decisions a request, with their effects and the held approvals beside them, so a reader that wants more pages back with `before`; `inputs.jsonl` rows carry no stamp, so the inputs of a past window are still read from the end of the piece. A multi-body panel stays designed (`docs/design/fleet.md`) and is not implemented
 - a FileLedger effect is `same-org` only when `verax witness` signed it
-  in another process; without that process the class is `self` and
-  `witness-status.jsonl` records the fallback. MemoryLedger tests and
-  the body effect key remain `self`. This is not a third-party witness.
+  in another process, and `third-party` only when the tool's result came with
+  a receipt for that effect, which is stored as it came: its signature is held
+  to a key when `verax verify` gets `--third-party-key`. Without either the class
+  is `self`, and `witness-status.jsonl` records the fallback; when that note
+  cannot be written, stderr says so. MemoryLedger tests and the body effect key
+  remain `self`. `verax witness` is not a third-party witness.
 - Cedulon's `EffectRow` still cannot hold `resultHash`; the attestation does
 - a brain can still tell a cross-tenant miss from a missing id by explaining the two records it owns (`deny`/`tenant-mismatch` vs `allow`). The spoken answers on those two calls are now the same `not-found` family; that hop is the accepted remaining limit, not a claim that the oracle is closed
 - the development issuer is still not a production authorization server; `NODE_ENV=production` still exits. `/authorize` now refuses a `redirect_uri` outside `VERAX_DEV_REDIRECT_URIS` (default `http://127.0.0.1:5173/` and `http://127.0.0.1:4173/`) with `400 invalid_request`, and the in-memory `codes` map is capped at 100 (expired rows drop first, then the oldest)
-- the panel reads `authorization_servers` from `/.well-known/oauth-protected-resource` before it starts a session. If that document cannot be read, the session does not redirect: the rail shows `resource metadata unreachable` and names the last-resort issuer (`VITE_VERAX_ISSUER`, else `http://127.0.0.1:8790`). Vite proxies `/.well-known`. The desktop launcher (not released) opens `http://localhost:<panelPort>`, names the issuer `http://localhost:<issuerPort>`, and passes that panel origin on the issuer allow-list when it starts the issuer. 0.4.0 does not join a running body (`desktop-body-running:<bodyPort>`). `verax doctor` still names a panel origin that is off the issuer allow-list
+- the development panel reads `authorization_servers` from `/.well-known/oauth-protected-resource` before it starts a session; the panel that the body itself serves signs in with a passkey and reads no such document. When the development panel cannot read it, its session does not redirect: the rail shows `resource metadata unreachable` and names the last-resort issuer (`VITE_VERAX_ISSUER`, else `http://127.0.0.1:8790`). Vite proxies `/.well-known`. The desktop launcher (not released) opens `http://localhost:<panelPort>`, names the issuer `http://localhost:<issuerPort>`, and passes that panel origin on the issuer allow-list when it starts the issuer. 0.4.0 does not join a running body (`desktop-body-running:<bodyPort>`). `verax doctor` still names a panel origin that is off the issuer allow-list
 - a JWT-less fixture principal keeps the raw `_ref` as `claims.ref` so S1 tests stay pinned; production tokens always carry `iss` and are prefixed
 
 ## Downstream MCP on the served path (0.1.3)
