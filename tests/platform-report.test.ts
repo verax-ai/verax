@@ -92,6 +92,39 @@ describe("platform report", () => {
     assert.match(markdown, /the npm packages install cleanly and init \/ serve \/ a tool call \/ verify work/);
   });
 
+  it("says that a job never started only when GitHub cancelled it before it had a machine", () => {
+    const base = {
+      name: "macos (macos-15)",
+      conclusion: "cancelled",
+      html_url: "https://github.com/verax-ai/verax/actions/runs/10/job/9",
+      labels: ["macos-15"],
+      runner_id: 0,
+      steps: [] as unknown[],
+    };
+    const table = (job: Parameters<typeof evidenceFromJob>[1]) =>
+      formatPlatformReport({ sha, date, jobs: [evidenceFromJob("install-e2e", job)] });
+
+    const waiting = table(base);
+    assert.equal(waiting.document.rows[0]?.result, "not started");
+    assert.equal(waiting.document.rows[0]?.conclusion, "cancelled");
+    assert.match(waiting.markdown, /\| not started \| \[run\]/);
+    assert.match(waiting.markdown, /cancelled before it had a machine/);
+
+    const others: Array<[string, Partial<typeof base> | { steps: undefined } | { runner_id: undefined }]> = [
+      ["a job that had begun its steps", { steps: [{ name: "Set up job" }] }],
+      ["a job that had a machine", { runner_id: 41 }],
+      ["a payload without steps", { steps: undefined }],
+      ["a payload without a runner", { runner_id: undefined }],
+      ["a job that failed", { conclusion: "failure" }],
+      ["a job that ran out of time", { conclusion: "timed_out" }],
+    ];
+    for (const [what, change] of others) {
+      const report = table({ ...base, ...change });
+      assert.equal(report.document.rows[0]?.result, "failed", what);
+      assert.doesNotMatch(report.markdown, /not started|before it had a machine/, what);
+    }
+  });
+
   it("refuses a row that has no run URL", () => {
     assert.throws(
       () => formatPlatformReport({ sha, date, jobs: [{ ...jobs[1]!, htmlUrl: "" }] }),
