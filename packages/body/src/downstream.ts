@@ -12,6 +12,7 @@ import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotoc
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema, LATEST_PROTOCOL_VERSION, ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { Principal, ToolCall, ToolResult } from "@verax-ai/proxy";
+import { topCounter } from "./wide.ts";
 
 export type DownstreamToolFn = (
   call: ToolCall,
@@ -108,6 +109,8 @@ const MAX_TOOL_BYTES = 64 * 1024;
  * the list the per-tool bounds are then applied to.
  */
 const MAX_CHILD_MESSAGE_BYTES = 10 * 1024 * 1024;
+/** The names at the top of one message, or of all the messages of a list. MCP has six for a message. */
+const MAX_TOP_NAMES = 1_000;
 const MESSAGE_TOO_LARGE = "downstream-message-too-large";
 /** What a timer holds. Node fires a longer one at once, so no child could attach under it. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -159,6 +162,13 @@ async function asChildCall<T>(left: Set<Connection>, send: () => Promise<T>): Pr
     call.over = true;
     for (const connection of call.open) leaveOpen(left, connection);
   }
+}
+
+let turn: Promise<void> = Promise.resolve();
+/** The next turn of the event loop that no other piece of a child's answer has. */
+function nextTurn(): Promise<void> {
+  turn = turn.then(() => new Promise((done) => void setImmediate(done)));
+  return turn;
 }
 
 function tripOverflow(overflow: Overflow): void {
@@ -874,10 +884,17 @@ function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string |
     // empty line inside either must not restart the count.
     const mediaType = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
     const events = res.ok && mediaType === "text/event-stream";
+    // The client reads what it is given for a GET as events, whatever its media type is.
+    const read = events || init?.method === "GET";
+    const wideTop = res.ok ? topCounter(MAX_TOP_NAMES, read) : () => false;
     let count = 0;
     let lineEmpty = true;
+    let first = true;
     const counted = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
+      async transform(chunk, controller) {
+        // The client goes through all that a piece holds in one go.
+        if (!first) await nextTurn();
+        first = false;
         if (!events) {
           count += chunk.byteLength;
         } else {
@@ -895,7 +912,7 @@ function boundedFetch(overflow: Overflow, left: Set<Connection>): (url: string |
             at = newline + 1;
           }
         }
-        if (count > MAX_CHILD_MESSAGE_BYTES) {
+        if (count > MAX_CHILD_MESSAGE_BYTES || wideTop(chunk)) {
           tripOverflow(overflow);
           controller.error(new Error(MESSAGE_TOO_LARGE));
           return;
