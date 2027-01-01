@@ -1056,7 +1056,8 @@ describe("the real text of the stop question on Windows", { skip: ON_WINDOWS }, 
   ];
   const security = (): { owner: string; accessList: string } =>
     own(
-      `$acl = Get-Acl -Path ${q(`HKCU:\\${key}`)}\n[ordered]@{ owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; accessList = $acl.GetSecurityDescriptorSddlForm('Access') }`,
+      // Not Get-Acl: a PowerShell 7 around the tests can put its own modules in front, and this one then does not load.
+      `$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(${q(key)})\n$acl = $k.GetAccessControl('Owner, Access')\n$k.Close()\n[ordered]@{ owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; accessList = $acl.GetSecurityDescriptorSddlForm('Access') }`,
     );
   const remove = (): void => {
     own<boolean>(`[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree(${q(key)}, $false); $true`);
@@ -2319,8 +2320,10 @@ describe("the real texts of step one on Windows", { skip: ON_WINDOWS }, () => {
 
   it("makes the keys and writes the values as the question reads them", () => {
     clear();
-    const list = `D:P(A;CI;KA;;;${me.sid})`;
-    const part = stopRecordMakeBody({ ...where, owner: me.sid, accessList: list });
+    const asked = `D:P(A;CI;KA;;;${me.sid})`;
+    // Windows writes some accounts by a name of two letters: the built-in administrator is LA.
+    const list = own<string>(`$s = [System.Security.AccessControl.RegistrySecurity]::new()\n$s.SetSecurityDescriptorSddlForm(${q(asked)})\n$s.GetSecurityDescriptorSddlForm('Access')`);
+    const part = stopRecordMakeBody({ ...where, owner: me.sid, accessList: asked });
     const said = realRun(`$sid = ${q(SID)}\n$set = ${q(DATE)}\n${part}`);
     assert.equal(said.status, 0, said.stderr);
     const facts = realFacts({ ...where, account: `verax-none-${randomBytes(4).toString("hex")}` });

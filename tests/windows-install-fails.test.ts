@@ -1150,12 +1150,7 @@ describe("windows install fails", { skip: ON_WINDOWS, concurrency: 1 }, () => {
       assert.equal(healthy.code, 0, healthy.err);
       bodyLogUntouched(on, healthy.run, "healthy");
       assert.equal(healthy.err.includes("This install wrote verax.env"), false, healthy.err);
-      writeFileSync(join(on.root, "elsewhere.log"), "secret\n");
-      try {
-        symlinkSync(join(on.root, "elsewhere.log"), join(on.state, "body.log"));
-      } catch {
-        writeFileSync(join(on.state, "body.log"), "secret\n");
-      }
+      writeFileSync(join(on.state, "body.log"), "secret\n");
       await keepState(on);
       on.stopAt({ script: "account-enable", operation: "enable", how: "before" });
       const failed = await on.run(installOf(on, true));
@@ -1183,6 +1178,29 @@ describe("windows install fails", { skip: ON_WINDOWS, concurrency: 1 }, () => {
       await on.close();
     }
   });
+
+  for (const command of ["uninstall --keep-state", "install --force"] as const) {
+    it(`a link at body.log stops ${command} after the restart, with nothing changed`, () =>
+      withMachine(async (on) => {
+        assert.equal((await on.run(installOf(on))).code, 0);
+        if (command === "install --force") await keepState(on);
+        else {
+          // This run stops the service and does not look into the state.
+          assert.equal((await on.run(KEEP)).code, 3010);
+          on.power.restart();
+        }
+        const elsewhere = join(on.root, "elsewhere");
+        mkdirSync(elsewhere);
+        // A junction needs no right that only some accounts have.
+        symlinkSync(elsewhere, join(on.state, "body.log"), "junction");
+        const was = [on.account.enabled, on.task.there, existsSync(on.codeDir)];
+        const said = await on.run(command === "install --force" ? installOf(on, true) : KEEP);
+        assert.equal(said.code, 78, said.err);
+        assert.equal(said.err.includes(`refusing: ${join(on.state, "body.log")} is a reparse point. Move it, then run the same command`), true, said.err);
+        assert.deepEqual([on.account.enabled, on.task.there, existsSync(on.codeDir)], was);
+        assert.equal(lstatSync(join(on.state, "body.log")).isSymbolicLink(), true);
+      }));
+  }
 
   it("the earlier settings of several forms, and a change of verax.env while the copy is made", { timeout: 180_000 }, () =>
     withMachine(async (on) => {
