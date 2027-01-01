@@ -247,17 +247,17 @@ describe("a setup that the disk stops", () => {
     await jwtVerify(readFileSync(token, "utf8"), createLocalJWKSet(jwks));
   };
 
-  it("leaves what was there before, whichever step fails, or an issuer that is whole", async () => {
-    const parent = mkdtempSync(join(tmpdir(), "verax-init-stops-"));
-    const never = (): boolean => false;
-    try {
-      const before = join(parent, "before");
-      mkdirSync(before);
-      assert.equal((await setup(before, [], never)).code, 0);
-      let refusals = 0;
-      // A first setup, one that takes the place of another, one that puts the token somewhere else, and one that is told
-      // to put it where it writes another file.
-      for (const kind of ["first", "again", "outside", "twice"]) {
+  // A first setup, one that takes the place of another, one that puts the token somewhere else, and one that is told
+  // to put it where it writes another file. That one asks Windows at each step who owns the directory: on a busy computer
+  // it takes minutes, so its odd steps and its even ones have a test each.
+  for (const [kind, from, by] of [["first", 1, 1], ["again", 1, 1], ["outside", 1, 1], ["twice", 1, 2], ["twice", 2, 2]] as const) {
+    it(`leaves what was there before, whichever step fails, or an issuer that is whole: ${kind}, ${by === 1 ? "each step" : from === 1 ? "odd steps" : "even steps"}`, async () => {
+      const parent = mkdtempSync(join(tmpdir(), "verax-init-stops-"));
+      try {
+        const before = join(parent, "before");
+        mkdirSync(before);
+        assert.equal((await setup(before, [], () => false)).code, 0);
+        let refusals = 0;
         const dir = join(parent, kind);
         const anew = (): void => {
           // A scanner can hold a file that was just written.
@@ -267,7 +267,7 @@ describe("a setup that the disk stops", () => {
         };
         anew();
         const was = files(dir);
-        for (let n = 1; ; n += 1) {
+        for (let n: number = from; ; n += by) {
           // A directory that is not there yet: who owns one that is there is asked of the system, and that takes long.
           const token = kind === "outside" ? join(dir, `outside-${n}`, "agent.token") : kind === "twice" ? join(dir, "local-issuer", "jwks.json") : undefined;
           const { code, steps, said } = await setup(dir, kind === "first" ? [] : ["--force"], (at) => at === n, token);
@@ -276,17 +276,19 @@ describe("a setup that the disk stops", () => {
             anew();
           } else {
             // As it was, so the next setup can start from it.
-            assert.deepEqual(files(dir), was, `${kind}: ${steps[n - 1]}: ${said}`);
+            assert.deepEqual(files(dir), was, `${steps[n - 1]}: ${said}`);
             refusals += 1;
           }
           if (steps.length < n) break;
         }
+        // Linux and macOS refuse the last one before it writes a file, so it has few steps there. Root gets further.
+        const least = kind === "twice" && process.platform !== "win32" ? 3 : 30 / by;
+        assert.ok(refusals > least, `${refusals} refusals`);
+      } finally {
+        rmSync(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
-      assert.ok(refusals > 30, `${refusals} refusals`);
-    } finally {
-      rmSync(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
-  });
+    });
+  }
 
   it("puts a link back as the link it was, and reads nothing through it", async (t) => {
     const parent = mkdtempSync(join(tmpdir(), "verax-init-link-"));

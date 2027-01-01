@@ -1,7 +1,16 @@
 /** For tests of a program in this process: every look at a file below one directory can fail, and every change of one. */
-import fs, { cpSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from "node:fs";
+import fs, { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
+
+/** Node keeps the inside of the first `cpSync` and of the first `rmSync({ recursive: true })`. Those two run here once, before anything is put over `fs`. */
+const preparedFrom = mkdtempSync(join(tmpdir(), "verax-file-steps-"));
+const preparedTo = mkdtempSync(join(tmpdir(), "verax-file-steps-"));
+writeFileSync(join(preparedFrom, "a"), "a");
+cpSync(preparedFrom, preparedTo, { recursive: true });
+rmSync(preparedFrom, { recursive: true });
+rmSync(preparedTo, { recursive: true });
 
 /** What a program looks at a file with. */
 const LOOKS = ["lstatSync", "statSync", "existsSync", "openSync", "readFileSync", "readdirSync", "readlinkSync", "realpathSync", "fstatSync", "readSync"] as const;

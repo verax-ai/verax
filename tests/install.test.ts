@@ -46,6 +46,7 @@ import {
   type ExecResult,
   type UserTokenSpawn,
 } from "../packages/body/src/install.ts";
+import { hookedUninstall } from "./install-windows.ts";
 import { linuxAccounts, newLinux, stageRegistryInstall } from "./install-machine.ts";
 import { runInstall } from "./run-install.ts";
 import { serviceState } from "./service-state.ts";
@@ -866,6 +867,16 @@ describe("verax install plan", ALL_OF_THEM, () => {
     assert.equal(plan.code, 78);
     assert.match(plan.message, /Node at C:\\Program Files\\nodejs\\node\.exe can be changed by your user account/);
     assert.match(plan.message, /nodejs\.org installer/);
+  });
+
+  it("keeps a curly quote of a path inside its quoted text, since PowerShell ends a text there too", () => {
+    for (const quote of ["'", "\u2018", "\u2019", "\u201a", "\u201b"]) {
+      const execPath = `C:\\Program Files\\n${quote}ode\\node.exe`;
+      const plan = okPlan("win32", winEnv, { ...winOpts, execPath });
+      const register = JSON.stringify(plan.ops.filter((op) => JSON.stringify(op).includes("New-ScheduledTaskAction")));
+      const wanted = JSON.stringify(`-Execute 'C:\\Program Files\\n${quote}${quote}ode\\node.exe' -Argument`).slice(1, -1);
+      assert.ok(register.includes(wanted), `${quote}: ${register.slice(0, 900)}`);
+    }
   });
 
   it("b installs the running body from the registry and does not copy local trees", () => {
@@ -2966,7 +2977,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-uninst-clean-")));
     const out: string[] = [];
     const err: string[] = [];
-    const code = await runUninstall(["uninstall"], {
+    const code = await hookedUninstall(["uninstall"], {
       platform: "win32",
       env: {
         ...winEnv,
@@ -2991,7 +3002,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
     const out: string[] = [];
     const err: string[] = [];
     try {
-      const code = await runUninstall(["uninstall"], {
+      const code = await hookedUninstall(["uninstall"], {
         platform: "win32",
         env: {
           ...winEnv,
@@ -3036,7 +3047,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
       const data = join(root, "data");
       mkdirSync(join(data, "Verax"), { recursive: true });
       writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.13.1", codeDir: "x", createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
-      const code = await runUninstall(["uninstall"], {
+      const code = await hookedUninstall(["uninstall"], {
         platform: "win32",
         env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
         windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
@@ -3067,7 +3078,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
       const data = join(root, "data");
       mkdirSync(join(data, "Verax", "state"), { recursive: true });
       writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.13.1", codeDir: "x", createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
-      const code = await runUninstall(args, {
+      const code = await hookedUninstall(args, {
         platform: "win32",
         env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
         windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
@@ -3086,7 +3097,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
           return { status: 1, stdout: "", stderr: "" };
         },
         io: ioOf(out, []),
-      });
+      }, "S-1-5-21-1");
       return { code, deleted, out: out.join("") };
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -3106,7 +3117,7 @@ describe("verax uninstall", ALL_OF_THEM, () => {
     const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-uninst-fail-")));
     const out: string[] = [];
     const err: string[] = [];
-    const code = await runUninstall(["uninstall"], {
+    const code = await hookedUninstall(["uninstall"], {
       platform: "win32",
       env: {
         ...winEnv,

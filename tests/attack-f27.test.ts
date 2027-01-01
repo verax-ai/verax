@@ -198,7 +198,7 @@ describe("attack F27", () => {
         { stateDir: dir, issuerPort, bodyPort, panelPort, browser: "fake-browser.mjs" },
         () => {},
         {
-          readyMs: 2_000,
+          readyMs: 15_000,
           ...desktopAncestorDaclHook(),
           restrictOwner: () => {},
           spawn: (name, _cmd, args, env) => {

@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 
 import { linuxSelinuxNodeRefusal, planInstall, runUninstall, systemToolName, verifyServiceAcl, windowsUserCanWrite } from "../packages/body/src/install.ts";
 import type { PlanOp } from "../packages/body/src/install.ts";
+import { hookedUninstall } from "./install-windows.ts";
 import { serviceState } from "./service-state.ts";
 
 const winEnv = {
@@ -285,7 +286,7 @@ describe("attack R8", () => {
       writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.13.1", codeDir: "x", createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
       const winSeen: string[][] = [];
       const winOut: string[] = [];
-      const winCode = await runUninstall(["uninstall"], {
+      const winCode = await hookedUninstall(["uninstall"], {
         platform: "win32",
         env: { ...winEnv, ProgramData: data, ProgramFiles: join(root, "files"), USERPROFILE: join(root, "home") },
         windowsMachineRoots: { programData: data, programFiles: join(root, "files") },
@@ -305,10 +306,10 @@ describe("attack R8", () => {
           stdout: { write: (s: string) => winOut.push(s) },
           stderr: { write: () => undefined },
         },
-      });
+      }, "S-1-5-21-1");
       assert.equal(winCode, 0, winOut.join(""));
       assert.equal(deleted(winSeen, "net", "/delete"), false, winOut.join(""));
-      assert.match(winOut.join(""), /not removing account verax-svc/);
+      assert.match(winOut.join(""), /not removing account verax-svc: live SID S-1-5-21-9 does not match the SID that was asked before S-1-5-21-1/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

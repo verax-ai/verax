@@ -17,8 +17,11 @@ export function serviceState(argv: readonly string[], state: "gone" | "off" | "o
   return null;
 }
 
+/** `sid` and `password`: the account that the task was registered for, and the number of its password. */
+export type Task = { there: boolean; enabled: boolean; runs: boolean; sid?: string; password?: number };
+
 /** The Windows scheduler with the task of the service, which a trigger starts again and again while it is not disabled. */
-export function taskScheduler(task = { there: true, enabled: true, runs: true }) {
+export function taskScheduler(task: Task = { there: true, enabled: true, runs: true }) {
   const asked: string[] = [];
   return {
     task,
@@ -34,7 +37,11 @@ export function taskScheduler(task = { there: true, enabled: true, runs: true })
       if (step === refused) return { status: 1, stdout: "", stderr: `ERROR: ${step} was refused.\n` };
       if (step === "/DISABLE") task.enabled = false;
       if (step === "/End") task.runs = task.enabled;
-      if (step === "/Delete") task.there = false;
+      if (step === "/Delete") {
+        task.there = false;
+        delete task.sid;
+        delete task.password;
+      }
       return ok();
     },
   };

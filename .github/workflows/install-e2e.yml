@@ -260,7 +260,7 @@ jobs:
           # The documented upgrade: uninstall keeping the state, install over it. The record keys stay.
           $recordKey = "$env:ProgramData\Verax\state\keys\record.public.pem"
           $keyBefore = (Get-FileHash -LiteralPath $recordKey).Hash
-          & $env:VERAX_CLI uninstall --keep-state
+          node --experimental-strip-types tests/e2e/uninstall.ts running --keep-state
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::uninstall --keep-state exit $LASTEXITCODE"; exit $LASTEXITCODE }
           & $env:VERAX_CLI install --force --from-tarballs $env:VERAX_TARBALLS --port 8801 --operator-door http://localhost:8788
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::install --force exit $LASTEXITCODE"; exit $LASTEXITCODE }
@@ -412,10 +412,10 @@ jobs:
             Write-Host $_.Exception.ToString()
           }
           exit 0
-      - name: upgrade over a kept state, from this pull request and from 0.13.1
+      - name: upgrade over a kept state, from this pull request, from 0.14.0 and from 0.13.1
         shell: pwsh
         run: |
-          foreach ($from in @('pr', '0.13.1')) {
+          foreach ($from in @('pr', '0.14.0', '0.13.1')) {
             node --experimental-strip-types tests/e2e/service-upgrade.ts $env:VERAX_TARBALLS $from
             if ($LASTEXITCODE -ne 0) { Write-Host "::error::upgrade from $from exit $LASTEXITCODE"; exit $LASTEXITCODE }
           }
@@ -432,7 +432,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           try {
             Write-Host "step: uninstall"
-            & $env:VERAX_CLI uninstall
+            node --experimental-strip-types tests/e2e/uninstall.ts any
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::the removal ended with $LASTEXITCODE"; exit $LASTEXITCODE }
             Write-Host "LASTEXITCODE=$LASTEXITCODE"
             Write-Host "step: remove leftover ProgramData\Verax"
             if (Test-Path "$env:ProgramData\Verax") { Remove-Item -Recurse -Force "$env:ProgramData\Verax" }
@@ -462,6 +463,15 @@ jobs:
             Write-Host "---- end install output ----"
             if ($code -ne 78) { Write-Host "::error::install exit $code, want 78"; exit 1 }
             if ($log -notmatch 'was not created by verax install') { Write-Host "::error::install did not name the pre-created directory"; exit 1 }
+            $svc = $null
+            try { $svc = Get-LocalUser -Name 'verax-svc' -ErrorAction Stop } catch {
+              if ("$($_.Exception.Message)" -notmatch 'not found|cannot find|No mapping') { Write-Host "::error::the account was not read: $($_.Exception.Message)"; exit 1 }
+            }
+            if ($null -ne $svc) { Write-Host "::error::verax-svc is still there"; exit 1 }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+            $k = $base.OpenSubKey('SOFTWARE\Verax\ServiceStopped', $false)
+            if ($null -ne $k) { $k.Close(); $base.Close(); Write-Host "::error::K is still there"; exit 1 }
+            $base.Close()
             Write-Host "ok: install refused the pre-created state dir"
             $global:LASTEXITCODE = 0
             exit 0
@@ -478,7 +488,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           try {
             Write-Host "step: uninstall and clear leftovers"
-            & $env:VERAX_CLI uninstall | Out-Null
+            node --experimental-strip-types tests/e2e/uninstall.ts state-alone
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::the removal ended with $LASTEXITCODE"; exit $LASTEXITCODE }
             if (Test-Path "$env:ProgramData\Verax") { Remove-Item -Recurse -Force "$env:ProgramData\Verax" }
             if (Test-Path "$env:ProgramFiles\Verax") { Remove-Item -Recurse -Force "$env:ProgramFiles\Verax" }
             $pass = -join ((1..20) | ForEach-Object { '{0:x}' -f (Get-Random -Maximum 16) }) + 'Aa1'
@@ -554,7 +565,12 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          & $env:VERAX_CLI uninstall
+          $out = & {
+            node --experimental-strip-types tests/e2e/uninstall.ts any
+          } 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          Write-Host $out
+          if ($code -ne 0) { Write-Host ("::warning::" + (($out -replace "`r", "") -replace "`n", "%0A")) }
           Remove-LocalUser -Name veraxprobe -ErrorAction SilentlyContinue
           net user verax-svc /delete
           Remove-Item -Force -ErrorAction SilentlyContinue "$env:PUBLIC\verax-probe.mjs","$env:PUBLIC\verax-agent.token","$env:PUBLIC\verax-precreate.ps1","$env:PUBLIC\verax-race.ps1","$env:PUBLIC\verax-race.log","$env:PUBLIC\verax-race.stop"
@@ -746,10 +762,11 @@ jobs:
           sudo -E env "PATH=$PATH" /opt/verax-cli/bin/verax install --from-tarballs "$VERAX_TARBALLS" --port 8801
           curl -fsS http://127.0.0.1:8801/healthz >/dev/null
           sudo -E env "PATH=$PATH" /opt/verax-cli/bin/verax uninstall
-      - name: upgrade over a kept state, from this pull request and from 0.13.1
+      - name: upgrade over a kept state, from this pull request, from 0.14.0 and from 0.13.1
         run: |
           set -euo pipefail
           node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" pr
+          node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" 0.14.0
           node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" 0.13.1
       - name: panel of the installed service, and verax panel under a virtual terminal
         run: |
@@ -952,12 +969,13 @@ jobs:
           set -e
           test "$code" = "78"
           printf '%s\n' "$log" | grep -q "was not created by verax install"
-      - name: upgrade over a kept state, from this pull request and from 0.13.1
+      - name: upgrade over a kept state, from this pull request, from 0.14.0 and from 0.13.1
         run: |
           set -euo pipefail
           # The refusal above left the directory it made.
           sudo rm -rf "/Library/Application Support/Verax" /Library/Verax
           node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" pr
+          node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" 0.14.0
           node --experimental-strip-types tests/e2e/service-upgrade.ts "$VERAX_TARBALLS" 0.13.1
       - name: panel of the installed service, and verax panel under a virtual terminal
         run: |

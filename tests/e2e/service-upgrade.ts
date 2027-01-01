@@ -5,7 +5,7 @@
  *
  *   service-upgrade.ts <tarballs> pr       installs this pull request's packages, and
  *                                          kills the first upgrade half way
- *   service-upgrade.ts <tarballs> 0.13.1   installs that release from the registry
+ *   service-upgrade.ts <tarballs> 0.14.0   installs that release from the registry; 0.13.1 as well
  *
  * It removes the service at the end and looks for anything left behind.
  */
@@ -15,6 +15,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+
+import { uninstalled } from "./uninstall.ts";
 
 const [tarballs = "", from = ""] = process.argv.slice(2);
 assert.ok(tarballs !== "" && from !== "", "usage: service-upgrade.ts <tarballs> <pr|version>");
@@ -125,7 +127,7 @@ const kept = ["keys/record.public.pem", "policy.json", "operator-credentials.jso
 const upgrade = ["install", "--force", "--from-tarballs", tarballs];
 
 // An earlier step of the workflow may have left its service running.
-if (existsSync(cli)) veraxOk("uninstall");
+if (existsSync(cli)) uninstalled({ from: from === "pr" ? "running" : "any" });
 
 // The service as it was, with something of each kind in it.
 adminCopy(from === "pr" ? packed : [`@verax-ai/body@${from}`]);
@@ -152,14 +154,17 @@ const tokenBefore = agentToken();
 veraxOk("halt", stateDir);
 veraxOk("resume", stateDir);
 const ofRoot = (): string => ok(["sudo", "find", stateDir, "!", "-user", account]);
-if (!win) assert.equal(/halt-history\.jsonl/.test(ofRoot()), from !== "pr", ofRoot());
+if (!win) assert.equal(/halt-history\.jsonl/.test(ofRoot()), from === "0.13.1", ofRoot());
 
 // The new command first looks, and stops nothing.
 if (from !== "pr") adminCopy(packed);
 const looked = verax("install", "--from-tarballs", tarballs);
 console.log(looked.text);
 assert.equal(looked.status, 78);
-assert.match(looked.text, from === "pr" ? /To reinstall:/ : /To upgrade:/);
+assert.match(
+  looked.text,
+  win && from === "pr" ? /If its install did not end well, or to install it again:/ : from === "pr" ? /To reinstall:/ : /To upgrade:/,
+);
 if (from !== "pr") assert.ok(looked.text.includes(`installed ${from}`));
 assert.doesNotMatch(looked.text, /were not read|refuses|must be/);
 await answers();
@@ -167,7 +172,7 @@ assert.equal(settings(), envBefore);
 
 // An access list on macOS outlives a change of owner and mode: the upgrade has to take it off.
 if (mac) ok(["sudo", "chmod", "+a", "everyone allow add_file,delete_child", join(stateDir, "keys")]);
-veraxOk("uninstall", "--keep-state");
+uninstalled({ from: "running", keep: true, waitToo: from === "pr" });
 assert.ok(hasAccount(), `${account} went away with --keep-state`);
 assert.ok(!existsSync(codeDir));
 if (keptMarker) assert.ok(present(keptMarker), "the kept marker");
@@ -203,12 +208,13 @@ if (from === "pr") {
   const answered = verax(...upgrade);
   assert.equal(answered.status, 78, answered.text);
   assert.match(answered.text, /uninstall --keep-state\r?\n.*install --force/);
-  const cleared = verax("uninstall", "--keep-state");
-  console.log(cleared.text);
-  assert.equal(cleared.status, 0);
+  const cleared = uninstalled({ from: "any", keep: true });
+  const said = `${cleared.last.stdout}${cleared.last.stderr}`;
+  console.log(said);
+  assert.equal(cleared.last.code, 0);
   assert.ok(hasAccount(), `${account} went away after a half install`);
   // Code without its list of files is put aside and named. Nothing in it is anybody's, so it goes, as the message says.
-  const aside = / is kept as (.+?): it has no whole list /.exec(cleared.text)?.[1];
+  const aside = / is kept as (.+?): it has no whole list /.exec(said)?.[1];
   if (aside !== undefined) {
     assert.ok(aside.startsWith(`${codeDir}.`) && dirname(aside) === dirname(codeDir), aside);
     node("require('fs').rmSync(process.argv[1], { recursive: true })", aside);
@@ -222,7 +228,7 @@ await answers();
 assert.ok(settings().startsWith(envBefore), "a line of the settings file changed");
 assert.deepEqual(kept.map(digest), before, kept.join(", "));
 assert.notEqual(agentToken(), tokenBefore);
-assert.notEqual((await call("memory.get", { id: "before" }, tokenBefore)).status, 200, "the old token still works");
+assert.equal((await call("memory.get", { id: "before" }, tokenBefore)).status, 401, "the old token is not refused as one");
 await has("before");
 await put("after");
 await has("after");
@@ -243,7 +249,7 @@ await has("after");
 if (!win) assert.equal(ofRoot(), "", "a file the service does not own");
 veraxOk("verify", stateDir);
 
-veraxOk("uninstall");
+uninstalled({ from: "running" });
 assert.ok(!hasAccount(), `${account} is left behind`);
 // macOS: 0.13.1 does not install where the directory above the state or the code is left.
 for (const left of [codeDir, stateDir, ...(keptMarker ? [keptMarker] : []), ...(mac ? [dirname(stateDir), dirname(codeDir)] : [])]) assert.ok(!present(left), `${left} is left behind`);

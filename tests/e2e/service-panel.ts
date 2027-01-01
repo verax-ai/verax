@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { askPanelIdentity, PANEL_IDENTITY_FILE, PANEL_RECORD_FILE, readPanelRecord } from "../../packages/body/src/panel-identity.ts";
+import { uninstalled } from "./uninstall.ts";
 
 const tarballs = process.argv[2] ?? "";
 assert.ok(tarballs !== "", "usage: service-panel.ts <tarballs>");
@@ -142,7 +143,7 @@ function panelUnderTerminal(): void {
   assert.match(typed.text, /^[0-9]{8}$/m);
 }
 
-if (existsSync(cli)) veraxOk("uninstall");
+if (existsSync(cli)) uninstalled({ from: "any" });
 // Another program at one of the ports would make every answer below mean nothing.
 for (const port of [PANEL, MOVED]) await silent(port);
 
@@ -171,29 +172,29 @@ if (!win) {
   ok([process.execPath, "--experimental-strip-types", join(here, "panel-window.ts")]);
 }
 
-veraxOk("uninstall", "--keep-state");
+uninstalled({ from: "running", keep: true });
 veraxOk("install", "--force", "--from-tarballs", tarballs, "--port", String(PORT), "--no-panel");
 await panelShut();
 
-veraxOk("uninstall", "--keep-state");
+uninstalled({ from: "running", keep: true });
 veraxOk("install", "--force", "--from-tarballs", tarballs, "--port", String(PORT));
 await panelShut();
 
-veraxOk("uninstall", "--keep-state");
+uninstalled({ from: "running", keep: true });
 veraxOk("install", "--force", "--from-tarballs", tarballs, "--port", String(PORT), "--panel-port", String(MOVED));
 await identityHolds(MOVED);
 await silent(PANEL);
 
-veraxOk("uninstall", "--keep-state");
+uninstalled({ from: "running", keep: true });
 veraxOk("install", "--force", "--from-tarballs", tarballs, "--port", String(PORT), "--no-panel");
 await panelShut();
 
 // The removal of a service whose panel is open.
-veraxOk("uninstall", "--keep-state");
+uninstalled({ from: "running", keep: true });
 veraxOk("install", "--force", "--from-tarballs", tarballs, "--port", String(PORT), "--panel-port", String(MOVED));
 await identityHolds(MOVED);
 
-veraxOk("uninstall");
+uninstalled({ from: "running" });
 await panelShut();
 assert.equal(existsSync(codeDir), false, "the code directory after uninstall");
 console.log("ok: panel of the installed service");
