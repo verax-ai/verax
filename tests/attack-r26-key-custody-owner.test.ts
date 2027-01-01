@@ -161,3 +161,21 @@ describe("R26-10 key-custody and a key file this user owns", () => {
     }
   });
 });
+
+describe("the owner of a file whose path has quotes", { skip: process.platform !== "win32" }, () => {
+  it("is read, whichever of the five quotes of PowerShell it is", () => {
+    const home = mkdtempSync(join(tmpdir(), "verax-quote-"));
+    try {
+      const answers = ["plain", "O'Brien", "Emek\u2019in", "\u2018dosya\u2019", "a\u201ab\u201bc"].map((name) => {
+        mkdirSync(join(home, name));
+        const file = join(home, name, "record.private.pem");
+        writeFileSync(file, "x");
+        return windowsFileOwner(file);
+      });
+      assert.deepEqual(answers, answers.map(() => answers[0]));
+      assert.notEqual(answers[0], "unknown");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});

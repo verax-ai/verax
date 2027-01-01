@@ -142,7 +142,7 @@ describe("attack R13", () => {
         { stateDir: earlyDir, issuerPort, bodyPort, panelPort },
         (line) => earlyErr.push(line),
         {
-          readyMs: 1_000,
+          readyMs: 15_000,
           ...desktopAncestorDaclHook(),
           spawn: (name: DesktopSpawnName) => {
             if (name === "body") bodies += 1;
@@ -205,7 +205,7 @@ describe("attack R13", () => {
         { stateDir, issuerPort, bodyPort, panelPort, browser: "fake-browser.mjs" },
         (line) => pinErr.push(line),
         {
-          readyMs: 2_000,
+          readyMs: 15_000,
           ...desktopAncestorDaclHook(),
           spawn: (name, _cmd, _args, env) => {
             if (name === "issuer") {

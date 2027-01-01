@@ -27,3 +27,10 @@ regexes = ['''^sk-sentinel-anchor-pqv0$''', '''^VERAX_JWKS_PIN=ok$''', '''^passk
 [[allowlists]]
 description = "Test signing keys that say so in their file name"
 paths = ['''\.TEST-KEY-NOT-A-SECRET\.pem$''']
+
+[[allowlists]]
+description = "Simulated Windows service account: the password that the tests hand to it, letters and digits in order; only this value, only in these files"
+condition = "AND"
+paths = ['''^tests/(install-windows-machine|windows-install|windows-service-stop|windows-uninstall)\.test\.ts$''']
+regexTarget = "secret"
+regexes = ['''^Abcdefghijkmnopqrstuvwxyz2345678$''']

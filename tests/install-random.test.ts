@@ -11,8 +11,8 @@ import { describe, it } from "node:test";
 
 import { type ExecResult } from "../packages/body/src/install.ts";
 import { removes } from "./file-steps.ts";
-import { machine, standInNode, treeDigest, type Run } from "./install-machine.ts";
-import { windowsMachine } from "./install-windows.ts";
+import { heldLock, machine, standInNode, treeDigest, type Run } from "./install-machine.ts";
+import { installed, uninstalled, windowsMachine, windowsNow } from "./install-windows.ts";
 
 type Machine = Awaited<ReturnType<typeof machine>> | Awaited<ReturnType<typeof windowsMachine>>;
 
@@ -61,7 +61,8 @@ const files = (on: Machine): string[] =>
     .filter((top) => top.isDirectory() && !top.name.startsWith("copy"))
     .flatMap((top) => readdirSync(`${on.root}/${top.name}`, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile() || entry.isSymbolicLink())
-    .map((entry) => slashes(`${entry.parentPath}/${entry.name}`));
+    .map((entry) => slashes(`${entry.parentPath}/${entry.name}`))
+    .filter((at) => !heldLock(at));
 
 const HEX = "0123456789abcdef";
 
@@ -207,7 +208,7 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         on.changes(() => void (counts.change += 1));
         on.looks(() => ((counts.look += 1), false));
         on.wait(150);
-        await on.run(...argv).finally(alone);
+        await (argv[0] === "uninstall" ? uninstalled(on, argv) : installed(on, argv)).finally(alone);
         await back();
         return counts;
       };
@@ -218,7 +219,7 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         const failing: { of: Event["what"]; fails: (kind: Kind, step: string) => boolean }[] = [];
         const done = new Set<Event>();
         /** What a tool can change of the machine. */
-        const machineNow = (): string => JSON.stringify([on.has(), "owner" in on ? on.owner() : "", on.running(), on.registered(), treeDigest(on.root)]);
+        const machineNow = (): string => JSON.stringify([on.has(), "owner" in on ? on.owner() : "", on.running(), on.registered(), treeDigest(on.root), ...("takeOut" in on ? [windowsNow(on)] : [])]);
         const { own, beside } = places(on);
         let then: { back: (boots: boolean) => void | Promise<void>; theirs: Theirs[] } | undefined;
         for (const one of theirs) one.fresh = false;
@@ -278,7 +279,13 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         // Where nothing goes wrong the answer comes, and on a busy machine it can take its time.
         on.wait(events.length === 0 ? 60_000 : 150);
         story.push(`verax ${argv.join(" ")}`);
-        const said = await on.run(...argv).finally(alone);
+        const told = (one: Run): string => `  = ${one.code} ${`${one.out}${one.err}`.trim().replaceAll(on.root, "").replaceAll("\n", "\n    ")}`;
+        const restarting = (first: Run): boolean => {
+          if (then) return false;
+          story.push(told(first), "  restart", `verax ${argv.join(" ")}`);
+          return true;
+        };
+        const said = await (argv[0] === "uninstall" ? uninstalled(on, argv, { restarting }) : installed(on, argv, { restarting })).finally(alone);
         if (then) {
           await then.back(true);
           theirs = then.theirs;
@@ -294,7 +301,7 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         const said = slashes(`${out}${err}`);
         const [inCode, inState] = [`${slashes(on.code)}/`, `${slashes(on.state)}/`];
         const whole = argv[0] === "uninstall" && !argv.includes("--keep-state");
-        const madeHere = argv[0] === "install" && (code !== 0 || down);
+        const madeHere = argv[0] === "install" && (code !== 0 || down) && !(platform === "win32" && said.includes("It is not taken back."));
         /** Left alone and named, for nothing here was of an install. */
         const stays = (at: string): boolean => said.includes(`${slashes(at)} stays: nothing in it says that verax install made it`);
         // An uninstall that keeps nothing takes both directories of Verax, and an install that fails the ones that it made. The code
@@ -319,9 +326,9 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
           file.at = now;
           return true;
         });
-        assert.ok(existsSync(on.code) || !on.running() || (was.running && !was.code), "the service runs, and its code is gone");
+        assert.ok(existsSync(on.code) || !on.running() || (was.running && !was.codeOurs), "the service runs, and its code is gone");
         const theirService = "service" in on && (theirs.some((file) => file.at === slashes(on.service)) || odd.includes(slashes(on.service)));
-        assert.ok(existsSync(on.code) || !on.registered() || theirService || (was.registered && !was.code), "the machine would start the service, and its code is gone");
+        assert.ok(existsSync(on.code) || !on.registered() || theirService || (was.registered && !was.codeOurs), "the machine would start the service, and its code is gone");
         assert.ok(was.ownerless || !ownerless(), "the state is of an account that is gone");
         if (down) return;
         assert.doesNotMatch(said, /TypeError|ReferenceError|undefined|\[object |NaN/);
@@ -333,8 +340,13 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         if (was.all !== null && code === 78) assert.equal(files(on).sort().join("\n"), was.all, "refused, and something changed");
         // But for the directory that an install which was stopped had worked in: that is Verax's own, whatever else is there.
         const rest = (all: string): string => all.split("\n").filter((at) => !was.works.some((work) => at.includes(`/${work}/`))).join("\n");
-        if (was.all !== null && argv[0] === "uninstall" && !was.seen && !was.running) assert.equal(rest(files(on).sort().join("\n")), rest(was.all), "nothing was of Verax, and something went");
-        if (argv[0] === "uninstall" && was.user && !was.seen) assert.ok(on.has().user, "nothing was of Verax, and the account went");
+        // On Windows the entry of the task is of Verax, too, and it is in no file.
+        const entry = platform === "win32" && was.registered;
+        if (was.all !== null && argv[0] === "uninstall" && !was.seen && !was.running && !entry) assert.equal(rest(files(on).sort().join("\n")), rest(was.all), "nothing was of Verax, and something went");
+        if (argv[0] === "uninstall" && was.user && !was.seen) {
+          if (platform === "win32" && whole && code === 0) assert.equal(on.has().user, false, "an account of ours stayed");
+          else assert.ok(on.has().user, "nothing was of Verax, and the account went");
+        }
         if (was.all !== null) assert.doesNotMatch(said, /port-busy/, "the port is Verax's own");
         if (code !== 0) return;
         if (argv[0] === "install") {
@@ -435,18 +447,20 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         if (left) return (moveAway(left, true), last);
         if (/ To upgrade, run verax uninstall --keep-state first| Run verax uninstall --keep-state, which goes on|uninstall --keep-state\r?\n.*install --force/.test(all)) return ["uninstall", "--keep-state"];
         if (/run the same command with --force to keep the records/.test(all)) return [...goal, "--force"];
-        if (/run the same command again|run verax uninstall again/i.test(all)) return last;
+        if (/run the same command again|run verax uninstall again/i.test(all) || /^Run: /m.test(all)) return last;
         return did ? goal : null;
       };
       /** From wherever the machine is to an install that holds. */
       const comeTo = async (last: Run & { down: boolean }, goal: string[]): Promise<void> => {
         let argv = goal;
         let said: Run = last;
-        for (let tries = 0, before = ""; tries < 12; tries += 1) {
+        for (let tries = 0, before = "", same = 0; tries < 12; tries += 1) {
           argv = (tries > 0 || !last.down ? nextOf(said, argv, goal) : null) ?? goal;
           said = await command(argv);
           const again = `${argv.join(" ")}\n${said.out}${said.err}`;
-          if (said.code !== 0 && again === before) break;
+          // "Run the same command again, and if that does not help, ...": the second time the same is said there is still something to do.
+          same = said.code !== 0 && again === before ? same + 1 : 0;
+          if (same === 2) break;
           before = again;
           if (said.code === 0 && argv[0] === "install") return;
           if (said.code === 0) argv = said === last ? argv : [...goal, ...(argv.includes("--keep-state") ? ["--force"] : [])];
@@ -476,7 +490,7 @@ for (const platform of ["linux", "darwin", "win32"] as const) {
         writeFileSync(marker, `${JSON.stringify(old, null, 2)}\n`);
         starts.push({ back: on.copy(), records });
         await starts[0]!.back();
-        await on.ok("uninstall", "--keep-state");
+        await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
         starts.push({ back: on.copy(), records }, { back: bare, records: [] });
         for (const seed of SEEDS) {
           const draw = draws(seed);

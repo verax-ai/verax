@@ -14,7 +14,7 @@ import { operatorRemovalMark } from "@verax-ai/proxy";
 import { keptSettingsRefusal, prepareSettings } from "../packages/body/src/env-upgrade.ts";
 import { runOperator } from "../packages/body/src/operator-cli.ts";
 import { PANEL_IDENTITY_FILE, PANEL_RECORD_FILE, panelIdentityBytes, panelPublicFromPrivate, readPanelRecord } from "../packages/body/src/panel-identity.ts";
-import { type Extra, back, free, stops, typedAgain, windowsInstall } from "./install-windows.ts";
+import { type Extra, back, free, installed, stops, typedAgain, uninstalled, windowsInstall } from "./install-windows.ts";
 import { freePort, V4 } from "./loopback-ports.ts";
 
 function prepDir(): { dir: string; envPath: string; jwks: string } {
@@ -41,6 +41,16 @@ function writeKeptEnv(dir: string, jwks: string, extra: string[] = []): void {
       "",
     ].join("\n"),
   );
+}
+
+/** After a failed install from the enabling on: the two lines, with the restart that the first asks for. */
+async function fromFailed(on: Awaited<ReturnType<typeof windowsInstall>>, install: string[]): Promise<void> {
+  const first = await uninstalled(on, ["uninstall", "--keep-state"]);
+  if (first.code === 3010) on.power.restart();
+  if (first.code === 3010) assert.equal((await uninstalled(on, ["uninstall", "--keep-state"])).code, 0, first.err);
+  else assert.equal(first.code, 0, first.err);
+  const again = await installed(on, install.includes("--force") ? install : [...install, "--force"]);
+  assert.equal(again.code, 0, again.err);
 }
 
 describe("prepareSettings panel flags", () => {
@@ -239,7 +249,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
   it("opens the panel on a new install and writes the two identity files", async () => {
     const on = await windowsInstall();
     try {
-      const said = await on.run(["install", "--port", String(on.port), "--panel-port", String(on.panelPort)]);
+      const said = await installed(on, ["install", "--port", String(on.port), "--panel-port", String(on.panelPort)]);
       assert.equal(said.code, 0, said.err);
       assert.match(said.out, new RegExp(`panel http://localhost:${on.panelPort}`));
       assert.match(said.out, /In a normal window, type verax panel/);
@@ -259,9 +269,11 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const on = await windowsInstall();
     try {
       const busy = new Set([8790]);
-      const said = await on.run(["install", "--port", String(on.port)], {
+      const said = await installed(on, ["install", "--port", String(on.port)], { ...({
         portFree: async (port) => !busy.has(port),
-      });
+      }), second: {
+        portFree: async (port) => !busy.has(port),
+      } });
       assert.equal(said.code, 0, said.err);
       assert.match(said.out, /panel http:\/\/localhost:8791/);
       assert.match(readFileSync(join(on.state, "verax.env"), "utf8"), /VERAX_OPERATOR_PANEL_PORT=8791/);
@@ -272,9 +284,11 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const named = await windowsInstall();
     try {
       const before = existsSync(named.state);
-      const said = await named.run(["install", "--port", String(named.port), "--panel-port", String(named.panelPort)], {
+      const said = await installed(named, ["install", "--port", String(named.port), "--panel-port", String(named.panelPort)], { ...({
         portFree: async (port) => port !== named.panelPort,
-      });
+      }), second: {
+        portFree: async (port) => port !== named.panelPort,
+      } });
       assert.equal(said.code, 78, said.err);
       assert.match(said.err, new RegExp(`port-busy:${named.panelPort}`));
       assert.equal(existsSync(named.state), before);
@@ -289,31 +303,35 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const on = await windowsInstall(seat);
     const install = ["install", "--port", String(on.port), "--panel-port", String(on.panelPort)];
     try {
-      const first = await on.run(install, { healthTimeoutMs: 1_500 });
+      const first = await installed(on, install, { ...({ healthTimeoutMs: 1_500 }), second: { healthTimeoutMs: 1_500 } });
       assert.equal(first.code, 1, first.err);
       assert.match(first.err, new RegExp(`install-panel-timeout:${on.panelPort}\n`));
-      assert.deepEqual([existsSync(join(on.data, "Verax")), existsSync(on.codeDir)], [false, false]);
+      assert.equal(first.err.includes("It is not taken back."), true, first.err);
+      assert.deepEqual([existsSync(join(on.data, "Verax")), existsSync(on.codeDir), on.account.enabled, on.task.runs], [true, true, false, false]);
       seat.answerIdentity = true;
-      const then = await on.run(install);
-      assert.equal(then.code, 0, then.err);
-      const kept = await on.run(["uninstall", "--keep-state"]);
+      await fromFailed(on, install);
+      const kept = await uninstalled(on, ["uninstall", "--keep-state"]);
       assert.equal(kept.code, 0, kept.err);
       seat.answerIdentity = false;
       const settings = readFileSync(join(on.state, "verax.env"), "utf8");
       const other = await freePort(on.port, on.panelPort);
-      const upgrade = await on.run(["install", "--force", "--panel-port", String(other)], { healthTimeoutMs: 1_500 });
+      const upgrade = await installed(on, ["install", "--force", "--panel-port", String(other)], { healthTimeoutMs: 1_500, second: { healthTimeoutMs: 1_500 } });
       assert.equal(upgrade.code, 1, upgrade.err);
       assert.match(upgrade.err, new RegExp(`install-panel-timeout:${other}\n`));
+      assert.equal(upgrade.err.includes("It is not taken back."), true, upgrade.err);
       assert.equal(existsSync(join(on.state, "policy.json")), true);
-      // Taken back with everything else: the port that did not answer is not read by the next install.
-      assert.equal(readFileSync(join(on.state, "verax.env"), "utf8"), settings);
-      // A scanner puts its own copy of a removed file there for a moment. What is of the install stays.
-      const unfinished = (): string[] => readdirSync(on.state).filter((name) => /\.tmp$/i.test(name));
-      for (let tries = 0; tries < 50 && unfinished().length > 0; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
-      assert.deepEqual(unfinished(), []);
-      assert.deepEqual([existsSync(join(on.state, PANEL_IDENTITY_FILE)), existsSync(join(on.tokenDir, PANEL_RECORD_FILE))], [false, false]);
+      // The settings of the failed install stay: the earlier text is in a copy, and the next install uses the file as it stands.
+      assert.notEqual(readFileSync(join(on.state, "verax.env"), "utf8"), settings);
+      assert.equal(upgrade.err.includes("This install wrote verax.env and has not put the earlier settings back."), true, upgrade.err);
+      assert.deepEqual([existsSync(join(on.state, PANEL_IDENTITY_FILE)), existsSync(join(on.tokenDir, PANEL_RECORD_FILE))], [true, true]);
+      assert.deepEqual([on.account.enabled, on.task.runs], [false, false]);
+      assert.equal(upgrade.err.includes("EBUSY: resource busy or locked"), false, upgrade.err);
 
-      // A key that another program holds stays there, and is named.
+      // A failed install does not take the panel identity away. The same hold is put on the install that still removes it.
+      seat.answerIdentity = true;
+      await fromFailed(on, ["install", "--force", "--panel-port", String(other)]);
+      const keptShut = await uninstalled(on, ["uninstall", "--keep-state"]);
+      assert.equal(keptShut.code, 0, keptShut.err);
       const { renameSync: rename, rmSync: remove } = fs;
       const holds = (step: string, at: string): void => {
         if (at.endsWith(PANEL_IDENTITY_FILE)) throw Object.assign(new Error(`EBUSY: resource busy or locked, ${step} '${at}'`), { code: "EBUSY" });
@@ -323,16 +341,16 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         rmSync: (...args: Parameters<typeof remove>) => (holds("unlink", String(args[0])), remove(...args)),
       });
       syncBuiltinESMExports();
-      let held: Awaited<ReturnType<typeof on.run>>;
+      let held: Awaited<ReturnType<typeof installed>>;
       try {
-        held = await on.run(["install", "--force", "--panel-port", String(other)], { healthTimeoutMs: 1_500 });
+        held = await installed(on, ["install", "--force", "--no-panel"]);
       } finally {
         Object.assign(fs, { renameSync: rename, rmSync: remove });
         syncBuiltinESMExports();
       }
       assert.equal(held.code, 1, held.err);
       assert.equal(existsSync(join(on.state, PANEL_IDENTITY_FILE)), true);
-      assert.ok(held.err.includes(`rm exit 1: EBUSY: resource busy or locked, rename '${join(on.state, PANEL_IDENTITY_FILE)}'\n`), held.err);
+      assert.ok(held.err.includes(`verax install stopped: EBUSY: resource busy or locked, unlink '${join(on.state, PANEL_IDENTITY_FILE)}'`), held.err);
     } finally {
       await on.close();
     }
@@ -344,12 +362,17 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     try {
       for (const bad of [3, 2, 1]) {
         const asked: string[] = [];
-        const done = await on.run(install, {
+        const done = await installed(on, install, { ...({
           fails: (command) => {
             asked.push(command);
             return command.includes("signatures") && asked.filter((one) => one.includes("signatures")).length <= bad;
           },
-        });
+        }), second: {
+          fails: (command) => {
+            asked.push(command);
+            return command.includes("signatures") && asked.filter((one) => one.includes("signatures")).length <= bad;
+          },
+        } });
         const audits = asked.filter((one) => one.includes("signatures"));
         assert.equal(done.code, bad === 3 ? 1 : 0, done.err);
         // The same question each time, and the packages are not fetched again for it.
@@ -383,16 +406,20 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     try {
       const names = ["re2js@2.8.7", "@cedulon/cose@0.19.0"];
       const asked: string[] = [];
-      const failed = await on.run(install, {
+      const failed = await installed(on, install, { ...({
         fails: (command) => (asked.push(command), command.includes("signatures") && said(names[audits(asked) - 1] ?? names[1]!)),
-      });
+      }), second: {
+        fails: (command) => (asked.push(command), command.includes("signatures") && said(names[audits(asked) - 1] ?? names[1]!)),
+      } });
       assert.equal(failed.code, 1, failed.err);
       assert.match(failed.err, /npm could not confirm re2js@2\.8\.7; asking again \(2 of 3\)\nnpm could not confirm @cedulon\/cose@0\.19\.0; asking again \(3 of 3\)\n/);
       assert.match(failed.err, /might have tampered/);
       asked.length = 0;
-      const stopped = await on.run(install, {
+      const stopped = await installed(on, install, { ...({
         fails: (command) => (asked.push(command), command.includes("signatures") && { status: null, stdout: "", stderr: "" }),
-      });
+      }), second: {
+        fails: (command) => (asked.push(command), command.includes("signatures") && { status: null, stdout: "", stderr: "" }),
+      } });
       assert.equal(stopped.code, 1, stopped.err);
       assert.equal(audits(asked), 1);
       assert.deepEqual([existsSync(on.codeDir), existsSync(join(on.data, "Verax")), on.account.exists], [false, false, false]);
@@ -406,7 +433,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const install = ["install", "--port", String(on.port), "--no-panel"];
     try {
       const steps: string[] = [];
-      const good = await on.run(install, { fails: (command) => (steps.push(command), false) });
+      const good = await installed(on, install, { ...({ fails: (command) => (steps.push(command), false) }), second: { fails: (command) => (steps.push(command), false) } });
       assert.equal(good.code, 0, good.err);
       const stuck: string[] = [];
       for (const [i, step] of steps.entries()) {
@@ -416,7 +443,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         const audit = step.includes("signatures");
         const fail = () => {
           let n = 0;
-          return on.run(install, { fails: (command) => n++ === i || (audit && command.includes("signatures")), healthTimeoutMs: 1_500 });
+          return installed(on, install, { ...({ fails: (command) => n++ === i || (audit && command.includes("signatures")), healthTimeoutMs: 1_500 }), second: { fails: (command) => n++ === i || (audit && command.includes("signatures")), healthTimeoutMs: 1_500 } });
         };
         let failed = await fail();
         // A scanner's own copy of a file that was just removed can end the install before the step that is meant to fail.
@@ -428,10 +455,16 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         if (failed.code === 0) continue;
         // A scanner's own copy of a file that was just removed can be there at that moment.
         if (/ stays: \S+\.tmp /i.test(failed.err)) rmSync(join(on.data, "Verax"), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-        assert.deepEqual([existsSync(join(on.data, "Verax")), on.account.exists, on.task.there], [false, false, false], `${step}\n${failed.err}`);
-        await free(join(on.data, "Verax"));
-        const again = await typedAgain(on, install);
-        if (again.code !== 0) stuck.push(`${step.slice(0, 200)} -> ${again.err}`);
+        if (failed.err.includes("It is not taken back.")) {
+          assert.equal(failed.code, 1, `${step}\n${failed.err}`);
+          assert.deepEqual([existsSync(on.codeDir), existsSync(on.state), on.account.exists, on.account.enabled], [true, true, true, false], `${step}\n${failed.err}`);
+          await fromFailed(on, install);
+        } else {
+          assert.deepEqual([existsSync(join(on.data, "Verax")), on.account.exists, on.task.there], [false, false, false], `${step}\n${failed.err}`);
+          await free(join(on.data, "Verax"));
+          const again = await installed(on, install, { as: "typedAgain" });
+          if (again.code !== 0) stuck.push(`${step.slice(0, 200)} -> ${again.err}`);
+        }
       }
       assert.deepEqual(stuck, []);
     } finally {
@@ -443,25 +476,29 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const on = await windowsInstall();
     try {
       let saved = false;
-      const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const failed = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (command) => {
           if (!command.includes("Register-ScheduledTask")) return false;
           writeFileSync(join(on.state, "verax.env"), "# mine\n");
           saved = true;
           return true;
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (!command.includes("Register-ScheduledTask")) return false;
+          writeFileSync(join(on.state, "verax.env"), "# mine\n");
+          saved = true;
+          return true;
+        },
+      } });
       on.stop();
       assert.equal(saved, true);
-      assert.notEqual(failed.code, 0);
-      const kept = readdirSync(on.data).filter((name) => name.startsWith("Verax-kept."));
-      assert.equal(kept.length, 1, failed.err);
-      const at = join(on.data, kept[0]!, "verax.env");
-      assert.equal(readFileSync(at, "utf8"), "# mine\n");
-      assert.ok(failed.err.includes(at), failed.err);
-      await free(join(on.data, "Verax"));
-      const again = await typedAgain(on, ["install", "--port", String(on.port), "--no-panel"]);
-      assert.equal(again.code, 0, again.err);
+      assert.equal(failed.code, 1, failed.err);
+      assert.equal(failed.err.includes("It is not taken back."), true, failed.err);
+      assert.equal(readFileSync(join(on.state, "verax.env"), "utf8"), "# mine\n");
+      assert.deepEqual(readdirSync(on.data).filter((name) => name.startsWith("Verax-kept.")), []);
+      await fromFailed(on, ["install", "--port", String(on.port), "--no-panel"]);
+      assert.equal(readFileSync(join(on.state, "verax.env"), "utf8").includes("# mine"), true);
     } finally {
       await on.close();
     }
@@ -482,12 +519,17 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     };
     syncBuiltinESMExports();
     try {
-      const done = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const done = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (command) => {
           if (command.includes("signatures")) writeFileSync(theirs, "");
           return false;
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (command.includes("signatures")) writeFileSync(theirs, "");
+          return false;
+        },
+      } });
       assert.deepEqual([done.code, gone], [0, true], done.err);
       assert.doesNotMatch(readFileSync(join(on.codeDir, "MANIFEST.sha256"), "utf8"), /scanned/);
     } finally {
@@ -512,7 +554,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       let held = false;
       // Put there before the root was closed, and held by the program that put it there, while the root cannot be opened again.
       const theirs = join(on.data, "Verax", "install.json");
-      const refused = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const refused = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (command) => {
           if (!held && command.includes("/setowner")) {
             held = true;
@@ -520,7 +562,15 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
           }
           return command.includes("/reset");
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (!held && command.includes("/setowner")) {
+            held = true;
+            hold(theirs, 60_000);
+          }
+          return command.includes("/reset");
+        },
+      } });
       assert.equal(refused.code, 78, refused.err);
       assert.match(refused.err, /install\.json is not from this install and could not be moved away\. Remove .+Verax before the next install/);
       holders.pop()?.kill();
@@ -528,31 +578,44 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       await free(join(on.data, "Verax"));
       // One that nobody holds gets another name, and is somebody's all the same.
       let put = false;
-      const moved = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const moved = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (command) => {
           if (!put && command.includes("/setowner")) writeFileSync(theirs, "theirs\n");
           put ||= command.includes("/setowner");
           return command.includes("/reset");
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (!put && command.includes("/setowner")) writeFileSync(theirs, "theirs\n");
+          put ||= command.includes("/setowner");
+          return command.includes("/reset");
+        },
+      } });
       const kept = / is kept as (.+?): it is not from this install$/m.exec(moved.err)?.[1] ?? "";
       assert.deepEqual([moved.code, existsSync(theirs), readFileSync(kept, "utf8")], [78, false, "theirs\n"], moved.err);
       rmSync(join(on.data, "Verax"), { recursive: true, force: true, maxRetries: 40, retryDelay: 100 });
       held = false;
-      const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const failed = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (command) => {
           if (!command.includes("signatures")) return false;
           if (!held) hold(join(on.codeDir, "scanned"), 1_500);
           held = true;
           return true;
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (!command.includes("signatures")) return false;
+          if (!held) hold(join(on.codeDir, "scanned"), 1_500);
+          held = true;
+          return true;
+        },
+      } });
       assert.equal(failed.code, 1, failed.err);
       assert.equal(held, true);
       assert.doesNotMatch(failed.err, /rm exit/);
       assert.deepEqual([existsSync(on.codeDir), existsSync(join(on.data, "Verax"))], [false, false]);
       held = false;
-      const good = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const good = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (command) => {
           if (held || !command.includes("signatures")) return false;
           held = true;
@@ -560,7 +623,15 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
           hold(join(on.data, "Verax", temp, "scanned"), 30_000);
           return false;
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (held || !command.includes("signatures")) return false;
+          held = true;
+          const temp = readdirSync(join(on.data, "Verax")).find((name) => name.startsWith("install-tmp-")) ?? "";
+          hold(join(on.data, "Verax", temp, "scanned"), 30_000);
+          return false;
+        },
+      } });
       assert.equal(good.code, 0, good.err);
       assert.match(good.err, /rm exit 1: /);
       assert.equal(existsSync(on.codeDir), true);
@@ -584,32 +655,33 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       assert.doesNotMatch(said, /createdAccount/);
       on.account.exists = true;
       const asked: string[] = [];
-      const again = await on.run(install, { fails: (command) => (asked.push(command), false) });
+      const again = await installed(on, install, { ...({ fails: (command) => (asked.push(command), false) }), second: { fails: (command) => (asked.push(command), false) } });
       assert.equal(again.code, 78, again.err);
-      assert.match(again.err, /refusing: verax-svc already exists, .+ run \S+\\net\.exe user verax-svc \/delete, then the same command/);
+      assert.ok(again.err.includes("\nSet-LocalUser -Name verax-svc -Description 'Verax body service account'\n"), again.err);
       assert.deepEqual(asked.filter((command) => /LocalUser -Name 'verax-svc' -Password|\/delete/.test(command)), []);
       assert.equal(readFileSync(marker, "utf8"), said);
-      const gone = await on.run(["uninstall"]);
-      assert.deepEqual([gone.code, on.account.exists], [0, true], gone.err);
+      const gone = await uninstalled(on, ["uninstall"]);
+      assert.deepEqual([gone.code, on.account.exists], [78, true], gone.err);
+      assert.ok(gone.err.includes("\nSet-LocalUser -Name verax-svc -Description 'Verax body service account'\n"), gone.err);
       // When it was the stopped install's after all, the two lines of the refusal are enough.
       await back(on, early);
       on.account.exists = false;
-      const then = await on.run(install);
+      const then = await installed(on, install);
       assert.equal(then.code, 0, then.err);
       assert.match(readFileSync(marker, "utf8"), new RegExp(`"createdAccount": true[^]+"accountSid": "${on.account.sid}"`));
       // The record outlives an uninstall, and the account it names does not.
       on.stop();
-      const over = await on.run(["uninstall"]);
+      const over = await uninstalled(on, ["uninstall"]);
       assert.deepEqual([over.code, on.account.exists], [0, false], over.err);
       assert.match(readFileSync(marker, "utf8"), /"createdAccount": true/);
       Object.assign(on.account, { exists: true, sid: "S-1-5-21-2" });
       asked.length = 0;
-      const theirs = await on.run(install, { fails: (command) => (asked.push(command), false) });
+      const theirs = await installed(on, install, { ...({ fails: (command) => (asked.push(command), false) }), second: { fails: (command) => (asked.push(command), false) } });
       assert.equal(theirs.code, 78, theirs.err);
-      assert.match(theirs.err, /refusing: verax-svc already exists/);
+      assert.ok(theirs.err.includes("\nSet-LocalUser -Name verax-svc -Description 'Verax body service account'\n"), theirs.err);
       assert.deepEqual(asked.filter((command) => /LocalUser -Name 'verax-svc' -Password|\/delete/.test(command)), []);
       Object.assign(on.account, { exists: false, sid: "S-1-5-21-3" });
-      const anew = await on.run(install);
+      const anew = await installed(on, install);
       assert.equal(anew.code, 0, anew.err);
       // An account that is made again has another number, and the record says that one.
       assert.notEqual(on.account.sid, "S-1-5-21-3");
@@ -629,7 +701,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       // The root is closed after it, or a tool that closes it fails.
       for (const [when, breaks] of [["/setowner", false], ["/setowner", true], ["/inheritance:r", true]] as const) {
         let put = false;
-        const failed = await on.run(install, {
+        const failed = await installed(on, install, { ...({
           fails: (command) => {
             if (put || !command.includes(when)) return false;
             put = true;
@@ -637,17 +709,25 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
             mkdirSync(join(root, "state"));
             return breaks;
           },
-        });
+        }), second: {
+          fails: (command) => {
+            if (put || !command.includes(when)) return false;
+            put = true;
+            writeFileSync(marker, planted);
+            mkdirSync(join(root, "state"));
+            return breaks;
+          },
+        } });
         assert.equal(failed.code, 78, failed.err);
         assert.equal(readFileSync(marker, "utf8"), planted);
         on.account.exists = true;
         const asked: string[] = [];
-        const again = await on.run(install, { fails: (command) => (asked.push(command), false) });
+        const again = await installed(on, install, { ...({ fails: (command) => (asked.push(command), false) }), second: { fails: (command) => (asked.push(command), false) } });
         assert.equal(again.code, 78, `${when} ${breaks}: ${again.err}`);
-        assert.match(again.err, /Verax was not created by verax install/);
-        const forced = await on.run([...install, "--force"], { fails: (command) => (asked.push(command), false) });
+        assert.ok(again.err.includes("\nSet-LocalUser -Name verax-svc -Description 'Verax body service account'\n"), again.err);
+        const forced = await installed(on, [...install, "--force"], { fails: (command) => (asked.push(command), false), second: { fails: (command) => (asked.push(command), false) } });
         assert.equal(forced.code, 78, forced.err);
-        const gone = await on.run(["uninstall"], { fails: (command) => (asked.push(command), false) });
+        const gone = await uninstalled(on, ["uninstall"], { fails: (command) => (asked.push(command), false), second: { fails: (command) => (asked.push(command), false) } });
         assert.equal(on.account.exists, true, gone.err);
         assert.deepEqual(asked.filter((command) => /LocalUser -Name 'verax-svc' -Password|\/setowner|\/grant|user\s+verax-svc\s+\/delete/i.test(command)), []);
         on.account.exists = false;
@@ -656,7 +736,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       }
       // The root cannot be opened again: then the file gets another name, and the next install finds none.
       let put = false;
-      const shut = await on.run(install, {
+      const shut = await installed(on, install, { ...({
         fails: (command) => {
           if (!put && command.includes("/setowner")) {
             put = true;
@@ -665,7 +745,16 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
           }
           return command.includes("/reset");
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (!put && command.includes("/setowner")) {
+            put = true;
+            writeFileSync(marker, planted);
+            writeFileSync(join(root, "notes.txt"), "theirs");
+          }
+          return command.includes("/reset");
+        },
+      } });
       assert.equal(shut.code, 78, shut.err);
       assert.doesNotMatch(shut.err, /could not be removed/);
       const [beside = "", ...others] = readdirSync(root).filter((name) => !name.endsWith(".tmp"));
@@ -673,7 +762,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       assert.deepEqual([others, readFileSync(join(root, beside), "utf8")], [["notes.txt"], planted]);
       assert.ok(shut.err.includes(`${marker} is kept as ${join(root, beside)}: it is not from this install\n`), shut.err);
       on.account.exists = true;
-      const next = await on.run(install);
+      const next = await installed(on, install);
       assert.equal(next.code, 78, next.err);
       assert.match(next.err, /Verax was not created by verax install/);
       on.account.exists = false;
@@ -681,7 +770,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       await free(root);
       // A directory of that name is nobody's record, and nothing in it is touched.
       put = false;
-      const dir = await on.run(install, {
+      const dir = await installed(on, install, { ...({
         fails: (command) => {
           if (!put && command.includes("/setowner")) {
             put = true;
@@ -690,13 +779,22 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
           }
           return command.includes("/reset");
         },
-      });
+      }), second: {
+        fails: (command) => {
+          if (!put && command.includes("/setowner")) {
+            put = true;
+            mkdirSync(marker);
+            writeFileSync(join(marker, "notes.txt"), "theirs");
+          }
+          return command.includes("/reset");
+        },
+      } });
       assert.equal(dir.code, 78, dir.err);
       assert.equal(readFileSync(join(marker, "notes.txt"), "utf8"), "theirs");
-      assert.equal((await on.run(install)).code, 78);
+      assert.equal((await installed(on, install)).code, 78);
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
       await free(root);
-      const good = await on.run(install);
+      const good = await installed(on, install);
       assert.equal(good.code, 0, good.err);
     } finally {
       await on.close();
@@ -708,23 +806,45 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const install = ["install", "--port", String(on.port), "--no-panel"];
     const marker = join(on.data, "Verax", "install.json");
     const there = () => [existsSync(marker), on.task.there, on.account.exists, existsSync(on.codeDir), existsSync(on.state)];
-    const failed = (refused: RegExp) => typedAgain(on, install, { fails: (blob) => blob.includes("Start-ScheduledTask") || refused.test(blob) });
+    const failed = (refused: RegExp) => installed(on, install, { as: "typedAgain", ...({ fails: (blob) => blob.includes("Start-ScheduledTask") || refused.test(blob) }), second: { fails: (blob) => blob.includes("Start-ScheduledTask") || refused.test(blob) } });
     try {
-      const { code, err } = await failed(/user\nverax-svc\n\/delete$/);
-      assert.deepEqual([code, ...there()], [1, false, false, true, false, false], err);
-      assert.match(err, /^account verax-svc stays\. If it is left from this install, delete it before the next one: .*\\net\.exe user verax-svc \/delete$/m);
-      assert.doesNotMatch(err, /verax uninstall/);
-      const next = await typedAgain(on, install);
-      assert.deepEqual([next.code, /run \S+\\net\.exe user verax-svc \/delete, then the same command/.test(next.err)], [78, true], next.err);
+      const asked: string[] = [];
+      const started = await installed(on, install, {
+        as: "typedAgain",
+        fails: (blob) => (asked.push(blob), blob.includes("Start-ScheduledTask") || /user\nverax-svc\n\/delete$/.test(blob)),
+        second: { fails: (blob) => blob.includes("Start-ScheduledTask") || /user\nverax-svc\n\/delete$/.test(blob) },
+      });
+      assert.equal(started.code, 1, started.err);
+      assert.equal(started.err.includes("It is not taken back."), true, started.err);
+      assert.equal(asked.some((blob) => /user\nverax-svc\n\/delete$/.test(blob)), false, asked.join("\n"));
+      assert.deepEqual([existsSync(marker), on.task.there, on.account.exists, existsSync(on.codeDir), existsSync(on.state), on.account.enabled], [true, true, true, true, true, false], started.err);
+      const heldDelete = await uninstalled(on, ["uninstall"], { fails: (blob) => /user\nverax-svc\n\/delete$/.test(blob), second: { fails: (blob) => /user\nverax-svc\n\/delete$/.test(blob) } });
+      assert.equal(on.account.exists, true, heldDelete.err);
+      assert.match(`${heldDelete.out}${heldDelete.err}`, /verax-svc/);
       on.account.exists = false;
+      if (heldDelete.code === 3010) on.power.restart();
+      const gone = await uninstalled(on, ["uninstall"]);
+      if (gone.code === 3010) on.power.restart();
+      assert.equal((await installed(on, install, { as: "typedAgain" })).code, 0);
+      assert.equal((await uninstalled(on, ["uninstall"])).code, 0);
       for (const refused of [/\/DISABLE$/, /\/Delete\n/]) {
-        const { code, err } = await failed(refused);
-        assert.deepEqual([code, ...there()], [1, true, true, true, true, true], err);
-        assert.ok(err.endsWith("the install is not taken back whole: the service could not be, and the files of this install stay. Run verax uninstall --keep-state, which goes on from there\n"), err);
-        const then = await on.run(["uninstall"]);
-        assert.deepEqual([then.code, ...there().slice(1)], [0, false, false, false, false], then.err);
+        const seen: string[] = [];
+        const { code, err } = await installed(on, install, {
+          as: "typedAgain",
+          fails: (blob) => (seen.push(blob), blob.includes("Start-ScheduledTask") || refused.test(blob)),
+          second: { fails: (blob) => blob.includes("Start-ScheduledTask") || refused.test(blob) },
+        });
+        assert.equal(code, 1, err);
+        assert.equal(err.includes("It is not taken back."), true, err);
+        if (refused.source.includes("Delete")) assert.equal(seen.some((blob) => /\/Delete\n/.test(blob)), false, seen.join("\n"));
+        assert.deepEqual(there(), [true, true, true, true, true], err);
+        const then = await uninstalled(on, ["uninstall"], { fails: (blob) => refused.test(blob), second: { fails: (blob) => refused.test(blob) } });
+        if (then.code === 3010) on.power.restart();
+        const after = await uninstalled(on, ["uninstall"]);
+        if (after.code === 3010) on.power.restart();
+        assert.deepEqual([on.task.there, on.account.exists, existsSync(on.codeDir), existsSync(on.state)], [false, false, false, false], `${then.err}${after.err}`);
       }
-      assert.equal((await on.run(install)).code, 0);
+      assert.equal((await installed(on, install)).code, 0);
     } finally {
       await on.close();
     }
@@ -733,14 +853,23 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
   it("a task that was registered though the command for it failed is taken back", async () => {
     const on = await windowsInstall();
     try {
-      const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+      const failed = await installed(on, ["install", "--port", String(on.port), "--no-panel"], { ...({
         fails: (blob) => {
           if (!blob.includes("Register-ScheduledTask")) return false;
           Object.assign(on.task, { there: true, enabled: true, runs: false });
           return true;
         },
-      });
-      assert.deepEqual([failed.code, on.task.there, on.account.exists, existsSync(on.codeDir)], [1, false, false, false], failed.err);
+      }), second: {
+        fails: (blob) => {
+          if (!blob.includes("Register-ScheduledTask")) return false;
+          Object.assign(on.task, { there: true, enabled: true, runs: false });
+          return true;
+        },
+      } });
+      assert.equal(failed.code, 1, failed.err);
+      assert.equal(failed.err.includes("It is not taken back."), true, failed.err);
+      assert.deepEqual([on.task.there, on.task.enabled, on.account.exists, on.account.enabled, existsSync(on.codeDir)], [true, false, true, false, true], failed.err);
+      await fromFailed(on, ["install", "--port", String(on.port), "--no-panel"]);
     } finally {
       await on.close();
     }
@@ -755,25 +884,32 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       // While the packages come, and in the moment before the root is closed to others.
       for (const [when, code] of [["audit", 1], ["/setowner", 78]] as const) {
         let put = false;
-        const failed = await on.run(install, {
+        const failed = await installed(on, install, { ...({
           fails: (command) => {
             if (!command.includes(when)) return false;
             if (!put) writeFileSync(theirs, "theirs");
             put = true;
             return when === "audit";
           },
-        });
+        }), second: {
+          fails: (command) => {
+            if (!command.includes(when)) return false;
+            if (!put) writeFileSync(theirs, "theirs");
+            put = true;
+            return when === "audit";
+          },
+        } });
         assert.equal(failed.code, code, failed.err);
         assert.deepEqual(readdirSync(root).filter((name) => !name.endsWith(".tmp")), ["notes.txt"], when);
         assert.equal(readFileSync(theirs, "utf8"), "theirs");
         assert.match(failed.err, /notes\.txt .+If nothing in it is yours, remove /);
-        const refused = await on.run(install);
+        const refused = await installed(on, install);
         assert.equal(refused.code, 78);
         assert.match(refused.err, /If nothing in it is yours, remove it, then run the same command/);
         rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         await free(root);
       }
-      const good = await on.run(install);
+      const good = await installed(on, install);
       assert.equal(good.code, 0, good.err);
     } finally {
       await on.close();
@@ -784,9 +920,9 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const on = await windowsInstall();
     const look = fs.existsSync;
     try {
-      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      const first = await installed(on, ["install", "--port", String(on.port), "--no-panel"]);
       assert.equal(first.code, 0, first.err);
-      const kept = await on.run(["uninstall", "--keep-state"]);
+      const kept = await uninstalled(on, ["uninstall", "--keep-state"]);
       assert.equal(kept.code, 0, kept.err);
       writeFileSync(join(on.state, "decisions.jsonl"), "a row\n");
       const before = readdirSync(on.state).sort();
@@ -794,12 +930,17 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       let fetched = false;
       Object.assign(fs, { existsSync: (at: string) => !(fetched && at === on.state) && look(at) });
       syncBuiltinESMExports();
-      const upgrade = await on.run(["install", "--force"], {
+      const upgrade = await installed(on, ["install", "--force"], { ...({
         fails: (command) => {
           fetched ||= command.includes("--prefix");
           return command.includes("Start-ScheduledTask");
         },
-      });
+      }), second: {
+        fails: (command) => {
+          fetched ||= command.includes("--prefix");
+          return command.includes("Start-ScheduledTask");
+        },
+      } });
       Object.assign(fs, { existsSync: look });
       syncBuiltinESMExports();
       assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
@@ -817,13 +958,13 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const on = await windowsInstall();
     const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
     try {
-      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      const first = await installed(on, ["install", "--port", String(on.port), "--no-panel"]);
       assert.equal(first.code, 0, first.err);
-      const kept = await on.run(["uninstall", "--keep-state"]);
+      const kept = await uninstalled(on, ["uninstall", "--keep-state"]);
       assert.equal(kept.code, 0, kept.err);
       const marker = join(on.data, "Verax", "install.json");
-      const before = readFileSync(marker, "utf8");
       for (const unread of [false, true]) {
+        const before = readFileSync(marker, "utf8");
         // The plan has read it. From the packages on it cannot be read, or the task does not start.
         let fetched = false;
         for (const name of ["openSync", "readFileSync"] as const) {
@@ -834,16 +975,30 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
           };
         }
         syncBuiltinESMExports();
-        const upgrade = await on.run(["install", "--force"], {
+        const upgrade = await installed(on, ["install", "--force"], {
           fails: (command) => {
             fetched ||= command.includes("--prefix");
             return command.includes("Start-ScheduledTask");
+          },
+          second: {
+            fails: (command) => {
+              fetched ||= command.includes("--prefix");
+              return command.includes("Start-ScheduledTask");
+            },
           },
         });
         Object.assign(fs, real);
         syncBuiltinESMExports();
         assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
-        assert.equal(existsSync(marker) && readFileSync(marker, "utf8"), before, unread ? "unread" : "read");
+        if (upgrade.err.includes("It is not taken back.")) {
+          assert.equal(existsSync(marker), true, unread ? "unread" : "read");
+          if (!unread) assert.equal(JSON.parse(readFileSync(marker, "utf8")).accountSid, on.account.sid);
+          await fromFailed(on, ["install", "--force"]);
+          const keptAgain = await uninstalled(on, ["uninstall", "--keep-state"]);
+          assert.equal(keptAgain.code, 0, keptAgain.err);
+        } else {
+          assert.equal(existsSync(marker) && readFileSync(marker, "utf8"), before, unread ? "unread" : "read");
+        }
       }
     } finally {
       Object.assign(fs, real);
@@ -859,7 +1014,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       for (const before of [false, true]) {
         if (before) {
           // `install.json` stays, and names the account that went with the uninstall.
-          const over = await on.run(["uninstall"]);
+          const over = await uninstalled(on, ["uninstall"]);
           on.stop();
           assert.deepEqual([over.code, on.account.exists], [0, false], over.err);
           assert.match(readFileSync(join(on.data, "Verax", "install.json"), "utf8"), new RegExp(`"accountSid": "${on.account.sid}"`));
@@ -874,7 +1029,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         for (const shot of shots) {
           const { step } = shot;
           await back(on, shot);
-          const again = await on.run(install);
+          const again = await installed(on, install);
           if (again.code === 0) {
             byItself += 1;
             continue;
@@ -885,15 +1040,15 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
             byHand.push(step);
             continue;
           }
-          let gone = await on.run(["uninstall"]);
+          let gone = await uninstalled(on, ["uninstall"]);
           for (let n = 0; n < 5 && gone.err.includes(`${on.codeDir} stays: `); n += 1) {
             // The same copies, in a directory of the code that has nothing else in it.
             const names = existsSync(on.codeDir) ? readdirSync(on.codeDir) : [];
             assert.deepEqual(names.filter((name) => !name.endsWith(".tmp")), [], step);
             await new Promise((resolve) => setTimeout(resolve, 500));
-            gone = await on.run(["uninstall"]);
+            gone = await uninstalled(on, ["uninstall"]);
           }
-          const then = await on.run(install);
+          const then = await installed(on, install);
           if (gone.code !== 0 || then.code !== 0) stuck.push(`${step.slice(0, 200)} -> ${again.err} ${gone.err} ${then.err}`);
         }
         assert.deepEqual(stuck, []);
@@ -902,7 +1057,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         assert.ok(byHand.length <= 3, byHand.join("\n"));
         if (!before) {
           await back(on, { ...shots[0]!, at: "" });
-          const good = await on.run(install);
+          const good = await installed(on, install);
           assert.equal(good.code, 0, good.err);
         }
       }
@@ -916,20 +1071,20 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const policy = join(on.state, "policy.json");
     const marker = join(on.data, "Verax", "install.json");
     try {
-      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      const first = await installed(on, ["install", "--port", String(on.port), "--no-panel"]);
       assert.equal(first.code, 0, first.err);
       const rules = readFileSync(policy, "utf8").replace("{", "{ ");
       writeFileSync(policy, rules);
-      const kept = await on.run(["uninstall", "--keep-state"]);
+      const kept = await uninstalled(on, ["uninstall", "--keep-state"]);
       assert.equal(kept.code, 0, kept.err);
       for (const shot of await stops(on, ["install", "--force"])) {
         const { step } = shot;
         await back(on, shot);
         const whose = (JSON.parse(readFileSync(marker, "utf8")) as { accountSid?: string }).accountSid;
         assert.equal(whose, on.account.sid, step);
-        const down = await on.run(["uninstall", "--keep-state"]);
+        const down = await uninstalled(on, ["uninstall", "--keep-state"]);
         assert.equal(down.code, 0, `${step}: ${down.err}`);
-        const up = await on.run(["install", "--force"]);
+        const up = await installed(on, ["install", "--force"]);
         assert.equal(up.code, 0, `${step}: ${up.err}`);
         assert.equal(readFileSync(policy, "utf8"), rules, step);
       }
@@ -941,17 +1096,17 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
   it("turns the panel off and on, and keeps the service when the pairing step cannot print a code", async () => {
     const on = await windowsInstall();
     try {
-      assert.equal((await on.run(["install", "--port", String(on.port), "--panel-port", String(on.panelPort)])).code, 0);
-      assert.equal((await on.run(["uninstall", "--keep-state"])).code, 0);
+      assert.equal((await installed(on, ["install", "--port", String(on.port), "--panel-port", String(on.panelPort)])).code, 0);
+      assert.equal((await uninstalled(on, ["uninstall", "--keep-state"])).code, 0);
       assert.equal(existsSync(join(on.state, PANEL_IDENTITY_FILE)), true);
-      const shut = await on.run(["install", "--force", "--no-panel"]);
+      const shut = await installed(on, ["install", "--force", "--no-panel"]);
       assert.equal(shut.code, 0, shut.err);
       assert.equal(existsSync(join(on.state, PANEL_IDENTITY_FILE)), false);
-      assert.equal((await on.run(["uninstall", "--keep-state"])).code, 0);
-      const still = await on.run(["install", "--force"], { portFree: async (port) => port !== 8790 });
+      assert.equal((await uninstalled(on, ["uninstall", "--keep-state"])).code, 0);
+      const still = await installed(on, ["install", "--force"], { ...({ portFree: async (port) => port !== 8790 }), second: { portFree: async (port) => port !== 8790 } });
       assert.ok(still.out.endsWith("The panel is shut, as it was. To open it, run uninstall --keep-state and then install --force --panel-port 8791.\n"), still.out);
-      assert.equal((await on.run(["uninstall", "--keep-state"])).code, 0);
-      const again = await on.run(["install", "--force", "--panel-port", String(on.panelPort)]);
+      assert.equal((await uninstalled(on, ["uninstall", "--keep-state"])).code, 0);
+      const again = await installed(on, ["install", "--force", "--panel-port", String(on.panelPort)]);
       assert.equal(again.code, 0, again.err);
       assert.equal(existsSync(join(on.state, PANEL_IDENTITY_FILE)), true);
       assert.match(again.out, /operator enroll --panel --state/);
@@ -965,16 +1120,16 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     const on = await windowsInstall();
     const install = ["install", "--port", String(on.port), "--panel-port", String(on.panelPort)];
     const again = async (extra: Extra) => {
-      const kept = await on.run(["uninstall", "--keep-state"]);
+      const kept = await uninstalled(on, ["uninstall", "--keep-state"]);
       assert.equal(kept.code, 0, kept.err);
-      const said = await on.run(["install", "--force"], extra);
+      const said = await installed(on, ["install", "--force"], { ...(extra), second: extra });
       assert.equal(said.code, 0, said.err);
       assert.equal(existsSync(on.codeDir), true);
       return said;
     };
     const command = `& "$env:ProgramFiles\\verax-cli\\verax.cmd" operator enroll --panel --state '${on.state}'`;
     try {
-      const first = await on.run(install, { terminal: true, enroll: { status: 0, stdout: "12345678\n", stderr: "the earlier pairing code no longer works\n" } });
+      const first = await installed(on, install, { ...({ terminal: true, enroll: { status: 0, stdout: "12345678\n", stderr: "the earlier pairing code no longer works\n" } }), second: { terminal: true, enroll: { status: 0, stdout: "12345678\n", stderr: "the earlier pairing code no longer works\n" } } });
       assert.equal(first.code, 0, first.err);
       assert.ok(first.out.endsWith(`the earlier pairing code no longer works\nYour pairing code for the panel, good for five minutes: 12345678\nFor another code: ${command}\n`), first.out);
       assert.deepEqual(first.asked.map((line) => line.replace(/^\S.*cli\.js /, "")), [`operator list --state ${on.state}`, `operator enroll --panel --state ${on.state}`]);
@@ -1008,7 +1163,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         [["--panel-port", "18790", "--port", "18790"], /which --port has taken/],
         [["--panel-port", "80"], /from 1024 to 65535/],
       ] as const) {
-        const said = await on.run(["install", ...argv]);
+        const said = await installed(on, ["install", ...argv]);
         assert.match(said.err, why);
         assert.deepEqual([said.code, existsSync(on.data)], [78, false]);
       }
@@ -1020,13 +1175,13 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
   it("still offers a panel code when only a door passkey or a removed panel passkey is there", async () => {
     const on = await windowsInstall();
     try {
-      assert.equal((await on.run(["install", "--port", String(on.port), "--panel-port", String(on.panelPort)])).code, 0);
+      assert.equal((await installed(on, ["install", "--port", String(on.port), "--panel-port", String(on.panelPort)])).code, 0);
       writeFileSync(
         join(on.state, "operator-credentials.json"),
         `${JSON.stringify({ credentials: [{ id: "door-1", publicKey: "x", counter: 0, sub: "operator-1" }] })}\n`,
       );
-      assert.equal((await on.run(["uninstall", "--keep-state"])).code, 0);
-      const doorOnly = await on.run(["install", "--force", "--panel-port", String(on.panelPort)]);
+      assert.equal((await uninstalled(on, ["uninstall", "--keep-state"])).code, 0);
+      const doorOnly = await installed(on, ["install", "--force", "--panel-port", String(on.panelPort)]);
       assert.equal(doorOnly.code, 0, doorOnly.err);
       assert.match(doorOnly.out, /operator enroll --panel --state/);
 
@@ -1036,8 +1191,8 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       );
       mkdirSync(join(on.state, "operator-removed"), { recursive: true });
       writeFileSync(join(on.state, "operator-removed", operatorRemovalMark("panel-1")), "panel-1\n");
-      assert.equal((await on.run(["uninstall", "--keep-state"])).code, 0);
-      const removed = await on.run(["install", "--force", "--panel-port", String(on.panelPort)]);
+      assert.equal((await uninstalled(on, ["uninstall", "--keep-state"])).code, 0);
+      const removed = await installed(on, ["install", "--force", "--panel-port", String(on.panelPort)]);
       assert.equal(removed.code, 0, removed.err);
       assert.match(removed.out, /operator enroll --panel --state/);
     } finally {

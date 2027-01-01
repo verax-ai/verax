@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 
 import { type ExecResult } from "../packages/body/src/install.ts";
 import { installed, LINES, machine, standInNode, type Run } from "./install-machine.ts";
-import { windowsMachine } from "./install-windows.ts";
+import { uninstalled, windowsMachine } from "./install-windows.ts";
 
 type Machine = Awaited<ReturnType<typeof machine>> | Awaited<ReturnType<typeof windowsMachine>>;
 
@@ -24,16 +24,21 @@ const TOGETHER = { timeout: 3 * LIMIT.timeout };
 /** What a person types after an install that failed: what it named, the install again, and the two lines that this one may name. */
 async function goOn(on: Machine, failed: Run, args: readonly string[]): Promise<void> {
   const named = / Run verax (uninstall(?: --keep-state)?),/.exec(failed.err)?.[1];
-  if (named) await on.ok(...named.split(" "));
+  if (named) await uninstalled(on, named.split(" "), { as: "ok" });
   for (const [, line = ""] of failed.err.matchAll(/ delete it before the next one: (.+)$/gm)) on.tool(line.split(" "));
   // On Windows a directory of Verax without a record is refused. It names settings that could not be moved, or what a scanner has.
   const stays = / stays: (?:(?:state|[^\s,]+\.tmp)(?:, )?)+ (?:is|are) not from this install\. If nothing in it is yours, remove it before the next install/i;
   if ("takeOut" in on && (stays.test(failed.err) || /\.tmp appeared in /i.test(failed.err))) on.takeOut();
+  if (failed.err.includes("It is not taken back.")) {
+    await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
+    await on.ok("install", ...args.filter((arg) => arg !== "--force"), "--force");
+    return;
+  }
   const again = ["install", ...args.filter((arg) => arg !== "--force"), ...(args.includes("--force") || existsSync(on.state) ? ["--force"] : [])];
   const next = await on.typed(...again);
   if (next.code === 0) return;
   assert.match(next.err, /uninstall --keep-state\r?\n.*install --force/, `after: ${failed.err}\nthen: ${next.err}`);
-  await on.ok("uninstall", "--keep-state");
+  await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
   await on.ok(...again, ...(again.includes("--force") ? [] : ["--force"]));
 }
 
@@ -105,7 +110,7 @@ for (const platform of SYSTEMS) {
   /** A machine between the two commands of an upgrade, with settings, rules and records of its owner. */
   const between = async (node: string) => {
     const on = await complete(node);
-    await on.ok("uninstall", "--keep-state");
+    await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
     return { on, args: ["--port", String(on.port), "--panel-port", String(on.panelPort), "--force"], theirs: [LINES] };
   };
 
@@ -139,8 +144,14 @@ for (const platform of SYSTEMS) {
             nothingLeftToWorkIn(on, done.err);
             const own = first < 0 ? [saved, ...theirs.filter((text) => text !== LINES)] : theirs;
             for (const text of own) assert.ok(kept(on, text), `gone after the install: ${text}`);
-            if (first >= 0 && second < 0 && done.code !== 0) wholeAgain(found, done);
-            if (first >= 0 && settings !== null && done.code !== 0 && !/ were not put back: /.test(done.err)) {
+            if (first >= 0 && second < 0 && done.code !== 0) {
+              if (platform === "win32" && done.err.includes("It is not taken back.")) {
+                assert.equal(done.code, 1, done.err);
+                assert.equal(existsSync(on.code), true, done.err);
+                assert.equal(existsSync(on.state), true, done.err);
+              } else wholeAgain(found, done);
+            }
+            if (first >= 0 && settings !== null && done.code !== 0 && !/ were not put back: /.test(done.err) && !done.err.includes("It is not taken back.")) {
               assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings, done.err);
             }
             if (done.code !== 0) await goOn(on, done, args);
@@ -210,13 +221,13 @@ for (const platform of SYSTEMS) {
         const on = await complete(node);
         try {
           const back = on.copy();
-          await on.ok("uninstall", ...flags);
+          await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
           const clean = on.found();
           await back();
-          await eachLook(on, () => on.run("uninstall", ...flags), async (done) => {
+          await eachLook(on, () => uninstalled(on, ["uninstall", ...flags]), async (done) => {
             nothingFromUnderAService(on);
             assert.ok(!/^verax uninstall stopped: /m.test(done.err) || /^run the same command again: it goes on from there$/m.test(done.err), done.err);
-            if (done.code !== 0) await on.ok("uninstall", ...flags);
+            if (done.code !== 0) await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
             clean(done.err);
             assert.deepEqual([on.running(), on.registered(), on.has().user, on.has().group], [false, false, flags.length > 0, flags.length > 0], done.err);
           });
@@ -231,7 +242,7 @@ for (const platform of SYSTEMS) {
       const theirs = `${on.code}/theirs.json`;
       try {
         writeFileSync(theirs, "theirs\n");
-        await eachLook(on, () => on.run("uninstall", "--keep-state"), async (done) => {
+        await eachLook(on, () => uninstalled(on, ["uninstall", "--keep-state"]), async (done) => {
           assert.notEqual(done.code, 0, done.out);
           assert.deepEqual([existsSync(theirs), on.running()], [true, true], done.err);
         });
@@ -248,6 +259,22 @@ for (const platform of SYSTEMS) {
           const found = on.found();
           try {
             on.wait(150);
+            // On Windows a failure at the wait for health is behind the enabling: there is no way back, and so no look of one.
+            if (platform === "win32" && !answers) {
+              on.before((step) => (step === HEALTH ? REFUSED : null));
+              const done = await on.run("install", ...args);
+              on.before();
+              nothingFromUnderAService(on);
+              nothingLeftToWorkIn(on, done.err);
+              for (const text of theirs) assert.ok(kept(on, text), `gone after the install: ${text}`);
+              assert.equal(done.code, 1, done.err);
+              assert.equal(done.err.includes("It is not taken back."), true, done.err);
+              assert.equal(existsSync(on.code), true, done.err);
+              assert.equal(existsSync(on.state), true, done.err);
+              await goOn(on, done, args);
+              for (const text of theirs) assert.ok(kept(on, text), `gone after what the command named: ${text}`);
+              return;
+            }
             let counted = false;
             const command = (): Promise<Run> => {
               counted = answers;
@@ -263,7 +290,13 @@ for (const platform of SYSTEMS) {
               nothingLeftToWorkIn(on, done.err);
               for (const text of theirs) assert.ok(kept(on, text), `gone after the install: ${text}`);
               // Where the service answers, the look that failed is what ended the install, and its way back has none.
-              if (answers && done.code !== 0) wholeAgain(found, done);
+              if (answers && done.code !== 0) {
+                if (platform === "win32" && done.err.includes("It is not taken back.")) {
+                  assert.equal(done.code, 1, done.err);
+                  assert.equal(existsSync(on.code), true, done.err);
+                  assert.equal(existsSync(on.state), true, done.err);
+                } else wholeAgain(found, done);
+              }
               if (done.code !== 0) await goOn(on, done, args);
               for (const text of theirs) assert.ok(kept(on, text), `gone after what the command named: ${text}`);
             }, { counts: () => counted, ...third });
