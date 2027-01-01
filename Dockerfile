@@ -12,7 +12,7 @@
 # (six left after apt-get upgrade, no fixed version yet); the same body on
 # node:24-alpine with apk upgrade reported none. The packages are pure
 # JavaScript, so nothing is built against glibc.
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 ARG VERAX_VERSION=0.14.1
 RUN apk upgrade --no-cache \
  && npm install -g --no-audit --no-fund "@verax-ai/body@${VERAX_VERSION}" \
