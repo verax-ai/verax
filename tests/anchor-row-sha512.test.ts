@@ -600,7 +600,7 @@ describe("anchor reading, verify policy, report, and pendingAnchors", () => {
         assert.deepEqual(
           withKey.anchors,
           {
-            line: "anchors: 1 receipt(s) from http://127.0.0.1:8765 verify under the key you supplied; the newest anchored checkpoint covers 8 record(s)",
+            line: "anchors: 1 receipt(s) from http://127.0.0.1:8765 verify under the key you supplied; the furthest anchored checkpoint covers 8 record(s)",
             receipts: 1,
             verified: 1,
             checked: true,

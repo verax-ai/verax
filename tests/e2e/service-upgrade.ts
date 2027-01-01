@@ -148,6 +148,12 @@ const before = kept.map(digest);
 const envBefore = settings();
 const tokenBefore = agentToken();
 
+// Up to 0.13.1 what an administrator's command wrote was root's.
+veraxOk("halt", stateDir);
+veraxOk("resume", stateDir);
+const ofRoot = (): string => ok(["sudo", "find", stateDir, "!", "-user", account]);
+if (!win) assert.equal(/halt-history\.jsonl/.test(ofRoot()), from !== "pr", ofRoot());
+
 // The new command first looks, and stops nothing.
 if (from !== "pr") adminCopy(packed);
 const looked = verax("install", "--from-tarballs", tarballs);
@@ -168,15 +174,15 @@ if (keptMarker) assert.ok(present(keptMarker), "the kept marker");
 
 if (!win) {
   // A second name of a file of root's in the kept directory: chown -R would give that file away.
-  const ofRoot = join(dirname(stateDir), "verax-e2e-of-root");
+  const theirs = join(dirname(stateDir), "verax-e2e-of-root");
   const planted = join(stateDir, "keys", "planted");
-  ok(["sudo", "sh", "-c", 'echo root > "$1" && ln "$1" "$2"', "sh", ofRoot, planted]);
+  ok(["sudo", "sh", "-c", 'echo root > "$1" && ln "$1" "$2"', "sh", theirs, planted]);
   const refused = verax(...upgrade);
   assert.equal(refused.status, 78, refused.text);
   assert.ok(refused.text.includes(`${planted} has a second name`), refused.text);
-  assert.equal(node("process.stdout.write(String(require('fs').statSync(process.argv[1]).uid))", ofRoot), "0");
+  assert.equal(node("process.stdout.write(String(require('fs').statSync(process.argv[1]).uid))", theirs), "0");
   assert.ok(!existsSync(codeDir), "a refused install left its code");
-  ok(["sudo", "rm", planted, ofRoot]);
+  ok(["sudo", "rm", planted, theirs]);
 }
 
 if (from === "pr") {
@@ -197,9 +203,18 @@ if (from === "pr") {
   const answered = verax(...upgrade);
   assert.equal(answered.status, 78, answered.text);
   assert.match(answered.text, /uninstall --keep-state\r?\n.*install --force/);
-  veraxOk("uninstall", "--keep-state");
+  const cleared = verax("uninstall", "--keep-state");
+  console.log(cleared.text);
+  assert.equal(cleared.status, 0);
   assert.ok(hasAccount(), `${account} went away after a half install`);
+  // Code without its list of files is put aside and named. Nothing in it is anybody's, so it goes, as the message says.
+  const aside = / is kept as (.+?): it has no whole list /.exec(cleared.text)?.[1];
+  if (aside !== undefined) {
+    assert.ok(aside.startsWith(`${codeDir}.`) && dirname(aside) === dirname(codeDir), aside);
+    node("require('fs').rmSync(process.argv[1], { recursive: true })", aside);
+  }
 }
+// The upgrade gives the service what was root's.
 veraxOk(...upgrade);
 
 // No port and no door were named again: both are the ones it had.
@@ -213,10 +228,23 @@ await put("after");
 await has("after");
 if (mac) assert.doesNotMatch(ok(["sudo", "ls", "-led", join(stateDir, "keys")]), /allow/);
 if (keptMarker) assert.ok(!present(keptMarker), "the kept marker outlived a finished install");
+
+// What an administrator types beside the running service: the service has to be able to read what each command wrote.
+veraxOk("halt", stateDir);
+assert.match((await call("memory.get", { id: "after" })).text, /denied:halted/);
+veraxOk("resume", stateDir);
+await has("after");
+const canary = /^cny_[0-9a-f]+$/m.exec(veraxOk("canary", "add", "--state", stateDir))?.[0];
+assert.ok(canary, "no canary id");
+await has("after");
+veraxOk("taint", "clear", stateDir, "--session", "nobody");
+veraxOk("canary", "remove", "--state", stateDir, canary);
+await has("after");
+if (!win) assert.equal(ofRoot(), "", "a file the service does not own");
 veraxOk("verify", stateDir);
 
 veraxOk("uninstall");
 assert.ok(!hasAccount(), `${account} is left behind`);
-// macOS: 0.13.1 does not install where the directory above the state is left.
-for (const left of [codeDir, stateDir, ...(keptMarker ? [keptMarker] : []), ...(mac ? [dirname(stateDir)] : [])]) assert.ok(!present(left), `${left} is left behind`);
+// macOS: 0.13.1 does not install where the directory above the state or the code is left.
+for (const left of [codeDir, stateDir, ...(keptMarker ? [keptMarker] : []), ...(mac ? [dirname(stateDir), dirname(codeDir)] : [])]) assert.ok(!present(left), `${left} is left behind`);
 console.log(`ok: upgraded from ${from}`);

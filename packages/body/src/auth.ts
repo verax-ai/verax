@@ -67,6 +67,28 @@ export class JwksFileError extends Error {
   }
 }
 
+/** The issuer signed this token, but the claim that names its customer is not text. */
+export class CustomerClaimError extends Error {
+  readonly code: string;
+  constructor(claim: "tenant" | "org") {
+    super(`${claim}-claim-not-text`);
+    this.name = "CustomerClaimError";
+    this.code = this.message;
+  }
+}
+
+/**
+ * Absent, null and "" name no customer. Any other value that is not text cannot
+ * enter the tenant key: left out in silence it would put two customers with one
+ * subject on the same memory and the same inbox.
+ */
+function customerClaim(payload: JWTPayload, claim: "tenant" | "org"): string | undefined {
+  const value = payload[claim];
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value !== "string") throw new CustomerClaimError(claim);
+  return value;
+}
+
 export function createVerifier(
   jwksUrl: string,
   issuer: string,
@@ -102,13 +124,14 @@ export function createVerifier(
     }
     const scopes = new Set<string>();
     if (typeof payload.scope === "string") {
-      for (const part of payload.scope.split(/\s+/)) {
+      for (const part of payload.scope.split(" ")) {
         if (part !== "") scopes.add(part);
       }
     }
     const iss = typeof payload.iss === "string" ? payload.iss : undefined;
-    const tenant = typeof payload.tenant === "string" && payload.tenant !== "" ? payload.tenant : undefined;
-    const org = typeof payload.org === "string" && payload.org !== "" ? payload.org : undefined;
+    const tenant = customerClaim(payload, "tenant");
+    // `org` enters the key only without a tenant, so only then does its kind matter.
+    const org = tenant === undefined || typeof payload.org === "string" ? customerClaim(payload, "org") : undefined;
     return {
       principal: {
         brain: sub,

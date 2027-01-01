@@ -187,6 +187,25 @@ describe("memory integrity at rest (BPM T1-T9, controls C1-C2)", () => {
     });
   });
 
+  // The v2 envelope is public and unkeyed, so an attacker without the signing key can recompute it.
+  const unkeyedHash = (obj: Record<string, unknown>): string =>
+    createHash("sha256")
+      .update(
+        canonical({
+          purpose: "verax.memory.v2",
+          hashSchema: 2,
+          tenantKey: obj.tenantKey,
+          id: obj.id,
+          revision: obj.revision,
+          body: obj.body,
+          source: obj.source,
+          validFromMs: obj.validFromMs,
+          validUntilMs: obj.validUntilMs,
+        }),
+        "utf8",
+      )
+      .digest("hex");
+
   // B/n5 is the last commit written, so no later prevCommitHash covers it: only the signature can.
   it("T1b: content tamper with every unkeyed hash recomputed is refused", async () => {
     await withStore(async (s) => {
@@ -195,23 +214,7 @@ describe("memory integrity at rest (BPM T1-T9, controls C1-C2)", () => {
       const obj = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown> & { body: { fact: string } };
       const oldHash = String(obj.versionHash ?? "");
       obj.body.fact = "attacker-fact";
-      // The v2 envelope is public and unkeyed, so an attacker without the signing key can recompute it.
-      const newHash = createHash("sha256")
-        .update(
-          canonical({
-            purpose: "verax.memory.v2",
-            hashSchema: 2,
-            tenantKey: obj.tenantKey,
-            id: obj.id,
-            revision: obj.revision,
-            body: obj.body,
-            source: obj.source,
-            validFromMs: obj.validFromMs,
-            validUntilMs: obj.validUntilMs,
-          }),
-          "utf8",
-        )
-        .digest("hex");
+      const newHash = unkeyedHash(obj);
       obj.versionHash = newHash;
       writeFileSync(p, JSON.stringify(obj) + "\n");
       landed(p, "attacker-fact");
@@ -296,6 +299,22 @@ describe("memory integrity at rest (BPM T1-T9, controls C1-C2)", () => {
       await s.start();
       refused(await s.get("B", "n1"), [s.fact("A", "n1")], "T6");
       halted(await s.get("A", "n1"), "T6 after halt");
+    });
+  });
+
+  // Nothing signed is touched here: the record is sound in itself, and the commit names another one.
+  it("T1c: content tamper with the record's own hash recomputed is refused", async () => {
+    await withStore(async (s) => {
+      await s.stop();
+      const p = objectWith(s.state, s.fact("A", "n3"));
+      const obj = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown> & { body: { fact: string } };
+      assert.equal(obj.versionHash, unkeyedHash(obj));
+      obj.body.fact = "attacker-fact";
+      obj.versionHash = unkeyedHash(obj);
+      writeFileSync(p, `${JSON.stringify(obj)}\n`);
+      landed(p, "attacker-fact");
+      await s.start();
+      refused(await s.get("A", "n3"), ["attacker-fact"], "T1c");
     });
   });
 

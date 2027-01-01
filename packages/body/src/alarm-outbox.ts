@@ -1,23 +1,8 @@
-import { randomBytes } from "node:crypto";
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fstatSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeSync,
-} from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { ledgerLineVerdict, repeatedMemberDocument } from "@verax-ai/proxy";
+import { appendLine, ledgerLineVerdict, makeDirs, repeatedMemberDocument } from "@verax-ai/proxy";
+import { writeFileAtomic } from "./atomic-write.ts";
 
 export const ALARM_OUTBOX_DIR = "alarm-outbox";
 export const ALARM_HISTORY = "alarm-history.jsonl";
@@ -52,47 +37,6 @@ function outboxPath(stateDir: string, eventId: string): string {
   }
   if (path !== join(dir, leaf)) throw new Error("alarm-outbox-path-escape");
   return path;
-}
-
-function isUnsupportedDirFsync(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === "EPERM" || code === "EISDIR" || code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
-}
-
-function fsyncDir(dir: string): void {
-  try {
-    const fd = openSync(dir, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-/** Temporary file, fsync, rename. A reader sees the old file or the new one. */
-function writeFileDurable(finalPath: string, payload: string): void {
-  const dir = dirname(finalPath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fsyncDir(dir);
-  const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeSync(fd, payload, 0, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, finalPath);
-  try {
-    chmodSync(finalPath, 0o600);
-  } catch {
-    // Windows may refuse chmod; the file is already written.
-  }
-  fsyncDir(dir);
 }
 
 /** Same-name file beside the outbox directory. A folder here blocks the write. */
@@ -146,33 +90,13 @@ export function hasAlarmDelivery(stateDir: string, eventId: string): boolean {
   return deliveredAlarmIds(stateDir).has(eventId);
 }
 
-function appendFileDurable(path: string, line: string): void {
-  const dir = dirname(path);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fd = openSync(path, "a+", 0o600);
-  try {
-    const size = fstatSync(fd).size;
-    if (size > 0) {
-      const last = Buffer.alloc(1);
-      if (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) {
-        writeSync(fd, "\n", null, "utf8");
-      }
-    }
-    writeSync(fd, line, null, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  fsyncDir(dir);
-}
-
 export function writeAlarmOutbox(stateDir: string, envelope: AlarmEnvelope): void {
   const eventId = envelope.payload.eventId;
   if (typeof eventId !== "string" || eventId === "") throw new Error("alarm-event-id-missing");
   if (!isSafeOutboxEventId(eventId)) throw new Error("alarm-event-id-invalid");
   const body = `${JSON.stringify(envelope)}\n`;
-  writeFileDurable(outboxRecordPath(stateDir), body);
-  writeFileDurable(outboxPath(stateDir, eventId), body);
+  writeFileAtomic(outboxRecordPath(stateDir), body);
+  writeFileAtomic(outboxPath(stateDir, eventId), body);
 }
 
 export function listAlarmOutbox(stateDir: string): AlarmEnvelope[] {
@@ -199,7 +123,8 @@ export function markAlarmDelivered(stateDir: string, envelope: AlarmEnvelope, no
     deliveredAtMs: now,
     triggerCode: envelope.payload.triggerCode,
   };
-  appendFileDurable(join(stateDir, ALARM_HISTORY), `${JSON.stringify(line)}\n`);
+  makeDirs(stateDir);
+  appendLine(join(stateDir, ALARM_HISTORY), JSON.stringify(line));
   for (const path of [outboxPath(stateDir, eventId), outboxRecordPath(stateDir)]) {
     try {
       unlinkSync(path);

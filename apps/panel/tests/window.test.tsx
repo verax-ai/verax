@@ -79,6 +79,10 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  // The body writes its ledger under Node, where a Buffer is a Uint8Array. jsdom
+  // puts a class of its own under that name, and the body's check that a record
+  // can be read back would refuse every record here.
+  vi.stubGlobal("Uint8Array", Object.getPrototypeOf(Buffer));
   setLang("tr");
   openAt("records");
   rememberToken("test-session");

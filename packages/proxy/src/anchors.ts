@@ -15,8 +15,9 @@
  * the check for that.
  */
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { appendLine } from "./append-line.ts";
 import type { LedgerCut } from "./ledger-cut.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 
@@ -291,5 +292,6 @@ export function readAnchors(
 }
 
 export function appendAnchor(dir: string, row: AnchorRow): void {
-  appendFileSync(anchorsPath(dir), `${JSON.stringify(row)}\n`, { encoding: "utf8" });
+  // An operator's command writes here too, and the body reads what it wrote.
+  appendLine(anchorsPath(dir), JSON.stringify(row), { exact: true, mode: 0o666 });
 }

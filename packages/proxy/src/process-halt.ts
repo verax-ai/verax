@@ -1,5 +1,8 @@
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+
+import { makeDirs, syncName } from "./append-line.ts";
+import { terminalText } from "./policy.ts";
 
 /**
  * Process-wide halt gate. The on-disk switch is `<stateDir>/halted`. The
@@ -30,12 +33,43 @@ export function haltSwitchPath(stateDir: string): string {
   return join(stateDir, HALT_SWITCH);
 }
 
-export function isHaltedSwitchFile(stateDir: string): boolean {
+/** What stands at the path of the switch: the switch, nothing, something that is no file, or what the disk cannot say. */
+export type SwitchState = "there" | "absent" | "blocked" | "unreadable";
+
+function look(stateDir: string): { at: SwitchState; fault?: string } {
   try {
-    return statSync(haltSwitchPath(stateDir)).isFile();
-  } catch {
-    return false;
+    const found = statSync(haltSwitchPath(stateDir), { throwIfNoEntry: false });
+    return { at: found === undefined ? "absent" : found.isFile() ? "there" : "blocked" };
+  } catch (err) {
+    return { at: "unreadable", fault: (err as NodeJS.ErrnoException).code ?? "UNKNOWN" };
   }
+}
+
+/** One look. Two of them can differ, so who acts on the answer and tells about it keeps the answer. */
+export function switchState(stateDir: string): SwitchState {
+  return look(stateDir).at;
+}
+
+/** Writes the switch. True when this call made it, false when it was there. Throws when it can be neither. */
+export function makeHaltSwitch(stateDir: string): boolean {
+  // Nothing else comes first where the directory is there.
+  if (!existsSync(stateDir)) makeDirs(stateDir);
+  try {
+    writeFileSync(haltSwitchPath(stateDir), "", { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return true;
+  } catch (err) {
+    if (switchState(stateDir) === "there") return false;
+    throw err;
+  }
+}
+
+/**
+ * The names of the switch and of its directory reach the disk. For whoever finds the switch as well: the one who made
+ * it may have failed at one of these steps.
+ */
+export function nameHaltSwitch(stateDir: string): void {
+  syncName(haltSwitchPath(stateDir));
+  makeDirs(stateDir);
 }
 
 export function markProcessHalted(stateDir: string): void {
@@ -50,18 +84,13 @@ export function clearProcessHalted(stateDir: string): void {
   bag().dirs.delete(keyOf(stateDir));
 }
 
-/** If the process flag is set and the switch path is free, write the empty file. A written file owns the halt; the flag is then dropped. */
+/** If the process flag is set and the switch path is free, write the empty file. One that a power cut leaves owns the halt; the flag is then dropped. */
 export function persistHaltedSwitch(stateDir: string): boolean {
-  if (isHaltedSwitchFile(stateDir)) {
-    clearProcessHalted(stateDir);
-    return true;
-  }
-  if (!isProcessHalted(stateDir)) return false;
-  const path = haltSwitchPath(stateDir);
+  if (!isProcessHalted(stateDir)) return switchState(stateDir) === "there";
   try {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    if (existsSync(path)) return false;
-    writeFileSync(path, "", { encoding: "utf8", mode: 0o600 });
+    makeHaltSwitch(stateDir);
+    // `haltBody` writes a line beside it, which does this. Here nothing follows.
+    nameHaltSwitch(stateDir);
     clearProcessHalted(stateDir);
     return true;
   } catch {
@@ -69,7 +98,21 @@ export function persistHaltedSwitch(stateDir: string): boolean {
   }
 }
 
+/** The directories whose switch could not be looked at the last time, so that stderr says it once. */
+const unseen = new Set<string>();
+
+/** A switch that cannot be looked at may be there, and stops the proxy until it can. */
 export function isProxyHalted(stateDir: string): boolean {
-  persistHaltedSwitch(stateDir);
-  return isHaltedSwitchFile(stateDir) || isProcessHalted(stateDir);
+  if (isProcessHalted(stateDir) && !persistHaltedSwitch(stateDir)) return true;
+  const key = keyOf(stateDir);
+  const { at, fault } = look(stateDir);
+  if (at !== "unreadable") {
+    unseen.delete(key);
+    return at === "there";
+  }
+  if (!unseen.has(key)) {
+    process.stderr.write(`verax-proxy: ${terminalText(haltSwitchPath(stateDir))} cannot be looked at (${terminalText(fault ?? "")}): no tool runs until it can\n`);
+  }
+  unseen.add(key);
+  return true;
 }

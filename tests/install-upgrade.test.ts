@@ -1,8 +1,6 @@
 import { strict as assert } from "node:assert";
-import { createHash, createPrivateKey, sign } from "node:crypto";
 import fs, {
   chmodSync,
-  cpSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -20,12 +18,11 @@ import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { describe, it } from "node:test";
 
 import { writeFileAtomic } from "../packages/body/src/atomic-write.ts";
-import { loadConfig } from "../packages/body/src/config.ts";
-import { loadEnvText, runInitLocal } from "../packages/body/src/init-local.ts";
+import { runInitLocal } from "../packages/body/src/init-local.ts";
 import {
   loopbackPortFree,
   planInstall,
@@ -36,13 +33,22 @@ import {
   successText,
   systemToolName,
   type ExecResult,
-  type PlanOp,
-  type UserTokenSpawn,
 } from "../packages/body/src/install.ts";
 import { ipv6LoopbackPortFree } from "../packages/body/src/loopback.ts";
-import { panelIdentityBytes } from "../packages/body/src/panel-identity.ts";
-import { writeAgentTokenFile } from "../packages/body/src/install.ts";
+import { oddDir } from "./file-steps.ts";
+import {
+  getentAnswer,
+  installed,
+  LINES,
+  machine,
+  rootOwnedAncestor,
+  stageRegistryInstall,
+  standInNode,
+  treeDigest,
+  type Run,
+} from "./install-machine.ts";
 import { freePort } from "./loopback-ports.ts";
+import { serviceState, taskScheduler } from "./service-state.ts";
 
 const linuxEnv = {
   SUDO_USER: "runner",
@@ -66,10 +72,6 @@ const winEnv = {
   USERDOMAIN: "DESKTOP",
 };
 
-function rootOwnedAncestor(): { uid: number; mode: number } {
-  return { uid: 0, mode: 0o755 };
-}
-
 const linuxOpts = {
   port: 8801,
   days: 30,
@@ -86,59 +88,6 @@ const darwinOpts = {
   execPath: "/usr/local/bin/node",
   npmCli: "/usr/local/lib/node_modules/npm/bin/npm-cli.js",
 };
-
-function userTokenStandIn(spec: UserTokenSpawn): ExecResult {
-  const wrote = writeAgentTokenFile(spec.tokenDir, spec.tokenPath, spec.token);
-  return wrote.ok ? { status: 0, stdout: "", stderr: "" } : { status: 78, stdout: "", stderr: `${wrote.error}\n` };
-}
-
-function getentAnswer(argv: readonly string[], home: string): ExecResult | null {
-  const tool = argv[0] ?? "";
-  if (tool.endsWith("getent") && argv[1] === "passwd") {
-    if (argv[2] === "verax") return { status: 0, stdout: "verax:x:999:999::/:/usr/sbin/nologin\n", stderr: "" };
-    return { status: 0, stdout: `${argv[2]}:x:1000:1000::${home}:/bin/bash\n`, stderr: "" };
-  }
-  if (tool.endsWith("dscl") && argv.includes("NFSHomeDirectory")) {
-    return { status: 0, stdout: `NFSHomeDirectory: ${home}\n`, stderr: "" };
-  }
-  if (tool.endsWith("id") && (argv[1] === "-u" || argv[1] === "-g")) {
-    const who = argv[2] ?? "";
-    if (who !== "" && who !== "verax" && who !== "_verax") return { status: 0, stdout: "1000\n", stderr: "" };
-  }
-  return null;
-}
-
-function stageRegistryInstall(argv: readonly string[], version: string): void {
-  if (!argv.includes("install") || !argv.includes("--prefix")) return;
-  const codeDir = argv[argv.indexOf("--prefix") + 1];
-  if (!codeDir) return;
-  const pkgDir = join(codeDir, "node_modules", "@verax-ai", "body");
-  mkdirSync(pkgDir, { recursive: true });
-  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@verax-ai/body", version }));
-  writeFileSync(
-    join(codeDir, "package-lock.json"),
-    JSON.stringify({
-      packages: { "node_modules/@verax-ai/body": { resolved: `https://registry.npmjs.org/@verax-ai/body/-/body-${version}.tgz` } },
-    }),
-  );
-}
-
-function codeTreeStat(argv: readonly string[]): ExecResult | null {
-  if (systemToolName(argv[0] ?? "") !== "stat") return null;
-  if (!argv.some((arg) => arg.includes("%a"))) return null;
-  return { status: 0, stdout: `root|755|${argv[argv.length - 1] ?? ""}\n`, stderr: "" };
-}
-
-function standInNode(): string | undefined {
-  return [process.execPath, "/usr/bin/bash", "/bin/bash", "/usr/bin/dash", "/usr/bin/true", "/bin/true"].find((file) => {
-    try {
-      const st = lstatSync(file);
-      return !st.isSymbolicLink() && st.uid === 0 && (st.mode & 0o022) === 0;
-    } catch {
-      return false;
-    }
-  });
-}
 
 /** The port A7 puts on the second line when the kept env has no panel. Bind-check only; no request is sent. */
 async function firstOpenPanelPort(taken: readonly number[] = []): Promise<number> {
@@ -336,15 +285,44 @@ describe("init writes through a rename", () => {
 
 const SOUND = "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
 
-/** Every name under `dir` with its bytes. */
-function treeDigest(dir: string): string {
-  const names = readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
-  const hash = createHash("sha256");
-  for (const name of names) {
-    hash.update(name);
-    if (lstatSync(join(dir, name)).isFile()) hash.update(readFileSync(join(dir, name)));
+/** The next `times` reads of `file` fail, until what this returns is called. */
+function unreadable(file: string, times = Infinity): () => void {
+  const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
+  let left = times;
+  for (const name of ["openSync", "readFileSync"] as const) {
+    const call = real[name] as (...args: unknown[]) => unknown;
+    (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      if (String(args[0]).replaceAll("\\", "/") === file && left-- > 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+      return call(...args);
+    };
   }
-  return hash.digest("hex");
+  syncBuiltinESMExports();
+  return () => {
+    Object.assign(fs, real);
+    syncBuiltinESMExports();
+  };
+}
+
+/** `save` comes right before the first step, once `now()`, that takes one of `paths` away or its name, and `after` right behind it. The answer ends that, and says whether it came. */
+function rightBefore(paths: readonly string[], now: () => boolean, save: () => void, after = (): void => {}): () => boolean {
+  const real = { renameSync: fs.renameSync, unlinkSync: fs.unlinkSync, rmSync: fs.rmSync };
+  let saved = false;
+  for (const name of Object.keys(real) as (keyof typeof real)[]) {
+    (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+      const call = real[name] as (...all: unknown[]) => unknown;
+      if (!now() || saved || !args.some((at) => paths.includes(String(at).replaceAll("\\", "/")))) return call(...args);
+      saved = true;
+      save();
+      call(...args);
+      after();
+    };
+  }
+  syncBuiltinESMExports();
+  return () => {
+    Object.assign(fs, real);
+    syncBuiltinESMExports();
+    return saved;
+  };
 }
 
 /** One Windows machine under a temporary directory, with what an earlier install left there. */
@@ -359,7 +337,10 @@ async function onWindows(
     const veraxRoot = join(data, "Verax");
     const state = join(veraxRoot, "state");
     if (left.code !== false) mkdirSync(join(files, "Verax"), { recursive: true });
-    if (left.file) writeFileSync(join(files, "Verax", left.file), "{}");
+    if (left.file) {
+      writeFileSync(join(files, "Verax", left.file), "{}");
+      writeFileSync(join(files, "Verax", "MANIFEST.sha256"), `${"0".repeat(64)}  package.json\n`);
+    }
     mkdirSync(join(state, "local-issuer"), { recursive: true });
     if (left.version !== undefined) {
       writeFileSync(join(veraxRoot, "install.json"), JSON.stringify({ version: left.version, codeDir: join(files, "Verax"), stateDir: state, source: left.source }));
@@ -417,8 +398,8 @@ async function onWindows(
           stageRegistryInstall([...command], "0.14.0");
           plant();
         }
+        if (command.join("\n").includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
         if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-        if (tool === "net") return { status: 2, stdout: "", stderr: "not found\n" };
         if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
         return { status: 0, stdout: `${SOUND}\n`, stderr: "" };
       },
@@ -606,8 +587,8 @@ describe("installed service read-only check", { skip: process.platform !== "win3
             return { status: 0, stdout: JSON.stringify(out), stderr: "" };
           }
           if (argv.join("\n").includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
+          if (argv.join("\n").includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
           if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-          if (tool === "net") return { status: 2, stdout: "", stderr: "not found\n" };
           if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
           return { status: 0, stdout: "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)\n", stderr: "" };
         },
@@ -622,228 +603,6 @@ describe("installed service read-only check", { skip: process.platform !== "win3
   });
 });
 
-type Run = { code: number; out: string; err: string };
-
-/** Linux or macOS under a temporary root: accounts, the service manager and the health answer are stand-ins, the files are real. */
-async function machine(platform: "linux" | "darwin", node: string, panel = false) {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-machine-")));
-  const live = `${root.replaceAll("\\", "/")}/live`;
-  const home = `${live}/home`;
-  const posixRoot = `${live}/fsroot`;
-  const mac = platform === "darwin";
-  const at = (path: string) => `${posixRoot}${path}`;
-  const parent = at("/Library/Application Support/Verax");
-  const paths = mac
-    ? { state: `${parent}/state`, code: at("/Library/Verax/code"), marker: at("/Library/Verax/install.json"), kept: `${parent}/install-kept.json` }
-    : { state: at("/var/lib/verax"), code: at("/opt/verax"), marker: at("/opt/verax/install.json"), kept: at("/var/lib/verax-install.json") };
-  mkdirSync(home, { recursive: true });
-  if (mac) mkdirSync(at("/Library/Application Support"), { recursive: true });
-  const port = await freePort();
-  const panelPort = panel ? await freePort(port) : 0;
-  let has = { user: false, group: false, uid: "999", gid: "999" };
-  let before: (step: string) => ExecResult | null = () => null;
-  let health: ReturnType<typeof createServer> | undefined;
-  let identity: ReturnType<typeof createServer> | undefined;
-  /** Whose the state directory is, and what root wrote there after it was given away. */
-  let owner: "root" | "service" = "root";
-  const late: string[] = [];
-  let leftBy = "root";
-  const stop = (): void => {
-    health?.close();
-    health?.closeAllConnections();
-    health = undefined;
-    identity?.close();
-    identity?.closeAllConnections();
-    identity = undefined;
-  };
-  const start = (): void => {
-    stop();
-    // The service reads its settings with the product's own reader, from a directory that has to be its own.
-    const env: NodeJS.ProcessEnv = {};
-    const read = loadEnvText(readFileSync(`${paths.state}/verax.env`, "utf8"), env);
-    const loaded = read.ok ? loadConfig(env) : read;
-    assert.ok(loaded.ok, JSON.stringify(loaded));
-    assert.equal(owner, "service", "the service started in a directory of root");
-    health = createServer((_req, res) => {
-      if (before("ask for health")) return void res.writeHead(503).end();
-      const file = `${paths.state}/install-health-nonce`;
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, nonce: existsSync(file) ? readFileSync(file, "utf8").trim() : "" }));
-    });
-    health.listen(port, "127.0.0.1");
-    if (!panel) return;
-    const named = /VERAX_OPERATOR_PANEL_PORT=([0-9]+)/.exec(readFileSync(`${paths.state}/verax.env`, "utf8"));
-    if (!named) return;
-    const listenPort = Number(named[1]);
-    identity = createServer((req, res) => {
-      if (before("ask for panel")) return void res.writeHead(503).end();
-      if (req.url !== "/api/identity") {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk) => chunks.push(chunk as Buffer));
-      req.on("end", () => {
-        const posted = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { nonce: string };
-        const key = createPrivateKey(readFileSync(`${paths.state}/panel-identity.pem`, "utf8"));
-        const origin = `http://localhost:${listenPort}`;
-        const signature = sign(null, panelIdentityBytes({ nonce: posted.nonce, origin }), key).toString("base64url");
-        res.writeHead(200, { "content-type": "application/json", connection: "close" });
-        res.end(JSON.stringify({ signature }));
-      });
-    });
-    identity.listen(listenPort, "127.0.0.1");
-  };
-  const said = (yes: boolean, stdout = ""): ExecResult => (yes ? { status: 0, stdout, stderr: "" } : { status: 1, stdout: "", stderr: "" });
-  const directory = (argv: string[]): ExecResult => {
-    const [, , verb, record = "", field = "", value = ""] = argv;
-    const ofUser = record.startsWith("/Users");
-    if (verb === "-list") return said(true, `root 0\n${(ofUser ? has.user : has.group) ? `_verax ${ofUser ? has.uid : has.gid}\n` : ""}`);
-    if (field === "NFSHomeDirectory" && verb === "-read") return said(true, `NFSHomeDirectory: ${home}\n`);
-    if (verb === "-read") {
-      if (!(ofUser ? has.user : has.group)) return { status: 56, stdout: "", stderr: "<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)\n" };
-      return said(true, `${field}: ${ofUser && field === "UniqueID" ? has.uid : has.gid}\n`);
-    }
-    if (verb === "-delete") has = { ...has, [ofUser ? "user" : "group"]: false };
-    if (verb === "-create" && field === "") has = { ...has, [ofUser ? "user" : "group"]: true };
-    if (field === "UniqueID") has = { ...has, uid: value };
-    if (field === "PrimaryGroupID") has = { ...has, gid: value };
-    return said(true);
-  };
-  const exec = (argv: string[]): ExecResult => {
-    const stopped = before(argv.join(" "));
-    if (stopped) return stopped;
-    const tool = systemToolName(argv[0] ?? "");
-    if (tool === "systemctl" && argv.includes("--now")) (argv.includes("disable") ? stop : start)();
-    if (tool === "launchctl" && argv[1] === "bootstrap") start();
-    if (tool === "launchctl" && argv[1] === "bootout") {
-      if (!health) return { status: 3, stdout: "", stderr: "Boot-out failed: 3: No such process\n" };
-      stop();
-    }
-    if (tool === "launchctl" && argv[1] === "print") return said(health !== undefined, "state = running\n");
-    if (tool === "chown" && argv.includes("-R") && argv.at(-1) === paths.state) owner = "service";
-    if (tool === "dscl") return directory(argv);
-    if (tool === "getent" && argv[1] === "passwd" && argv[2] === "verax") {
-      return has.user ? said(true, `verax:x:${has.uid}:${has.gid}::/:/usr/sbin/nologin\n`) : { status: 2, stdout: "", stderr: "" };
-    }
-    const who = getentAnswer(argv, home);
-    if (who) return who;
-    if (tool === "id") {
-      if (!has.user) return { status: 1, stdout: "", stderr: `id: ${argv.at(-1)}: no such user\n` };
-      return said(true, argv.includes("-u") ? `${has.uid}\n` : argv.includes("-g") ? `${has.gid}\n` : `uid=${has.uid}(verax) gid=${has.gid}(verax)\n`);
-    }
-    if (tool === "useradd" && has.user) return { status: 9, stdout: "", stderr: "useradd: user 'verax' already exists\n" };
-    if (tool === "useradd") has = { ...has, user: true, group: true };
-    if (tool === "userdel") has = { ...has, user: false };
-    if (tool === "groupdel") has = { ...has, group: false };
-    if (tool === "getent" && argv[1] === "group") return has.group ? said(true, `verax:x:${has.gid}:\n`) : { status: 2, stdout: "", stderr: "" };
-    const held = codeTreeStat(argv);
-    if (held) return held;
-    if (tool === "stat") return said(true, argv.at(-1) === paths.state ? `${leftBy}\n` : "root\n");
-    stageRegistryInstall(argv, "0.14.0");
-    return said(true);
-  };
-  const hooks = {
-    platform,
-    env: { SUDO_USER: "runner", SUDO_UID: "1000", SUDO_GID: "1000", VERAX_INVOKING_HOME: home },
-    elevated: () => true,
-    spawnUserToken: (spec: UserTokenSpawn) => before("place the token") ?? userTokenStandIn(spec),
-    codeProbe: () => false,
-    layout: { execPath: node, bodyVersion: "0.14.0", npmCli: node },
-    posixRoot,
-    ancestorStat: rootOwnedAncestor,
-    moduleDirExists: existsSync,
-    // Only root can take a directory. The order is checked here, the step itself in install-e2e.
-    takeState: (step: Extract<PlanOp, { op: "take-state" }>) => {
-      const stopped = before(`take ${step.path}`);
-      if (!stopped && step.path === paths.state) owner = "root";
-      return stopped ? "refusing: stopped" : null;
-    },
-    exec,
-  };
-  let patience = 0;
-  const run = async (...argv: string[]): Promise<Run> => {
-    const out: string[] = [];
-    const err: string[] = [];
-    const io = { stdout: { write: (s: string) => out.push(s) }, stderr: { write: (s: string) => err.push(s) } };
-    const code = await (argv[0] === "install" ? runInstall : runUninstall)(argv, { ...hooks, ...(patience ? { healthTimeoutMs: patience } : {}), io });
-    return { code, out: out.join(""), err: err.join("") };
-  };
-  // A file that is written, and one that takes its name, are steps as well.
-  const real = { writeFileSync: fs.writeFileSync, renameSync: fs.renameSync };
-  const watch = (on: boolean): void => {
-    for (const name of ["writeFileSync", "renameSync"] as const) {
-      const call = real[name] as (...args: unknown[]) => unknown;
-      (fs as unknown as Record<string, unknown>)[name] = on
-        ? (...args: unknown[]) => {
-            const path = String(args.at(name === "renameSync" ? 1 : 0)).replaceAll("\\", "/");
-            if (path.startsWith(live)) {
-              if (owner === "service" && path.startsWith(`${paths.state}/`)) late.push(path);
-              const stopped = before(`${name} ${path.slice(live.length)}`);
-              const code = stopped?.stderr === "EPERM" ? "EPERM" : "ENOSPC";
-              if (stopped) throw Object.assign(new Error(`${code}: ${name}`), { code });
-            }
-            return call(...args);
-          }
-        : call;
-    }
-    syncBuiltinESMExports();
-  };
-  let copies = 0;
-  return {
-    ...paths,
-    port,
-    panelPort,
-    panel,
-    run,
-    has: () => has,
-    ok: async (...argv: string[]): Promise<Run> => {
-      const done = await run(...argv);
-      assert.equal(done.code, 0, `${argv.join(" ")}: ${done.err}`);
-      return done;
-    },
-    /** Called with every step that reaches outside. An answer takes the place of the step. */
-    /** How long the install waits for an answer, in milliseconds. */
-    wait: (ms: number) => {
-      patience = ms;
-    },
-    before: (fn?: typeof before) => {
-      before = fn ?? (() => null);
-      watch(fn !== undefined);
-    },
-    late,
-    stop,
-    home,
-    parent,
-    digest: () => treeDigest(live),
-    setAccount: (over: Partial<typeof has>) => {
-      has = { ...has, ...over };
-    },
-    setOwnerName: (name: string) => {
-      leftBy = name;
-    },
-    /** The disk and the accounts as they are now. The answer puts them back. */
-    copy: (): (() => void) => {
-      const kept = `${root}/copy${(copies += 1)}`;
-      const then = { has, owner, running: health !== undefined };
-      cpSync(live, kept, { recursive: true });
-      return () => {
-        if (!then.running) stop();
-        rmSync(live, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-        cpSync(kept, live, { recursive: true });
-        ({ has, owner } = then);
-        if (then.running && !health) start();
-      };
-    },
-    close: () => {
-      watch(false);
-      stop();
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    },
-  };
-}
-
 /** What a person types first after a kill. The code left there is still the user's, as npm leaves it while it writes. */
 async function namesTheTwo(on: Awaited<ReturnType<typeof installed>>, step: string): Promise<boolean> {
   if (!existsSync(`${on.code}/node_modules`)) return false;
@@ -851,45 +610,6 @@ async function namesTheTwo(on: Awaited<ReturnType<typeof installed>>, step: stri
   assert.equal(asked.code, 78, step);
   assert.match(asked.err, /uninstall --keep-state\r?\n.*install --force/, step);
   return true;
-}
-
-const AUDIENCE = "https://verax.example";
-const LINES = `VERAX_ALARM_RETRY_MS=1500\nVERAX_AUDIENCE=${AUDIENCE}\n`;
-const STAYS = ["policy.json", "decisions.jsonl", "effects.jsonl", "inputs.jsonl", "keys/record.private.pem", "operator-credentials.json"];
-
-/** An installed service with a line of the administrator's own, and what has to be the same after an upgrade. */
-async function installed(platform: "linux" | "darwin", node: string, panel = false) {
-  const it = await machine(platform, node, panel);
-  await it.ok("install", "--port", String(it.port), ...(panel ? ["--panel-port", String(it.panelPort)] : ["--no-panel"]));
-  writeFileSync(`${it.state}/verax.env`, `${readFileSync(`${it.state}/verax.env`, "utf8")}${LINES}`);
-  writeFileSync(`${it.state}/policy.json`, `${readFileSync(`${it.state}/policy.json`, "utf8")}\n`);
-  mkdirSync(`${it.state}/keys`, { recursive: true });
-  for (const name of STAYS.slice(1)) writeFileSync(`${it.state}/${name}`, `${name}\n`);
-  const env = readFileSync(`${it.state}/verax.env`, "utf8");
-  const stays = (): string[] => STAYS.map((name) => readFileSync(`${it.state}/${name}`, "utf8"));
-  const before = stays();
-  const { uid, gid } = it.has();
-  return {
-    ...it,
-    upgraded: (after: string) => {
-      assert.equal(readFileSync(`${it.state}/verax.env`, "utf8"), env, after);
-      assert.deepEqual(stays(), before, after);
-      assert.deepEqual(it.has(), { user: true, group: true, uid, gid }, after);
-      const marker = JSON.parse(readFileSync(it.marker, "utf8")) as { createdUser?: boolean; createdGroup?: boolean; accountUid?: number; accountGid?: number };
-      assert.deepEqual([marker.createdUser, marker.createdGroup, String(marker.accountUid), String(marker.accountGid)], [true, true, uid, gid], after);
-      const token = readFileSync(`${it.home}/.verax/agent.token`, "utf8").split(".")[1] ?? "";
-      assert.equal((JSON.parse(Buffer.from(token, "base64url").toString("utf8")) as { aud?: string }).aud, AUDIENCE, after);
-      assert.equal(existsSync(it.kept), false, `${after}: the kept marker`);
-      if (panel) {
-        assert.equal(existsSync(`${it.state}/panel-identity.pem`), true, `${after}: panel key`);
-        assert.equal(existsSync(`${it.code}/panel.json`), true, `${after}: panel record`);
-      }
-    },
-    gone: (after: string) => {
-      assert.deepEqual([it.has().user, it.has().group], [false, false], after);
-      for (const path of [it.code, it.state, it.marker, it.kept, it.parent]) assert.equal(existsSync(path), false, `${after}: ${path}`);
-    },
-  };
 }
 
 for (const platform of ["linux", "darwin"] as const) {
@@ -958,6 +678,683 @@ for (const platform of ["linux", "darwin"] as const) {
       }
     });
 
+    needsNode("an install that fails takes its service file back, and that is on the disk then", async (node) => {
+      const on = await machine(platform, node);
+      const steps: string[] = [];
+      // Whether the directory that it stands in is synced on the way back.
+      let named = false;
+      const { openSync } = fs;
+      try {
+        on.wait(200);
+        mkdirSync(dirname(on.service), { recursive: true });
+        on.before((step) => (steps.push(step), step === "ask for health" ? { status: 1, stdout: "", stderr: "" } : null));
+        Object.assign(fs, {
+          openSync: (...args: Parameters<typeof openSync>) => {
+            named ||= steps.includes("ask for health") && resolve(String(args[0])) === resolve(dirname(on.service));
+            return openSync(...args);
+          },
+        });
+        syncBuiltinESMExports();
+        const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+        const reloads = steps.slice(steps.indexOf("ask for health")).filter((step) => step.endsWith(" daemon-reload")).length;
+        assert.deepEqual([code, named, reloads, readdirSync(dirname(on.service))], [1, true, platform === "linux" ? 1 : 0, []], err);
+      } finally {
+        Object.assign(fs, { openSync });
+        syncBuiltinESMExports();
+        on.close();
+      }
+    });
+
+    needsNode("an install does not start while something stands where its service file goes", async (node) => {
+      const on = await machine(platform, node);
+      const theirs = `${on.home}/theirs`;
+      const refused = async (): Promise<void> => {
+        const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+        const said = `refusing: ${on.service} is there already. If it is from an earlier Verax, run verax uninstall --keep-state; if it is yours, move it away. Then run the same command\n`;
+        assert.deepEqual([code, err.endsWith(said)], [78, true], err);
+      };
+      const puts = {
+        "a file": () => writeFileSync(on.service, "theirs\n"),
+        "a directory": () => mkdirSync(on.service),
+        "a link": () => symlinkSync(theirs, on.service),
+        "a link that leads nowhere": () => symlinkSync(`${theirs}-gone`, on.service),
+      };
+      try {
+        on.wait(200);
+        mkdirSync(dirname(on.service), { recursive: true });
+        writeFileSync(theirs, "kept elsewhere\n");
+        const found = on.found();
+        for (const [what, put] of Object.entries(puts)) {
+          try {
+            put();
+          } catch (err) {
+            // Windows lets not everybody link to a file.
+            if ((err as NodeJS.ErrnoException).code !== "EPERM" || what !== "a link") throw err;
+            continue;
+          }
+          const [was, accounts] = [on.digest(), on.has()];
+          await refused();
+          assert.deepEqual([on.digest() === was, on.has()], [true, accounts], what);
+          rmSync(on.service, { recursive: true });
+        }
+        // One that comes there while the install runs ends it, and stays.
+        on.before((step) => {
+          if (step === "place the token") puts["a link that leads nowhere"]();
+          return null;
+        });
+        await refused();
+        on.before();
+        assert.equal(lstatSync(on.service).isSymbolicLink(), true);
+        rmSync(on.service);
+        found("what the install made is gone");
+        // The two ways that the message names.
+        writeFileSync(on.service, `${on.code}/node_modules/@verax-ai/body/dist/cli.js\n`);
+        await on.ok("uninstall", "--keep-state");
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an install that fails says so when systemd does not read that its service file went", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        for (const why of ["Failed to reload daemon", "Failed to connect to bus: No such file or directory"]) {
+          let reloads = 0;
+          on.before((step) => {
+            if (step === "ask for health") return { status: 1, stdout: "", stderr: "" };
+            return step.endsWith(" daemon-reload") && (reloads += 1) > 1 ? { status: 1, stdout: "", stderr: `${why}\n` } : null;
+          });
+          const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+          assert.deepEqual([code, reloads, err.includes(why), existsSync(on.code)], [1, 2, true, true], err);
+          // systemd can still start what it has read of the file. An uninstall asks it once more.
+          on.before();
+          await on.ok("uninstall");
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service that does not start is not left to start with the machine, also with an account from before", async (node) => {
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        await on.ok("uninstall", "--keep-state");
+        const [starts, stops] = platform === "linux" ? [/ enable --now verax$/, / disable verax$/] : [/ bootstrap system /, / bootout system\//];
+        for (const why of ["", "Failed to connect to bus: No such file or directory", "Operation not permitted"]) {
+          let started = false;
+          let stopped = false;
+          on.before((step) => {
+            if (started && stops.test(step)) {
+              stopped = true;
+              return why === "" ? null : { status: 1, stdout: "", stderr: `${why}\n` };
+            }
+            // launchd has it, though it did not start, until it is taken away.
+            if (started && (!stopped || why !== "") && / print system\//.test(step)) return { status: 0, stdout: "state = not running\n", stderr: "" };
+            if (!starts.test(step)) return null;
+            started = true;
+            return { status: 1, stdout: "", stderr: "it is there, and did not start\n" };
+          });
+          const { code, err } = await on.run("install", "--force", "--port", String(on.port), "--no-panel");
+          assert.deepEqual([code, started, stopped, err.includes(`exit 1: ${why || "Boot-out"}`), existsSync(on.code)], [1, true, true, why !== "", why !== ""], err);
+          on.before();
+          await on.ok("uninstall", "--keep-state");
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a file of the administrator's own stays, though an install has one of that name in another place", async (node) => {
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        const theirs = `${on.code}/${platform === "darwin" ? "install.json" : ".install-tmp-0a/rules.json"}`;
+        mkdirSync(dirname(theirs), { recursive: true });
+        writeFileSync(theirs, "kept\n");
+        const { code, err } = await on.run("uninstall", "--keep-state");
+        assert.deepEqual([code, existsSync(theirs)], [78, true], err);
+        assert.ok(err.includes(theirs), err);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an uninstall ends with a service manager that did not read that the service is gone", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        const why = "Failed to reload daemon: No such file or directory";
+        let reloads = 0;
+        on.before((step) => (step.endsWith(" daemon-reload") && (reloads += 1) < 3 ? { status: 1, stdout: "", stderr: `${why}\n` } : null));
+        // In the second run the file is gone already, and systemd still has what it read of it.
+        for (const run of [1, 2]) {
+          const { code, err } = await on.run("uninstall", "--keep-state");
+          assert.deepEqual([code, reloads, err.includes(why), existsSync(on.service), existsSync(on.code)], [1, run, true, false, true], err);
+        }
+        await on.ok("uninstall", "--keep-state");
+        assert.deepEqual([reloads, existsSync(on.code)], [3, false]);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service whose file somebody took away is stopped before what it runs from goes", async (node) => {
+      const on = await machine(platform, node);
+      const refused = platform === "linux" ? / stop verax$/ : / bootout system\//;
+      try {
+        on.wait(200);
+        for (const reread of platform === "linux" ? [false, true] : [false]) {
+          await on.ok("install", "--port", String(on.port), "--no-panel");
+          rmSync(on.service);
+          if (reread) on.reload();
+          on.before((step) => (refused.test(step) ? { status: 1, stdout: "", stderr: "No such file or directory\n" } : null));
+          const kept = await on.run("uninstall");
+          assert.deepEqual([kept.code, on.running(), existsSync(on.code)], [1, true, true], kept.err);
+          on.before();
+          const { out } = await on.ok("uninstall");
+          assert.deepEqual([on.running(), existsSync(on.code)], [false, false]);
+          assert.match(out, /^removed: (systemd unit|launchd plist) /m);
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service that starts again while it is taken away is stopped before what it runs from goes", async (node) => {
+      const on = await machine(platform, node);
+      const unit = (path: string, state: string) => ({ status: 0, stdout: `LoadState=loaded\nActiveState=${state}\nFragmentPath=${path}/systemd/system/verax.service\n`, stderr: "" });
+      try {
+        on.wait(200);
+        const still =
+          platform === "linux"
+            ? { asks: / show verax /, says: unit("/etc", "inactive") }
+            : { asks: / print system\//, says: { status: 113, stdout: "", stderr: "" } };
+        // Another program can have a service of that name behind ours. It has the name once systemd reads its files again.
+        for (const behind of platform === "linux" ? [false, true] : [false]) {
+          await on.ok("install", "--port", String(on.port), "--no-panel");
+          let looks = 0;
+          let theirs = false;
+          on.before((step) => {
+            theirs ||= behind && step.endsWith(" daemon-reload");
+            if (!still.asks.test(step)) return null;
+            if (theirs) return unit("/usr/lib", on.running() ? "active" : "inactive");
+            if ((looks += 1) !== 2) return null;
+            // Somebody starts it right after it was seen to be still.
+            on.start();
+            return still.says;
+          });
+          const { err } = await on.ok("uninstall");
+          on.before();
+          assert.deepEqual([on.running(), existsSync(on.service), existsSync(on.code), theirs], [false, false, false, behind], err);
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("systemd is told that the service file went, whatever it says of the service then", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        for (const said of ["LoadState=loaded\nActiveState=inactive\n", "LoadState=loaded\nActiveState=active\n", null]) {
+          await on.ok("install", "--port", String(on.port), "--no-panel");
+          const since: string[] = [];
+          on.before((step) => {
+            if (existsSync(on.service) || !/\/systemctl /.test(step)) return null;
+            since.push(step.replace(/^.*\/systemctl /, ""));
+            if (since.length > 1) return null;
+            return said === null ? { status: 1, stdout: "", stderr: "Connection timed out\n" } : { status: 0, stdout: said, stderr: "" };
+          });
+          const { code, err } = await on.run("uninstall");
+          on.before();
+          const reloads = since.filter((step) => step === "daemon-reload").length;
+          assert.deepEqual([code, existsSync(on.code), reloads], [0, false, 1], `${said} ${since.join(" | ")} ${err}`);
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an install that fails and cannot stop its service leaves what that runs from, and an uninstall goes on from there", async (node) => {
+      const on = await machine(platform, node);
+      const stops = platform === "linux" ? / stop verax$/ : / bootout system\//;
+      const install = ["install", "--port", String(on.port), "--no-panel"];
+      const refuse = (step: string): ExecResult | null =>
+        step === "ask for health" || stops.test(step) ? { status: 5, stdout: "", stderr: "not now\n" } : null;
+      const there = () => [on.running(), existsSync(on.code), existsSync(on.service), existsSync(on.marker), on.has().user];
+      try {
+        on.wait(200);
+        on.before(refuse);
+        const first = await on.run(...install);
+        assert.deepEqual([first.code, ...there()], [1, true, true, true, true, true], first.err);
+        assert.match(first.err, /exit 5: not now\n(.*\n)*.*the service could not be, .* Run verax uninstall --keep-state, which goes on from there\n$/);
+        on.before();
+        await on.ok("uninstall");
+        assert.deepEqual([...there(), existsSync(on.state)], [false, false, false, false, false, false]);
+
+        await on.ok(...install);
+        const env = `${readFileSync(`${on.state}/verax.env`, "utf8")}${LINES}`;
+        writeFileSync(`${on.state}/verax.env`, env);
+        await on.ok("uninstall", "--keep-state");
+        on.before(refuse);
+        const second = await on.run("install", "--port", String(await freePort(on.port)), "--no-panel", "--force");
+        assert.deepEqual([second.code, ...there()], [1, true, true, true, true, true], second.err);
+        assert.match(second.err, / Run verax uninstall --keep-state, which goes on from there\n$/);
+        // The settings are the owner's again, also beside a service that runs on.
+        assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), env);
+        on.before();
+        await on.ok("uninstall", "--keep-state");
+        assert.deepEqual([...there(), existsSync(on.state)], [false, false, false, false, true, true]);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an install that fails and cannot take its account back takes the rest back, and names the command that deletes it", async (node) => {
+      const on = await machine(platform, node);
+      const install = ["install", "--port", String(on.port), "--no-panel"];
+      const [asked, deleted, name, command] =
+        platform === "linux"
+          ? [/\/getent passwd root verax$/, /\/userdel verax$/, "account verax", /\/userdel verax$/]
+          : [/ -read \/Users\/_verax UniqueID$/, / -delete \/Users\/_verax$/, "user _verax", /\/dscl \. -delete \/Users\/_verax$/];
+      try {
+        on.wait(200);
+        const found = on.found();
+        for (const refused of [asked, deleted]) {
+          let back = false;
+          on.before((step) => {
+            back ||= step === "ask for health";
+            return step === "ask for health" || (back && refused.test(step)) ? { status: 8, stdout: "", stderr: "not now\n" } : null;
+          });
+          const { code, err } = await on.run(...install);
+          on.before();
+          assert.deepEqual([code, on.running(), on.has().user, err.includes("exit 8: not now")], [1, false, true, true], err);
+          found(err);
+          assert.doesNotMatch(err, /verax uninstall/);
+          const named = [...err.matchAll(/^(.+) stays\. If it is left from this install, delete it before the next one: (.+)$/gm)];
+          assert.deepEqual([named[0]?.[1], command.test(named[0]?.[2] ?? "")], [name, true], err);
+          // The next one does not take an account that it does not know.
+          const next = await on.run(...install);
+          assert.deepEqual([next.code, on.has().user], [78, true], next.err);
+          assert.match(next.err, /no record of verax install matches it/);
+          for (const [, , typed] of named) on.tool(typed!.split(" "));
+          assert.deepEqual([on.has().user, on.has().group], [false, false], err);
+        }
+        await on.ok(...install);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an install whose service was never started is taken back whole where systemd says nothing", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      const why = "Failed to connect to bus: No such file or directory\n";
+      try {
+        on.wait(200);
+        // It answers before the install begins, and not any more afterwards.
+        let asked = 0;
+        on.before((step) => (/\/systemctl /.test(step) && (asked += 1) > 1 ? { status: 1, stdout: "", stderr: why } : null));
+        const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+        assert.deepEqual([code, err.includes(why), existsSync(on.code), existsSync(on.service), existsSync(on.state), on.has().user], [1, true, false, false, false, false], err);
+        assert.ok(asked > 1, String(asked));
+        assert.doesNotMatch(err, /verax uninstall/);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an uninstall waits for a service that takes its time to end", async (node) => {
+      const on = await machine(platform, node);
+      const [stops, looks, ending] =
+        platform === "linux" ? [/ stop verax$/, / show verax /, "LoadState=loaded\nActiveState=deactivating\n"] : [/ bootout system\//, / print system\//, "state = SIGTERMed\n"];
+      try {
+        on.wait(200);
+        for (const status of platform === "linux" ? [0] : [0, 36]) {
+          await on.ok("install", "--port", String(on.port), "--no-panel");
+          let left = -1;
+          const early: string[] = [];
+          on.before((step) => {
+            if (stops.test(step)) {
+              left = 3;
+              on.stop();
+              return { status, stdout: "", stderr: "" };
+            }
+            if (left > 0 && !existsSync(on.code)) early.push(step);
+            if (left <= 0 || !looks.test(step)) return null;
+            left -= 1;
+            return { status: 0, stdout: ending, stderr: "" };
+          });
+          const { code, err } = await on.run("uninstall");
+          on.before();
+          assert.deepEqual([code, left, early, existsSync(on.code)], [0, 0, [], false], err);
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service that failed by itself is taken away without being told to stop", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        on.stop();
+        const stops: string[] = [];
+        on.before((step) => {
+          if (/ stop verax$/.test(step)) stops.push(step);
+          return / show verax /.test(step) ? { status: 0, stdout: "LoadState=loaded\nActiveState=failed\n", stderr: "" } : null;
+        });
+        await on.ok("uninstall");
+        assert.deepEqual([stops, existsSync(on.service), existsSync(on.code)], [[], false, false]);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an account that a missing or failing tool did not delete is not called gone, and the next run deletes it", async (node) => {
+      const on = await machine(platform, node);
+      const steps = platform === "linux" ? [/\/userdel verax$/, /\/groupdel verax$/] : [/ -delete \/Users\/_verax$/, / -delete \/Groups\/_verax$/];
+      try {
+        on.wait(200);
+        for (const deletes of steps) {
+          for (const [status, stderr] of [
+            [78, "refusing: /usr/sbin/userdel does not exist"],
+            [1, "No such file or directory"],
+            [6, "userdel: user 'verax' does not exist"],
+          ] as const) {
+            await on.ok("install", "--port", String(on.port), "--no-panel");
+            on.before((step) => (deletes.test(step) ? { status, stdout: "", stderr: `${stderr}\n` } : null));
+            const { code, err } = await on.run("uninstall");
+            on.before();
+            assert.deepEqual([code, err.includes(`exit ${status}: ${stderr}`), on.has().group], [status, true, true], err);
+            assert.match(err, deletes === steps[0] ? /^(account|user) _?verax was not deleted$/m : /^group _?verax was not deleted$/m);
+            await on.ok("uninstall");
+            assert.deepEqual([on.has().user, on.has().group], [false, false]);
+          }
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an account that went although its tool ended with an error is gone", async (node) => {
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        on.before((step) => {
+          const [user, group] = [/\/userdel verax$| -delete \/Users\/_verax$/.test(step), /\/groupdel verax$| -delete \/Groups\/_verax$/.test(step)];
+          if (!user && !group) return null;
+          on.setAccount(user ? { user: false } : { group: false });
+          return { status: 12, stdout: "", stderr: "can't remove the home directory\n" };
+        });
+        const { out, err } = await on.ok("uninstall");
+        assert.deepEqual([err, on.has().user, on.has().group, existsSync(on.code)], ["", false, false, false], out);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service of the same name that another program brought is left alone", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      const steps: string[] = [];
+      // systemd takes the file in /etc when there is one, and the other program's when it has read that ours is gone.
+      const theirs = (step: string): ExecResult | null => {
+        if (/\/systemctl (?!show )/.test(step)) steps.push(step.replace(/^.*\//, ""));
+        if (!/ show verax /.test(step) || existsSync(on.service)) return null;
+        return { status: 0, stdout: "LoadState=loaded\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/verax.service\n", stderr: "" };
+      };
+      try {
+        on.wait(200);
+        on.before(theirs);
+        assert.match((await on.ok("uninstall")).out, /^nothing to remove\n$/);
+        assert.deepEqual(steps, []);
+        on.before();
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        on.before(theirs);
+        await on.ok("uninstall");
+        assert.deepEqual(steps.slice(0, 2), ["systemctl stop verax", "systemctl disable verax"]);
+        steps.length = 0;
+        assert.match((await on.ok("uninstall")).out, /^nothing to remove\n$/);
+        assert.deepEqual(steps, []);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a link to another program's service file stays, and nothing is done by a name that is that program's", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      const steps: string[] = [];
+      on.before((step) => {
+        if (/\/systemctl (?!show )/.test(step)) steps.push(step.replace(/^.*\/systemctl /, ""));
+        return / show verax /.test(step) ? { status: 0, stdout: "LoadState=loaded\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/verax.service\n", stderr: "" } : null;
+      });
+      try {
+        mkdirSync(dirname(on.service), { recursive: true });
+        symlinkSync(on.home, on.service, "junction");
+        assert.match((await on.ok("uninstall")).out, /^nothing to remove\n$/);
+        assert.deepEqual([lstatSync(on.service).isSymbolicLink(), steps], [true, []]);
+        rmSync(on.service, { recursive: true });
+        // A file there that systemd has not read. The program of that name goes on.
+        writeFileSync(on.service, "[Unit]\n");
+        const left = await on.ok("uninstall");
+        assert.deepEqual([left.out, readFileSync(on.service, "utf8"), steps], ["nothing to remove\n", "[Unit]\n", []], left.err);
+        assert.ok(left.err.includes(`${on.service} stays: nothing in it says that verax install made it`), left.err);
+        // The same where it is one of Verax.
+        writeFileSync(on.service, `[Service]\nExecStart=node ${on.code}/node_modules/@verax-ai/body/dist/cli.js serve\n`);
+        assert.match((await on.ok("uninstall")).out, /^moved: systemd unit /m);
+        assert.deepEqual([existsSync(on.service), steps], [false, ["daemon-reload"]]);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an install changes nothing where another program has a unit of the same name", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      try {
+        const steps: string[] = [];
+        on.before((step) => {
+          if (/\/(systemctl (?!show )|useradd|npm)/.test(step)) steps.push(step);
+          return / show verax /.test(step) ? { status: 0, stdout: "LoadState=loaded\nActiveState=active\nFragmentPath=/usr/lib/systemd/system/verax.service\n", stderr: "" } : null;
+        });
+        const was = on.digest();
+        const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+        assert.deepEqual([code, on.digest(), steps], [78, was, []], err);
+        assert.match(err, /^refusing: systemd has a unit verax of another program, .*systemctl show verax -p FragmentPath.*\n$/);
+        on.before((step) => (/ show verax /.test(step) ? { status: 1, stdout: "", stderr: "Failed to connect to bus\n" } : null));
+        const unread = await on.run("install", "--port", String(on.port), "--no-panel");
+        assert.deepEqual([unread.code, on.digest()], [78, was], unread.err);
+        assert.match(unread.err, /exit 1: Failed to connect to bus\nrefusing: whether systemd has a unit verax already could not be read; nothing was changed\n$/);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a machine that systemd does not run has no service that runs", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      const asked = / show verax | (is-system-running|daemon-reload)$/;
+      const offline = (step: string): ExecResult | null =>
+        asked.test(step) ? { status: 1, stdout: step.endsWith("running") ? "offline\n" : "", stderr: "System has not been booted with systemd as init system (PID 1). Can't operate.\n" } : null;
+      const missing = (step: string): ExecResult | null => (/\/systemctl /.test(step) ? { status: 78, stderr: "refusing: /usr/sbin/systemctl does not exist\n" } : null);
+      try {
+        on.wait(200);
+        for (const without of [offline, missing]) {
+          on.before(without);
+          assert.match((await on.ok("uninstall")).out, /^nothing to remove\n$/);
+          on.before();
+        }
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        on.stop();
+        // A service file that nothing can take out of the start of the machine stays, and all of the install with it.
+        on.before(missing);
+        const { code, err } = await on.run("uninstall");
+        assert.deepEqual([code, existsSync(on.service), existsSync(on.code)], [78, true, true], err);
+        on.before(offline);
+        await on.ok("uninstall");
+        assert.deepEqual([existsSync(on.service), existsSync(on.code)], [false, false]);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a directory with the name of the panel's key stays, and what is in it", async (node) => {
+      const on = await machine(platform, node);
+      try {
+        on.wait(200);
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        await on.ok("uninstall", "--keep-state");
+        const theirs = `${on.state}/panel-identity.pem/theirs`;
+        mkdirSync(dirname(theirs));
+        writeFileSync(theirs, "kept\n");
+        const { code, err } = await on.run("install", "--force", "--port", String(on.port), "--no-panel");
+        assert.deepEqual([code, existsSync(theirs)], [1, true], err);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service file that somebody changed while an install ran is kept beside its place when it fails", async (node) => {
+      const on = await machine(platform, node);
+      const put = {
+        nothing: () => rmSync(on.service, { force: true }),
+        "a file": () => writeFileSync(on.service, "changed since\n"),
+        "a link": () => (rmSync(on.service), symlinkSync(on.home, on.service, "junction")),
+      };
+      const install = ["install", "--port", String(on.port), "--no-panel"];
+      try {
+        on.wait(200);
+        mkdirSync(dirname(on.service), { recursive: true });
+        const found = on.found();
+        for (const [what, since] of Object.entries(put)) {
+          on.before((step) => {
+            if (step !== "ask for health") return null;
+            since();
+            return { status: 1, stdout: "", stderr: "" };
+          });
+          const { code, err } = await on.run(...install);
+          on.before();
+          assert.equal(code, 1, err);
+          const beside = readdirSync(dirname(on.service));
+          const kept = `${dirname(on.service)}/${beside[0]}`;
+          // Neither systemd nor launchd reads a file with that end.
+          assert.ok(what === "nothing" ? beside.length === 0 : /\.(service|plist)\.[0-9a-f]{8}$/.test(beside[0] ?? "") && beside.length === 1, `${what}: ${beside.join(" ")}`);
+          assert.equal(err.includes(" is kept as "), what !== "nothing", err);
+          if (what !== "nothing") {
+            const why = what === "a file" ? `${on.service} was changed while this install ran` : `${kept} is not a file`;
+            assert.ok(err.includes(`${on.service} is kept as ${kept}: ${why}`), err);
+            if (what === "a file") assert.equal(readFileSync(kept, "utf8"), "changed since\n");
+            else assert.equal(lstatSync(kept).isSymbolicLink(), true);
+            rmSync(kept, { recursive: true });
+          }
+          found(err);
+        }
+        await on.ok(...install);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a service file that somebody saves while the disk stops this one is theirs", async (node) => {
+      const on = await machine(platform, node);
+      const unit = basename(on.service);
+      try {
+        on.wait(200);
+        for (const stopped of ["writeFileSync", "renameSync"]) {
+          let times = 0;
+          on.before((step) => {
+            if (!step.startsWith(`${stopped} `) || !step.includes(`/${unit}`) || (times += 1) > 1) return null;
+            writeFileSync(on.service, "saved since\n");
+            return { status: 1, stdout: "", stderr: "" };
+          });
+          const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+          on.before();
+          assert.notEqual(code, 0, err);
+          assert.ok(times > 0, `no ${stopped} of ${unit}`);
+          assert.deepEqual([readdirSync(dirname(on.service)), readFileSync(on.service, "utf8"), existsSync(on.code)], [[unit], "saved since\n", false], `${stopped}: ${err}`);
+          rmSync(on.service);
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("a file that somebody saves while the way back waits for it is theirs", async (node) => {
+      const on = await machine(platform, node);
+      /** An install whose way back finds `file` held at its first try, by a program that gives it back changed. */
+      const failed = async (file: string): Promise<Run> => {
+        let back = false;
+        let held = 0;
+        on.before((step) => {
+          if (step === "ask for health") back = true;
+          else if (!back || !step.startsWith("renameSync ") || !step.includes(basename(file)) || (held += 1) > 1) return null;
+          else {
+            writeFileSync(file, "saved since\n");
+            return { status: 1, stdout: "", stderr: "EPERM" };
+          }
+          return { status: 1, stdout: "", stderr: "" };
+        });
+        const done = await on.run("install", "--port", String(on.port), "--no-panel");
+        on.before();
+        assert.deepEqual([done.code, held > 0, existsSync(on.code), on.running()], [1, true, false, false], `${file}: ${done.err}`);
+        return done;
+      };
+      try {
+        on.wait(200);
+        const { err } = await failed(on.service);
+        const [beside, ...more] = readdirSync(dirname(on.service));
+        assert.deepEqual([readFileSync(`${dirname(on.service)}/${beside}`, "utf8"), more], ["saved since\n", []], err);
+        assert.ok(err.includes(`${on.service} is kept as ${dirname(on.service)}/${beside}: `), err);
+        if (platform !== "darwin") return;
+        // The record stands beside the code there. An install that fails brings back the one of an install before it.
+        await on.ok("install", "--port", String(on.port), "--no-panel");
+        const record = readFileSync(on.marker, "utf8");
+        await on.ok("uninstall");
+        rmSync(on.parent, { recursive: true, force: true });
+        mkdirSync(dirname(on.marker), { recursive: true });
+        writeFileSync(on.marker, record);
+        const then = await failed(on.marker);
+        assert.equal(readFileSync(on.marker, "utf8"), "saved since\n", then.err);
+        assert.ok(then.err.includes(`${on.marker} is not as it was before: it was changed`), then.err);
+      } finally {
+        on.close();
+      }
+    });
+
+    needsNode("an install that fails says of nothing that it takes away that it is left there", async (node) => {
+      const on = await machine(platform, node);
+      try {
+        const found = on.found();
+        on.wait(200);
+        on.before((step) => {
+          if (step !== "ask for health") return null;
+          writeFileSync(`${on.code}/install.json`, "{}\n");
+          return { status: 1, stdout: "", stderr: "" };
+        });
+        const { code, err } = await on.run("install", "--port", String(on.port), "--no-panel");
+        on.before();
+        assert.equal(code, 1, err);
+        found(err);
+        assert.ok(!err.includes(`${on.code}/install.json`), err);
+      } finally {
+        on.close();
+      }
+    });
+
     needsNode("the two commands finish an upgrade that was killed or that failed at any step", async (node) => {
       const on = await installed(platform, node);
       const again = async (after: string): Promise<void> => {
@@ -989,6 +1386,7 @@ for (const platform of ["linux", "darwin"] as const) {
         assert.ok(told > 0, "no kill left code behind");
         for (const [i, { step }] of kills.entries()) {
           kept();
+          const same = on.found();
           let n = 0;
           // npm is asked three times about the signatures; a step that failed is one that went on failing.
           const audit = step.includes("audit signatures");
@@ -996,10 +1394,13 @@ for (const platform of ["linux", "darwin"] as const) {
           const stopped = await on.run("install", "--force");
           on.before();
           assert.ok(n > i, `never came to ${step}`);
-          if (/^(writeFileSync|renameSync) /.test(step)) assert.match(stopped.err, /ENOSPC/, step);
+          // Asked again, or done again: a question to the service manager, and the way of the kept record out of its place.
+          const twice = /\/systemctl show |\/launchctl print |^renameSync .*\/(verax-install|install-kept)\.json\.[0-9a-f]{8}$/.test(step);
+          if (/^(writeFileSync|renameSync) /.test(step) && !twice) assert.match(stopped.err, /ENOSPC/, step);
           if (step === "place the token") assert.equal(stopped.code, 1, stopped.err);
+          if (stopped.code !== 0) same(`failed at ${step}: ${stopped.err}`);
           // The health is asked for again until the time is up, and a system without SELinux has no getenforce.
-          assert.equal(stopped.code !== 0, !/ask for health|getenforce|selinux/.test(step), `${step}: ${stopped.code}`);
+          assert.equal(stopped.code !== 0, !twice && !/ask for health|getenforce|selinux/.test(step), `${step}: ${stopped.code}`);
           await again(`failed at ${step}`);
         }
       } finally {
@@ -1036,6 +1437,7 @@ for (const platform of ["linux", "darwin"] as const) {
         assert.ok(told > 0, "no kill left code behind");
         for (const [i, { step }] of kills.entries()) {
           kept();
+          const same = on.found();
           let n = 0;
           // npm is asked three times about the signatures; a step that failed is one that went on failing.
           const audit = step.includes("audit signatures");
@@ -1043,10 +1445,13 @@ for (const platform of ["linux", "darwin"] as const) {
           const stopped = await on.run("install", "--force");
           on.before();
           assert.ok(n > i, `never came to ${step}`);
-          if (/^(writeFileSync|renameSync) /.test(step)) assert.match(stopped.err, /ENOSPC/, step);
+          // Asked again, or done again: a question to the service manager, and the way of the kept record out of its place.
+          const twice = /\/systemctl show |\/launchctl print |^renameSync .*\/(verax-install|install-kept)\.json\.[0-9a-f]{8}$/.test(step);
+          if (/^(writeFileSync|renameSync) /.test(step) && !twice) assert.match(stopped.err, /ENOSPC/, step);
           if (step === "place the token") assert.equal(stopped.code, 1, stopped.err);
+          if (stopped.code !== 0) same(`failed at ${step}: ${stopped.err}`);
           // The pairing code comes after the install has held, and does not undo it.
-          assert.equal(stopped.code !== 0, !/ask for health|ask for panel|operator list|getenforce|selinux/.test(step), `${step}: ${stopped.code}`);
+          assert.equal(stopped.code !== 0, !twice && !/ask for health|ask for panel|operator list|getenforce|selinux/.test(step), `${step}: ${stopped.code}`);
           if (step.includes("operator list")) assert.match(stopped.out, /No pairing code was made: stopped\n.*operator enroll --panel --state/);
           await again(`failed at ${step}`);
         }
@@ -1076,6 +1481,7 @@ for (const platform of ["linux", "darwin"] as const) {
         // A flag that kept the service from answering is not what the next install reads as the owner's own.
         kept();
         const settings = readFileSync(`${on.state}/verax.env`, "utf8");
+        chmodSync(`${on.state}/verax.env`, 0o640);
         const asked: string[] = [];
         on.before((step) => (step === "ask for panel" ? (asked.push(readFileSync(`${on.state}/verax.env`, "utf8")), { status: 1 }) : null));
         on.wait(2_000);
@@ -1086,7 +1492,40 @@ for (const platform of ["linux", "darwin"] as const) {
         assert.equal(moved.code, 1, moved.err);
         assert.match(asked[0] ?? "", new RegExp(`VERAX_OPERATOR_PANEL_PORT=${other}\n`));
         assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings);
+        assert.equal(lstatSync(`${on.state}/verax.env`).mode & 0o777, 0o640);
         await again("another port never answered");
+        // The same when the install wrote what was there.
+        kept();
+        chmodSync(`${on.state}/verax.env`, 0o640);
+        on.before((step) => (step === "ask for panel" ? { status: 1 } : null));
+        on.wait(2_000);
+        const alike = await on.run("install", "--force");
+        on.wait(0);
+        on.before();
+        assert.equal(alike.code, 1, alike.err);
+        assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings);
+        assert.equal(lstatSync(`${on.state}/verax.env`).mode & 0o777, 0o640);
+        await again("the same settings, and no answer");
+        // Where there were none, none stay, but for what somebody wrote there since.
+        for (const theirs of [null, `${settings}# written while the install waited\n`]) {
+          kept();
+          rmSync(`${on.state}/verax.env`);
+          on.before((step) => {
+            if (step !== "ask for panel") return null;
+            assert.match(readFileSync(`${on.state}/verax.env`, "utf8"), new RegExp(`VERAX_OPERATOR_PANEL_PORT=${other}\n|# written while`));
+            if (theirs !== null) writeFileSync(`${on.state}/verax.env`, theirs);
+            return { status: 1 };
+          });
+          on.wait(2_000);
+          const none = await on.run("install", "--force", "--port", String(on.port), "--panel-port", String(other));
+          on.wait(0);
+          on.before();
+          assert.equal(none.code, 1, none.err);
+          assert.equal(existsSync(`${on.state}/verax.env`) ? readFileSync(`${on.state}/verax.env`, "utf8") : null, theirs, none.err);
+          assert.equal(/verax\.env was changed while this install ran/.test(none.err), theirs !== null, none.err);
+          writeFileSync(`${on.state}/verax.env`, settings);
+          await again("no settings before, and no answer");
+        }
         // What the owner wrote while the install ran is theirs: it is not put back over, and not written over.
         const EDITED = `${settings}# written while the install ran\n`;
         const meanwhile = async (at: (step: string) => boolean, answer: { status: number } | null) => {
@@ -1112,41 +1551,74 @@ for (const platform of ["linux", "darwin"] as const) {
         await meanwhile((step) => step === "ask for panel", { status: 1 });
         await meanwhile((step) => step.startsWith("take "), null);
         await meanwhile((step) => /^renameSync .*\/agent\.token$/.test(step), null);
-        // Something still reads the file when it is put back.
-        kept();
-        let over = false;
-        let busy = 3;
-        on.before((step) => {
-          if (step === "ask for panel") over = true;
-          if (over && /^renameSync .*\/verax\.env$/.test(step) && busy-- > 0) return { status: 1, stderr: "EPERM" };
-          return step === "ask for panel" ? { status: 1 } : null;
-        });
-        on.wait(2_000);
-        const read = await on.run("install", "--force", "--panel-port", String(await freePort(on.port, on.panelPort)));
-        on.wait(0);
-        on.before();
-        assert.equal(read.code, 1, read.err);
-        assert.ok(busy <= 0, "the way back was never held up");
+        const beside = () => readdirSync(on.state).filter((name) => name.startsWith("verax.env."));
+        // Something still reads the file, so many times, when it is put back.
+        const heldUp = async (times: number, onceSaved?: string, stay = 0): Promise<string> => {
+          kept();
+          let over = false;
+          let met = 0;
+          on.before((step) => {
+            if (step === "ask for panel") over = true;
+            if (over && /^renameSync .*\/verax\.env$/.test(step) && met < times) {
+              met += 1;
+              if (met === times && onceSaved !== undefined) writeFileSync(`${on.state}/verax.env`, onceSaved);
+              return { status: 1, stderr: "EPERM" };
+            }
+            return step === "ask for panel" ? { status: 1 } : null;
+          });
+          on.wait(2_000);
+          const ran = await on.run("install", "--force", "--panel-port", String(await freePort(on.port, on.panelPort)));
+          on.wait(0);
+          on.before();
+          assert.equal(ran.code, 1, ran.err);
+          assert.ok(met >= 3, "the way back was never held up");
+          assert.equal(beside().length, stay);
+          return ran.err;
+        };
+        await heldUp(3);
+        assert.deepEqual(on.early, [], "the settings had their name before they were on the disk");
         assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), settings);
         await again("the settings were still read");
         // And the one who had it open saves it before letting go.
-        kept();
-        over = false;
-        busy = 3;
-        on.before((step) => {
-          if (step === "ask for panel") over = true;
-          if (over && /^renameSync .*\/verax\.env$/.test(step) && busy-- > 0) {
-            if (busy === 0) writeFileSync(`${on.state}/verax.env`, EDITED);
-            return { status: 1, stderr: "EPERM" };
-          }
-          return step === "ask for panel" ? { status: 1 } : null;
-        });
-        on.wait(2_000);
-        const saved = await on.run("install", "--force", "--panel-port", String(await freePort(on.port, on.panelPort)));
-        on.wait(0);
-        on.before();
-        assert.match(saved.err, /verax\.env was changed while this install ran/);
+        assert.match(await heldUp(3, EDITED), /verax\.env was changed while this install ran/);
         assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), EDITED);
+        // Or never lets go.
+        assert.match(await heldUp(Infinity), /the settings from before this install were not put back: EPERM: renameSync\n/);
+        // Nor of the old ones that stood ready beside it.
+        on.changes((step) => (/^rmSync .*\/verax\.env\.[^/]+\.tmp$/.test(step) ? "EPERM" : undefined));
+        const both = await heldUp(Infinity, undefined, 1).finally(() => on.changes());
+        assert.ok(both.replaceAll("\\", "/").includes(`; remove ${on.state}/${beside()[0]}\n`), both);
+        // One step puts the old ones back, or takes away those that this install wrote. Whoever ends the command before
+        // it or behind it finds one file under its one name, and what is saved behind it stays.
+        for (const had of [true, false]) {
+          kept();
+          if (!had) rmSync(`${on.state}/verax.env`);
+          const other = String(await freePort(on.port, on.panelPort));
+          let back = false;
+          let saved = false;
+          const texts: (string | null)[] = [];
+          const look = (): void => {
+            const there = lstatSync(`${on.state}/verax.env`, { throwIfNoEntry: false });
+            texts.push(there === undefined ? null : `${there.nlink} ${readFileSync(`${on.state}/verax.env`, "utf8")}`);
+          };
+          on.before((step) => (step === "ask for panel" ? ((back = true), { status: 1 }) : null));
+          const done = rightBefore([`${on.state}/verax.env`], () => back, look, () => {
+            look();
+            writeFileSync(`${on.state}/verax.env`, EDITED);
+          });
+          on.wait(2_000);
+          const quick = await on.run("install", "--force", ...(had ? [] : ["--port", String(on.port)]), "--panel-port", other).finally(() => {
+            saved = done();
+            on.wait(0);
+            on.before();
+          });
+          assert.equal(quick.code, 1, quick.err);
+          assert.ok(saved, quick.err);
+          assert.match(String(texts[0]), new RegExp(`^1 [^]*VERAX_OPERATOR_PANEL_PORT=${other}\n`));
+          assert.equal(texts[1], had ? `1 ${settings}` : null);
+          assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), EDITED);
+          assert.deepEqual(beside(), []);
+        }
         // Settings that were not there when it began, and are now, are somebody's too.
         kept();
         rmSync(`${on.state}/verax.env`);
@@ -1189,8 +1661,8 @@ for (const platform of ["linux", "darwin"] as const) {
           assert.notEqual(put.code, 0);
           assert.match(put.err, /verax\.env was changed while this install ran/);
           assert.equal(readFileSync(`${on.state}/verax.env`, "utf8"), text);
-          // Seen before anything was written, the keys are the ones that were there.
-          assert.equal(readFileSync(`${on.state}/local-issuer/key.pem`, "utf8") === key, text === LARGE);
+          // The keys are the ones that were there, before the new ones were written and after.
+          assert.equal(readFileSync(`${on.state}/local-issuer/key.pem`, "utf8"), key);
           // Typed again at once, it goes through with settings that can be read, and names those that cannot.
           const again = await on.run("install", "--force");
           assert.equal(again.code === 0, text === EDITED, again.err);
@@ -1237,6 +1709,7 @@ for (const platform of ["linux", "darwin"] as const) {
         on.wait(2_000);
         for (const [i, step] of steps.entries()) {
           bare();
+          const same = on.found();
           let n = 0;
           // npm is asked three times about the signatures; a step that failed is one that went on failing.
           const audit = step.includes("audit signatures");
@@ -1244,8 +1717,9 @@ for (const platform of ["linux", "darwin"] as const) {
           const failed = await on.run(...install);
           on.before();
           if (failed.code === 0) continue;
+          same(`failed at ${step}: ${failed.err}`);
           // What this install wrote is nobody else's, and leaves with it.
-          assert.doesNotMatch(failed.err, /It is kept as/);
+          assert.doesNotMatch(failed.err, /is kept as/);
           const again = await on.run(...install);
           if (again.code !== 0) stuck.push(`${step} -> ${again.err}`);
         }
@@ -1257,14 +1731,14 @@ for (const platform of ["linux", "darwin"] as const) {
           let shut = 0;
           on.before((step) => (step === "ask for panel" ? ((shut = 3), { status: 1 }) : null));
           (fs as unknown as Record<string, unknown>).openSync = (...args: Parameters<typeof openSync>) => {
-            if (String(args[0]).endsWith("verax.env") && shut-- > 0) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
+            if (/verax\.env(\.\w+)?$/.test(String(args[0])) && shut-- > 0) throw Object.assign(new Error("EBUSY"), { code: "EBUSY" });
             return openSync(...args);
           };
           syncBuiltinESMExports();
           try {
             const failed = await on.run(...install);
             assert.notEqual(failed.code, 0);
-            assert.doesNotMatch(failed.err, /It is kept as/);
+            assert.doesNotMatch(failed.err, /is kept as/);
           } finally {
             (fs as unknown as Record<string, unknown>).openSync = openSync;
             syncBuiltinESMExports();
@@ -1289,11 +1763,26 @@ for (const platform of ["linux", "darwin"] as const) {
           on.before();
           assert.notEqual(failed.code, 0);
           assert.equal(existsSync(on.state), false);
-          const [, aside] = /It is kept as (.+)/.exec(failed.err) ?? [];
+          const [, aside] = /verax\.env is kept as (.+?): .+ was changed while this install ran/.exec(failed.err) ?? [];
           assert.ok(aside, failed.err);
           assert.equal(readFileSync(aside, "utf8"), text);
           await on.ok(...install);
         }
+        // Nor what comes in the moment between the look at them and the step that takes them away.
+        bare();
+        let back = false;
+        let saved = false;
+        on.before((step) => (step === "ask for panel" ? ((back = true), { status: 1 }) : null));
+        const done = rightBefore([`${on.state}/verax.env`, on.state], () => back, () => writeFileSync(`${on.state}/verax.env`, "# mine\n"));
+        const failed = await on.run(...install).finally(() => {
+          saved = done();
+          on.before();
+        });
+        assert.notEqual(failed.code, 0);
+        assert.ok(saved, failed.err);
+        const [, aside] = /verax\.env is kept as (.+?): .+ was changed while this install ran/.exec(failed.err) ?? [];
+        assert.ok(aside, failed.err);
+        assert.equal(readFileSync(aside, "utf8"), "# mine\n");
         on.wait(0);
       } finally {
         on.close();
@@ -1372,7 +1861,6 @@ for (const platform of ["linux", "darwin"] as const) {
       };
       try {
         const env = readFileSync(`${on.state}/verax.env`, "utf8");
-        const root = platform === "darwin" ? on.code.replace(/(\/Library\/Verax)\/.*/, "$1") : on.code;
         const nested = `${on.code}/node_modules/of-the-administrator`;
         mkdirSync(nested, { recursive: true });
         await on.ok("uninstall", "--keep-state");
@@ -1391,14 +1879,12 @@ for (const platform of ["linux", "darwin"] as const) {
         };
         const foreign = (at: string): Promise<void> =>
           named(new RegExp(`refusing: .*/${at.split("/").at(-1)} is not of the install, or was changed after it, and an uninstall removes the whole directory\\. Move it`));
-        for (const at of [`${root}/company-policy.json`, `${nested}/downstream.json`, `${on.code}/install.json.bak`]) {
+        for (const at of [`${on.code}/company-policy.json`, `${nested}/downstream.json`, `${on.code}/install.json.bak`]) {
           writeFileSync(at, "{}");
           await foreign(at);
           rmSync(at);
         }
-        const list = `${on.code}/MANIFEST.sha256`;
-        const listed = readFileSync(list, "utf8");
-        const shipped = `${on.code}/${listed.split("\n")[0]!.slice(66)}`;
+        const shipped = `${on.code}/${readFileSync(`${on.code}/MANIFEST.sha256`, "utf8").split("\n")[0]!.slice(66)}`;
         const asShipped = readFileSync(shipped);
         // Rules of the administrator's own, written into a file that came with a package.
         writeFileSync(shipped, "{}");
@@ -1440,28 +1926,35 @@ for (const platform of ["linux", "darwin"] as const) {
         fs.linkSync(`${on.state}/policy.json`, `${on.state}/policy.again.json`);
         await named(/has a second name \(a hard link\)/);
         rmSync(`${on.state}/policy.again.json`);
-        // A list that is lost, or cut short by an older release, does not make npm's files the administrator's, nor theirs the install's.
-        for (const cut of [null, "", listed.slice(0, 100), listed.slice(0, -1)]) {
-          if (cut === null) rmSync(list);
-          else writeFileSync(list, cut);
-          writeFileSync(`${on.code}/company-policy.json`, "{}");
-          await foreign(`${on.code}/company-policy.json`);
-          rmSync(`${on.code}/company-policy.json`);
-          const back = on.copy();
-          await on.ok("uninstall", "--keep-state");
-          back();
-        }
-        writeFileSync(list, listed);
         // A second run after one that stopped half way does not miss what is gone.
         rmSync(shipped);
         if (platform === "darwin") {
-          // The code directory is gone, and what is beside it is removed with its parent.
+          // What is beside the code directory goes with nothing, and stops nothing.
           const both = on.copy();
-          rmSync(on.code, { recursive: true });
-          writeFileSync(`${root}/company-policy.json`, "{}");
-          assert.match(await said("uninstall", "--keep-state"), /company-policy\.json is not of the install.*; nothing was removed/);
-          assert.equal(existsSync(`${root}/company-policy.json`), true);
-          both();
+          const root = dirname(on.code);
+          for (const flags of [["--keep-state"], []]) {
+            writeFileSync(`${root}/company-policy.json`, "{}");
+            writeFileSync(`${root}/install.json.old.tmp`, "{}");
+            // What a kill leaves there of the install's own writing goes.
+            writeFileSync(`${root}/install.json.123.00ff00ff00ff00ff.tmp`, "{");
+            mkdirSync(`${root}/.install-tmp-${"0a".repeat(16)}/npm`, { recursive: true });
+            await on.ok("uninstall", ...flags);
+            assert.deepEqual([readdirSync(root), readFileSync(`${root}/company-policy.json`, "utf8")], [["company-policy.json", "install.json.old.tmp"], "{}"], flags.join());
+            if (flags.length === 0) {
+              // The next install asks before it goes in beside it, and leaves it to its owner.
+              const typed = ["install", "--port", String(on.port), "--no-panel"];
+              const refused = await on.run(...typed);
+              assert.equal(refused.code, 78);
+              assert.match(refused.err, /\/Library\/Verax was not created by verax install\nrun the same command with --force to keep what is in it\n$/);
+              const steps: string[] = [];
+              on.before((step) => (steps.push(step), null));
+              await on.ok(...typed, "--force");
+              on.before();
+              assert.deepEqual(steps.filter((step) => / -R .*\/Library\/Verax$/.test(step)), []);
+              assert.equal(readFileSync(`${root}/company-policy.json`, "utf8"), "{}");
+            }
+            both();
+          }
         }
         // What a kill leaves of the install's own writing is the install's own.
         writeFileSync(`${on.code}/MANIFEST.sha256.123.00ff00ff00ff00ff.tmp`, "");
@@ -1475,26 +1968,9 @@ for (const platform of ["linux", "darwin"] as const) {
         writeFileSync(`${on.state}/verax.env`, env);
         await on.ok("install", "--force");
 
-        const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
-        /** `times` reads of `file` fail. */
-        const unreadable = (file: string, times: number): void => {
-          let left = times;
-          for (const name of ["openSync", "readFileSync"] as const) {
-            const call = real[name] as (...args: unknown[]) => unknown;
-            (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
-              if (String(args[0]).replaceAll("\\", "/") === file && left-- > 0) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
-              return call(...args);
-            };
-          }
-          syncBuiltinESMExports();
-        };
-        const readable = (): void => {
-          Object.assign(fs, real);
-          syncBuiltinESMExports();
-        };
         const lost = async (file: string, times: number, ...flags: string[]): Promise<void> => {
           const was = on.digest();
-          unreadable(file, times);
+          const readable = unreadable(file, times);
           const said = await on.run("uninstall", ...flags).finally(readable);
           assert.deepEqual([said.code, on.digest() === was], [78, true], said.err);
           assert.match(said.err, /could not be read \(EIO: i\/o error\), and it says which account is Verax's own; nothing was removed/);
@@ -1504,16 +1980,26 @@ for (const platform of ["linux", "darwin"] as const) {
         await on.ok("uninstall", "--keep-state");
         await lost(on.kept, 1);
         back();
-        unreadable(`${on.code}/MANIFEST.sha256`, 1);
+        const readable = unreadable(`${on.code}/MANIFEST.sha256`, 1);
         const unlisted = await on.run("uninstall", "--keep-state").finally(readable);
-        assert.deepEqual([unlisted.code, /MANIFEST\.sha256 could not be read; nothing was removed/.test(unlisted.err)], [78, true], unlisted.err);
+        assert.deepEqual([unlisted.code, /MANIFEST\.sha256 could not be read\. Run the same command again, .+; nothing was removed/.test(unlisted.err)], [78, true], unlisted.err);
 
-        // A service manager that says nothing has not said that the service has stopped.
-        for (const status of [null, 1]) {
-          on.before((step) => (/systemctl disable|launchctl bootout/.test(step) ? { status, stdout: "", stderr: "" } : null));
+        // A service manager that does not answer has not said that the service has stopped, and one that could not stop it has not.
+        for (const asked of [/ show verax | is-system-running$| print system\//, / stop verax$| bootout system\//]) for (const [status, stderr] of [
+          [null, ""],
+          [1, ""],
+          [1, "Failed to connect to bus: No such file or directory\n"],
+          // What systemctl of an older and of a newer systemd says there.
+          [1, "Failed to get D-Bus connection: No such file or directory\n"],
+          [1, "Failed to connect to system scope bus via local transport: No such file or directory\n"],
+          // The words of a service that is gone, for a step that failed before it stopped anything.
+          [1, "Reload daemon failed: No such file or directory\n"],
+          [3, "Boot-out failed: 3: No such process\n"],
+        ] as const) {
+          on.before((step) => (asked.test(step) ? { status, stdout: "", stderr } : null));
           const said = await on.run("uninstall", "--keep-state");
           on.before();
-          assert.deepEqual([said.code, existsSync(on.code)], [1, true], said.err);
+          assert.deepEqual([said.code, on.running(), existsSync(on.code), existsSync(on.service), said.err.includes(stderr)], [status ?? 1, true, true, true, true], said.err);
         }
         await on.ok("uninstall", "--keep-state");
         await on.ok("install", "--force");
@@ -1531,25 +2017,57 @@ for (const platform of ["linux", "darwin"] as const) {
         const was = on.digest();
         const other = await on.run("install", "--force");
         assert.deepEqual([other.code, on.digest() === was], [78, true], other.err);
-        assert.match(other.err, /was not created by verax install/);
+        assert.match(other.err, /no record of verax install matches it/);
         if (platform === "darwin") return;
         on.setAccount({ uid: "999" });
         on.setOwnerName("UNKNOWN");
         const nobody = await on.run("install", "--force");
         assert.deepEqual([nobody.code, on.digest() === was], [78, true], nobody.err);
-        assert.match(nobody.err, /run chown -R root /);
+        assert.match(nobody.err, /another account may have had its user number since/);
       } finally {
         on.close();
       }
     });
 
-    needsNode("a full uninstall that stops half way still knows the account when it runs again", async (node) => {
-      const on = await installed(platform, node);
+    needsNode("the account that an install made goes with it, whatever its number is, and one that has the name since stays", async (node) => {
+      if (platform !== "linux") return;
+      const on = await machine(platform, node);
+      const install = ["install", "--port", String(on.port), "--no-panel"];
+      const accounts = () => [on.has().user, on.has().group];
+      try {
+        on.wait(200);
+        // A machine can give its system accounts other numbers than the usual ones.
+        for (const id of ["999", "1999"]) {
+          on.setAccount({ uid: id, gid: id });
+          await on.ok(...install);
+          await on.ok("uninstall");
+          assert.deepEqual(accounts(), [false, false], id);
+
+          on.before((step) => (step === "ask for health" ? { status: 1, stdout: "", stderr: "" } : null));
+          const failed = await on.run(...install);
+          on.before();
+          assert.deepEqual([failed.code === 0, ...accounts()], [false, false, false], failed.err);
+
+          await on.ok(...install);
+          on.setAccount({ uid: "777", gid: "777" });
+          const { out } = await on.ok("uninstall");
+          assert.deepEqual(accounts(), [true, true], out);
+          assert.match(out, new RegExp(`live uid 777 does not match marker uid ${id}\\n(.*\\n)*.*live gid 777 does not match marker gid ${id}\\n`));
+          on.setAccount({ user: false, group: false });
+        }
+      } finally {
+        on.close();
+      }
+    });
+
+    for (const panel of [false, true]) needsNode(`a full uninstall that stops half way still knows the account when it runs again${panel ? ", with the panel open" : ""}`, async (node) => {
+      const on = await installed(platform, node, panel);
       try {
         const whole = on.copy();
         const steps: string[] = [];
         on.before((step) => (steps.push(step), null));
         await on.ok("uninstall");
+        const askedAgain: string[] = [];
         for (const [i, step] of steps.entries()) {
           whole();
           let n = 0;
@@ -1557,33 +2075,14 @@ for (const platform of ["linux", "darwin"] as const) {
           const stopped = await on.run("uninstall");
           on.before();
           assert.ok(n > i, `never came to ${step}`);
-          assert.notEqual(stopped.code, 0, step);
-          await on.ok("uninstall");
+          if (stopped.code === 0) askedAgain.push(step);
+          else await on.ok("uninstall");
           on.gone(`failed at ${step}`);
         }
-      } finally {
-        on.close();
-      }
-    });
-
-    needsNode("a full uninstall that stops half way still knows the account when it runs again, with the panel open", async (node) => {
-      const on = await installed(platform, node, true);
-      try {
-        const whole = on.copy();
-        const steps: string[] = [];
-        on.before((step) => (steps.push(step), null));
-        await on.ok("uninstall");
-        for (const [i, step] of steps.entries()) {
-          whole();
-          let n = 0;
-          on.before(() => (n++ === i ? { status: 1, stdout: "", stderr: "stopped\n" } : null));
-          const stopped = await on.run("uninstall");
-          on.before();
-          assert.ok(n > i, `never came to ${step}`);
-          assert.notEqual(stopped.code, 0, step);
-          await on.ok("uninstall");
-          on.gone(`failed at ${step}`);
-        }
+        // One question that is not answered is asked again.
+        const questions = steps.filter((step) => / show verax | print system\//.test(step));
+        assert.ok(questions.length > 1, steps.join("\n"));
+        assert.deepEqual(askedAgain, questions);
       } finally {
         on.close();
       }
@@ -1611,7 +2110,7 @@ describe("linux keep-state and leftovers", () => {
         codeProbe: () => false,
         exec: (argv) => {
           seen.push([...argv]);
-          const passwd = getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
+          const passwd = serviceState(argv) ?? getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
           if (passwd) return passwd;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "id") return { status: 0, stdout: "uid=999(verax)\n", stderr: "" };
@@ -1629,16 +2128,23 @@ describe("linux keep-state and leftovers", () => {
     }
   });
 
-  it("a nameless uid on a leftover state dir names chown -R root", () => {
-    const plan = planInstall("linux", linuxEnv, {
-      ...linuxOpts,
-      force: true,
-      stateExists: true,
-      linuxState: { exists: true, symlink: false, owner: "999" },
-    });
-    if (plan.ok) throw new Error("accepted a nameless owner");
-    assert.match(plan.message, /not owned by root or verax/);
-    assert.match(plan.message, /chown -R root/);
+  it("a kept state directory of a number or of another account is refused with the notes to read, on Linux and macOS", () => {
+    const refusal = (plan: ReturnType<typeof planInstall>): string => {
+      if (plan.ok) throw new Error("accepted a directory that is not ours");
+      return plan.message;
+    };
+    const said = [
+      ...["999", "somebody"].map((owner) =>
+        refusal(planInstall("linux", linuxEnv, { ...linuxOpts, force: true, stateExists: true, linuxState: { exists: true, symlink: false, owner } })),
+      ),
+      refusal(planInstall("darwin", darwinEnv, { ...darwinOpts, force: true, stateExists: true, darwinState: { exists: true, symlink: false, ownerUid: 301 } })),
+    ];
+    for (const message of said) {
+      assert.match(message, /another account may have had its user number since\. Read \S+#upgrading-an-installed-service before you change its owner/);
+      assert.doesNotMatch(message, /chown/);
+    }
+    const ours = refusal(planInstall("darwin", darwinEnv, { ...darwinOpts, stateExists: true, darwinState: { exists: true, symlink: false, ownerUid: 0 } }));
+    assert.match(ours, /was not created by verax install$/m);
   });
 
   it("an account whose uid no longer matches the marker is not ours", () => {
@@ -1650,7 +2156,7 @@ describe("linux keep-state and leftovers", () => {
       linuxAccount: { exists: true, createdByUs: false, createdGroup: false },
     });
     if (plan.ok) throw new Error("accepted an account the marker does not own");
-    assert.match(plan.message, /was not created by verax install/);
+    assert.match(plan.message, /no record of verax install matches it/);
   });
 });
 
@@ -1662,8 +2168,7 @@ describe("windows uninstall", { skip: process.platform !== "win32" }, () => {
       mkdirSync(join(data, "Verax", "state"), { recursive: true });
       mkdirSync(files);
       writeFileSync(join(data, "Verax", "install.json"), JSON.stringify({ version: "0.14.0", codeDir: join(files, "Verax"), createdAccount: true, accountSid: "S-1-5-21-7" }));
-      const noTask = { status: 1, stdout: "", stderr: "ERROR: The system cannot find the file specified.\n" };
-      const run = async (account: ExecResult, sid: ExecResult, task: ExecResult = noTask, second = "missing\n"): Promise<{ code: number; deleted: boolean }> => {
+      const run = async (account: ExecResult, sid: ExecResult, task: ExecResult = { status: 0, stdout: "missing\n", stderr: "" }): Promise<{ code: number; deleted: boolean }> => {
         let deleted = false;
         const code = await runUninstall(["uninstall"], {
           platform: "win32",
@@ -1674,29 +2179,62 @@ describe("windows uninstall", { skip: process.platform !== "win32" }, () => {
           exec: (argv) => {
             const tool = systemToolName(argv[0] ?? "");
             if (argv.includes("/delete")) deleted = true;
-            if (tool === "net" && !argv.includes("/delete")) return account;
-            if (tool === "schtasks") return task;
+            if (tool === "net") return account;
             if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-            if (tool === "powershell") return argv.join(" ").includes("Schedule.Service") ? { status: 0, stdout: second, stderr: "" } : sid;
+            if (tool === "powershell") return argv.join(" ").includes("Schedule.Service") ? task : sid;
             return { status: 0, stdout: "", stderr: "" };
           },
           io: { stdout: { write() {} }, stderr: { write() {} } },
         });
         return { code, deleted };
       };
-      const there = { status: 0, stdout: "User name verax-svc\n", stderr: "" };
+      const done = { status: 0, stdout: "", stderr: "" };
       const silent = { status: 1, stdout: "", stderr: "" };
       const ours = { status: 0, stdout: "S-1-5-21-7\n", stderr: "" };
       // The task may be running from this directory: a question that got no answer does not say it is gone.
       mkdirSync(join(files, "Verax"));
-      for (const task of [silent, { ...silent, status: null }]) assert.deepEqual(await run(there, ours, task, "present\n"), { code: 1, deleted: false });
+      for (const task of [silent, { ...silent, status: null }]) assert.deepEqual(await run(done, ours, task), { code: 1, deleted: false });
       assert.equal(existsSync(join(files, "Verax")), true);
-      assert.deepEqual(await run(there, silent), { code: 1, deleted: false });
-      assert.deepEqual(await run({ ...silent, status: null }, ours), { code: 1, deleted: false });
-      assert.deepEqual(await run(silent, ours), { code: 1, deleted: false });
-      assert.deepEqual(await run(there, ours), { code: 0, deleted: true });
+      for (const sid of [silent, done, { ...silent, status: null }]) assert.deepEqual(await run(done, sid), { code: 1, deleted: false });
+      // Asked to go, and still there.
+      for (const refused of [silent, { ...silent, status: null }]) assert.deepEqual(await run(refused, ours), { code: 1, deleted: true });
+      assert.deepEqual(await run(done, ours), { code: 0, deleted: true });
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it("a task is disabled, ended and deleted in this order, and one that could start again keeps its files", async () => {
+    const steps = ["/DISABLE", "/End", "/Delete"];
+    for (const [refused, asked] of [[undefined, steps], ["/DISABLE", steps.slice(0, 2)], ["/End", steps.slice(0, 2)], ["/Delete", steps]] as const) {
+      for (const running of [true, false]) {
+        const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-win-task-")));
+        try {
+          const [files, data] = [join(root, "files"), join(root, "data")];
+          mkdirSync(join(files, "Verax"), { recursive: true });
+          mkdirSync(data);
+          const scheduler = taskScheduler({ there: true, enabled: running, runs: running });
+          const err: string[] = [];
+          const code = await runUninstall(["uninstall"], {
+            platform: "win32",
+            env: { ...winEnv, ProgramData: data, ProgramFiles: files, USERPROFILE: join(root, "home") },
+            windowsMachineRoots: { programData: data, programFiles: files },
+            elevated: () => true,
+            codeProbe: () => false,
+            exec: (argv) => scheduler.exec(argv, refused) ?? { status: 0, stdout: "", stderr: "" },
+            io: { stdout: { write() {} }, stderr: { write: (line: string) => err.push(line) } },
+          });
+          const stopped = refused !== undefined && (running || refused === "/Delete");
+          assert.deepEqual(
+            [code, scheduler.asked, scheduler.task.there, existsSync(join(files, "Verax"))],
+            [stopped ? 1 : 0, running ? asked : ["/Delete"], stopped, stopped],
+            `${refused}: ${err.join("")}`,
+          );
+          assert.equal(err.join("").includes(`${refused} was refused`), stopped, err.join(""));
+        } finally {
+          rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        }
+      }
     }
   });
 });
@@ -1720,7 +2258,7 @@ describe("marker reader", () => {
           codeProbe: () => false,
           exec: (argv) => {
             seen.push([...argv]);
-            return getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME) ?? { status: 0, stdout: "", stderr: "" };
+            return serviceState(argv) ?? getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME) ?? { status: 0, stdout: "", stderr: "" };
           },
           io: { stdout: { write() {} }, stderr: { write() {} } },
         });
@@ -1760,7 +2298,7 @@ describe("marker reader", () => {
         codeProbe: () => false,
         exec: (argv) => {
           seen.push([...argv]);
-          const passwd = getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
+          const passwd = serviceState(argv) ?? getentAnswer(argv, linuxEnv.VERAX_INVOKING_HOME);
           if (passwd) return passwd;
           if (systemToolName(argv[0] ?? "") === "id") return { status: 0, stdout: "uid=999(verax)\n", stderr: "" };
           if (systemToolName(argv[0] ?? "") === "getent") return { status: 0, stdout: "verax:x:999:\n", stderr: "" };
@@ -1861,7 +2399,7 @@ describe("what is given to the service account", () => {
       assert.equal(secondNameRefusal(state), null);
       assert.equal(secondNameRefusal(join(root, "gone")), null);
       const list = fs.readdirSync;
-      (fs as unknown as Record<string, unknown>).readdirSync = () => [{ name: "delivered-meanwhile", isDirectory: () => false }];
+      (fs as unknown as Record<string, unknown>).readdirSync = () => [{ name: Buffer.from("delivered-meanwhile"), isDirectory: () => false }];
       syncBuiltinESMExports();
       try {
         assert.equal(secondNameRefusal(state), null);
@@ -1870,8 +2408,14 @@ describe("what is given to the service account", () => {
         syncBuiltinESMExports();
       }
       writeFileSync(join(root, "of-root"), "root's own\n");
-      linkSync(join(root, "of-root"), join(state, "keys", "old", "planted"));
-      assert.ok(secondNameRefusal(state)!.startsWith(`refusing: ${join(state, "keys", "old", "planted")} has a second name`));
+      const planted = join(state, "keys", "old", "planted");
+      linkSync(join(root, "of-root"), planted);
+      assert.ok(secondNameRefusal(state)!.startsWith(`refusing: ${planted} has a second name`));
+      rmSync(planted);
+      const odd = oddDir(state);
+      if (odd === null) return;
+      linkSync(join(root, "of-root"), Buffer.concat([odd, Buffer.from(`${sep}planted`)]));
+      assert.ok(secondNameRefusal(state)?.startsWith(`refusing: ${odd}${sep}planted has a second name`));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

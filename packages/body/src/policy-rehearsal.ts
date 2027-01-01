@@ -122,18 +122,24 @@ function word(decision: "allow" | "deny" | "defer"): "allow" | "deny" | "held" {
 function outsidePolicy(reason: string): string {
   if (reason === "halted") return "a halt is not a policy decision";
   if (reason === "ledger-disk-low") return "a disk refusal depends on free space the record does not keep";
+  if (reason === "bearer-revoked" || reason === "bearer-expired" || reason === "revocation-unreadable") {
+    return "the caller's token no longer held, which is not a policy decision";
+  }
   if (reason === "rate-limited" || reason === "daily-limited") {
     return "a rate or daily refusal depends on counters the record does not keep";
   }
   if (reason === "tenant-mismatch") return "a tenant refusal depends on stored rows the record does not keep";
   if (reason === "approved-by-operator") return "an operator approval is not a policy decision";
-  if (reason === "input-invalid") {
+  if (reason === "input-invalid" || reason === "input-unreadable") {
     return "the call's declared inputs were refused, and the record does not keep the declaration";
   }
   if (reason === "outcome-unknown") return "an outcome-unknown decision depends on a run mark the record does not keep";
   if (reason === "ref-reuse" || reason === "ref-invalid") {
     return "the decision depends on the ref, which a policy rehearsal does not re-check";
   }
+  if (reason === "tool-name-too-long") return "the name of the tool was too long to be kept in the record";
+  if (reason === "arguments-too-deep") return "the arguments were nested too deep to be covered by the record";
+  if (reason === "call-unrecordable") return "the call held a value that no signed record can cover";
   if (reason === "expired") return "an expiry is the approval clock, not a policy re-evaluation of the call";
   if (reason === "spend-reauth-required") {
     return "a spend re-authorisation depends on an earlier allow, not a new policy verdict";
@@ -248,6 +254,7 @@ function markerReason(inputs: Record<string, unknown>): string | null {
   if (inputs.resultOf !== undefined) {
     return "the record is about a tool result, and it keeps counts and a hash, not the result text";
   }
+  if (inputs.takeUp !== undefined) return "the record says that an approval was taken up, not a tool call";
   if (inputs.approver !== undefined) return "an operator approval is not a policy decision";
   return null;
 }

@@ -291,6 +291,41 @@ describe("verifyLedger checkpoint count and head", () => {
     });
   });
 
+  it("counts the tail from the place of the head in the chain, whatever the window of the newest checkpoint counted", async () => {
+    await withLedger(async (dir, ledger) => {
+      const heads: string[] = [];
+      for (let n = 0; n < 7; n += 1) heads.push(decisionRecordHash(await appendDeny(dir, ledger, `t-${n}`, 10 + n)));
+      const first = signClaims({ epoch: 0, startMs: 0, endMs: 13, receiptCount: 3, chainHeadHash: heads[2]!, totals: { ...ZERO, deny: "3" }, prevCheckpointHash: null });
+      const second = signClaims({ epoch: 1, startMs: 13, endMs: 15, receiptCount: 2, chainHeadHash: heads[4]!, totals: { ...ZERO, deny: "2" }, prevCheckpointHash: checkpointHash(first) });
+      // The witness counted nothing in this window. What it signed before is covered as it was.
+      const empty = signClaims({ epoch: 2, startMs: 100, endMs: 200, receiptCount: 0, chainHeadHash: null, totals: ZERO, prevCheckpointHash: checkpointHash(second) });
+      const last = signClaims({ epoch: 3, startMs: 16, endMs: 17, receiptCount: 1, chainHeadHash: heads[6]!, totals: { ...ZERO, deny: "1" }, prevCheckpointHash: checkpointHash(empty) });
+      for (const [rows, covers] of [[[first], 3], [[first, second], 5], [[first, second, empty], 5], [[first, second, empty, last], 7]] as const) {
+        writeCheckpoints(dir, [...rows]);
+        const result = await verifyLedger(dir, pin);
+        assert.deepEqual(result.problems.filter((p) => p.includes("checkpoint")), []);
+        assert.equal(result.tail.checkpoint?.covers, covers);
+        assert.equal(result.tail.line, `tail: ${7 - covers} record(s) after the newest checkpoint are not covered`);
+      }
+      const nothing = signClaims({ epoch: 0, startMs: 100, endMs: 200, receiptCount: 0, chainHeadHash: null, totals: ZERO, prevCheckpointHash: null });
+      writeCheckpoints(dir, [nothing]);
+      assert.equal((await verifyLedger(dir, pin)).tail.line, "tail: 7 record(s) after the newest checkpoint are not covered");
+    });
+  });
+
+  it("gives no number when the ledger does not hold the head of the newest checkpoint", async () => {
+    await withLedger(async (dir, ledger) => {
+      const held = await appendDeny(dir, ledger, "u-0", 10);
+      const old = signClaims({ epoch: 0, startMs: 0, endMs: 11, receiptCount: 1, chainHeadHash: decisionRecordHash(held), totals: { ...ZERO, deny: "1" }, prevCheckpointHash: null });
+      const lost = signClaims({ epoch: 1, startMs: 11, endMs: 12, receiptCount: 1, chainHeadHash: "ab".repeat(32), totals: { ...ZERO, deny: "1" }, prevCheckpointHash: checkpointHash(old) });
+      writeCheckpoints(dir, [old, lost]);
+      const result = await verifyLedger(dir, pin);
+      assert.equal(result.ok, false);
+      assert.equal(result.tail.checkpoint?.covers, null);
+      assert.equal(result.tail.line, "tail: the ledger does not hold the record that the newest checkpoint names last");
+    });
+  });
+
   it("a head outside the window fails, though the count inside the window agrees", async () => {
     await withLedger(async (dir, ledger) => {
       await appendDeny(dir, ledger, "w-0", 10);

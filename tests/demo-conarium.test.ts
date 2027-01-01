@@ -65,7 +65,7 @@ function ioFor() {
 }
 
 function keepDir(text: string): string | null {
-  const m = /verax verify (\S+)/.exec(text);
+  const m = /verax verify "([^"]+)"/.exec(text);
   return m ? m[1]! : null;
 }
 

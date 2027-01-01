@@ -1,5 +1,5 @@
 import { createPrivateKey, createPublicKey, randomBytes, generateKeyPairSync } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, relative, resolve } from "node:path";
 import { writeFileAtomic } from "./atomic-write.ts";
@@ -38,8 +38,8 @@ import {
   statementIssuer,
   type StatementIssuer,
 } from "./anchor-cli.ts";
-import { assertEd25519PublicKey } from "./keys.ts";
-import { lockHolderAlive } from "@verax-ai/proxy";
+import { assertEd25519PublicKey, assertKeyPair, nameKeys, writeNewKeys } from "./keys.ts";
+import { appendLine, lockHolderAlive, makeDirs, settleTail } from "@verax-ai/proxy";
 import { pidAlive } from "./unlock.ts";
 
 const WITNESS_CLASS = "same-org" as const;
@@ -49,6 +49,18 @@ export class WitnessRepeatedMemberError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "WitnessRepeatedMemberError";
+  }
+}
+
+/** No checkpoint is signed. `file` is the one to look at; `why` is the code of its failed read, `gone` or `last-row`. */
+class CheckpointUnreadableError extends Error {
+  readonly file: string;
+  readonly why: string;
+  constructor(file: string, why: string) {
+    super("checkpoint-unreadable");
+    this.name = "CheckpointUnreadableError";
+    this.file = file;
+    this.why = why;
   }
 }
 
@@ -271,10 +283,6 @@ function statusPath(stateDir: string): string {
   return join(stateDir, "witness-status.jsonl");
 }
 
-function writePemAtomic(path: string, pem: string): void {
-  writeFileAtomic(path, pem);
-}
-
 /** The same writer the listen file goes through, so its test measures it. */
 export const writeListenForTest = writeFileAtomic;
 
@@ -282,29 +290,33 @@ type WitnessKeyPair = { privateKeyPem: string; publicKeyPem: string };
 
 /** Both files read, both written, or null when only one of them exists. */
 function loadOrCreatePair(priv: string, pub: string): WitnessKeyPair | null {
-  return existsSync(priv) && existsSync(pub)
-    ? { privateKeyPem: readFileSync(priv, "utf8"), publicKeyPem: readFileSync(pub, "utf8") }
-    : existsSync(priv) || existsSync(pub)
-      ? null
-      : (() => {
-          const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-          const created = {
-            publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-            privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-          };
-          writePemAtomic(priv, created.privateKeyPem);
-          writePemAtomic(pub, created.publicKeyPem);
-          return created;
-        })();
+  if (!existsSync(priv) && !existsSync(pub)) {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const created = {
+      publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+      privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    };
+    if (writeNewKeys([[priv, created.privateKeyPem], [pub, created.publicKeyPem]])) return created;
+  }
+  if (!existsSync(priv) || !existsSync(pub)) return null;
+  nameKeys([priv, pub]);
+  return { privateKeyPem: readFileSync(priv, "utf8"), publicKeyPem: readFileSync(pub, "utf8") };
 }
 
 /** The checkpoint key: it signs checkpoints and is the key anchoring registers. */
 export function loadOrCreateWitnessKeys(stateDir: string): WitnessKeyPair {
   const dir = join(stateDir, "keys");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const pair = loadOrCreatePair(join(dir, "witness.private.pem"), join(dir, "witness.public.pem"));
+  const files = [join(dir, "witness.private.pem"), join(dir, "witness.public.pem")] as const;
+  // A new key beside the old one's checkpoints: they are read with one key, so one part would never verify.
+  // Asked in this order: another witness makes its key before it signs, so a key behind a checkpoint is seen.
+  if (existsSync(checkpointsPath(stateDir)) && !files.some((path) => existsSync(path))) {
+    throw new Error("witness-key-missing: this state directory holds signed checkpoints and no witness key; put the key back from a copy");
+  }
+  makeDirs(dir);
+  const pair = loadOrCreatePair(...files);
   if (!pair) throw new Error("witness-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness");
+  assertKeyPair(pair, "witness");
   return pair;
 }
 
@@ -355,7 +367,7 @@ export function loadOrCreateWitnessExtractKeys(
   env: NodeJS.ProcessEnv = process.env,
 ): WitnessKeyPair {
   const dir = join(stateDir, "keys");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeDirs(dir);
   const pair = loadOrCreatePair(join(dir, "witness-extract.private.pem"), join(dir, "witness-extract.public.pem"));
   if (!pair) throw new Error("witness-extract-keys-partial");
   assertEd25519PublicKey(pair.publicKeyPem, "witness-extract");
@@ -364,6 +376,7 @@ export function loadOrCreateWitnessExtractKeys(
   if (own.some((key) => others.some((other) => samePublicKey(key, other)))) {
     throw new Error("witness-extract-key-not-separate");
   }
+  assertKeyPair(pair, "witness-extract");
   return pair;
 }
 
@@ -394,8 +407,17 @@ export function readWitnessListen(stateDir: string): WitnessListen | null {
   }
 }
 
+/**
+ * A note for whoever watches the witness. What it tells of has happened with or without it, so nothing
+ * fails for it: a call would lose its effect row. A file in use is waited for no longer than a moment.
+ */
 function appendStatus(stateDir: string, row: Record<string, unknown>): void {
-  appendFileSync(statusPath(stateDir), `${JSON.stringify(row)}\n`, { encoding: "utf8" });
+  try {
+    appendLine(statusPath(stateDir), JSON.stringify(row), { sync: false, tries: 25, mode: 0o666 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "unknown";
+    process.stderr.write(`verax-witness: a note was not written to witness-status.jsonl: ${code}\n`);
+  }
 }
 
 function asRow(raw: unknown): EffectRowWire | null {
@@ -466,12 +488,15 @@ function refuseRepeatedLine(dir: string, path: string, text: string, kind: strin
   throw new WitnessRepeatedMemberError(`${kind}:${memberFileName(dir, path)}:${line}`);
 }
 
-/** A missing file, or one this read cannot open, is not a repeated member. */
-function readOptionalText(path: string): string | null {
+/** `text` is null for a missing file and for one that cannot be read; `fault` is the code of the second. */
+type OptionalText = { text: string | null; fault?: string };
+
+function readOptionalText(path: string): OptionalText {
   try {
-    return witnessFileRead.readFileSync(path, "utf8");
-  } catch {
-    return null;
+    return { text: witnessFileRead.readFileSync(path, "utf8") };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "UNKNOWN";
+    return code === "ENOENT" ? { text: null } : { text: null, fault: code };
   }
 }
 
@@ -492,37 +517,31 @@ function recordedFromStatus(text: string | null): string | null {
 
 /**
  * The last row of checkpoint text already read: its hash, which the next row
- * links to, and its epoch, which the next row counts on from. Null when the
- * file is missing. A last row whose epoch is not a safe non-negative integer
+ * links to, and its epoch, which the next row counts on from. Null when there
+ * was none yet. A last row whose epoch is not a safe non-negative integer
  * is `checkpoint-unreadable`, like a row that does not parse.
  */
-function lastFromCheckpointText(
-  text: string | null,
-  statusText: string | null,
-): { hash: string; epoch: number } | null {
-  if (text === null) return null;
-  const trimmed = text.trim();
+function lastFromCheckpointText(text: string | null, status: OptionalText): { hash: string; epoch: number } | null {
+  const trimmed = (text ?? "").trim();
   if (trimmed === "") {
-    // A missing file starts a chain. Zero bytes or whitespace are not that file.
-    // They also are not the hash recorded when the last checkpoint was written.
-    const recorded = recordedFromStatus(statusText);
-    if (recorded === null || !trimmed.includes(recorded)) throw new Error("checkpoint-unreadable");
+    // Before the first checkpoint there is no file, and one that a crash or a full disk cut short leaves an empty
+    // file. So does somebody who takes it away or empties it. The hash of every checkpoint that was signed is in the
+    // status file.
+    if (status.fault !== undefined) throw new CheckpointUnreadableError("witness-status.jsonl", status.fault);
+    if (recordedFromStatus(status.text) !== null) throw new CheckpointUnreadableError("checkpoints.jsonl", "gone");
+    return null;
   }
   const lines = trimmed.split("\n").filter((line) => line !== "");
   try {
     const last = JSON.parse(lines[lines.length - 1] ?? "") as SignedCheckpoint;
-    if (!last || typeof last !== "object" || typeof last.coseHex !== "string" || !last.claims) {
-      throw new Error("checkpoint-unreadable");
-    }
     const epoch: unknown = last.claims.epoch;
-    if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) {
-      throw new Error("checkpoint-unreadable");
+    if (typeof last.coseHex === "string" && typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 0) {
+      return { hash: checkpointHash(last), epoch };
     }
-    return { hash: checkpointHash(last), epoch };
-  } catch (err) {
-    if (err instanceof Error && err.message === "checkpoint-unreadable") throw err;
-    throw new Error("checkpoint-unreadable");
+  } catch {
+    // No checkpoint either.
   }
+  throw new CheckpointUnreadableError("checkpoints.jsonl", "last-row");
 }
 
 /**
@@ -560,27 +579,14 @@ function readCheckpointWindow(stateDir: string): {
     refuseRepeatedLine(stateDir, piece.decisions, text, "ledger-line-repeated-member");
     kept.push(text);
   }
-  const checkpointFile = checkpointsPath(stateDir);
-  let checkpointText: string | null = null;
-  let checkpointUnreadable = false;
-  try {
-    checkpointText = witnessFileRead.readFileSync(checkpointFile, "utf8");
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") checkpointUnreadable = true;
-  }
-  if (checkpointText !== null) {
-    refuseRepeatedLine(stateDir, checkpointFile, checkpointText, "checkpoint-line-repeated-member");
-  }
-  const statusFile = statusPath(stateDir);
-  const statusText = readOptionalText(statusFile);
-  if (statusText !== null) {
-    refuseRepeatedLine(stateDir, statusFile, statusText, "witness-status-line-repeated-member");
-  }
-  const anchorFile = anchorsPath(stateDir);
-  const anchorText = readOptionalText(anchorFile);
-  if (anchorText !== null) {
-    refuseRepeatedLine(stateDir, anchorFile, anchorText, "anchor-line-repeated-member");
-  }
+  const readOnce = (path: string, kind: string): OptionalText => {
+    const found = readOptionalText(path);
+    if (found.text !== null) refuseRepeatedLine(stateDir, path, found.text, kind);
+    return found;
+  };
+  const checkpoints = readOnce(checkpointsPath(stateDir), "checkpoint-line-repeated-member");
+  const status = readOnce(statusPath(stateDir), "witness-status-line-repeated-member");
+  readOnce(anchorsPath(stateDir), "anchor-line-repeated-member");
   if (ioError) throw ioError;
   const decisions: SignedDecisionRecord[] = [];
   for (const text of kept) {
@@ -589,8 +595,8 @@ function readCheckpointWindow(stateDir: string): {
       decisions.push(JSON.parse(line) as SignedDecisionRecord);
     }
   }
-  if (checkpointUnreadable) throw new Error("checkpoint-unreadable");
-  return { decisions, last: lastFromCheckpointText(checkpointText, statusText) };
+  if (checkpoints.fault !== undefined) throw new CheckpointUnreadableError("checkpoints.jsonl", checkpoints.fault);
+  return { decisions, last: lastFromCheckpointText(checkpoints.text, status) };
 }
 
 /**
@@ -622,7 +628,7 @@ function signWindowCheckpoint(
     (row) => decisionRecordHash(row),
   );
   const signed = witnessSigners.signCheckpoint(claims, keys.privateKeyPem, keys.publicKeyPem);
-  appendFileSync(checkpointsPath(stateDir), `${JSON.stringify(signed)}\n`, { encoding: "utf8" });
+  appendLine(checkpointsPath(stateDir), JSON.stringify(signed), { exact: true, mode: 0o666 });
   appendStatus(stateDir, {
     atMs: Date.now(),
     result: "checkpoint",
@@ -853,7 +859,7 @@ export type WitnessServer = {
 };
 
 export async function startWitnessServer(stateDir: string): Promise<WitnessServer> {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  makeDirs(stateDir);
   const existing = readWitnessListen(stateDir);
   // A restarted container runs the witness under the same pid; a listen file
   // written before this process started is not a running witness.
@@ -890,6 +896,9 @@ export async function startWitnessServer(stateDir: string): Promise<WitnessServe
       process.exit(64);
     }
   }
+  // No other witness runs, so a last line that is not whole will never be finished. Behind one no checkpoint is
+  // signed and none is anchored.
+  for (const path of [checkpointsPath(stateDir), anchorsPath(stateDir)]) settleTail(path, () => undefined, "keep");
   const token = randomBytes(16).toString("hex");
   const server = createServer((req, res) => {
     void (async () => {
@@ -952,10 +961,11 @@ export async function startWitnessServer(stateDir: string): Promise<WitnessServe
           send(res, 409, { error: err.message });
           return;
         }
-        const reason = err instanceof Error ? err.message : "";
-        if (reason === "checkpoint-unreadable") {
-          appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-refused", reason });
-          send(res, 409, { error: reason });
+        if (err instanceof CheckpointUnreadableError) {
+          const { message: reason, file, why } = err;
+          process.stderr.write(`verax-witness: no checkpoint was signed: ${file}: ${why}\n`);
+          appendStatus(stateDir, { atMs: Date.now(), result: "checkpoint-refused", reason, file, why });
+          send(res, 409, { error: reason, file, why });
           return;
         }
         send(res, 400, { error: "bad-request" });

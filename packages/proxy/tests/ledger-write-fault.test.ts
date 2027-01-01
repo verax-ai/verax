@@ -67,7 +67,7 @@ const FAULTS: Record<string, (fh: Handle) => void> = {
 function failNext(file: string, fault: (fh: Handle) => void, stuck = false): void {
   let met = false;
   ledgerFs.open = (async (path: string, flags: string) => {
-    if (basename(path) === file && flags === "r+" && met && stuck) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    if (basename(path) === file && flags === "r+" && met && stuck) throw Object.assign(new Error("input/output error"), { code: "EIO" });
     const fh = await realOpen(path, flags);
     if (basename(path) === file && flags === "a" && !met) {
       met = true;
@@ -88,6 +88,7 @@ describe("a disk that fails under the ledger", () => {
       const bytes = (file: string) => statSync(join(dir, file)).size;
       await appendTestRecord(ledger, record("r-0", 0));
       await ledger.appendEffect(effect("r-0", 1));
+      await appendTestRecord(ledger, record("r-9", 2));
       const before = { counts: ledger.counts(), decisions: bytes("decisions.jsonl"), effects: bytes("effects.jsonl") };
       const place = (await ledger.page({ limit: 5 }))!.newer!;
 
@@ -98,19 +99,20 @@ describe("a disk that fails under the ledger", () => {
       assert.deepEqual({ counts: ledger.counts(), decisions: bytes("decisions.jsonl"), effects: bytes("effects.jsonl") }, before);
       assert.equal(ledger.unsettled, false);
 
-      // The disk is well again. The call can be made anew, and its rows follow the last good ones.
+      // The disk is well again. The call can be made anew, and its rows follow the last good ones. What an effect
+      // tells has happened, so that row was owed and stands before them.
       ledgerFs.open = realOpen;
       await appendTestRecord(ledger, record("r-1", 20));
       await ledger.appendEffect(effect("r-1", 21));
       const since = (await ledger.page({ limit: 5, after: place }))!;
-      assert.deepEqual([since.gap, since.decisions.map((d) => d.claims.ref), since.effects.map((e) => e.row.ref)], [undefined, ["r-1"], ["r-1"]]);
+      assert.deepEqual([since.gap, since.decisions.map((d) => d.claims.ref), since.effects.map((e) => e.row.ref)], [undefined, ["r-1"], ["r-9", "r-1"]]);
       ledger.close();
       const again = open(dir).ledger;
       try {
-        assert.deepEqual(again.counts(), { ...before.counts, decisions: 2, effects: 2, activeDecisions: 2, lastDecisionMs: BASE + 20 });
+        assert.deepEqual(again.counts(), { ...before.counts, decisions: 3, effects: 3, activeDecisions: 3, lastDecisionMs: BASE + 20 });
         const [first, second] = await again.decisions();
         assert.ok(second!.claims.prevRecordHash && second!.claims.prevRecordHash !== first!.claims.prevRecordHash);
-        assert.equal((await again.effects()).length, 2);
+        assert.equal((await again.effects()).length, 3);
       } finally {
         again.close();
       }
@@ -302,7 +304,7 @@ describe("a disk that fails under the ledger", () => {
     }
   });
 
-  for (const file of ["inputs.jsonl", "index.jsonl", "approvals.jsonl"]) {
+  for (const file of ["inputs.jsonl", "approvals.jsonl"]) {
     for (const stuck of [false, true]) {
       it(`${stuck ? "takes no new call behind" : "takes out"} half a line of ${file}${stuck ? " that it could not take out" : ""}`, async () => {
         const { dir, ledger } = open();
@@ -314,19 +316,20 @@ describe("a disk that fails under the ledger", () => {
         };
         await add("r-0");
         failNext(file, FAULTS["half a line, and only the count says so"]!, stuck);
-        await assert.rejects(add("r-1"), /ledger-short-write/);
+        await assert.rejects(add("r-1"), { code: "ENOSPC", message: /^ledger-short-write:/ });
         ledgerFs.open = realOpen;
         const whole = () => readFileSync(path, "utf8").endsWith("\n");
         assert.deepEqual([ledger.unsettled, whole()], [stuck, !stuck]);
         if (stuck) await assert.rejects(add("r-2"), /^Error: ledger-unsettled:/);
         else await add("r-2");
-        ledger.close();
+        await ledger.close();
         const again = open(dir).ledger;
         try {
           assert.deepEqual([again.unsettled, whole()], [false, true]);
           await appendTestRecord(again, record("r-3", 3));
           for (const line of readFileSync(path, "utf8").trimEnd().split("\n")) JSON.parse(line);
           assert.ok(again.lookupByRef("r-0") && again.lookupByRef("r-3"));
+          assert.equal(again.lookupByRef("r-1") !== null, file !== "inputs.jsonl");
         } finally {
           again.close();
         }
@@ -385,7 +388,10 @@ describe("a disk that fails under the ledger", () => {
     const { ledger } = open(dir);
     restore();
     try {
-      assert.deepEqual(did.slice(0, 4), ["sync decisions.jsonl.torn", "sync the directory", "cut decisions.jsonl", "sync decisions.jsonl"]);
+      const inOrder = ["sync decisions.jsonl.torn", "sync the directory", "cut decisions.jsonl", "sync decisions.jsonl"];
+      // The new file is synced once more there, under the name that it has now.
+      if (process.platform === "win32") inOrder.splice(1, 0, "sync decisions.jsonl.torn");
+      assert.deepEqual(did.slice(0, inOrder.length), inOrder);
       assert.equal(readFileSync(path, "utf8") + readFileSync(`${path}.torn`, "utf8"), `${text}\n`);
     } finally {
       ledger.close();
@@ -497,6 +503,7 @@ describe("a disk that fails under the ledger", () => {
         assert.deepEqual(files.map((file) => readFileSync(join(dir, file), "utf8")), good);
         assert.deepEqual(files.map((file) => readFileSync(join(dir, `${file}.torn`), "utf8")), tails.map((tail) => `${tail}\n`));
         assert.deepEqual(copies.map((path) => readFileSync(path, "utf8")), good.slice(0, 2));
+        assert.deepEqual(copies.map((path) => readFileSync(`${path}.torn`, "utf8")), tails.slice(0, 2).map((tail) => `${tail}\n`));
         assert.deepEqual([again.counts()!.decisions, again.counts()!.effects], [1, 1]);
         await appendTestRecord(again, record("r-1", 2));
         const [first, second] = await again.decisions();
@@ -619,16 +626,17 @@ describe("a disk that fails under the ledger", () => {
     try {
       await appendTestRecord(ledger, record("r-0", 0));
       mkdirSync(manifest);
-      // The row is safe. What fails is the close that comes after it.
-      await assert.rejects(appendTestRecord(ledger, record("r-1", 1)));
+      // The row is safe. What fails is the close that comes after it, and no row goes into the full piece.
+      await appendTestRecord(ledger, record("r-1", 1));
       const { newer } = (await ledger.page({ limit: 5 }))!;
-      assert.equal(ledger.counts()!.pieces, 1);
+      await assert.rejects(appendTestRecord(ledger, record("r-2", 2)));
+      assert.deepEqual([ledger.counts()!.pieces, ledger.counts()!.decisions], [1, 2]);
       rmdirSync(manifest);
       await appendTestRecord(ledger, record("r-2", 2));
       await appendTestRecord(ledger, record("r-3", 3));
       const since = (await ledger.page({ limit: 5, after: newer! }))!;
       assert.deepEqual([since.gap, since.decisions.map((d) => d.claims.ref)], [undefined, ["r-2", "r-3"]]);
-      assert.equal(ledger.counts()!.pieces, 2);
+      assert.equal(ledger.counts()!.pieces, 3);
     } finally {
       ledger.close();
     }

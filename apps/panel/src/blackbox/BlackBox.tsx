@@ -160,6 +160,7 @@ const DECISION_WORD: Record<TapeMark["decision"], string> = {
   allow: "rec.legend.allow",
   deny: "rec.legend.deny",
   defer: "rec.legend.defer",
+  used: "rec.legend.used",
 };
 
 function TapeView({
@@ -194,6 +195,7 @@ function TapeView({
           <li className="allow">{copy["rec.legend.allow"]}</li>
           <li className="deny">{copy["rec.legend.deny"]}</li>
           <li className="defer">{copy["rec.legend.defer"]}</li>
+          <li className="used">{copy["rec.legend.used"]}</li>
           <li className="effect">{copy["rec.legend.effect"]}</li>
         </ul>
       </div>
@@ -206,7 +208,7 @@ function TapeView({
         ))}
         {tape.lanes.map((lane, i) => (
           <div className="lane" key={lane}>
-            <span className="lane-name">{lane}</span>
+            <span className="lane-name">{shownText(lane)}</span>
             <div className="track">
               {tape.marks
                 .filter((m) => m.lane === i)
@@ -219,7 +221,7 @@ function TapeView({
                     aria-pressed={m.action === selected}
                     aria-label={fillCopy(copy["rec.mark"], {
                       time: localStamp(m.timestampMs, lang),
-                      subject: m.subject,
+                      subject: shownText(m.subject),
                       decision: copy[DECISION_WORD[m.decision]] ?? m.decision,
                     })}
                     title={utcStamp(m.timestampMs)}
@@ -403,7 +405,7 @@ function WaitingBody({
           <Expires when={copy["box.request.expires"]} ms={row.expiresAtMs} />
         </p>
       ) : null}
-      {!waiting && approver ? <p className="quiet">{`${approver.id}${approver.via ? ` / ${approver.via}` : ""}`}</p> : null}
+      {!waiting && approver ? <p className="quiet">{`${shownText(approver.id)}${approver.via ? ` / ${approver.via}` : ""}`}</p> : null}
       {waiting ? (
         canApprove && onApprove ? (
           <ConsoleApprove

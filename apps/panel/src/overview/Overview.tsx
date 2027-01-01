@@ -117,7 +117,7 @@ function Running({ copy, readings, nowMs, says }: OverviewProps & { copy: Copy; 
     <Card id="running" title={copy["over.running"]} says={{ tone: says.tone, text: copy[says.key] }}>
       {says.key === "over.running.halted" && since ? (
         <p>
-          {fillCopy(copy["over.running.halted.by"]!, { who: since.by })} <LocalTime ms={since.atMs} />
+          {fillCopy(copy["over.running.halted.by"]!, { who: shownText(since.by) })} <LocalTime ms={since.atMs} />
         </p>
       ) : null}
       {says.key === "over.running.silent" ? <p>{copy[health?.mode === "local" ? "over.silent.how.local" : "over.silent.how"]}</p> : null}

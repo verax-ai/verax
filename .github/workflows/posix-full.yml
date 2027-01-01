@@ -28,14 +28,13 @@ jobs:
         # macOS runner can take hours to appear. release.yml requires it on main.
         os: [ubuntu-latest, macos-latest]
     # Same hang-to-red reason as windows-full: a hung test turns red at the
-    # bound of the npm test step, 14 minutes and 18 on macOS. That step took
-    # 5 to 7 minutes on ubuntu in December 2026 and 7 to 9 on macOS; with the
-    # tests of a ledger that grows while it is read and of the operator panel
-    # it takes about 8 on ubuntu. The job bound covers a slow browser install
-    # too: on 22 Oct 2026 the playwright install took 7m13s on one ubuntu
-    # runner (22s-41s on green runs). Do not skip tests or set
-    # continue-on-error.
-    timeout-minutes: 30
+    # bound of the npm test step, 18 minutes and 25 on macOS. That step took
+    # 7.5 minutes on ubuntu on 25 Dec 2026 and 12 on macOS; the tests that
+    # make each step of an install fail are 40 % more work. The job bound
+    # covers a slow browser install too: on 22 Oct 2026 the playwright
+    # install took 7m13s on one ubuntu runner (22s-41s on green runs). Do
+    # not skip tests or set continue-on-error.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -55,7 +54,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
         timeout-minutes: 10
       - run: npm test
-        timeout-minutes: ${{ matrix.os == 'macos-latest' && 18 || 14 }}
+        timeout-minutes: ${{ matrix.os == 'macos-latest' && 25 || 18 }}
       # What the suite proves about the repository, this proves about the
       # tarballs: a clean install elsewhere, and the installed bin answering.
       - run: npm run pack:smoke
@@ -66,7 +65,7 @@ jobs:
   # tests that need ML-DSA to fail rather than skip when it is missing.
   suite-node24:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     permissions:
       contents: read
     env:
@@ -90,4 +89,4 @@ jobs:
       - run: npx playwright install --with-deps chromium
         timeout-minutes: 10
       - run: npm test
-        timeout-minutes: 14
+        timeout-minutes: 18

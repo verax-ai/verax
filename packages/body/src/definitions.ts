@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { writeNamed } from "./atomic-write.ts";
 
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 
@@ -24,24 +26,5 @@ export function copyDefinition(stateDir: string, definitionsDir: string, digest:
   if (createHash("sha256").update(bytes).digest("hex") !== digest) {
     throw new Error(`downstream-manifest-invalid:${digest}`);
   }
-  const dest = join(stateDir, "definitions", `${digest}.json`);
-  let existing: Buffer | undefined;
-  try {
-    existing = readFileSync(dest);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  if (existing !== undefined) {
-    if (existing.equals(bytes)) return;
-    throw new Error(`downstream-manifest-conflict:${digest}`);
-  }
-  mkdirSync(join(stateDir, "definitions"), { recursive: true, mode: 0o700 });
-  try {
-    writeFileSync(dest, bytes, { flag: "wx", mode: 0o600 });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const raced = readFileSync(dest);
-    if (raced.equals(bytes)) return;
-    throw new Error(`downstream-manifest-conflict:${digest}`);
-  }
+  if (!writeNamed(join(stateDir, "definitions", `${digest}.json`), bytes)) throw new Error(`downstream-manifest-conflict:${digest}`);
 }

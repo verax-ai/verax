@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { desktopAncestorDaclHook, privateTempDir } from "./private-temp.ts";
+import { serviceState } from "./service-state.ts";
 
 import {
   forwardIpv6Loopback,
@@ -298,8 +299,8 @@ describe("attack R20", () => {
         windowsMachineRoots: { programData: data, programFiles: files },
         elevated: () => true,
         codeProbe: () => false,
-        // No task of that name, in the words Windows says it with. Silence would not say that there is none.
-        exec: () => ({ status: 1, stdout: "", stderr: "ERROR: The system cannot find the file specified.\r\n" }),
+        // No task of that name. Silence would not say that there is none.
+        exec: (argv) => serviceState(argv) ?? { status: 1, stdout: "", stderr: "" },
         io: {
           stdout: { write: () => undefined },
           stderr: { write: (line: string) => err.push(String(line)) },

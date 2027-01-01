@@ -27,6 +27,21 @@ export function ledgerLineVerdict(line: string): LedgerLineVerdict {
   return jsonDuplicateMemberName(line) === null ? "use" : "leave-out";
 }
 
+/**
+ * The token id a line of `revoked-jti.jsonl` takes back. Null when the line names none: it does not
+ * parse, repeats a member name, or has no `jti` with a text in it. Such a line was meant to name a
+ * token, so everyone who reads the file refuses every token while it is there.
+ */
+export function revokedIdOf(line: string): string | null {
+  if (ledgerLineVerdict(line) === "leave-out") return null;
+  try {
+    const row = JSON.parse(line) as { jti?: unknown } | null;
+    return typeof row?.jti === "string" && row.jti !== "" ? row.jti : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 1-based line of the first repeated member name, or null. A blank line is not a line. */
 export function repeatedMemberLine(text: string): number | null {
   const lines = text.split("\n");

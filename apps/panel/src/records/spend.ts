@@ -1,4 +1,5 @@
 import type { Copy } from "../copy.ts";
+import { fillCopy } from "../fill.ts";
 import { readLang, type Lang } from "../lang.ts";
 import { formatMinor } from "./money.ts";
 import { shownText } from "./shown-text.ts";
@@ -71,9 +72,7 @@ export function spendFields(
     action.record.claims.decision === "deny"
       ? copy["spend.approver.none"]
       : typeof approverId === "string" && approverId !== ""
-      ? copy["spend.approver"]
-          .replace("{id}", approverId)
-          .replace("{via}", typeof via === "string" && via !== "" ? via : copy["unmeasured"])
+      ? fillCopy(copy["spend.approver"], { id: shownText(approverId), via: typeof via === "string" && via !== "" ? via : copy["unmeasured"] })
       : copy["spend.approver.unmeasured"];
   return {
     money,

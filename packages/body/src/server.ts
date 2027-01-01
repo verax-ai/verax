@@ -36,7 +36,7 @@ import {
   type AuditRequest,
 } from "./audit-handlers.ts";
 import { LedgerDenyUnrecorded, terminalText } from "@verax-ai/proxy";
-import { createVerifier, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
+import { createVerifier, CustomerClaimError, readBearer, resourceMetadataUrl, wwwAuthenticate } from "./auth.ts";
 import { bumpMetric, bumpUnauthenticated } from "./metrics.ts";
 import { isRevokedJti, revocationRefusal } from "./revoke.ts";
 import { canonicalizeDirPath, loadOrCreateSigners, resolveKeysDir } from "./keys.ts";
@@ -45,6 +45,7 @@ import { copyDefinition } from "./definitions.ts";
 import { recordBodyStart, startHeartbeat } from "./heartbeat.ts";
 import { inventoryHealth, readInventoryFile } from "./inventory-file.ts";
 import { createModelGate, type ModelGate } from "./model-pin.ts";
+import { withoutPath } from "./storage-fault.ts";
 import { createBodyServices, loadBodyPolicy, TOOL_NAMES } from "./wiring.ts";
 import {
   httpCredentialFinding,
@@ -277,10 +278,19 @@ export function loopbackHostDecision(hostHeader: string | undefined, bindPort: n
  * and the body has since arrived. A missing `exp` is dead too.
  */
 export function bearerStillLive(payload: { jti?: unknown; exp?: unknown }, stateDir: string): boolean {
+  return bearerRefusal(payload, stateDir) === null;
+}
+
+/** Why a bearer that verified no longer holds. The word goes into the signed deny of a call that waited. */
+function bearerRefusal(
+  payload: { jti?: unknown; exp?: unknown },
+  stateDir: string,
+): "bearer-revoked" | "revocation-unreadable" | "bearer-expired" | null {
   const jti = typeof payload.jti === "string" ? payload.jti : "";
-  if (jti === "" || isRevokedJti(stateDir, jti)) return false;
-  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) return false;
-  return payload.exp * 1000 > Date.now();
+  const refusal = jti === "" ? "revoked" : revocationRefusal(stateDir, jti);
+  if (refusal !== null) return refusal === "revoked" ? "bearer-revoked" : refusal;
+  if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) return "bearer-expired";
+  return payload.exp * 1000 > Date.now() ? null : "bearer-expired";
 }
 
 function isProtectedResourcePath(pathname: string, audience: string): boolean {
@@ -697,6 +707,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
             ...(typeof bag.org === "string" ? { org: bag.org } : {}),
             ...(typeof bag.jti === "string" ? { jti: bag.jti } : {}),
           },
+          () => bearerRefusal(bag, config.stateDir),
         );
       } catch (err) {
         if (err instanceof LedgerDenyUnrecorded) {
@@ -719,7 +730,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
           }
           throw err;
         }
-        throw err;
+        throw withoutPath(err);
       }
     });
   };
@@ -895,13 +906,16 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
     let verified: Awaited<ReturnType<typeof verify>>;
     try {
       verified = await verify(token);
-    } catch {
+    } catch (err) {
       retainCarried = false;
       carried = undefined;
       carriedTooLarge = false;
       await stopBufferingBody(req, res);
       await bumpUnauthenticated(config.stateDir);
-      send(res, 401, { error: "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
+      // The issuer signed this token, so the reason goes to its holder and to the body's own output.
+      const claim = err instanceof CustomerClaimError ? err.code : null;
+      if (claim !== null) process.stderr.write(`verax: ${terminalText(claim)}\n`);
+      send(res, 401, { error: claim ?? "unauthorized" }, { "www-authenticate": wwwAuthenticate(config.audience) });
       return;
     }
     const jti = typeof verified.payload.jti === "string" ? verified.payload.jti : "";
@@ -1074,6 +1088,7 @@ export async function listen(config: BodyConfig, hooks?: ListenHooks): Promise<S
                     ...(verified.principal.tenant ? { tenant: verified.principal.tenant } : {}),
                     ...(verified.principal.org ? { org: verified.principal.org } : {}),
                     ...(typeof verified.payload.jti === "string" ? { jti: verified.payload.jti } : {}),
+                    exp: verified.payload.exp,
                   },
                 },
               }),

@@ -65,12 +65,15 @@ describe("verax halt and resume refuse a path no body reads", () => {
     assert.doesNotMatch(err.text(), /not halted/);
   });
 
-  it("resume on a state directory that is not halted still answers 'not halted'", () => {
+  it("resume where no switch is says so, and how a halt that a running body holds in memory is lifted", () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-resume-ledger-"));
     writeFileSync(join(dir, "decisions.jsonl"), "");
     const err = capture();
     assert.equal(runResume(dir, err.write), 0);
-    assert.equal(err.text(), "not halted\n");
+    const [first, second, ...rest] = err.text().split("\n");
+    assert.equal(first, "not halted: no switch in this directory");
+    assert.match(second ?? "", /^note: .*in memory.*GET \/api\/halt.*POST \/api\/resume/);
+    assert.deepEqual(rest, [""]);
   });
 });
 

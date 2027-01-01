@@ -353,6 +353,22 @@ describe("observatory", () => {
     expect(line.className).toMatch(/rule-missing/);
   });
 
+  it("writes out what draws nothing or turns the text around in a name an agent chose", () => {
+    const odd: RailAction[] = [
+      {
+        ...actions[0]!,
+        inputsBound: true,
+        inputs: { principal: { brain: "agent\u202e-1", scopes: ["verax:read\u200b"] }, inputs: [] },
+        record: { ...actions[0]!.record, claims: { ...actions[0]!.record.claims, subject: "memory.\u202etup" } },
+      },
+    ];
+    render(<Observatory actions={odd} status="ok" demo={false} />);
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("memory.\\u202etup");
+    expect(text).toContain("agent\\u202e-1 · verax:read\\u200b");
+    expect(text).not.toMatch(/[\u202e\u200b]/);
+  });
+
   it("says receipt yok when an effect has no receipt", () => {
     const bare: RailAction[] = [
       {

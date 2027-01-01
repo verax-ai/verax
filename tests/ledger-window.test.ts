@@ -30,6 +30,7 @@ import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import type { DecisionInputs } from "../packages/proxy/src/types.ts";
 import { RECORD_SIGNER, appendTestRecord } from "../packages/proxy/tests/helpers.ts";
 import { startDevIssuer } from "./issuer-helper.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policyFile = join(root, "packages", "proxy", "policy", "default.json");
@@ -98,6 +99,7 @@ describe("api/ledger window", () => {
   it("answers the window from the end of the files, and limit cuts it from the newest end", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "verax-ledger-window-"));
     await buildLedger(stateDir);
+    giveKeys(stateDir);
     const audience = "http://127.0.0.1/verax-test";
     const issuer = await startDevIssuer(0, audience);
     const server = await listen({
@@ -315,6 +317,7 @@ describe("api/ledger window", () => {
       writer.close();
       ledgerFs.open = realOpen;
     }
+    giveKeys(stateDir);
     const audience = "http://127.0.0.1/verax-test";
     const issuer = await startDevIssuer(0, audience);
     const server = await listen({
@@ -354,6 +357,7 @@ describe("api/ledger window", () => {
   it("an omitted limit returns the newest 1000 rows and a huge limit clips to 5000", async () => {
     const stateDir = mkdtempSync(join(tmpdir(), "verax-ledger-limit-"));
     await buildLedger(stateDir);
+    giveKeys(stateDir);
     const audience = "http://127.0.0.1/verax-test";
     const issuer = await startDevIssuer(0, audience);
     const server = await listen({

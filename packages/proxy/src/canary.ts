@@ -1,19 +1,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  closeSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
   readFileSync,
   statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { appendLine, makeDirs, syncName } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
 import { currentBootId, lockHolderAlive } from "./ledger.ts";
-import { clearProcessHalted, isHaltedSwitchFile, markProcessHalted } from "./process-halt.ts";
+import { clearProcessHalted, makeHaltSwitch, markProcessHalted, nameHaltSwitch } from "./process-halt.ts";
 
 /**
  * A canary is a credential-shaped value nothing legitimate uses. The gate
@@ -158,6 +154,7 @@ export function readCanaryFile(stateDir: string): StoredCanary[] {
 
 export function writeCanaryFile(stateDir: string, rows: readonly StoredCanary[]): void {
   writeFileAtomic(canaryPath(stateDir), `${JSON.stringify({ v: 1, canaries: rows })}\n`);
+  syncName(canaryPath(stateDir));
   dropCache(stateDir);
 }
 
@@ -203,7 +200,7 @@ function readCanaryLock(path: string): { pid: number; startedAt: number; bootId?
  * `finally`.
  */
 function withCanaryLock<T>(stateDir: string, fn: () => T): T {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  makeDirs(stateDir);
   const path = join(stateDir, CANARY_LOCK_FILE);
   const bootId = currentBootId();
   const body = `${JSON.stringify({
@@ -615,7 +612,7 @@ function findAny(text: string, rows: readonly Prepared[]): Prepared | null {
 }
 
 function whereFor(segments: readonly string[], value: string): string {
-  if (segments.length === 0) return "arguments";
+  if (segments.length === 0 || segments.length > MAX_DEPTH) return "arguments";
   if (segments.some((seg) => !SAFE_SEGMENT.test(seg) || seg.includes(value))) return "arguments";
   const path = `arguments.${segments.join(".")}`;
   return path.includes(value) ? "arguments" : path;
@@ -625,8 +622,13 @@ function subjectOf(hit: Prepared, toolName: string): string {
   return toolName.includes(hit.value) ? "tool" : toolName || "tool";
 }
 
-function located(hit: Prepared, segments: readonly string[], toolName: string): CanaryMatch {
-  return { id: hit.id, where: whereFor(segments, hit.value), subject: subjectOf(hit, toolName) };
+/** The way to a value, last step first. Steps are shared: a copy at each level is the square of the depth, and the caller picks that. */
+type Path = { step: string; up: Path } | null;
+
+function located(hit: Prepared, path: Path, toolName: string): CanaryMatch {
+  const segments: string[] = [];
+  for (let at = path; at !== null; at = at.up) segments.push(at.step);
+  return { id: hit.id, where: whereFor(segments.reverse(), hit.value), subject: subjectOf(hit, toolName) };
 }
 
 /**
@@ -674,10 +676,10 @@ export function matchCanary(
     };
     return pick(false) ?? (rows.some((row) => row.number) ? pick(true) : null);
   };
-  const stack: { value: unknown; segments: string[]; depth: number }[] = [{ value: args, segments: [], depth: 0 }];
-  const absorb = (text: string, segments: string[], number: boolean): CanaryMatch | null => {
+  const stack: { value: unknown; path: Path; depth: number }[] = [{ value: args, path: null, depth: 0 }];
+  const absorb = (text: string, path: Path, number: boolean): CanaryMatch | null => {
     const rawHit = findRaw(text, active);
-    if (rawHit) return located(rawHit, segments, toolName);
+    if (rawHit) return located(rawHit, path, toolName);
     if (limited) return null;
     if (chars + text.length > MAX_CHARS) {
       const hit = joinedHit([...leaves, { text, number }], false);
@@ -686,7 +688,7 @@ export function matchCanary(
       return null;
     }
     const encodedHit = findEncoded(text, active);
-    if (encodedHit) return located(encodedHit, segments, toolName);
+    if (encodedHit) return located(encodedHit, path, toolName);
     chars += text.length;
     leaves.push({ text, number });
     return null;
@@ -696,18 +698,18 @@ export function matchCanary(
     if (frame.depth > MAX_DEPTH) limited = true;
     const cur = frame.value;
     if (typeof cur === "string") {
-      const hit = absorb(cur, frame.segments, false);
+      const hit = absorb(cur, frame.path, false);
       if (hit) return hit;
       continue;
     }
     if (typeof cur === "number") {
-      const hit = absorb(String(cur), frame.segments, true);
+      const hit = absorb(String(cur), frame.path, true);
       if (hit) return hit;
       continue;
     }
     if (Array.isArray(cur)) {
       for (let i = cur.length - 1; i >= 0; i -= 1) {
-        stack.push({ value: cur[i], segments: [...frame.segments, String(i)], depth: frame.depth + 1 });
+        stack.push({ value: cur[i], path: { step: String(i), up: frame.path }, depth: frame.depth + 1 });
       }
       continue;
     }
@@ -716,9 +718,9 @@ export function matchCanary(
       const keys = Object.keys(rec);
       for (let i = keys.length - 1; i >= 0; i -= 1) {
         const key = keys[i]!;
-        const keyHit = absorb(key, frame.segments, false);
+        const keyHit = absorb(key, frame.path, false);
         if (keyHit) return keyHit;
-        stack.push({ value: rec[key], segments: [...frame.segments, key], depth: frame.depth + 1 });
+        stack.push({ value: rec[key], path: { step: key, up: frame.path }, depth: frame.depth + 1 });
       }
     }
   }
@@ -744,7 +746,9 @@ export function writeCanaryIncident(
     where: hit.where,
     enforcement: hit.enforcement,
   };
-  writeFileAtomic(join(stateDir, "incidents", `${eventId}.json`), `${JSON.stringify(record)}\n`);
+  const path = join(stateDir, "incidents", `${eventId}.json`);
+  writeFileAtomic(path, `${JSON.stringify(record)}\n`);
+  syncName(path);
 }
 
 /**
@@ -753,25 +757,10 @@ export function writeCanaryIncident(
  * the actor and does not name the value.
  */
 export function haltForCanary(stateDir: string, atMs: number): void {
-  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const switchPath = join(stateDir, "halted");
-  let had = false;
-  try {
-    had = statSync(switchPath).isFile();
-  } catch {
-    had = false;
-  }
-  if (!had) writeFileSync(switchPath, "", { encoding: "utf8", mode: 0o600 });
-  if (isHaltedSwitchFile(stateDir)) clearProcessHalted(stateDir);
-  if (had || !isHaltedSwitchFile(stateDir)) return;
-  const event = { action: "halt", atMs, by: "verax:canary", via: "cli" };
-  const fd = openSync(join(stateDir, "halt-history.jsonl"), "a", 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(event)}\n`, null, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
+  const made = makeHaltSwitch(stateDir);
+  clearProcessHalted(stateDir);
+  if (made) appendLine(join(stateDir, "halt-history.jsonl"), JSON.stringify({ action: "halt", atMs, by: "verax:canary", via: "cli" }));
+  nameHaltSwitch(stateDir);
 }
 
 /** Used when the switch file could not be written. Same flag the proxy already honours. */

@@ -414,6 +414,24 @@ describe("the panel's report, over HTTP", () => {
     };
   }
 
+  /**
+   * Asks until a report is being made. The process of the last one is gone a moment before the body has seen it end,
+   * and until then the place is taken.
+   */
+  async function making(at: Rig, token: string): Promise<ReturnType<typeof ask>> {
+    const before = at.started.length;
+    for (const end = Date.now() + 15_000; ; ) {
+      const report = ask(at.panel, route("json"), token);
+      let refused: Got | undefined;
+      report.got.then((got) => (refused = got), () => undefined);
+      await until("a report is being made", () => at.started.length > before || refused !== undefined);
+      if (at.started.length > before) return report;
+      assert.deepEqual(errorOf(refused!), [503, "busy"]);
+      assert.ok(Date.now() < end, "the place is not free again");
+      await new Promise((next) => setTimeout(next, 20));
+    }
+  }
+
   async function withRig(slow: boolean, run: (at: Awaited<ReturnType<typeof rig>>) => Promise<void>): Promise<void> {
     const at = await rig(slow);
     try {
@@ -554,9 +572,7 @@ describe("the panel's report, over HTTP", () => {
     await withRig(true, async (at) => {
       let token = at.token;
       const running = async (): Promise<{ report: ReturnType<typeof ask>; pid: number }> => {
-        const before = at.started.length;
-        const report = ask(at.panel, route("json"), token);
-        await until("a report is being made", () => at.started.length === before + 1);
+        const report = await making(at, token);
         return { report, pid: at.started.at(-1)!.pid! };
       };
       const hungUp = await running();
@@ -593,11 +609,9 @@ describe("the panel's report, over HTTP", () => {
       await until("a report is being made", () => at.started.length === 1);
       assert.equal(await ends(), was);
       polled.hangUp();
-      await until("the place is free again", () => !alive(at.started[0]!.pid!));
-      await new Promise((next) => setTimeout(next, 50));
+      await until("its process is gone", () => !alive(at.started[0]!.pid!));
       const from = Date.now();
-      const report = ask(at.panel, route("json"), at.token);
-      await until("the next one is being made", () => at.started.length === 2);
+      const report = await making(at, at.token);
       // It is not there yet, and the session already has its whole time again.
       const now = await ends();
       assert.ok(now >= from + PANEL_IDLE_MS && now > was, `${now - from}`);

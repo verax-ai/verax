@@ -107,7 +107,7 @@ describe("two commands at once on one state directory", () => {
     const dir = join(home, "keys");
     const disk = (name: string) => readFileSync(join(dir, "keys", `${name}.pem`), "utf8");
     let first: ReturnType<typeof loadOrCreateSigners> | undefined;
-    const second = await meanwhile("openSync", (path) => path.includes("record.private.pem"), () => {
+    const second = await meanwhile("writeFileSync", (path) => path.includes("record.private.pem"), () => {
       first = loadOrCreateSigners(dir);
     }, () => loadOrCreateSigners(dir));
     assert.deepEqual(second, first);
@@ -141,6 +141,8 @@ describe("two commands at once on one state directory", () => {
     partial("partial-first", ["record.private.pem"]);
     // A directory of the operator's own is theirs to put right.
     partial("partial-own", ["effect.public.pem"], undefined, join(home, "own-keys"));
+    // A first file that is empty: no release has left one, and to take it away could hit another start's key.
+    partial("partial-empty", names.slice(1), (dir) => writeFileSync(join(dir, "keys", names[0]), ""));
     // A first file with something in it that is no key.
     partial("partial-odd", names.slice(1), (dir) => writeFileSync(join(dir, "keys", names[0]), "not a key"));
   });
@@ -166,16 +168,14 @@ describe("two commands at once on one state directory", () => {
   });
 
   it("a first start that was ended while it wrote its keys is finished by the next one, with the keys that are there", () => {
-    for (let written = 0; written < names.length; written += 1) {
+    for (let written = 1; written < names.length; written += 1) {
       const dir = join(home, `cut-${written}`);
       const first = loadOrCreateSigners(dir);
-      for (const name of names.slice(Math.max(1, written))) rmSync(join(dir, "keys", name));
-      // Made, and ended before it was filled.
-      if (written === 0) writeFileSync(join(dir, "keys", names[0]), "");
+      for (const name of names.slice(written)) rmSync(join(dir, "keys", name));
       const second = loadOrCreateSigners(dir);
       assert.deepEqual(loadOrCreateSigners(dir), second);
       assert.equal(held(join(dir, "keys")).length, 4);
-      if (written > 0) assert.deepEqual(second.recordSigner, first.recordSigner);
+      assert.deepEqual(second.recordSigner, first.recordSigner);
       if (written > 2) assert.deepEqual(second.effectSigner, first.effectSigner);
       for (const { privateKeyPem, publicKeyPem } of [second.recordSigner, second.effectSigner]) {
         assert.equal(createPublicKey(privateKeyPem).export({ type: "spki", format: "pem" }), publicKeyPem);

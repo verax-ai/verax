@@ -6,7 +6,8 @@
  * processing file. Clean files answer as they did.
  */
 import { strict as assert } from "node:assert";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -131,6 +132,24 @@ async function drainHeld(
     await drainApprovalCommands(dir, apply, ledger);
   } finally {
     await ledger.close();
+  }
+}
+
+/** While `run` runs, nothing can be noted in the file of the lines that hold no command. */
+async function whilePoisonFails(dir: string, run: () => Promise<void>): Promise<void> {
+  const { openSync } = fs;
+  Object.assign(fs, {
+    openSync: (...args: Parameters<typeof openSync>) => {
+      if (args[0] === join(dir, "approval-commands.poison.jsonl")) throw Object.assign(new Error("EIO: i/o error, open"), { code: "EIO" });
+      return openSync(...args);
+    },
+  });
+  syncBuiltinESMExports();
+  try {
+    await run();
+  } finally {
+    Object.assign(fs, { openSync });
+    syncBuiltinESMExports();
   }
 }
 
@@ -538,12 +557,14 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
       join(dir, "approval-commands.jsonl"),
       `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`,
     );
-    mkdirSync(join(dir, "approval-commands.poison.jsonl"));
     const applied: string[] = [];
-    await assert.rejects(() =>
-      drainHeld(dir, async (cmd) => {
-        applied.push(cmd.ref);
-      }),
+    await assert.rejects(
+      whilePoisonFails(dir, () =>
+        drainHeld(dir, async (cmd) => {
+          applied.push(cmd.ref);
+        }),
+      ),
+      /EIO/,
     );
     assert.deepEqual(applied, ["a"]);
     const appliedRows = existsSync(join(dir, "approval-commands.applied.jsonl"))
@@ -561,7 +582,6 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     assert.equal(laterRow.ref, later.ref);
     assert.equal(laterRow.approverId, later.approverId);
 
-    rmSync(join(dir, "approval-commands.poison.jsonl"), { recursive: true, force: true });
     const appliedAgain: string[] = [];
     await drainHeld(dir, async (cmd) => {
       appliedAgain.push(cmd.ref);
@@ -643,7 +663,6 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
       join(dir, "approval-commands.processing-1-1"),
       `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`,
     );
-    mkdirSync(join(dir, "approval-commands.poison.jsonl"));
     const origRename = approvalFs.renameSync;
     approvalFs.renameSync = ((from: Parameters<typeof renameSync>[0], to: Parameters<typeof renameSync>[1]) => {
       if (String(from).includes("approval-commands.drain-") && String(to).includes("approval-commands.processing-")) {
@@ -662,14 +681,17 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     const applied: string[] = [];
     const ledger = new FileLedger(dir);
     try {
-      await assert.rejects(() =>
-        drainApprovalCommands(
-          dir,
-          async (cmd) => {
-            applied.push(cmd.ref);
-          },
-          ledger,
+      await assert.rejects(
+        whilePoisonFails(dir, () =>
+          drainApprovalCommands(
+            dir,
+            async (cmd) => {
+              applied.push(cmd.ref);
+            },
+            ledger,
+          ),
         ),
+        /EIO/,
       );
     } finally {
       approvalFs.renameSync = origRename;
@@ -696,7 +718,6 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
       }),
       true,
     );
-    rmSync(join(dir, "approval-commands.poison.jsonl"), { recursive: true, force: true });
     const appliedAgain: string[] = [];
     try {
       await drainApprovalCommands(
@@ -731,17 +752,19 @@ describe("the approval path at a repeated member name", { concurrency: 1 }, () =
     };
     const original = `${JSON.stringify(first)}\n${bad}\n${JSON.stringify(later)}\n`;
     writeFileSync(join(dir, "approval-commands.processing-1-1"), original);
-    mkdirSync(join(dir, "approval-commands.poison.jsonl"));
     const origWriteAtomic = approvalFs.writeFileAtomic;
     approvalFs.writeFileAtomic = () => {
       throw new Error("remainder-write");
     };
     const applied: string[] = [];
     try {
-      await assert.rejects(() =>
-        drainHeld(dir, async (cmd) => {
-          applied.push(cmd.ref);
-        }),
+      await assert.rejects(
+        whilePoisonFails(dir, () =>
+          drainHeld(dir, async (cmd) => {
+            applied.push(cmd.ref);
+          }),
+        ),
+        /remainder-write/,
       );
     } finally {
       approvalFs.writeFileAtomic = origWriteAtomic;

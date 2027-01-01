@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { decisionRecordHash, verifyDecisionRecord } from "@cedulon/core";
+import { generateEffectExtractKeys, signEffectExtract } from "@cedulon/effect-extract";
 
 import { approvePending } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
-import { sha256Canonical } from "../src/hash.ts";
+import { effectDescriptor, sha256Canonical } from "../src/hash.ts";
 import { FileLedger, MemoryLedger } from "../src/ledger.ts";
 import { loadPolicy, parsePolicyDocument } from "../src/policy.ts";
 import { policyHashUnder } from "../src/signing-profile.ts";
@@ -72,12 +73,28 @@ function ok(): ToolResult {
   return { content: [{ type: "text", text: "ok" }], isError: false };
 }
 
+const toolKeys = generateEffectExtractKeys();
+const toolReceipt = (call: ToolCall, ref: string) =>
+  signEffectExtract(
+    {
+      deciderId: "verax-proxy",
+      channelId: "tool",
+      windowStartMs: 1,
+      windowEndMs: 2,
+      effects: [{ ref, effectHash: sha256Canonical(effectDescriptor(call.name, call.arguments)), effectClass: call.name, timestampMs: 1 }],
+    },
+    toolKeys.privateKeyPem,
+    toolKeys.publicKeyPem,
+  );
+
 function proxyOf(opts: {
   ledger: MemoryLedger | FileLedger;
   nonce: () => string;
   policy?: unknown;
   downstreamTools?: ReadonlySet<string>;
   now?: () => number;
+  /** The tools sign their own effect rows. */
+  toolsSign?: boolean;
 }) {
   const seen: string[] = [];
   const proxy = createProxy({
@@ -87,9 +104,9 @@ function proxyOf(opts: {
     now: opts.now ?? tickingNow(),
     nonce: opts.nonce,
     ...(opts.downstreamTools ? { downstreamTools: opts.downstreamTools } : {}),
-    inner: async (call) => {
+    inner: async (call, _principal, ref) => {
       seen.push(call.name);
-      return ok();
+      return opts.toolsSign ? { ...ok(), effectReceipt: toolReceipt(call, ref!) } : ok();
     },
   });
   return { proxy, seen };
@@ -160,7 +177,7 @@ describe("session taint", { concurrency: 1 }, () => {
   it("runs a held call the operator approves, and the next egress call stays held", async () => {
     const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
-    const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1"]), now });
+    const { proxy, seen } = proxyOf({ ledger, nonce: queuedNonce(["read-1", "used-1"]), now });
     await proxy.call(readCall, reader);
     const held = await proxy.call(sendCall, reader);
     assert.match(held.content[0]?.text ?? "", /deferred:approval-required:send-1/);
@@ -822,7 +839,7 @@ describe("session taint", { concurrency: 1 }, () => {
     }
   });
 
-  it("taints the session that ran an approved read, including after a restart", async () => {
+  for (const toolsSign of [false, true]) it(`taints the session that ran an approved read, including after a restart${toolsSign ? ", also when the tool signed the effect row" : ""}`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-taint-receiver-"));
     const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
     const readApprove = {
@@ -837,6 +854,7 @@ describe("session taint", { concurrency: 1 }, () => {
         ledger,
         policy: readApprove,
         nonce: queuedNonce(["read-1", "allow-1", "send-b", "send-a"]),
+        toolsSign,
       });
       const held = await proxy.call({ name: "message.read", arguments: { _ref: "read-1" } }, tokenA);
       assert.match(held.content[0]?.text ?? "", /deferred:approval-required:read-1/);
@@ -864,6 +882,7 @@ describe("session taint", { concurrency: 1 }, () => {
       assert.equal(sendA.isError, false, sendA.content[0]?.text);
       assert.equal(sendA.content[0]?.text, "ok");
       assert.equal((await proxy.inputsLog.get("send-a"))?.sessionTaint, undefined);
+      assert.equal((await ledger.effects())[0]!.witnessClass, toolsSign ? "third-party" : "self");
       ledger.close();
       const restarted = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
       try {

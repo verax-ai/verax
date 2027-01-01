@@ -3,7 +3,7 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 
-import { planInstall, planUninstall, posixCodeDirectoryDetail } from "../packages/body/src/install.ts";
+import { type PlanOpts, planInstall, planUninstall, posixCodeDirectoryDetail } from "../packages/body/src/install.ts";
 
 const linuxEnv = {
   SUDO_USER: "runner",
@@ -52,6 +52,18 @@ function refusal(dir: string, uid: number, mode: number): string {
 }
 
 describe("attack R14c", () => {
+  it("an install does not start when something stands where its service file goes", () => {
+    const refused = (serviceFileThere: boolean): (string | undefined)[] =>
+      [
+        planInstall("linux", linuxEnv, { ...linuxBase, ancestorStat: injected({}), serviceFileThere }),
+        planInstall("darwin", darwinEnv, { ...darwinBase, ancestorStat: injected({}), serviceFileThere }),
+      ].map((plan) =>
+        plan.ok ? undefined : `${plan.code} ${/^refusing: (\S+) is there already\./.exec(plan.message)?.[1]}`,
+      );
+    assert.deepEqual(refused(false), [undefined, undefined]);
+    assert.deepEqual(refused(true), ["78 /etc/systemd/system/verax.service", "78 /Library/LaunchDaemons/com.verax-ai.body.plist"]);
+  });
+
   it("Linux install refuses a world-writable or non-root ancestor and accepts sticky 01777 and 0755", () => {
     const open = planInstall("linux", linuxEnv, { ...linuxBase, ancestorStat: injected({ "/opt": { uid: 0, mode: 0o777 } }) });
     assert.equal(open.ok, false);

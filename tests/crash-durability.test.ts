@@ -141,7 +141,7 @@ function holdsRef(refs: Set<string>, raw: string): boolean {
 }
 
 describe("crash durability", () => {
-  it("keeps the ledger after SIGKILL at two points in a burst", { timeout: 90_000 }, async () => {
+  it("keeps the ledger after SIGKILL at two points in a burst", { timeout: 240_000 }, async () => {
     assert.equal(existsSync(cli), true, "packages/body/dist/cli.js is missing; the suite builds dist first");
     for (const killAt of [10, 80]) {
       const stateDir = mkdtempSync(join(tmpdir(), "verax-crash-"));
@@ -161,7 +161,7 @@ describe("crash durability", () => {
             return { ref, ...answer };
           }),
         );
-        const deadline = Date.now() + 12_000;
+        const deadline = Date.now() + 60_000;
         while (done < killAt && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 1));
         }

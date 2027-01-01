@@ -1,16 +1,18 @@
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy } from "@verax-ai/proxy";
+import { createProxy, FileLedger, loadApprovalsFromDir, loadPolicy, sha256Canonical, verifyLedger } from "@verax-ai/proxy";
 import { resolveApproveRef, runApprove } from "../packages/body/src/approve-cli.ts";
 import { defaultElevated } from "../packages/body/src/install.ts";
 import { loadOrCreateSigners } from "../packages/body/src/keys.ts";
 import { persistPolicySnapshot } from "../packages/body/src/policy-store.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "body", "src", "cli.ts");
 // An elevated test process (the Windows CI runner) runs this checkout's CLI elevated, and an
@@ -140,11 +142,28 @@ describe("verax approve CLI", () => {
     const { dir, lock } = await lockedByBodyWithOwnKeys("d-whole");
     try {
       const keysDir = join(dir, "keys");
-      loadOrCreateSigners(dir, keysDir);
+      giveKeys(dir);
       const before = keyDirState(keysDir);
       assert.ok(before && Object.keys(before).length >= 4);
       await assertQueuedOnly(dir, "d-whole");
       assert.deepEqual(keyDirState(keysDir), before, "whole: the key directory changed");
+    } finally {
+      lock.close();
+    }
+  });
+
+  it("says that it failed when the command cannot be queued", async () => {
+    const { dir, lock } = await lockedByBodyWithOwnKeys("d-shut");
+    try {
+      mkdirSync(join(dir, "approval-commands.jsonl"));
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runApprove(["approve", "--from-script", dir, "d-shut"], (s) => err.push(s), (s) => out.push(s), undefined, {
+        elevated: () => false,
+        env: {},
+      });
+      assert.deepEqual([code, out], [1, []]);
+      assert.match(err.join(""), /^approve-failed:E[A-Z]+: .*\n$/);
     } finally {
       lock.close();
     }
@@ -434,6 +453,206 @@ describe("verax approve CLI", () => {
       noRecs.some((rec) => rec.claims.decision === "allow"),
       false,
     );
+  });
+
+  describe("with the body stopped", () => {
+    const spendPolicy = {
+      version: 1,
+      default: "deny",
+      approvalTtlMs: 86_400_000,
+      rules: [
+        {
+          id: "spend",
+          tool: "spend",
+          requires: ["verax:pay"],
+          mode: "approve",
+          text: "A payment is held for an operator.",
+          spend: { maxAmountMinor: 5000, currency: "USD", payees: ["sample-merchant"], dailyMaxMinor: 10_000 },
+        },
+        { id: "note", tool: "memory.put", requires: ["verax:memory"], text: "A note is kept." },
+      ],
+    };
+    /** A held spend, written the way the body writes it, with its keys in `keysDir` or in the state directory. */
+    const holdSpend = async (keysDir?: string) => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-approve-stopped-"));
+      persistPolicySnapshot(dir, loadPolicy(spendPolicy).hash, spendPolicy);
+      const signers = loadOrCreateSigners(dir, keysDir);
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner });
+      const proxy = createProxy({
+        policy: loadPolicy(spendPolicy),
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => Date.now(),
+        nonce: () => "d-spend",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await proxy.call(
+        {
+          name: "spend",
+          arguments: { amountMinor: 100, currency: "USD", payee: "sample-merchant", reference: "demo-1", _ref: "d-spend" },
+        },
+        { brain: "brain-1", scopes: new Set(["verax:pay"]) },
+      );
+      await ledger.close();
+      return { dir, signers };
+    };
+    const approve = async (dir: string, env: NodeJS.ProcessEnv = {}, flags: string[] = []) => {
+      const err: string[] = [];
+      const code = await runApprove(
+        ["approve", ...flags, dir, "d-spend"],
+        (s) => err.push(s),
+        () => undefined,
+        { isTTY: true, ask: async () => "100" },
+        { elevated: () => false, env },
+      );
+      return { code, err: err.join("") };
+    };
+    /** One effect row, bound to the allow by its signature: an effect row that is missing is only a deferred one. */
+    const verifiesWithOneEffect = async (dir: string, signers: ReturnType<typeof loadOrCreateSigners>) => {
+      const result = await verifyLedger(dir, {
+        publicKeyPem: signers.recordSigner.publicKeyPem,
+        effectPublicKeyPem: signers.effectSigner.publicKeyPem,
+      });
+      assert.deepEqual(result.problems, []);
+      assert.equal(result.ok, true);
+      assert.deepEqual(
+        [result.effects, result.effectsBound, result.effectsOrphaned, result.effectsDeferred],
+        [1, 1, 0, []],
+      );
+      const allow = readFileSync(join(dir, "decisions.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => (JSON.parse(line) as { claims: { decision: string; ref: string } }).claims)
+        .find((claims) => claims.decision === "allow");
+      const effect = JSON.parse(readFileSync(join(dir, "effects.jsonl"), "utf8").trim()) as { row: { ref: string } };
+      assert.equal(effect.row.ref, allow?.ref);
+    };
+    const allows = (dir: string) =>
+      readFileSync(join(dir, "decisions.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line !== "" && (JSON.parse(line) as { claims: { decision: string } }).claims.decision === "allow").length;
+
+    it("an approved spend leaves a ledger that verifies", async () => {
+      const { dir, signers } = await holdSpend();
+      assert.deepEqual(await approve(dir), { code: 0, err: "" });
+      await verifiesWithOneEffect(dir, signers);
+    });
+
+    it("approves a hold whose index line predates the inputs hash", async () => {
+      const { dir, signers } = await holdSpend();
+      const path = join(dir, "index.jsonl");
+      const older = JSON.parse(readFileSync(path, "utf8").trim()) as { inputsHash?: string };
+      assert.equal(typeof older.inputsHash, "string");
+      delete older.inputsHash;
+      writeFileSync(path, `${JSON.stringify(older)}\n`);
+      assert.deepEqual(await approve(dir), { code: 0, err: "" });
+      await verifiesWithOneEffect(dir, signers);
+    });
+
+    it("approves a hold that stands in a closed piece of the ledger", async () => {
+      const { dir, signers } = await holdSpend();
+      const ledger = new FileLedger(dir, { recordSigner: signers.recordSigner, pieceMaxRows: 1 });
+      const refusing = createProxy({
+        policy: loadPolicy(spendPolicy),
+        effectSigner: signers.effectSigner,
+        ledger,
+        now: () => Date.now(),
+        nonce: () => "d-other",
+        inner: async () => ({ content: [{ type: "text", text: "ok" }], isError: false }),
+      });
+      await refusing.call({ name: "nothing", arguments: {} }, { brain: "brain-1", scopes: new Set() });
+      await ledger.close();
+      const manifest = readdirSync(dir).filter((name) => name.includes("decisions"));
+      assert.ok(manifest.length > 1 || existsSync(join(dir, "pieces")), manifest.join());
+      assert.deepEqual(await approve(dir), { code: 0, err: "" });
+      const result = await verifyLedger(dir, {
+        publicKeyPem: signers.recordSigner.publicKeyPem,
+        effectPublicKeyPem: signers.effectSigner.publicKeyPem,
+      });
+      assert.deepEqual([result.problems, result.effects, result.effectsBound], [[], 1, 1]);
+    });
+
+    it("keys in a directory of their own: used when it is named, refused and not made anew when it is not", async () => {
+      const keysDir = join(mkdtempSync(join(tmpdir(), "verax-approve-keys-")), "k");
+      const { dir, signers } = await holdSpend(keysDir);
+      const blind = await approve(dir);
+      assert.equal(blind.code, 1);
+      assert.match(blind.err, /VERAX_KEYS_DIR/);
+      assert.equal(existsSync(join(dir, "keys")), false);
+      assert.equal(allows(dir), 0);
+      assert.deepEqual(await approve(dir, { VERAX_KEYS_DIR: keysDir }), { code: 0, err: "" });
+      await verifiesWithOneEffect(dir, signers);
+    });
+
+    it("refuses with a record key that did not sign the hold", async () => {
+      const { dir } = await holdSpend();
+      rmSync(join(dir, "keys"), { recursive: true });
+      giveKeys(dir);
+      const other = await approve(dir);
+      assert.equal(other.code, 1);
+      assert.match(other.err, /approve-record-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    /** The held call with another amount, as an edit of the unsigned approvals row would leave it. */
+    const raisedRow = (dir: string) => {
+      const row = loadApprovalsFromDir(dir).find((r) => r.ref === "d-spend")!;
+      const args = { ...row.args, amountMinor: 4000 };
+      return { ...row, args, requestHash: sha256Canonical({ name: row.subject, arguments: args }) };
+    };
+    const lastLine = (dir: string, file: string) => {
+      const lines = readFileSync(join(dir, file), "utf8").trim().split("\n");
+      return JSON.parse(lines.at(-1)!) as Record<string, unknown> & { claims: Record<string, unknown> };
+    };
+
+    it("refuses a second line of the ref that the record key did not sign", async () => {
+      const { dir } = await holdSpend();
+      const row = raisedRow(dir);
+      const forged = lastLine(dir, "decisions.jsonl");
+      forged.claims.requestHash = row.requestHash;
+      appendFileSync(join(dir, "decisions.jsonl"), `${JSON.stringify(forged)}\n`);
+      const index = lastLine(dir, "index.jsonl");
+      appendFileSync(join(dir, "index.jsonl"), `${JSON.stringify({ ...index, requestHash: row.requestHash })}\n`);
+      appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(row)}\n`);
+      const out = await approve(dir, {}, ["--from-script"]);
+      assert.equal(out.code, 1, out.err);
+      assert.match(out.err, /approve-record-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    it("refuses when the index row does not say what the signed hold says", async () => {
+      const { dir } = await holdSpend();
+      const index = lastLine(dir, "index.jsonl");
+      appendFileSync(join(dir, "index.jsonl"), `${JSON.stringify({ ...index, policyHash: "ab".repeat(32) })}\n`);
+      const out = await approve(dir, {}, ["--from-script"]);
+      assert.equal(out.code, 1, out.err);
+      assert.match(out.err, /approve-index-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
+
+    it("holds a spend to the daily cap of its own rule, whatever rule the unsigned row names", async () => {
+      const { dir } = await holdSpend();
+      const row = loadApprovalsFromDir(dir).find((r) => r.ref === "d-spend")!;
+      // One on this UTC day and one on the next: midnight may fall between here and the approval.
+      const now = Date.now();
+      for (const [ref, approvedAtMs] of [["d-today", now], ["d-next", now + 86_400_000]] as const) {
+        const spent = { ...row, ref, status: "approved", approvedAtMs, args: { ...row.args, amountMinor: 9_950 } };
+        appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify(spent)}\n`);
+      }
+      assert.deepEqual(await approve(dir, {}, ["--from-script"]), { code: 1, err: "approve-budget-exceeded\n" });
+      appendFileSync(join(dir, "approvals.jsonl"), `${JSON.stringify({ ...row, ruleId: "note" })}\n`);
+      assert.deepEqual(await approve(dir, {}, ["--from-script"]), { code: 1, err: "approve-rule-missing\n" });
+      assert.equal(allows(dir), 0);
+    });
+
+    it("refuses when the record key files are of two different keys", async () => {
+      const { dir } = await holdSpend();
+      writeFileSync(join(dir, "keys", "record.public.pem"), generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
+      const mixed = await approve(dir);
+      assert.equal(mixed.code, 1);
+      assert.match(mixed.err, /record-public-key-mismatch/);
+      assert.equal(allows(dir), 0);
+    });
   });
 
   it("checks the amount before queueing while the ledger stays locked", async () => {

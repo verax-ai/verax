@@ -234,8 +234,12 @@ describe("memory commits: a last line that was never finished", () => {
       const torn = Buffer.concat([s.chain[2]!, s.last.subarray(0, 40)]);
       writeFileSync(s.commits, torn);
       writeFileSync(s.head, s.heads[2]!);
+      let grown = false;
       fs.openSync = ((...asked: Parameters<typeof real>) => {
-        if (String(asked[0]) === `${s.commits}.torn`) appendFileSync(s.commits, "more");
+        if (String(asked[0]) === `${s.commits}.torn` && !grown) {
+          grown = true;
+          appendFileSync(s.commits, "more");
+        }
         return real(...asked);
       }) as typeof real;
       syncBuiltinESMExports();
@@ -273,7 +277,10 @@ describe("memory commits: a last line that was never finished", () => {
       }) as typeof fs.ftruncateSync;
       syncBuiltinESMExports();
       quiet(() => openMemoryStoreSync(s.opts));
-      assert.deepEqual(did, ["sync memory-commits.jsonl.torn", "sync state", "cut memory-commits.jsonl", "sync memory-commits.jsonl"]);
+      const inOrder = ["sync memory-commits.jsonl.torn", "sync state", "cut memory-commits.jsonl", "sync memory-commits.jsonl"];
+      // The new file is synced once more there, under the name that it has now.
+      if (process.platform === "win32") inOrder.splice(1, 0, "sync memory-commits.jsonl.torn");
+      assert.deepEqual(did, inOrder);
     } finally {
       Object.assign(fs, real);
       syncBuiltinESMExports();

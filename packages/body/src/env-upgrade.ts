@@ -236,6 +236,9 @@ function freshEnvText(wanted: EnvWanted, port: number): string {
   return lines.join("\n");
 }
 
+/** What to do about a file that could not be read. */
+export const READ_AGAIN = "Run the same command again, and if that does not help, move it away first";
+
 /** `held`: it was not opened, so nothing is known of what is in it. */
 export function readEnvFile(path: string): { ok: true; text: string } | { ok: false; reason: string; held?: true } {
   const no = (why: string): { ok: false; reason: string } => ({ ok: false, reason: `refusing: ${path} ${why}` });
@@ -253,10 +256,11 @@ export function readEnvFile(path: string): { ok: true; text: string } | { ok: fa
   }
   const first = refused(listed);
   if (first) return no(first);
-  const nofollow = constants.O_NOFOLLOW ?? 0;
+  // What takes its place after that look is neither followed nor waited for.
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | nofollow);
+    fd = openSync(path, flags);
   } catch {
     return { ...no("could not be read"), held: true };
   }
@@ -303,7 +307,7 @@ function sameFile(left: string, right: string): boolean {
  */
 function openedPathRefusal(values: Map<string, string>, policyFile: string, codeRoot: string): string | null {
   const win = process.platform === "win32";
-  const removed = existsSync(codeRoot) ? realpathSync(codeRoot) : null;
+  const removed = statSync(codeRoot, { throwIfNoEntry: false }) ? realpathSync(codeRoot) : null;
   for (const key of ["VERAX_POLICY_FILE", "VERAX_DOWNSTREAM", "VERAX_JWKS_FILE"]) {
     const value = (values.get(key) ?? "").trim();
     if (value === "") continue;
@@ -402,7 +406,7 @@ export function settingsThere(envPath: string): boolean {
 /** The settings that are there, as the install would leave them. */
 function keptSettings(opts: PrepareOpts, wanted: EnvWanted): { ok: true; text: string; was: string; values: Map<string, string>; old: Map<string, string> } | { ok: false; error: string } {
   const read = readEnvFile(opts.envPath);
-  if (!read.ok) return { ok: false, error: read.reason };
+  if (!read.ok) return { ok: false, error: `${read.reason}. ${read.held ? READ_AGAIN : "Put the settings there as one plain text file, or move it away, then run the same command"}` };
   const old = parseEnvLines(read.text);
   if (!old.ok) return { ok: false, error: old.reason };
   const merged = mergeEnvText(read.text, wanted);

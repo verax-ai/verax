@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -14,7 +15,7 @@ import {
 } from "../src/approvals.ts";
 import { explain } from "../src/explain.ts";
 import { effectDescriptor, sha256Canonical } from "../src/hash.ts";
-import { FileLedger, MemoryLedger } from "../src/ledger.ts";
+import { FileLedger, MemoryLedger, ledgerFs } from "../src/ledger.ts";
 import { loadPolicy } from "../src/policy.ts";
 import { createProxy } from "../src/proxy.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER, queuedNonce, tickingNow } from "./helpers.ts";
@@ -83,6 +84,19 @@ function proxyOf(opts: {
     },
   });
   return { proxy, innerCalls: () => innerCalls };
+}
+
+/** What it answers, and what is said on stderr meanwhile. */
+async function heard<T>(run: () => Promise<T>): Promise<{ outcome: T; said: string }> {
+  const { write } = process.stderr;
+  let said = "";
+  process.stderr.write = ((text: string) => Boolean((said += text))) as typeof write;
+  try {
+    const outcome = await run();
+    return { outcome, said };
+  } finally {
+    process.stderr.write = write;
+  }
 }
 
 describe("approval queue", () => {
@@ -198,7 +212,7 @@ describe("approval queue", () => {
     assert.equal(recs[1]!.claims.effectClass, recs[0]!.claims.subject);
   });
 
-  it("e: same _ref + same requestHash does not write a third record", async () => {
+  it("e: same _ref + same requestHash runs once and is answered from the ledger after that", async () => {
     const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, innerCalls } = proxyOf({
@@ -221,11 +235,12 @@ describe("approval queue", () => {
     });
     const again = await proxy.call(call, principal);
     assert.equal(again.isError, false);
-    assert.equal((await ledger.decisions()).length, 2);
+    // The hold, the operator's allow, and that the approval was taken up.
+    assert.equal((await ledger.decisions()).length, 3);
     assert.equal(innerCalls(), 1);
     const replay = await proxy.call(call, principal);
     assert.equal(replay.isError, false);
-    assert.equal((await ledger.decisions()).length, 2);
+    assert.equal((await ledger.decisions()).length, 3);
     assert.equal(innerCalls(), 1);
   });
 
@@ -382,7 +397,98 @@ describe("approval queue", () => {
     assert.match(readFileSync(join(dir, "approval-commands.jsonl"), "utf8"), /"ref":"b"/);
   });
 
-  it("l: retry repairs the snapshot after updateStatus throws once", async () => {
+  /** While `run` queues a command as on `platform`, `then` follows each time the queue is opened, or something is written, up to `times`. */
+  function whileQueued(platform: string, step: "openSync" | "writeSync", times: number, then: () => void, run: () => void): void {
+    const real = { openSync: fs.openSync, writeSync: fs.writeSync };
+    const own = process.platform;
+    const meets = (at: string): void => {
+      if (at !== step || times <= 0) return;
+      times -= 1;
+      then();
+    };
+    fs.openSync = ((path: string, ...rest: [string, number]) => {
+      const fd = real.openSync(path, ...rest);
+      if (String(path).endsWith("approval-commands.jsonl")) meets("openSync");
+      return fd;
+    }) as typeof fs.openSync;
+    fs.writeSync = ((fd: number, bytes: Buffer) => {
+      const took = real.writeSync(fd, bytes);
+      meets("writeSync");
+      return took;
+    }) as typeof fs.writeSync;
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: platform });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(process, "platform", { value: own });
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+    }
+  }
+  const say = (dir: string, ref: string): void => enqueueApprovalCommand(dir, { ref, approverId: "op", atMs: 1 });
+
+  for (const platform of new Set([process.platform, "linux"])) {
+    it(`k2: two commands that make the queue at the same moment both stand in it (${platform})`, () => {
+      const dir = mkdtempSync(join(tmpdir(), "verax-queue-new-"));
+      whileQueued(platform, "openSync", 1, () => say(dir, "b"), () => say(dir, "a"));
+      const lines = readFileSync(join(dir, "approval-commands.jsonl"), "utf8").trimEnd().split("\n");
+      assert.deepEqual(lines.map((line) => (JSON.parse(line) as { ref: string }).ref), ["b", "a"]);
+    });
+
+    for (const step of ["openSync", "writeSync"] as const) {
+      it(`k3: a command is applied also when the queue is taken after its ${step} (${platform})`, async () => {
+        const dir = mkdtempSync(join(tmpdir(), "verax-queue-taken-"));
+        const ledger = new FileLedger(dir);
+        const applied: [id: string, ref: string][] = [];
+        const take = (): Promise<void> => drainApprovalCommands(dir, async ({ id, ref }) => void applied.push([id!, ref]), ledger);
+        try {
+          say(dir, "a");
+          let taking = Promise.resolve();
+          whileQueued(platform, step, 1, () => void (taking = take()), () => say(dir, "b"));
+          await taking;
+          await take();
+        } finally {
+          await ledger.close();
+        }
+        // It can come twice. The body knows a command by its id, and gives the first answer again.
+        assert.deepEqual([...new Map(applied).values()], ["a", "b"]);
+      });
+    }
+
+    it(`k4: a command that finds the queue taken each time is refused, and not called queued (${platform})`, () => {
+      // On Windows it is asked after the write alone whether the queue still has its name.
+      const steps = { openSync: platform === "win32", writeSync: true } as const;
+      for (const step of ["openSync", "writeSync"] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "verax-queue-gone-"));
+        let n = 0;
+        const take = (): void => fs.renameSync(join(dir, "approval-commands.jsonl"), join(dir, `taken-${(n += 1)}`));
+        const said = `approval-commands\\.jsonl was taken each time it was opened${steps[step] ? "; the command may have been written, and be applied" : ""}$`;
+        assert.throws(() => whileQueued(platform, step, Infinity, take, () => say(dir, "a")), new RegExp(said));
+        assert.ok(n > 1 && n < 200, `${n}`);
+      }
+    });
+  }
+
+  it("k5: a file that had the name of the queue, and has only another by now, is not written", () => {
+    for (const next of [undefined, ""]) {
+      const dir = mkdtempSync(join(tmpdir(), "verax-queue-link-"));
+      const queue = join(dir, "approval-commands.jsonl");
+      const other = join(mkdtempSync(join(tmpdir(), "verax-queue-other-")), "other");
+      writeFileSync(other, "not a command\n");
+      fs.linkSync(other, queue);
+      assert.throws(() => whileQueued("linux", "openSync", 0, () => undefined, () => say(dir, "a")), /is not a single-link file/);
+      const change = (): void => {
+        fs.unlinkSync(queue);
+        if (next !== undefined) writeFileSync(queue, next);
+      };
+      whileQueued("linux", "openSync", 1, change, () => say(dir, "a"));
+      assert.equal(readFileSync(other, "utf8"), "not a command\n");
+      assert.equal((JSON.parse(readFileSync(queue, "utf8")) as { ref: string }).ref, "a");
+    }
+  });
+
+  it("l: an approval that is signed stands, and a retry repairs its row", async () => {
     const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
     const now = tickingNow();
     const { proxy, innerCalls } = proxyOf({ ledger, now, nonce: queuedNonce(["unused"]) });
@@ -394,25 +500,26 @@ describe("approval queue", () => {
     proxy.approvals.updateStatus = async (...args: Parameters<typeof orig>) => {
       if (armed) {
         armed = false;
-        throw new Error("simulated crash after ledger append");
+        throw new Error("EIO: i/o error, write");
       }
       return orig(...args);
     };
-    await assert.rejects(
-      () =>
-        approvePending({
-          ledger,
-          now,
-          nonce: queuedNonce(["a1"]),
-          ref: "r1",
-          approverId: "op-1",
-          via: "cli",
-          policyHash,
-          approvals: proxy.approvals,
-          inputsLog: proxy.inputsLog,
-        }),
-      /simulated crash after ledger append/,
+    const { outcome, said } = await heard(() =>
+      approvePending({
+        ledger,
+        now,
+        nonce: queuedNonce(["a1"]),
+        ref: "r1",
+        approverId: "op-1",
+        via: "cli",
+        policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+      }),
     );
+    assert.deepEqual(outcome, { ok: true, allowRef: "a1" });
+    assert.equal(said, "verax: r1 is approved, but approvals.jsonl does not say so yet: EIO: i/o error, write\n");
+    assert.equal((await proxy.approvals.get("r1"))?.status, "pending");
     const retry = await proxy.call(call, principal);
     assert.equal(retry.isError, false);
     assert.equal(innerCalls(), 1);
@@ -433,6 +540,83 @@ describe("approval queue", () => {
     const snap = await proxy.approvals.get("r1");
     assert.equal(snap?.status, "approved");
     assert.equal(snap?.allowRef, "a1");
+  });
+
+  it("a queued approval that is signed is not kept among the failed ones", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "verax-signed-"));
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    const row = join(dir, "approvals.jsonl");
+    const lines = (name: string): string[] => (existsSync(join(dir, name)) ? readFileSync(join(dir, name), "utf8").split("\n").filter(Boolean) : []);
+    let n = 0;
+    const { proxy, innerCalls } = proxyOf({ ledger: ledger as unknown as MemoryLedger, now: tickingNow(), nonce: () => `n-${++n}` });
+    const held = { ...putCall, arguments: { ...putCall.arguments, _ref: "r1" } };
+    const other = { ...putCall, arguments: { ...putCall.arguments, id: "n2", _ref: "r2" } };
+    const { open } = ledgerFs;
+    try {
+      await proxy.call(held, principal);
+      enqueueApprovalCommand(dir, { ref: "r1", approverId: "op-1", atMs: 1 });
+      ledgerFs.open = async (...args: Parameters<typeof open>) => {
+        if (args[0] === row) throw Object.assign(new Error("EIO: i/o error, open"), { code: "EIO" });
+        return open(...args);
+      };
+      // Another call takes the queue. It is held as well, and its own row cannot be written either.
+      const { said } = await heard(() => proxy.call(other, principal).catch(() => undefined));
+      ledgerFs.open = open;
+      assert.match(said, /^verax: r1 is approved, but approvals\.jsonl does not say so yet: EIO: i\/o error, open\n/);
+      assert.doesNotMatch(said, /verax-drain/);
+      assert.deepEqual(lines("approval-commands.poison.jsonl"), []);
+      assert.equal(lines("approval-commands.applied.jsonl").length, 1);
+      assert.equal(lines("approvals.jsonl").length, 1);
+      // Nothing is asked of the operator again, and what was approved runs once.
+      assert.equal((await proxy.call(held, principal)).isError, false);
+      assert.equal((await proxy.call(held, principal)).isError, false);
+      assert.equal(innerCalls(), 1);
+      assert.equal((await proxy.approvals.get("r1"))?.status, "approved");
+      // The same command, sent again under another id, finds it approved.
+      enqueueApprovalCommand(dir, { ref: "r1", approverId: "op-1", atMs: 2 });
+      const again = await heard(() => proxy.call(held, principal));
+      assert.equal(again.said, "verax-drain: r1 already-resolved\n");
+    } finally {
+      ledgerFs.open = open;
+      await ledger.close();
+    }
+  });
+
+  it("whoever finds it approved is told so, also while the row still cannot be written", async () => {
+    const ledger = new MemoryLedger({ recordSigner: RECORD_SIGNER });
+    const now = tickingNow();
+    const { proxy } = proxyOf({ ledger, now, nonce: queuedNonce(["unused"]) });
+    await proxy.call({ ...putCall, arguments: { ...putCall.arguments, _ref: "r1" } }, principal);
+    const policyHash = (await ledger.decisions())[0]!.claims.policyHash;
+    let why = "EIO: i/o error, write";
+    proxy.approvals.updateStatus = async () => {
+      throw new Error(why);
+    };
+    const commandId = "ab".repeat(16);
+    const approve = (id?: string) =>
+      approvePending({
+        ledger,
+        now,
+        nonce: () => "unused",
+        ref: "r1",
+        approverId: "op-1",
+        via: "cli",
+        policyHash,
+        approvals: proxy.approvals,
+        inputsLog: proxy.inputsLog,
+        ...(id === undefined ? {} : { commandId: id }),
+      });
+    const first = await heard(() => approve(commandId));
+    assert.equal(first.outcome.ok, true);
+    const { outcome: same } = await heard(() => approve(commandId));
+    assert.deepEqual(same, first.outcome);
+    const { outcome: another } = await heard(() => approve());
+    assert.equal(another.ok, false);
+    if (!another.ok) assert.equal(another.reason, "already-resolved");
+    // Without the lock nobody may go on, whatever was signed before.
+    why = "ledger-lost-lock";
+    await assert.rejects(approve(commandId), { message: "ledger-lost-lock" });
+    await assert.rejects(approve(), { message: "ledger-lost-lock" });
   });
 
   it("m: expiry crash does not write a second expired record", async () => {

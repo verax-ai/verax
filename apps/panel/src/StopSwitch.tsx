@@ -2,9 +2,13 @@ import { useState } from "react";
 import { NO_ANSWER, NOT_SENT } from "./approve-ceremony.ts";
 import { panelCopy, readLang } from "./copy.ts";
 import { fillCopy } from "./fill.ts";
+import { shownText } from "./records/shown-text.ts";
 
-/** What GET /api/halt answers. `since` is absent when the switch predates the history file. */
-export type HaltState = { halted: boolean; since?: { atMs: number; by: string; via: "cli" | "http" } };
+/**
+ * What GET /api/halt answers. `since` is absent when the switch predates the history file. `switch` says why no tool
+ * runs although no switch is seen.
+ */
+export type HaltState = { halted: boolean; since?: { atMs: number; by: string; via: "cli" | "http" }; switch?: "unwritten" | "unreadable" };
 
 export type SwitchOutcome = { ok: true; state: HaltState } | { ok: false; error: string };
 
@@ -98,7 +102,8 @@ export function StopSwitch({
   return (
     <div className="stop-switch halted" role="alert" data-testid="stop-halted" title={copy["stop.halted.explain"]}>
       <p className="stop-title">{copy["stop.halted"]}</p>
-      {state.since && <p>{fillCopy(copy["stop.halted.by"], { who: state.since.by, when: when(state.since.atMs) })}</p>}
+      {state.switch && <p>{copy[state.switch === "unwritten" ? "stop.halted.unwritten" : "stop.halted.unreadable"]}</p>}
+      {state.since && <p>{fillCopy(copy["stop.halted.by"], { who: shownText(state.since.by), when: when(state.since.atMs) })}</p>}
       {said !== null && <p className="stop-said">{said}</p>}
       {!canResume ? (
         <p className="muted">{copy["stop.resume.needApprove"]}</p>

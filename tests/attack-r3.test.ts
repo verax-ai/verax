@@ -90,9 +90,7 @@ describe("attack R3", () => {
       if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       const line = argv.join(" ");
       if (line.includes("reparsepoint")) return { status: 1, stdout: "", stderr: "not a reparse" };
-      if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) {
-        return { status: 1, stdout: "", stderr: "The user name could not be found." };
-      }
+      if (line.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
       const attacker = `O:${ATTACKER_SID}G:${ATTACKER_SID}D:(A;OICI;FA;;;${ATTACKER_SID})(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)`;
       const paths = sddlBatchPaths(stdin);
       if (paths) {
@@ -139,9 +137,7 @@ describe("attack R3", () => {
       if (argv.some((arg) => arg.includes("Schedule.Service"))) return { status: 0, stdout: "missing\n", stderr: "" };
       const line = argv.join(" ");
       if (line.includes("reparsepoint")) return { status: 1, stdout: "", stderr: "not a reparse" };
-      if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) {
-        return { status: 1, stdout: "", stderr: "The user name could not be found." };
-      }
+      if (line.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
       // The agent token folder is named by the invoking SID (R14-8).
       if (/whoami\.exe$/i.test(argv[0] ?? "") && argv.includes("/user")) {
         return { status: 0, stdout: "desk\\operator S-1-5-21-1001\n", stderr: "" };
@@ -242,7 +238,7 @@ describe("attack R3", () => {
     assert.equal(plan.ok, false);
     if (plan.ok) return;
     assert.equal(plan.code, EX_CONFIG);
-    assert.match(plan.message, /verax already exists and was not created by verax install/);
+    assert.match(plan.message, /verax already exists, and no record of verax install matches it/);
   });
 
   it("W1 the root lock is the first op and the empty npmrc files are exclusive", () => {
@@ -270,7 +266,7 @@ describe("attack R3", () => {
         return { status: 0, stdout: "", stderr: "" };
       }
       if (argv.join(" ").includes("reparsepoint")) return { status: 1, stdout: "", stderr: "" };
-      if (/net\.exe/i.test(argv[0] ?? "") && argv.includes("user")) return { status: 1, stdout: "", stderr: "not found" };
+      if (argv.join(" ").includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: "none\n", stderr: "" };
       if (/whoami/i.test(argv[0] ?? "")) return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
       const paths = sddlBatchPaths(stdin);
       if (paths) return { status: 0, stdout: sddlJson(paths, () => adminAcl), stderr: "" };

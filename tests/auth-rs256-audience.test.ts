@@ -57,6 +57,14 @@ describe("agent tokens signed with RS256", () => {
     assert.ok(out.principal.scopes.has("verax:memory"));
   });
 
+  it("a scope is ended by a space and by nothing else", async () => {
+    const rsa = await rsaJwk(2048, "rsa-scope");
+    const verify = createVerifier("https://unused.example/jwks", ISS, AUD, null, { keys: [rsa.jwk] });
+    const scope = "verax:read  verax:audit\u00a0x verax:approve\tx\nverax:pay";
+    const token = await new SignJWT(claims({ scope })).setProtectedHeader({ alg: "RS256", kid: "rsa-scope" }).sign(rsa.privateKey);
+    assert.deepEqual([...(await verify(token)).principal.scopes], ["verax:read", "verax:audit\u00a0x", "verax:approve\tx\nverax:pay"]);
+  });
+
   it("refuses RS256 under a 1024-bit key, HS256 keyed with the RSA public key, PS256, RS256 against an EC key, and alg none", async () => {
     const small = await rsaJwk(1024, "rsa-1024");
     const big = await rsaJwk(2048, "rsa-2048");

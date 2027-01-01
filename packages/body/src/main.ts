@@ -5,7 +5,7 @@ import { terminalText } from "@verax-ai/proxy";
 import { JwksFileError } from "./auth.ts";
 import { EX_CONFIG, POLICY_FILE_ERROR_PREFIX, loadConfig, overlayInventoryArg, type BodyConfig } from "./config.ts";
 import { watchDesktopParent } from "./desktop-parent.ts";
-import { KeyAlgorithmError, KeysPartialError } from "./keys.ts";
+import { KeyAlgorithmError, KeyPairError, KeysMissingError, KeysPartialError } from "./keys.ts";
 import { PanelFilesError } from "./panel-files.ts";
 import { PanelIdentityError } from "./panel-identity.ts";
 import { listen, operatorDoorOf, operatorPanelOf } from "./server.ts";
@@ -42,8 +42,8 @@ export async function startBody(env: NodeJS.ProcessEnv, argv: readonly string[])
   try {
     return { ok: true, server: await listen(loaded.value), config: loaded.value };
   } catch (err) {
-    if (err instanceof KeysPartialError || err instanceof KeyAlgorithmError || err instanceof JwksFileError) {
-      return refused(err.code, err.message);
+    if ([KeysMissingError, KeysPartialError, KeyAlgorithmError, KeyPairError, JwksFileError].some((kind) => err instanceof kind)) {
+      return refused(EX_CONFIG, (err as Error).message);
     }
     const known =
       err instanceof PanelFilesError ||
@@ -64,14 +64,38 @@ export async function main(
   // the process on it. The line is lost; the body is not stopped by that.
   process.stderr.on("error", () => {});
   watchDesktopParent({ env });
-  const started = await startBody(env, argv);
+  // From the first line on: a signal that arrives during the start would end
+  // the process where it stands, and a lock file it has made would stay. The
+  // start is let finish, and what it made is closed. A second signal does not wait.
+  let server: Server | undefined;
+  let stopAsked = false;
+  const shutdown = () => {
+    stopAsked = true;
+    server?.close(() => process.exit(0));
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  const started = await startBody(env, argv).catch((err: NodeJS.ErrnoException & { address?: string; port?: number }): BodyStart => {
+    // Code 1, as for any other failure that can pass: a service manager starts the body again.
+    const again = (reason: string): BodyStart => ({ ok: false, code: 1, reason, drain: true });
+    if (err?.code === "EADDRINUSE") return again(`${err.address}:${err.port} is in use by another program (EADDRINUSE)`);
+    if (err?.code === "ENOSPC" || err?.code === "EDQUOT") {
+      return again(`${err.message}; free some space, and the body can start (VERAX_STATE_DIR is ${env.VERAX_STATE_DIR?.trim() ?? ""})`);
+    }
+    throw err;
+  });
   if (!started.ok) {
     process.stderr.write(`${terminalText(started.reason)}\n`);
     if (!started.drain) process.exit(started.code);
     endProcess(started.code);
     return;
   }
-  const { server, config } = started;
+  const { config } = started;
+  server = started.server;
+  if (stopAsked) {
+    shutdown();
+    return;
+  }
   const addr = server.address();
   if (addr && typeof addr === "object") {
     process.stderr.write(`listening ${(addr as AddressInfo).address}:${(addr as AddressInfo).port}\n`);
@@ -88,11 +112,6 @@ export async function main(
       `operator panel ${panelAddr.address}:${panelAddr.port} for ${config.operatorPanel.origin}\n`,
     );
   }
-  const shutdown = () => {
-    server.close(() => process.exit(0));
-  };
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
 }
 
 const invoked = process.argv[1] && process.argv[1].replace(/\\/g, "/").endsWith("/main.ts");

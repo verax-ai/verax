@@ -5,6 +5,7 @@ export const REVIEWED_POLICY: Readonly<Record<string, string>> = {
   "approval-expired-deny": "operator-approval",
   "approval-model-refusal": "operator-approval",
   "approval-allow": "operator-approval",
+  "approval-taken-up": "operator-approval",
   "halt-resume-control": "halt-resume-control-sync",
   "revoke-control": "revoke-jti-sync",
   "taint-clear-decision": "session-taint-clear",

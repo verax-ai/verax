@@ -9,7 +9,8 @@
  */
 import { strict as assert } from "node:assert";
 import { randomInt } from "node:crypto";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
 import type { Page } from "playwright";
@@ -273,6 +274,17 @@ describe("operator door page", () => {
         assert.equal(await at(page, "resume").isVisible(), true);
         await at(page, "resume").click();
         await told(page, "ok", "resumed");
+        // A stop that cannot be written holds all the same, and the page says what is wrong with it.
+        mkdirSync(join(body.stateDir, "halted"));
+        await at(page, "halt").click();
+        await told(page, "error", "halt-failed");
+        assert.equal(await at(page, "halt-state").getAttribute("data-halted"), "true");
+        assert.equal(await at(page, "halt-since").textContent(), "The halt could not be written to the disk");
+        rmSync(join(body.stateDir, "halted"), { recursive: true });
+        await at(page, "resume").click();
+        await told(page, "ok", "resumed");
+        assert.equal(await at(page, "halt-state").getAttribute("data-halted"), "false");
+        assert.equal(await at(page, "halt-since").isVisible(), false);
 
         // The door keeps a few sessions. A second device that signs in often enough puts this one out,
         // and the page finds out on its next call and goes back to asking for the passkey.
@@ -326,8 +338,9 @@ describe("operator door page", () => {
         assert.deepEqual([...askedOf], [origin]);
         assert.deepEqual(faults, []);
 
-        // No body is running when the files are read back: three approvals, two stops and two resumes,
-        // each carrying a passkey signature made in this browser for that one thing.
+        // No body is running when the files are read back: three approvals, two stops and three resumes,
+        // each carrying a passkey signature made in this browser for that one thing. The stop that could
+        // not be written has no line.
         await shut();
         const approvals = await verifyApprovalSignatures(body.stateDir);
         assert.equal(approvals.signedVerified, 3, approvals.line);
@@ -335,7 +348,7 @@ describe("operator door page", () => {
         assert.equal(approvals.unsignedHttp, 0);
         assert.ok(approvals.line.includes(`origin ${origin}`), approvals.line);
         const controls = await verifyControlSignatures(body.stateDir);
-        assert.equal(controls.signedVerified, 4, controls.line);
+        assert.equal(controls.signedVerified, 5, controls.line);
         assert.equal(controls.signedFailed, 0);
         assert.equal(controls.unsignedHttp, 0);
       } finally {

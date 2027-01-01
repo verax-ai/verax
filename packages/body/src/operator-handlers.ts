@@ -11,7 +11,7 @@ import { approvalsLogFor, approvePending, assertApprovalBindingLines, createAppr
 import { boundOnDisk } from "./approval-bound.ts";
 import { approvalChallenge, gateApprovalSignature } from "./approval-signature.ts";
 import { gateControlSignature, nextControlChallenge } from "./control-signature.ts";
-import { haltBody, readHalt, resumeBody } from "./halt.ts";
+import { haltBody, haltShown, type HaltState, resumeBody } from "./halt.ts";
 import { MAX_BODY_BYTES, readJsonBody, send } from "./http-io.ts";
 import type { Audience } from "./operator-audience.ts";
 import { readCredentials } from "./operator-credentials.ts";
@@ -75,7 +75,7 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     return;
   }
   if (req.method === "GET") {
-    send(res, 200, readHalt(stateDir));
+    send(res, 200, haltShown(stateDir));
     return;
   }
   const parsed = await readJsonBody(req, MAX_BODY_BYTES);
@@ -106,18 +106,16 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
   if (refused) ctx.signatureRefused = true;
   const by = ctx.subject;
   if (!resuming) {
-    let state;
+    let state: HaltState;
     try {
-      state = {
-        ...haltBody(stateDir, by, "http", Date.now(), signature),
-        ...(refused ? { signatureRefused: refused } : {}),
-      };
+      state = haltBody(stateDir, by, "http", Date.now(), signature);
     } catch (err) {
       const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
+      process.stderr.write(`verax: halt: ${terminalText(message)}\n`);
       send(res, 500, { error: "halt-failed", reason: message.slice(0, 300) });
       return;
     }
-    if (!readHalt(stateDir).halted) {
+    if (state.switch !== undefined) {
       send(res, 500, { error: "halt-failed", reason: "switch-unwritable" });
       return;
     }
@@ -127,10 +125,13 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
       const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
       process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
     }
-    send(res, 200, state);
+    send(res, 200, { ...haltShown(stateDir), ...(refused ? { signatureRefused: refused } : {}) });
     return;
   }
-  const state = resumeBody(stateDir, by, "http", Date.now(), signature, services.keysDir);
+  if (resumeBody(stateDir, by, "http", Date.now(), signature, services.keysDir).halted) {
+    send(res, 500, { error: "resume-failed", reason: "switch-unreadable" });
+    return;
+  }
   try {
     await services.proxy.syncControlRecords();
   } catch (err) {
@@ -138,7 +139,7 @@ export async function handleControl(ctx: OperatorRequest, what: { resuming: bool
     const message = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]+/g, " ");
     process.stderr.write(`verax-proxy: control sync failed: ${terminalText(message)}\n`);
   }
-  send(res, 200, state);
+  send(res, 200, haltShown(stateDir));
 }
 
 export async function handleApproveChallenge(ctx: OperatorRequest): Promise<void> {

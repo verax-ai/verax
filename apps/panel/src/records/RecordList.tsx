@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { panelCopy } from "../copy.ts";
 import { SampleLink } from "./SampleLink.tsx";
 import { fillCopy } from "../fill.ts";
+import { shownText } from "./shown-text.ts";
 import type { ReconcileCardReport } from "../ReconcileCard.tsx";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { filterActions, filterActive, type RecordFilter } from "./filter.ts";
@@ -10,7 +11,7 @@ import { LocalTime } from "./LocalTime.tsx";
 import { OutcomeLabel } from "./OutcomeLabel.tsx";
 import { countRecords, summarySentence } from "./summary.ts";
 
-const KINDS: readonly RecordKind[] = ["allow", "deny", "defer", "threw", "halted", "expired", "closed"];
+const KINDS: readonly RecordKind[] = ["allow", "deny", "defer", "threw", "halted", "expired", "closed", "used"];
 /**
  * Rows drawn at once. The rest are revealed a hundred at a time as the reader
  * reaches the end of the list, so loading older pages never puts thousands
@@ -89,7 +90,7 @@ export function RecordList({
   const source = [
     brains.length === 0
       ? copy["records.source.noAgents"]
-      : fillCopy(copy["records.source.agents"], { agents: brains.join(", ") }),
+      : fillCopy(copy["records.source.agents"], { agents: brains.map((b) => shownText(b)).join(", ") }),
     copy["records.source.noProjects"],
   ].join(" · ");
   return (
@@ -108,7 +109,7 @@ export function RecordList({
               <option value="">{copy["records.filter.agent.all"]}</option>
               {brains.map((b) => (
                 <option key={b} value={b}>
-                  {b}
+                  {shownText(b)}
                 </option>
               ))}
             </select>
@@ -119,7 +120,7 @@ export function RecordList({
               <option value="">{copy["records.filter.tool.all"]}</option>
               {tools.map((t) => (
                 <option key={t} value={t}>
-                  {t}
+                  {shownText(t)}
                 </option>
               ))}
             </select>

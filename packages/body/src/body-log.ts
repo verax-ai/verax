@@ -6,12 +6,14 @@ import { chmodSync, openSync, readFileSync, writeSync } from "node:fs";
  * Windows: CreateFile sets no explicit DACL, so the new file inherits the
  * parent directory ACL. The state directory's service ACL is that parent.
  */
-export function attachBodyLog(file: string): { ok: true } | { ok: false; reason: string } {
+export function attachBodyLog(file: string): { ok: true } | { ok: false; reason: string; code: 1 | 78 } {
   let fd: number;
   try {
     fd = openSync(file, "a", 0o600);
   } catch (err) {
-    return { ok: false, reason: `cannot open log file ${file}: ${(err as Error).message}` };
+    const full = ["ENOSPC", "EDQUOT"].includes((err as NodeJS.ErrnoException).code ?? "");
+    // 1 passes, and a service manager tries again. 78 waits for a person.
+    return { ok: false, reason: `cannot open log file ${file}: ${(err as Error).message}`, code: full ? 1 : 78 };
   }
   if (process.platform !== "win32") {
     try {

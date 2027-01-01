@@ -831,6 +831,7 @@ export function loadPolicy(json: unknown, options: PolicyParseOptions = {}): Pol
       return found
         ? {
             id: found.id,
+            tool: found.tool,
             text: found.text,
             ...(found.spend
               ? {

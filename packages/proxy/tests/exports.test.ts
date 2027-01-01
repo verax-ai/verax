@@ -9,6 +9,20 @@ const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = join(pkgRoot, "..", "..");
 
 const ALLOWED = new Set([
+  // The body keeps files beside the ledger: it adds to them, mends them and waits for them the way the ledger does.
+  "appendDurable",
+  "appendLine",
+  "isUnsettled",
+  "laterWhenLetGo",
+  "openOnlyName",
+  "requireSettled",
+  "settleTail",
+  "laterSyncName",
+  "makeDir",
+  "makeDirs",
+  "syncName",
+  "writeSynced",
+  "whenLetGo",
   "verifyLedger",
   "createProxy",
   // The downstream adapter validates the same dispatch descriptor as the proxy.
@@ -21,6 +35,13 @@ const ALLOWED = new Set([
   "thirdPartyReceiptRejection",
   "samePublicKey",
   "LedgerDenyUnrecorded",
+  // A tool of the body throws it when it waited and its call may not run any more.
+  "MAX_NESTING",
+  "MAX_TOOL_NAME_BYTES",
+  "NotRun",
+  "TOOL_NAME_TOO_LONG",
+  "ARGUMENTS_TOO_DEEP",
+  "CALL_UNRECORDABLE",
   "loadPolicy",
   // The spend gate refuses this class. The display class adds the characters
   // that draw nothing; approve-cli, the operator door and the pin command
@@ -131,11 +152,15 @@ const ALLOWED = new Set([
   "operatorRemovalMark",
   // The body halts, and the proxy refuses calls, through one in-process flag
   // for a halt whose switch file could not be written; both packages have
-  // to read the same flag.
+  // to read the same flag. Both make the switch and look at it in one way too.
   "clearProcessHalted",
   "isProcessHalted",
+  "isProxyHalted",
+  "makeHaltSwitch",
   "markProcessHalted",
+  "nameHaltSwitch",
   "persistHaltedSwitch",
+  "switchState",
   // The body creates, lists and plants canaries. The proxy compares them
   // before a tool runs and writes the halt switch. The value stays in the
   // state file; these names do not return it to a decision.
@@ -162,6 +187,7 @@ const ALLOWED = new Set([
   // a line with a repeated member name the same way and count it. The memory
   // store uses the same reader on a line and on one JSON file, and stops.
   "ledgerLineVerdict",
+  "revokedIdOf",
   "readLedgerLines",
   "readLines",
   "repeatedMemberDocument",
@@ -188,6 +214,9 @@ const ALLOWED = new Set([
   // The panel shows what a waiting call is bound to, and only from a hold the
   // ledger signed: the match is the one reconcile makes.
   "signedHoldsFromDir",
+  // A count of decisions leaves out the record that an approval was used: it
+  // decides about no call.
+  "isTakeUp",
 ]);
 
 describe("B1 exports map", () => {

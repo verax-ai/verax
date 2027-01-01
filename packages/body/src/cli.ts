@@ -25,6 +25,7 @@ import { runReconcile } from "./reconcile-cli.ts";
 import { runReport } from "./report-cli.ts";
 import { runVerify } from "./verify-cli.ts";
 import { clearStaleLockAtStart, runUnlock } from "./unlock.ts";
+import { actAsOwner } from "./state-owner.ts";
 import { runWitness } from "./witness.ts";
 import { runWatch } from "./watch.ts";
 import { runCanary } from "./canary-cli.ts";
@@ -64,8 +65,11 @@ Usage: verax <command> [options]
                        this account's record matches. Otherwise start the setup in
                        your own account. Sets nothing up.
   uninstall [--keep-state]
-                       stop that body and remove its code. Needs an elevated shell
-                       and the same administrator-owned copy.
+                       stop that body and remove its code, its state with the ledger
+                       and the keys, and the account that the install made for it.
+                       --keep-state leaves the state and the account. On Windows
+                       the agent token and panel.json go all the same.
+                       Needs an elevated shell and the same administrator-owned copy.
   doctor [--json] [--env-file <file>]
                        check the configuration this process would run with.
                        --env-file loads that file the way serve does. An install
@@ -446,6 +450,11 @@ async function dispatchCli(
       return 78;
     }
     if (refusedAsOption(stateDir, stderr)) return 64;
+    const kept = actAsOwner(stateDir);
+    if (kept) {
+      stderr.write(`unlock-failed:${terminalText(kept)}\n`);
+      return 1;
+    }
     return runUnlock(stateDir, (s) => stderr.write(s), { force });
   }
   if (argv[0] === "init") {
@@ -473,7 +482,7 @@ async function dispatchCli(
       const attached = attachBodyLog(logPath);
       if (!attached.ok) {
         stderr.write(`${terminalText(attached.reason)}\n`);
-        return 78;
+        return attached.code;
       }
       stderr.write("verax serve starting\n");
     }

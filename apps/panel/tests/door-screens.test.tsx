@@ -371,6 +371,16 @@ describe("the panel's words for what it could not read", () => {
     expect(screen.getByTestId("health-lock").textContent).toContain(en["lock.open"]);
   });
 
+  it("does not call a lock open that the body cannot read", async () => {
+    answers["/api/health"] = () => [200, { ok: true, decisions: 1, effects: 1, lastDecisionMs: 1, lock: "unknown", downstream: [] }];
+    await signedIn();
+    fireEvent.click(document.getElementById("tab-status")!);
+    const lock = await screen.findByTestId("health-lock");
+    await waitFor(() => expect(lock.textContent).toContain(en["lock.unknown"]));
+    expect(lock.textContent).toContain(en["status.note.lock.unknown"]);
+    expect(lock.textContent).not.toContain(en["status.note.lock.open"]);
+  });
+
   it("does not call a list with unread lines empty", async () => {
     answers["/api/ledger"] = () => [200, { decisions: [], effects: [], readAtMs: Date.now(), approvals: [], ledgerUnreadLines: 2, unreadLines: 1 }];
     render(<DoorRoot />);

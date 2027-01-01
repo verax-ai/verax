@@ -1,34 +1,25 @@
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from "node:crypto";
 import {
-  chmodSync,
   closeSync,
   constants,
   existsSync,
   fstatSync,
   fsyncSync,
   ftruncateSync,
-  mkdirSync,
   openSync,
-  readSync,
   readdirSync,
   readFileSync,
-  renameSync,
+  readSync,
   statSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { chmod, mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { chmod, open, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { canonical } from "@cedulon/core";
-import { repeatedMemberDocument, repeatedMemberLine } from "@verax-ai/proxy";
+import { appendDurable, isUnsettled, laterSyncName, laterWhenLetGo, makeDirs, repeatedMemberDocument, repeatedMemberLine, requireSettled, settleTail, syncName, terminalText, whenLetGo } from "@verax-ai/proxy";
+import { renameLaterWhenLetGo, writeFileAtomic } from "./atomic-write.ts";
 import { canonicalizeDirPath, resolveHeadDir } from "./keys.ts";
-
-class UncertainAppendError extends Error {
-  constructor() {
-    super("memory-append-uncertain");
-    this.name = "UncertainAppendError";
-  }
-}
 
 /** A memory line or memory JSON file repeated a member name. The message is the error name. */
 export class MemoryRepeatedMemberError extends Error {
@@ -441,105 +432,33 @@ function parseMemoryObject(raw: string): MemoryObject | null {
   };
 }
 
-function isUnsupportedDirFsync(err: unknown): boolean {
-  const code = (err as NodeJS.ErrnoException).code;
-  return code === "EPERM" || code === "EISDIR" || code === "EINVAL" || code === "ENOTSUP" || code === "ENOSYS";
-}
-
-async function mkdirDurable(dir: string): Promise<void> {
-  const created: string[] = [];
-  let current = resolve(dir);
-  while (!existsSync(current)) {
-    created.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  for (const path of created) await fsyncDir(path);
-  await fsyncDir(current);
-}
-
-async function writeFileDurable(finalPath: string, payload: string): Promise<void> {
-  const dir = dirname(finalPath);
-  await mkdirDurable(dir);
-  const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fh = await open(tmp, "w", 0o600);
+/** `wx`: a name that somebody planted is not followed. */
+async function writeNewFile(path: string, payload: string): Promise<void> {
+  const fh = await open(path, "wx", 0o600);
   try {
     await fh.writeFile(payload, "utf8");
     await fh.sync();
   } finally {
     await fh.close();
   }
-  await rename(tmp, finalPath);
+}
+
+async function writeFileDurable(finalPath: string, payload: string): Promise<void> {
+  makeDirs(dirname(finalPath));
+  const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    await writeNewFile(tmp, payload);
+    await renameLaterWhenLetGo(tmp, finalPath);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
   try {
     await chmod(finalPath, 0o600);
   } catch {
     // Windows may refuse chmod; the file is already written.
   }
-  await fsyncDir(dir);
-}
-
-async function fsyncDir(dir: string): Promise<void> {
-  try {
-    const fh = await open(dir, "r");
-    try {
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-function fsyncDirSync(dir: string): void {
-  try {
-    const fd = openSync(dir, "r");
-    try {
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-  } catch (err) {
-    if (isUnsupportedDirFsync(err)) return;
-    throw err;
-  }
-}
-
-function mkdirDurableSync(dir: string): void {
-  const created: string[] = [];
-  let current = resolve(dir);
-  while (!existsSync(current)) {
-    created.push(current);
-    const parent = dirname(current);
-    if (parent === current) break;
-    current = parent;
-  }
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  for (const path of created) fsyncDirSync(path);
-  fsyncDirSync(current);
-}
-
-function writeFileDurableSync(finalPath: string, payload: string): void {
-  const dir = dirname(finalPath);
-  mkdirDurableSync(dir);
-  const tmp = `${finalPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  const fd = openSync(tmp, "w", 0o600);
-  try {
-    writeSync(fd, payload, 0, "utf8");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, finalPath);
-  try {
-    chmodSync(finalPath, 0o600);
-  } catch {
-    // Windows may refuse chmod; the file is already written.
-  }
-  fsyncDirSync(dir);
+  await laterSyncName(finalPath);
 }
 
 function encodeHeadLine(payload: MemoryHeadPayload, privateKeyPem: string): string {
@@ -560,7 +479,7 @@ function persistHeadSync(opts: {
     lastHash: opts.lastHash,
     ts: Date.now(),
   };
-  writeFileDurableSync(memoryHeadPath(opts.stateDir, opts.headDir), encodeHeadLine(payload, opts.privateKeyPem));
+  writeFileAtomic(memoryHeadPath(opts.stateDir, opts.headDir), encodeHeadLine(payload, opts.privateKeyPem));
 }
 
 function readVerifiedHead(
@@ -568,10 +487,9 @@ function readVerifiedHead(
   publicKeyPem: string,
   expectedStateDirHash: string,
 ): { kind: "missing" } | { kind: "invalid" } | { kind: "ok"; payload: MemoryHeadPayload } {
-  if (!existsSync(path)) return { kind: "missing" };
   try {
     if (!statSync(path).isFile()) return { kind: "invalid" };
-    const text = readFileSync(path, "utf8");
+    const text = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
     if (repeatedMemberDocument(text)) {
       throw new MemoryRepeatedMemberError(`memory-file-repeated-member:head:${basename(path)}`);
     }
@@ -586,36 +504,44 @@ function readVerifiedHead(
     return { kind: "ok", payload: row.payload };
   } catch (err) {
     if (err instanceof MemoryRepeatedMemberError) throw err;
-    return { kind: "invalid" };
+    return { kind: (err as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "invalid" };
   }
 }
 
-async function appendLineDurable(path: string, line: string): Promise<void> {
-  const existed = existsSync(path);
-  const fh = await open(path, "a", 0o600);
-  let writeStarted = false;
-  let firstErr: unknown;
+/**
+ * Until its commit is safe an object has a name that nobody takes for an object. A put that ends before that, with the
+ * body or by itself, then leaves nothing that looks planted. The object gets its own name behind the commit. It is read
+ * under either: a commit is only made for an object that is safe, and says which one it is. Up to 0.13.1 a body that
+ * ended before the commit left an object under its own name.
+ */
+/** What a look at the name of an object says when no file that memory wrote stands there: one that is too large to be read is none either. */
+const NO_OBJECT = new Set<unknown>(["EISDIR", "ENOTDIR", "ELOOP", "ERR_FS_FILE_TOO_LARGE", "ERR_STRING_TOO_LONG"]);
+
+const waitingName = (path: string): string => `${path}.tmp`;
+const namesOf = (path: string): string[] => [path, waitingName(path)];
+
+/** Whether this is the object that the commit was made for. */
+function isCommitted(object: MemoryObject, tenantKey: string, id: string, committed: MemoryIndexEntry): boolean {
   try {
-    writeStarted = true;
-    await fh.writeFile(line, "utf8");
-    await fh.sync();
-  } catch (err) {
-    firstErr = err;
+    const versionHash = memoryVersionHash(object, committed.hashSchema);
+    return (
+      object.id === id &&
+      object.tenantKey === tenantKey &&
+      object.revision === committed.revision &&
+      object.versionHash === versionHash &&
+      versionHash === committed.versionHash
+    );
+  } catch {
+    return false;
   }
-  try {
-    await fh.close();
-  } catch (err) {
-    firstErr ??= err;
-  }
-  if (writeStarted && firstErr) throw new UncertainAppendError();
-  if (firstErr) throw firstErr;
-  if (!existed) {
-    try {
-      await fsyncDir(dirname(path));
-    } catch {
-      throw new UncertainAppendError();
-    }
-  }
+}
+
+async function writeWaiting(path: string, payload: string): Promise<void> {
+  makeDirs(dirname(path));
+  // Left by a put that ended before its commit.
+  await rm(path, { force: true });
+  await writeNewFile(path, payload);
+  await laterSyncName(path);
 }
 
 /** The bytes behind the last newline. `whole` is false when they are no JSON object: the write of that line was cut. */
@@ -625,7 +551,7 @@ type CommitTail = { at: number; bytes: Buffer; whole: boolean };
 function commitTail(path: string): CommitTail | null {
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = whenLetGo(`read ${path}`, () => openSync(path, "r"));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw err;
@@ -680,7 +606,7 @@ function settleCommitTail(path: string, tail: CommitTail): boolean {
         closeSync(kept);
       }
       // Its name as well, or a power cut could keep the cut below and lose the file that holds the bytes.
-      fsyncDirSync(dirname(path));
+      syncName(`${path}.torn`);
     }
     const fd = openSync(path, "r+");
     try {
@@ -706,7 +632,7 @@ function settleCommitTail(path: string, tail: CommitTail): boolean {
 
 /** The lines of the commits file, up to the byte `end` when it is given. */
 function* readCommitLines(path: string, end = Number.POSITIVE_INFINITY): Generator<string> {
-  const fd = openSync(path, "r");
+  const fd = whenLetGo(`read ${path}`, () => openSync(path, "r"));
   try {
     const buf = Buffer.alloc(64 * 1024);
     let acc = "";
@@ -768,6 +694,8 @@ export class MemoryStore {
   private chainLink: string | null = null;
   /** `lastHash` of the signed head at `lastSeq`, under the schema that head was signed with. */
   private headHash: string | null = null;
+  /** The last commit is safe, and the signed head on the disk does not name it yet. */
+  private headIsBehind = false;
   private writesClosed = false;
 
   constructor(opts: {
@@ -802,15 +730,18 @@ export class MemoryStore {
     return this.writesClosed;
   }
 
-  private async persistHead(seq: number, lastHash: string | null): Promise<void> {
+  /** Before every commit, so the head is one commit behind at most, as after a crash. */
+  private async bringHeadUp(): Promise<void> {
+    if (!this.headIsBehind) return;
     const payload: MemoryHeadPayload = {
       v: 1,
       stateDirHash: memoryStateDirHash(this.stateDir),
-      seq,
-      lastHash,
+      seq: this.lastSeq,
+      lastHash: this.headHash,
       ts: Date.now(),
     };
     await writeFileDurable(memoryHeadPath(this.stateDir, this.headDir), encodeHeadLine(payload, this.privateKeyPem));
+    this.headIsBehind = false;
   }
 
   rememberDecisionSnapshot(_tenantKey: string, _object: MemoryObject): void {}
@@ -877,33 +808,27 @@ export class MemoryStore {
     if (committed) {
       const path = resolveObjectPath(this.stateDir, committed.objectPath);
       if (path === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      let raw: string;
-      try {
-        raw = readFileSync(path, "utf8");
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-          return { kind: "integrity", reason: "memory-integrity-missing" };
+      let seen = false;
+      let unread: unknown = null;
+      // Its own name twice: it may get it between the first two looks.
+      for (const name of [...namesOf(path), path]) {
+        let raw: string;
+        try {
+          raw = whenLetGo(`read ${name}`, () => readFileSync(name, "utf8"));
+        } catch (err) {
+          const { code } = err as NodeJS.ErrnoException;
+          if (NO_OBJECT.has(code)) seen = true;
+          else if (code !== "ENOENT") unread ??= err;
+          continue;
         }
-        return { kind: "integrity", reason: "memory-integrity-mismatch" };
+        seen = true;
+        const object = parseMemoryObject(raw);
+        if (object !== null && isCommitted(object, tenantKey, id, committed)) return { kind: "ok", object, versionHash: committed.versionHash };
       }
-      const object = parseMemoryObject(raw);
-      if (object === null) return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      let versionHash: string;
-      try {
-        versionHash = memoryVersionHash(object, committed.hashSchema);
-      } catch {
-        return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      }
-      if (
-        object.id !== id ||
-        object.tenantKey !== tenantKey ||
-        object.revision !== committed.revision ||
-        object.versionHash !== versionHash ||
-        versionHash !== committed.versionHash
-      ) {
-        return { kind: "integrity", reason: "memory-integrity-mismatch" };
-      }
-      return { kind: "ok", object, versionHash };
+      if (seen) return { kind: "integrity", reason: "memory-integrity-mismatch" };
+      // A file that cannot be read may well be the object: nothing is said of the item.
+      if (unread !== null) throw unread;
+      return { kind: "integrity", reason: "memory-integrity-missing" };
     }
     if (this.objectPresent(tenantKey, id)) {
       return { kind: "integrity", reason: "memory-integrity-unattested" };
@@ -920,6 +845,8 @@ export class MemoryStore {
     validUntilMs: number;
     putRef: string;
     quotaBytes: number;
+    /** Runs when the turn of this write comes, before anything is written. What it throws ends the write. */
+    turn?: () => void;
   }): Promise<
     | { ok: true; id: string; revision: number; versionHash: string }
     | { ok: false; error: "memory-quota" | "memory-integrity-history-unavailable" }
@@ -930,6 +857,7 @@ export class MemoryStore {
     }
     const commitLock = `memory-commits:${storeKey(this.stateDir)}`;
     return this.withTenantLock(opts.tenantKey, async () => {
+      opts.turn?.();
       const current = this.lookup(opts.tenantKey, opts.id);
       const revision = current ? current.revision + 1 : 1;
       const versionHash = memoryVersionHash({
@@ -959,9 +887,16 @@ export class MemoryStore {
       if (used + Buffer.byteLength(payload) > opts.quotaBytes) {
         return { ok: false as const, error: "memory-quota" as const };
       }
-      await writeFileDurable(abs, payload);
-      await withLock(commitLock, this.stateDir, async () => {
-        if (this.historyUnavailable) return;
+      const waiting = waitingName(abs);
+      const commits = join(this.stateDir, MEMORY_COMMITS_FILE);
+      // The commit of an earlier put may be on the disk although that put failed. The object it names stays as it is.
+      requireSettled(commits);
+      let begun = false;
+      const committed = withLock(commitLock, this.stateDir, async () => {
+        if (this.historyUnavailable) return false;
+        await this.bringHeadUp();
+        await writeWaiting(waiting, payload);
+        if (!existsSync(commits)) await (await open(commits, "a", 0o600)).close();
         const commit: MemoryCommitPayload = {
           v: 1,
           seq: this.lastSeq + 1,
@@ -975,42 +910,41 @@ export class MemoryStore {
           ts: Date.now(),
         };
         const line = `${JSON.stringify({ payload: commit, sig: recordSigner.sign(commit, this.privateKeyPem) })}\n`;
-        try {
-          await appendLineDurable(join(this.stateDir, MEMORY_COMMITS_FILE), line);
-        } catch (err) {
-          if (err instanceof UncertainAppendError) {
-            this.historyUnavailable = true;
-            return;
-          }
-          throw err;
-        }
         const nextHash = sha256Canonical(commit);
-        try {
-          await this.persistHead(commit.seq, nextHash);
-          this.lastSeq = commit.seq;
-          this.chainLink = nextHash;
-          this.headHash = nextHash;
-          this.index.set(indexKey(opts.tenantKey, opts.id), {
-            revision,
-            versionHash,
-            objectPath,
-            hashSchema: payloadHashSchema(commit),
-          });
-        } catch {
-          this.historyUnavailable = true;
-        }
+        await appendDurable(commits, line, { begins: () => void (begun = true) });
+        // The item is in memory from here on, whatever else fails.
+        this.lastSeq = commit.seq;
+        this.chainLink = nextHash;
+        this.headHash = nextHash;
+        this.headIsBehind = true;
+        this.index.set(indexKey(opts.tenantKey, opts.id), {
+          revision,
+          versionHash,
+          objectPath,
+          hashSchema: payloadHashSchema(commit),
+        });
+        await this.bringHeadUp().catch((err: NodeJS.ErrnoException) => {
+          process.stderr.write(
+            `verax-memory: the memory head could not be written (${terminalText(err.code ?? "unknown")}); it is one commit behind, and no item is put before it is written\n`,
+          );
+        });
+        return true;
       });
-      if (this.historyUnavailable) {
+      if (!(await committed.catch(async (err: unknown) => {
+        // Where its commit may stand on the disk after all, the object has to be there too.
+        if (!begun || !isUnsettled(commits)) await rm(waiting, { force: true }).catch(() => undefined);
+        throw err;
+      }))) {
         return { ok: false as const, error: "memory-integrity-history-unavailable" as const };
       }
+      await renameLaterWhenLetGo(waiting, abs).catch(() => undefined);
       if (current) {
-        const old = resolveObjectPath(this.stateDir, current.objectPath);
-        if (old !== null && old !== abs) {
-          try {
-            await unlink(old);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-          }
+        const last = resolveObjectPath(this.stateDir, current.objectPath);
+        for (const old of last === null || last === abs ? [] : namesOf(last)) {
+          // The new revision is safe by now: what cannot be removed does not make the call a failure.
+          await laterWhenLetGo(() => rm(old, { force: true }), 25).catch(() => {
+            process.stderr.write(`verax: ${terminalText(old)} holds an older revision of a memory item and could not be removed\n`);
+          });
         }
       }
       return { ok: true as const, id: opts.id, revision, versionHash };
@@ -1056,12 +990,13 @@ export class MemoryStore {
       const id = key.slice(sepAt + 1);
       if (tk !== tenantKey || id === excludeId) continue;
       const path = resolveObjectPath(this.stateDir, entry.objectPath);
-      if (path === null) continue;
-      try {
-        const info = await stat(path);
-        if (info.isFile()) used += info.size;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      for (const name of path === null ? [] : namesOf(path)) {
+        try {
+          const info = await stat(name);
+          if (info.isFile()) used += info.size;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
       }
     }
     return used;
@@ -1208,7 +1143,6 @@ function loadCommitChain(
   headCommit: MemoryCommitPayload | null;
 } {
   const path = join(stateDir, MEMORY_COMMITS_FILE);
-  assertMemoryJsonl(stateDir, path);
   const unavailable = {
     historyUnavailable: true,
     index: new Map<string, MemoryIndexEntry>(),
@@ -1216,15 +1150,20 @@ function loadCommitChain(
     chainLink: null as string | null,
     headCommit: null,
   };
-  if (!existsSync(path)) return emptyChain();
   try {
-    if (!statSync(path).isFile()) return unavailable;
+    const found = statSync(path, { throwIfNoEntry: false });
+    if (found === undefined) return emptyChain();
+    if (!found.isFile()) return unavailable;
     const index = new Map<string, MemoryIndexEntry>();
     let lastSeq = 0;
     let previous: MemoryCommitPayload | null = null;
     let headCommit: MemoryCommitPayload | null = null;
+    let at = 0;
     for (const line of readCommitLines(path, end)) {
+      at += 1;
       if (line.trim() === "") continue;
+      // The look before an open goes on without a file that it cannot read, so the lines that count are asked here.
+      if (repeatedMemberDocument(line)) throw repeatedOnLine(stateDir, path, at);
       let parsed: unknown;
       try {
         parsed = JSON.parse(line) as unknown;
@@ -1304,9 +1243,11 @@ function assertMemoryJsonl(stateDir: string, path: string): void {
   const text = readText(path);
   if (text === undefined) return;
   const line = repeatedMemberLine(text);
-  if (line !== null) {
-    throw new MemoryRepeatedMemberError(`memory-line-repeated-member:${memoryDisplay(stateDir, path)}:${line}`);
-  }
+  if (line !== null) throw repeatedOnLine(stateDir, path, line);
+}
+
+function repeatedOnLine(stateDir: string, path: string, line: number): MemoryRepeatedMemberError {
+  return new MemoryRepeatedMemberError(`memory-line-repeated-member:${memoryDisplay(stateDir, path)}:${line}`);
 }
 
 function assertMemoryNamedDocument(display: string, path: string): void {
@@ -1378,18 +1319,21 @@ export function openMemoryStoreSync(opts: {
   if (loaded.historyUnavailable) return unavailableStore(bound);
   const store = bindHead(bound, loaded, head);
   if (tail !== null && !store.historyUnavailable && !settleCommitTail(commits, tail)) return unavailableStore(bound);
+  // A line that this process could not take out again is settled by now, like any other.
+  if (isUnsettled(commits)) settleTail(commits, () => undefined, "keep");
   return store;
 }
 
-export function memoryStoreFor(stateDir: string, keys?: { publicKeyPem: string; privateKeyPem: string }): MemoryStore {
+export function memoryStoreFor(
+  stateDir: string,
+  keys?: { publicKeyPem: string; privateKeyPem: string; headDir?: string },
+): MemoryStore {
   const existing = stores.get(storeKey(stateDir));
   if (existing) return existing;
   if (!keys) {
     throw new Error("memory-store-unopened");
   }
-  return publishMemoryStore(
-    openMemoryStoreSync({ stateDir, publicKeyPem: keys.publicKeyPem, privateKeyPem: keys.privateKeyPem }),
-  );
+  return publishMemoryStore(openMemoryStoreSync({ stateDir, ...keys }));
 }
 
 export function listLegacyMemoryFiles(stateDir: string): Array<{ tenantKey: string; id: string; path: string }> {

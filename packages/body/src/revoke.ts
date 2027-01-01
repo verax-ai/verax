@@ -1,7 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { ledgerLineVerdict } from "@verax-ai/proxy";
+import { revokedIdOf, whenLetGo } from "@verax-ai/proxy";
 
 /**
  * `revoked`: this jti is on a line that was read.
@@ -13,18 +13,16 @@ export type RevocationRefusal = "revoked" | "revocation-unreadable";
 
 export function revocationRefusal(stateDir: string, jti: string): RevocationRefusal | null {
   const path = join(stateDir, "revoked-jti.jsonl");
-  if (!existsSync(path)) return null;
   let revoked = false;
   try {
-    for (const line of readFileSync(path, "utf8").split("\n")) {
-      if (line === "") continue;
-      if (ledgerLineVerdict(line) === "leave-out") return "revocation-unreadable";
-      const row = JSON.parse(line) as { jti?: unknown };
-      if (row.jti === jti) revoked = true;
+    for (const line of whenLetGo(`read ${path}`, () => readFileSync(path, "utf8")).split("\n")) {
+      if (line.trim() === "") continue;
+      const named = revokedIdOf(line);
+      if (named === null) return "revocation-unreadable";
+      if (named === jti) revoked = true;
     }
-  } catch {
-    // A line cut off by a power loss is one of these.
-    return "revocation-unreadable";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : "revocation-unreadable";
   }
   return revoked ? "revoked" : null;
 }

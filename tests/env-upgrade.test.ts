@@ -408,11 +408,11 @@ describe("prepareSettings", () => {
       writeFileSync(join(dir, "policy.json"), "{}\n");
       mkdirSync(envPath);
       const unread = prep(true);
-      assert.ok(!unread.ok && unread.error === `refusing: ${envPath} is not a regular file`, JSON.stringify(unread));
+      assert.ok(!unread.ok && unread.error === `refusing: ${envPath} is not a regular file. Put the settings there as one plain text file, or move it away, then run the same command`, JSON.stringify(unread));
       rmSync(envPath, { recursive: true });
       // Any failure but "not there": this name cannot be looked up at all.
       const failed = prep(true, `${envPath}\0`);
-      assert.ok(!failed.ok && /could not be read$/.test(failed.error), JSON.stringify(failed));
+      assert.ok(!failed.ok && /could not be read\. Run the same command again, /.test(failed.error), JSON.stringify(failed));
       const gone = prep(true);
       assert.ok(gone.ok && gone.port === 8787, JSON.stringify(gone));
       // Without --force nothing is kept, so nothing is read.

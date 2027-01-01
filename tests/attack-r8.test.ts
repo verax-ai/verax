@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 
 import { linuxSelinuxNodeRefusal, planInstall, runUninstall, systemToolName, verifyServiceAcl, windowsUserCanWrite } from "../packages/body/src/install.ts";
 import type { PlanOp } from "../packages/body/src/install.ts";
+import { serviceState } from "./service-state.ts";
 
 const winEnv = {
   ProgramFiles: "C:\\Program Files",
@@ -211,7 +212,7 @@ describe("attack R8", () => {
       const posixRoot = root.replaceAll("\\", "/");
       const linuxMarker = `${posixRoot}/opt/verax/install.json`;
       mkdirSync(join(posixRoot, "opt", "verax"), { recursive: true });
-      writeFileSync(linuxMarker, `${JSON.stringify({ createdUser: true, createdGroup: true })}\n`);
+      writeFileSync(linuxMarker, `${JSON.stringify({ version: "0.13.1", codeDir: `${posixRoot}/opt/verax`, createdUser: true, createdGroup: true })}\n`);
       const linuxSeen: string[][] = [];
       const linuxOut: string[] = [];
       const linuxCode = await runUninstall(["uninstall"], {
@@ -222,6 +223,8 @@ describe("attack R8", () => {
         codeProbe: () => false,
         exec: (argv) => {
           linuxSeen.push([...argv]);
+          const service = serviceState(argv);
+          if (service) return service;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "getent" && argv[1] === "passwd" && argv[2] === "runner") {
             return { status: 0, stdout: "runner:x:1000:1000::/home/runner:/bin/bash\n", stderr: "" };
@@ -230,7 +233,6 @@ describe("attack R8", () => {
             return { status: 0, stdout: "verax:x:1000:1000::/home/verax:/bin/bash\n", stderr: "" };
           }
           if (tool === "getent" && argv[1] === "group") return { status: 0, stdout: "verax:x:1000:\n", stderr: "" };
-          if (tool === "id") return { status: 0, stdout: "uid=1000(verax)\n", stderr: "" };
           return { status: 1, stdout: "", stderr: "" };
         },
         io: {
@@ -245,7 +247,7 @@ describe("attack R8", () => {
 
       const darwinMarker = `${posixRoot}/Library/Verax/install.json`;
       mkdirSync(join(posixRoot, "Library", "Verax"), { recursive: true });
-      writeFileSync(darwinMarker, `${JSON.stringify({ createdUser: true, accountUid: 280, accountGid: 280 })}\n`);
+      writeFileSync(darwinMarker, `${JSON.stringify({ version: "0.13.1", codeDir: `${posixRoot}/Library/Verax/code`, createdUser: true, accountUid: 280, accountGid: 280 })}\n`);
       const darwinSeen: string[][] = [];
       const darwinOut: string[] = [];
       const darwinCode = await runUninstall(["uninstall"], {
@@ -256,6 +258,8 @@ describe("attack R8", () => {
         codeProbe: () => false,
         exec: (argv) => {
           darwinSeen.push([...argv]);
+          const service = serviceState(argv);
+          if (service) return service;
           const tool = systemToolName(argv[0] ?? "");
           if (tool === "dscl" && argv.includes("NFSHomeDirectory")) {
             return { status: 0, stdout: "NFSHomeDirectory: /Users/runner\n", stderr: "" };
@@ -278,7 +282,7 @@ describe("attack R8", () => {
       if (process.platform !== "win32") return;
       const data = join(root, "data");
       mkdirSync(join(data, "Verax"), { recursive: true });
-      writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
+      writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.13.1", codeDir: "x", createdAccount: true, accountSid: "S-1-5-21-1" })}\n`);
       const winSeen: string[][] = [];
       const winOut: string[] = [];
       const winCode = await runUninstall(["uninstall"], {

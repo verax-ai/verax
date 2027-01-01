@@ -29,7 +29,12 @@ const PROBE = [CLAIM.service, CLAIM.signingKey, CLAIM.approvalQueue, CLAIM.insta
 export const OS_NOTE =
   "Where the jobs API did not include a step summary, the platform and architecture come from the job name and runner label.";
 
+export const NOT_STARTED_NOTE =
+  "A job marked \"not started\" was cancelled before it had a machine, so nothing was checked in it.";
+
 export type WorkflowKind = "install-e2e" | "pack-smoke";
+
+export type RowResult = "success" | "failed" | "not started";
 
 export type ReportJob = {
   name: string;
@@ -38,13 +43,15 @@ export type ReportJob = {
   platform: string;
   architecture: string;
   checked: readonly string[];
+  /** false when GitHub cancelled the job before it had a machine; absent means it started. */
+  started?: boolean;
 };
 
 export type PlatformRow = {
   platform: string;
   architecture: string;
   checked: string[];
-  result: "success" | "failed";
+  result: RowResult;
   conclusion: string | null;
   runUrl: string;
   job: string;
@@ -76,8 +83,9 @@ export function claimsForJob(workflow: WorkflowKind, jobName: string): string[] 
   return [];
 }
 
-export function resultOf(conclusion: string | null): "success" | "failed" {
-  return conclusion === "success" ? "success" : "failed";
+export function resultOf(conclusion: string | null, started = true): RowResult {
+  if (conclusion === "success") return "success";
+  return started ? "failed" : "not started";
 }
 
 /**
@@ -134,8 +142,15 @@ export type ApiJob = {
   conclusion?: string | null;
   html_url?: string | null;
   labels?: string[];
+  runner_id?: number | null;
+  steps?: unknown[];
   text?: string;
 };
+
+/** Anything the payload leaves open counts as started, so a failure is never called something milder. */
+function neverStarted(job: ApiJob): boolean {
+  return job.conclusion === "cancelled" && job.runner_id === 0 && Array.isArray(job.steps) && job.steps.length === 0;
+}
 
 export function evidenceFromJob(workflow: WorkflowKind, job: ApiJob): ReportJob {
   const name = job.name?.trim() || "unnamed job";
@@ -150,6 +165,7 @@ export function evidenceFromJob(workflow: WorkflowKind, job: ApiJob): ReportJob 
     platform: summary.os ?? derived.platform,
     architecture: summary.arch ?? derived.architecture,
     checked: summary.claims ?? claimsForJob(workflow, name),
+    started: !neverStarted(job),
   };
 }
 
@@ -167,7 +183,7 @@ export function formatPlatformReport(input: { sha: string; date: string; jobs: r
       platform: oneLine(job.platform),
       architecture: oneLine(job.architecture),
       checked: job.checked.map((item) => oneLine(item)),
-      result: resultOf(job.conclusion),
+      result: resultOf(job.conclusion, job.started),
       conclusion: job.conclusion,
       runUrl,
       job: oneLine(job.name),
@@ -188,6 +204,7 @@ export function formatPlatformReport(input: { sha: string; date: string; jobs: r
     "",
     OS_NOTE,
     "",
+    ...(rows.some((row) => row.result === "not started") ? [NOT_STARTED_NOTE, ""] : []),
     "| Platform | Architecture | What was checked | Result | Link to the run |",
     "| --- | --- | --- | --- | --- |",
   ];

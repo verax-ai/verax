@@ -304,6 +304,16 @@ describe("observatory layout", () => {
               await page
                 .waitForFunction(() => (window as ScreenWindow).__screenElements(".tape").length > 0, null, { timeout: 15_000 })
                 .catch(() => fails.push(`${view.name}/box: the console never drew`));
+              const covered = await page.evaluate(() =>
+                (window as ScreenWindow).__screenElements(".lane").filter((lane) => {
+                  const name = lane.querySelector(".lane-name")!.getBoundingClientRect();
+                  return [...lane.querySelectorAll(".mark i")].some((mark) => {
+                    const m = mark.getBoundingClientRect();
+                    return m.left < name.right && name.left < m.right && m.top < name.bottom && name.top < m.bottom;
+                  });
+                }).length,
+              );
+              if (covered > 0) fails.push(`${view.name}/box: ${covered} agent names with a mark of the tape drawn over them`);
             }
             // Every tab, not just the one the panel opens on: the first
             // version of this check read the records tab alone and missed a

@@ -92,7 +92,5 @@ export function checkPairing(stateDir: string, code: string, nowMs = Date.now(),
 
 /** A used pairing is spent so the same code cannot enroll twice. */
 export function consumePairing(stateDir: string): void {
-  const path = pairingPath(stateDir);
-  if (!existsSync(path)) return;
-  writeFileAtomic(path, `${JSON.stringify({ hash: "", expiresAtMs: 0, attempts: PAIRING_MAX_ATTEMPTS })}\n`);
+  writeFileAtomic(pairingPath(stateDir), `${JSON.stringify({ hash: "", expiresAtMs: 0, attempts: PAIRING_MAX_ATTEMPTS })}\n`);
 }

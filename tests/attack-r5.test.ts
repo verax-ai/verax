@@ -99,7 +99,8 @@ function dropNewestDecision(dir: string): number {
   return lines.filter((line) => line.trim() !== "").length;
 }
 
-const SKIP_DIR = new Set(["node_modules", "dist", ".git"]);
+// coverage/ is what the tests write themselves. Git ignores it, so no key in it can be committed.
+const SKIP_DIR = new Set(["node_modules", "dist", ".git", "coverage"]);
 
 function walk(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {

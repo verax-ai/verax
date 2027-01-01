@@ -30,9 +30,12 @@ jobs:
     # can sit until GitHub's 6-hour cap if the job has no timeout. The
     # runner is elevated, so every test that starts the CLI first checks who
     # can change its code (one PowerShell), which made the suite longer than
-    # the old 12 minutes. 30 still turns a stuck suite red instead of masking
-    # a later failure. Do not skip tests or set continue-on-error.
-    timeout-minutes: 30
+    # the old 12 minutes. The job took 17 and 19 minutes on 25 Dec 2026, and
+    # the tests that make each step of an install fail come on top: 28 minutes
+    # on 28 Dec 2026, with the longest of them stopped by a limit that was too
+    # short. 60 still turns a stuck suite red instead of masking a later
+    # failure. Do not skip tests or set continue-on-error.
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:

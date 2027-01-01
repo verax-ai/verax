@@ -1,12 +1,14 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import type { EffectRow } from "@cedulon/effect-extract";
 import type { SignedDecisionRecord } from "@cedulon/core";
 
 import { sha256Canonical } from "./hash.ts";
+import { inputsMatchingHash } from "./inputs.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import type { LedgerWriter } from "./ledger.ts";
+import { isProcessHalted, switchState } from "./process-halt.ts";
 import type { PolicyHashOf, SigningProfile } from "./signing-profile.ts";
 import type { ControlInput, ControlSignature, DecisionInputs, InputsLog } from "./types.ts";
 
@@ -22,13 +24,12 @@ import type { ControlInput, ControlSignature, DecisionInputs, InputsLog } from "
  * closure and only reread `halt-history.jsonl` when its size or mtime changed
  * or the `halted` switch appeared or disappeared.
  *
- * A switch with no history halt is one `via: "file"` halt. Deleting that
- * switch while the last control record is still a halt, and while history has
- * no resume that closes that window, is one symmetric `via: "file"` resume.
+ * The last control record says what the gate does. A switch that is there while
+ * that record is a resume, or there is none, is one `via: "file"` halt. One
+ * that is gone while it is a halt is one `via: "file"` resume.
  * The proxy catches a sync throw, leaves this snapshot unloaded, and lets the
  * call continue; halt and rate limits stay fail-closed on their own path.
  */
-const HALT_SWITCH = "halted";
 const HALT_HISTORY = "halt-history.jsonl";
 
 const CONTROL_EFFECT = "verax.control";
@@ -58,7 +59,6 @@ type Recorded = {
   resumeFrom: number;
   maxLine: number;
   maxAfterAck: number;
-  fileHaltCovers: boolean;
   /** Last control allow is a halt, so a halt window is open. */
   openHalt: boolean;
   hashesByLine: Map<number, string[]>;
@@ -83,7 +83,6 @@ export function createControlMemory(): ControlMemory {
       resumeFrom: 0,
       maxLine: -1,
       maxAfterAck: -1,
-      fileHaltCovers: false,
       openHalt: false,
       hashesByLine: new Map(),
     },
@@ -91,6 +90,16 @@ export function createControlMemory(): ControlMemory {
     haltedPresent: null,
     historyWarned: new Set(),
   };
+}
+
+/**
+ * Whether the switch stops the body. Null while the disk cannot say, and while the halt is in this process alone:
+ * no halt and no resume is signed for that.
+ */
+function switchSeen(stateDir: string): boolean | null {
+  if (isProcessHalted(stateDir)) return null;
+  const at = switchState(stateDir);
+  return at === "unreadable" ? null : at === "there";
 }
 
 /**
@@ -104,7 +113,7 @@ export function controlUnchanged(stateDir: string, memory: ControlMemory): boole
   return (
     memory.loaded &&
     sameStamp(memory.stamp, historyStamp(stateDir)) &&
-    memory.haltedPresent === existsSync(join(stateDir, HALT_SWITCH))
+    memory.haltedPresent === switchSeen(stateDir)
   );
 }
 
@@ -124,7 +133,7 @@ export async function syncHaltControl(opts: {
   if (
     memory.loaded &&
     sameStamp(memory.stamp, historyStamp(opts.stateDir)) &&
-    memory.haltedPresent === existsSync(join(opts.stateDir, HALT_SWITCH))
+    memory.haltedPresent === switchSeen(opts.stateDir)
   ) {
     return;
   }
@@ -134,18 +143,21 @@ export async function syncHaltControl(opts: {
   // switch already existed; reading the switch first let a halt that landed
   // in between look like a hand-removed switch and wrote a resume while the
   // body was halted. If the history changed while it was read, read again.
+  // The stamp that is kept is older than the lines: what came behind them is
+  // seen as a change by the next sync, however often this one was overtaken.
   let stamp = historyStamp(opts.stateDir);
-  let history: string[] = [];
-  let haltedPresent = false;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  let history: string[];
+  let haltedPresent: boolean | null;
+  for (let attempt = 1; ; attempt += 1) {
     opts.beforeHistoryRead?.();
     history = readHistory(opts.stateDir);
-    haltedPresent = existsSync(join(opts.stateDir, HALT_SWITCH));
+    haltedPresent = switchSeen(opts.stateDir);
     const after = historyStamp(opts.stateDir);
-    if (sameStamp(stamp, after)) break;
+    if (attempt === 3 || sameStamp(stamp, after)) break;
     stamp = after;
   }
   if (!memory.loaded) {
+    await finishRecorded(opts);
     memory.recorded = await readRecorded(opts, history);
     memory.loaded = true;
   } else {
@@ -172,7 +184,6 @@ export async function syncHaltControl(opts: {
       cursor = recorded.maxLine + 1;
     }
 
-    let wroteHistory = false;
     for (let i = cursor; i < history.length; i += 1) {
       const raw = history[i]!;
       const lineHash = sha256Canonical(raw);
@@ -185,19 +196,17 @@ export async function syncHaltControl(opts: {
       const event = parseHistoryLine(raw, i);
       if (!event) continue;
       await writeControlAllow(opts, event, lineHash);
-      wroteHistory = true;
       noteHistoryAllow(recorded, i, lineHash);
       recorded.openHalt = event.action === "halt";
     }
 
-    const needFile = haltedPresent && lastAction(history) !== "halt";
-    if (needFile && (wroteHistory || !recorded.fileHaltCovers)) {
+    // The history says nothing of a switch that was made by hand, or that came back.
+    if (haltedPresent === true && !recorded.openHalt) {
       await writeControlAllow(
         opts,
         { action: "halt", atMs: opts.now(), by: "unknown", via: "file", line: -1 },
         sha256Canonical({ via: "file", line: -1 }),
       );
-      recorded.fileHaltCovers = true;
       recorded.openHalt = true;
     }
 
@@ -205,13 +214,12 @@ export async function syncHaltControl(opts: {
     // history resume that closed this window has already cleared `openHalt`.
     // One file resume, symmetric with the file halt, and not repeated while
     // the window stays closed.
-    if (!haltedPresent && recorded.openHalt) {
+    if (haltedPresent === false && recorded.openHalt) {
       await writeControlAllow(
         opts,
         { action: "resume", atMs: opts.now(), by: "unknown", via: "file", line: -1 },
         sha256Canonical({ via: "file", line: -1 }),
       );
-      recorded.fileHaltCovers = false;
       recorded.openHalt = false;
     }
 
@@ -241,7 +249,6 @@ function sameStamp(a: HistoryStamp, b: HistoryStamp): boolean {
 }
 
 function noteHistoryAllow(recorded: Recorded, line: number, lineHash: string): void {
-  recorded.fileHaltCovers = false;
   const bag = recorded.hashesByLine.get(line) ?? [];
   bag.push(lineHash);
   recorded.hashesByLine.set(line, bag);
@@ -321,14 +328,6 @@ function parseHistoryLine(raw: string, line: number): ParsedLine | null {
   return parsed;
 }
 
-function lastAction(lines: readonly string[]): Action | null {
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const event = parseHistoryLine(lines[i]!, i);
-    if (event) return event.action;
-  }
-  return null;
-}
-
 async function readRecorded(
   opts: {
     decisions: () => Promise<SignedDecisionRecord[]>;
@@ -339,7 +338,6 @@ async function readRecorded(
   const hashesByLine = new Map<number, string[]>();
   let maxLine = -1;
   let hasMismatch = false;
-  let fileHaltCovers = false;
   let openHalt = false;
   let seenMismatch = false;
   let resumeFrom = 0;
@@ -364,14 +362,11 @@ async function readRecorded(
     }
     if (decision.claims.decision !== "allow" || !control) continue;
     if (control.line === -1 && control.via === "file" && (subject === "verax.halt" || subject === "verax.resume")) {
-      const halt = subject === "verax.halt";
-      fileHaltCovers = halt;
-      openHalt = halt;
+      openHalt = subject === "verax.halt";
       continue;
     }
     if (typeof control.line !== "number" || control.line < 0) continue;
     if (subject !== "verax.halt" && subject !== "verax.resume") continue;
-    fileHaltCovers = false;
     openHalt = subject === "verax.halt";
     const bag = hashesByLine.get(control.line) ?? [];
     if (typeof control.lineHash === "string") bag.push(control.lineHash);
@@ -389,7 +384,6 @@ async function readRecorded(
     resumeFrom,
     maxLine,
     maxAfterAck,
-    fileHaltCovers,
     openHalt,
     hashesByLine,
   };
@@ -462,14 +456,35 @@ async function writeControlAllow(
     timestampMs: event.atMs,
     control: { ...body, lineHash },
   });
-  const row: EffectRow = {
-    ref,
-    effectHash: bound,
-    effectClass: CONTROL_EFFECT,
-    timestampMs: event.atMs,
-    actor: event.by,
-  };
-  await opts.writer.appendEffect(row, "self", bound);
+  await writeControlRow(opts.writer, ref, bound, event.atMs, event.by);
+}
+
+async function writeControlRow(writer: LedgerWriter, ref: string, bound: string, timestampMs: number, actor: string): Promise<void> {
+  const row: EffectRow = { ref, effectHash: bound, effectClass: CONTROL_EFFECT, timestampMs, actor };
+  await writer.appendEffect(row, "self", bound);
+}
+
+/**
+ * A process that ended between the two rows of a halt or a resume left an allow without an effect, and no caller comes
+ * back for it: `verify` would name it for good. The row is written here, word for word as it would have been, for the
+ * signed allow and its inputs say all that is in it. One that somebody took out comes back the same way.
+ *
+ * Every other allow without an effect stays as it is. Whether a tool did its work is not known here. A row that says
+ * that a payment was not authorized could stand in for one that said that it was. One that clears a taint would lift a
+ * taint that came after it.
+ */
+async function finishRecorded(opts: {
+  decisions: () => Promise<SignedDecisionRecord[]>;
+  inputsLog: InputsLog;
+  writer: LedgerWriter;
+}): Promise<void> {
+  for (const { claims } of await opts.decisions()) {
+    const { ref, effectHash, inputsHash, subject } = claims;
+    if (claims.decision !== "allow" || (subject !== "verax.halt" && subject !== "verax.resume")) continue;
+    if (!ref || !effectHash || !inputsHash || opts.writer.hasEffect?.(ref) !== false) continue;
+    const control = (await inputsMatchingHash(opts.inputsLog, ref, inputsHash))?.control;
+    if (control) await writeControlRow(opts.writer, ref, effectHash, claims.timestampMs, control.by);
+  }
 }
 
 async function writeDecision(

@@ -4,10 +4,12 @@ import { formatMinor } from "./money.ts";
 import type { PendingApproval, RailAction } from "../rail/types.ts";
 import { approvalForRef, resolutionOf } from "./approval-state.ts";
 import { shownText } from "./shown-text.ts";
+import { isTakeUp } from "./take-up.ts";
 
-export type RecordKind = "allow" | "deny" | "defer" | "threw" | "halted" | "expired" | "closed";
+export type RecordKind = "allow" | "deny" | "defer" | "threw" | "halted" | "expired" | "closed" | "used";
 
 export function kindOf(action: RailAction, approvals: readonly PendingApproval[] = []): RecordKind {
+  if (isTakeUp(action)) return "used";
   if (action.effect?.row.effectClass.endsWith(":threw")) return "threw";
   if (action.effect?.row.effectClass.endsWith(":halted")) return "halted";
   const resolution = resolutionOf(action, approvals);
@@ -23,6 +25,7 @@ export function statusWord(copy: Copy, kind: RecordKind): string {
   if (kind === "expired") return copy["status.expired"];
   if (kind === "closed") return copy["status.closed"];
   if (kind === "halted") return copy["status.halted"];
+  if (kind === "used") return copy["status.used"];
   return copy["status.threw"];
 }
 
@@ -69,7 +72,7 @@ function asked(action: RailAction, approvals: readonly PendingApproval[], lang: 
     const money = formatMinor(snap.amount, snap.currency, lang);
     return money !== null ? `${subject} ${money} → ${payee}` : `${subject} → ${payee}`;
   }
-  return subject;
+  return shownText(subject);
 }
 
 export function recordLine(

@@ -19,8 +19,9 @@ import { skipIfElevated } from "./elevated-refusal.ts";
 
 const cli = join(dirname(fileURLToPath(import.meta.url)), "..", "packages", "body", "src", "cli.ts");
 
-const TOOL_COUNT = 120;
-const NAME_LEN = 2000;
+const TOOL_COUNT = 230;
+/** With the number in front of it still a name the body takes: at most MAX_TOOL_NAME_BYTES. */
+const NAME_LEN = 1_000;
 const FROM = "2026-03-01";
 const TO = "2026-03-31";
 

@@ -1,99 +1,21 @@
 import { strict as assert } from "node:assert";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createPrivateKey, sign } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { describe, it } from "node:test";
-import { pathToFileURL } from "node:url";
 
 import { operatorRemovalMark } from "@verax-ai/proxy";
 
 import { keptSettingsRefusal, prepareSettings } from "../packages/body/src/env-upgrade.ts";
-import { type ExecResult, runInstall, runUninstall, systemToolName } from "../packages/body/src/install.ts";
-import { shareIpv6Loopback } from "../packages/body/src/loopback.ts";
 import { runOperator } from "../packages/body/src/operator-cli.ts";
-import {
-  PANEL_IDENTITY_FILE,
-  PANEL_RECORD_FILE,
-  panelIdentityBytes,
-  panelPublicFromPrivate,
-  readPanelRecord,
-} from "../packages/body/src/panel-identity.ts";
+import { PANEL_IDENTITY_FILE, PANEL_RECORD_FILE, panelIdentityBytes, panelPublicFromPrivate, readPanelRecord } from "../packages/body/src/panel-identity.ts";
+import { type Extra, back, free, stops, typedAgain, windowsInstall } from "./install-windows.ts";
 import { freePort, V4 } from "./loopback-ports.ts";
-
-const winEnv = {
-  ProgramFiles: "C:\\Program Files",
-  ProgramData: "C:\\ProgramData",
-  USERPROFILE: "C:\\Users\\operator",
-  USERNAME: "operator",
-  USERDOMAIN: "DESKTOP",
-};
-
-const winOpts = {
-  execPath: "C:\\Program Files\\nodejs\\node.exe",
-  bodyVersion: "0.14.0",
-  npmCli: "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js",
-};
-
-function winServiceAcl(dir: string, svc: string): string {
-  const base = dir.replace(/[\\/]+$/, "");
-  const codeFile = /[/\\]node_modules[/\\]@verax-ai[/\\]body[/\\]/i.test(base);
-  const code = codeFile || /[/\\]Verax$/i.test(base);
-  const state = /[/\\]state([/\\]|$)/i.test(base) || /install\.json$/i.test(base);
-  if (!code && !state) return "O:BAG:SYD:PAI(A;;FA;;;BA)(A;;FA;;;SY)";
-  const rights = code ? "0x1200a9" : "FA";
-  const flags = codeFile || /install\.json$/i.test(base) ? "ID" : "OICI";
-  return `O:BAG:SYD:PAI(A;${flags};${rights};;;${svc})(A;${flags};FA;;;BA)(A;${flags};FA;;;SY)`;
-}
-
-function sddlBatchPaths(stdin: string | undefined): string[] | null {
-  if (stdin === undefined || stdin === "") return null;
-  try {
-    const parsed = JSON.parse(stdin) as unknown;
-    if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
-}
-
-function sddlStdout(argv: readonly string[], stdin: string | undefined, svc: string): string | null {
-  const cmd = argv.join("\n");
-  if (cmd.includes("[Console]::In.ReadToEnd()")) {
-    const paths = sddlBatchPaths(stdin);
-    if (!paths) return null;
-    const listed: Record<string, string> = {};
-    for (const target of paths) listed[target] = winServiceAcl(target, svc);
-    return JSON.stringify(listed);
-  }
-  if (!cmd.includes(".Sddl")) return null;
-  const matched = cmd.match(/LiteralPath '([^']*)'/);
-  const target = (matched?.[1] ?? "").replace(/''/g, "'");
-  return `${winServiceAcl(target, svc)}\n`;
-}
-
-function stageRegistryInstall(argv: readonly string[], version: string): void {
-  if (!argv.includes("install") || !argv.includes("--prefix")) return;
-  const codeDir = argv[argv.indexOf("--prefix") + 1];
-  if (!codeDir) return;
-  const pkgDir = join(codeDir, "node_modules", "@verax-ai", "body");
-  mkdirSync(pkgDir, { recursive: true });
-  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: "@verax-ai/body", version }));
-  writeFileSync(
-    join(codeDir, "package-lock.json"),
-    JSON.stringify({
-      packages: {
-        "node_modules/@verax-ai/body": {
-          resolved: `https://registry.npmjs.org/@verax-ai/body/-/body-${version}.tgz`,
-        },
-      },
-    }),
-  );
-}
 
 function prepDir(): { dir: string; envPath: string; jwks: string } {
   const dir = mkdtempSync(join(tmpdir(), "verax-panel-prep-"));
@@ -313,244 +235,6 @@ describe("prepareSettings panel flags", () => {
   });
 });
 
-type Extra = {
-  portFree?: (port: number) => Promise<boolean>;
-  healthTimeoutMs?: number;
-  terminal?: boolean;
-  /** What the installed CLI answers to `operator enroll`. */
-  enroll?: ExecResult;
-  /** Whether this call of a tool fails, or what it gives back. */
-  fails?: (command: string) => boolean | { status: number | null; stdout: string; stderr: string };
-};
-
-type Fake = {
-  root: string;
-  data: string;
-  files: string;
-  state: string;
-  codeDir: string;
-  tokenDir: string;
-  port: number;
-  panelPort: number;
-  /** Whether verax-svc is there, and whose it is. */
-  account: { exists: boolean; sid: string };
-  /** Whether the root is closed to everybody but an administrator. */
-  rootAcl: { closed: boolean };
-  /** The service is gone, as when this run took it back. */
-  stop: () => void;
-  close: () => Promise<void>;
-  run: (argv: string[], extra?: Extra) => Promise<{ code: number; out: string; err: string; asked: string[] }>;
-};
-
-type Shot = { step: string; at: string; account: Fake["account"]; closed: boolean };
-
-/** The machine as it is before each call of a tool, which is what an install leaves that is stopped there. */
-async function stops(on: Fake, argv: string[]): Promise<Shot[]> {
-  const shots: Shot[] = [];
-  const good = await on.run(argv, {
-    fails: (command) => {
-      const at = join(on.root, `shots-${on.account.sid}`, String(shots.length));
-      for (const dir of ["data", "files"]) if (existsSync(join(on.root, dir))) cpSync(join(on.root, dir), join(at, dir), { recursive: true });
-      shots.push({ step: command, at, account: { ...on.account }, closed: on.rootAcl.closed });
-      return false;
-    },
-  });
-  assert.equal(good.code, 0, good.err);
-  return shots;
-}
-
-async function back(on: Fake, { at, account, closed }: Shot): Promise<void> {
-  on.stop();
-  Object.assign(on.account, account);
-  on.rootAcl.closed = closed;
-  for (const dir of [on.data, on.files]) {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-    await free(dir);
-  }
-  if (existsSync(at)) cpSync(at, on.root, { recursive: true });
-}
-
-/** Windows removes a directory in its own time: its name is free a moment after the call. */
-async function free(dir: string): Promise<void> {
-  for (let n = 0; n < 100; n += 1) {
-    try {
-      lstatSync(dir);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
-async function windowsInstall(opts: { panel?: boolean; answerIdentity?: boolean } = {}): Promise<Fake> {
-  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "verax-install-panel-")));
-  const data = join(root, "data");
-  const files = join(root, "files");
-  const home = join(root, "home");
-  mkdirSync(home, { recursive: true });
-  const state = join(data, "Verax", "state");
-  const codeDir = join(files, "Verax");
-  const tokenDir = join(data, "Verax", "agent-token", "S-1-5-21-1");
-  const port = await freePort();
-  const panelPort = await freePort(port);
-  const account = { exists: false, sid: "S-1-5-21-1" };
-  // As C:\\ProgramData gives it to a new directory: anybody can put a file in.
-  const OPEN = "O:BAG:SYD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;CIID;DCLCRPCR;;;BU)";
-  const rootAcl = { closed: false };
-  let health: ReturnType<typeof createServer> | undefined;
-  let panel: ReturnType<typeof createServer> | undefined;
-  const stop = (): void => {
-    health?.close();
-    health?.closeAllConnections();
-    panel?.close();
-    panel?.closeAllConnections();
-    health = undefined;
-    panel = undefined;
-  };
-  const start = (): void => {
-    stop();
-    health = createServer((req, res) => {
-      if (req.url !== "/healthz") {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      const nonceFile = join(state, "install-health-nonce");
-      const nonce = existsSync(nonceFile) ? readFileSync(nonceFile, "utf8").trim() : "";
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, nonce }));
-    });
-    health.listen(port, V4);
-    if (opts.panel === false) return;
-    const envFile = join(state, "verax.env");
-    const env = existsSync(envFile) ? readFileSync(envFile, "utf8") : "";
-    const named = /VERAX_OPERATOR_PANEL_PORT=([0-9]+)/.exec(env);
-    if (!named) return;
-    const listenPort = Number(named[1]);
-    const keyFile = join(state, PANEL_IDENTITY_FILE);
-    panel = createServer((req: IncomingMessage, res: ServerResponse) => {
-      if (opts.answerIdentity === false || req.url !== "/api/identity") {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk) => chunks.push(chunk as Buffer));
-      req.on("end", () => {
-        try {
-          const posted = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { nonce: string };
-          const key = createPrivateKey(readFileSync(keyFile, "utf8"));
-          const origin = `http://localhost:${listenPort}`;
-          const signature = sign(null, panelIdentityBytes({ nonce: posted.nonce, origin }), key).toString("base64url");
-          res.writeHead(200, { "content-type": "application/json", connection: "close" });
-          res.end(JSON.stringify({ signature }));
-        } catch {
-          res.writeHead(500);
-          res.end();
-        }
-      });
-    });
-    // Both loopbacks, as the product's listener.
-    const v4 = panel;
-    v4.listen(listenPort, V4, () => void shareIpv6Loopback(v4));
-  };
-  const run = async (
-    argv: string[],
-    extra: Extra = {},
-  ): Promise<{ code: number; out: string; err: string; asked: string[] }> => {
-    const out: string[] = [];
-    const err: string[] = [];
-    const asked: string[] = [];
-    const code = await (argv[0] === "uninstall" ? runUninstall : runInstall)(argv, {
-      platform: "win32",
-      env: { ...winEnv, ProgramData: data, ProgramFiles: files, USERPROFILE: home },
-      windowsMachineRoots: { programData: data, programFiles: files },
-      elevated: () => true,
-      codeProbe: () => false,
-      layout: winOpts,
-      healthTimeoutMs: extra.healthTimeoutMs ?? 8_000,
-      ...(extra.portFree ? { portFree: extra.portFree } : {}),
-      ...(extra.terminal !== undefined ? { terminal: extra.terminal } : {}),
-      exec: (argv2, stdin) => {
-        const blob = argv2.join("\n");
-        const fails = extra.fails?.(blob);
-        if (fails) return fails === true ? { status: 1, stdout: "", stderr: "stopped\n" } : fails;
-        if (argv2[2] === "operator") {
-          asked.push(argv2.slice(1).join(" "));
-          if (argv2[3] === "enroll") return extra.enroll ?? { status: 0, stdout: "12345678\n", stderr: "" };
-          // The real command reads the passkeys that are really there. It is not started through `cli.ts`,
-          // which refuses to run from a checkout the user can change when this runs as an administrator.
-          const command = pathToFileURL(join(import.meta.dirname, "..", "packages", "body", "src", "operator-cli.ts")).href;
-          const start = `import { runOperator } from ${JSON.stringify(command)}; process.exitCode = await runOperator(process.argv.slice(1));`;
-          const ran = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", start, "--", ...argv2.slice(2)], { encoding: "utf8" });
-          return { status: ran.status, stdout: ran.stdout, stderr: ran.stderr };
-        }
-        if (blob.includes("Register-ScheduledTask") || blob.includes("Start-ScheduledTask")) {
-          start();
-          return { status: 0, stdout: "", stderr: "" };
-        }
-        const rootDir = join(data, "Verax");
-        if (systemToolName(argv2[0] ?? "") === "icacls" && argv2[1] === rootDir) {
-          if (argv2.includes("/inheritance:r")) rootAcl.closed = true;
-          if (argv2.includes("/reset")) rootAcl.closed = false;
-        }
-        const sddl = sddlStdout(argv2, stdin, account.sid);
-        if (sddl !== null) {
-          if (rootAcl.closed) return { status: 0, stdout: sddl, stderr: "" };
-          const all = sddlBatchPaths(stdin);
-          if (!all) return { status: 0, stdout: blob.includes(`'${rootDir}'`) ? `${OPEN}\n` : sddl, stderr: "" };
-          const listed = JSON.parse(sddl) as Record<string, string>;
-          if (rootDir in listed) listed[rootDir] = OPEN;
-          return { status: 0, stdout: JSON.stringify(listed), stderr: "" };
-        }
-        if (blob.includes("Schedule.Service")) return { status: 0, stdout: "missing\n", stderr: "" };
-        if (/(New|Set)-LocalUser -Name 'verax-svc'/.test(blob)) {
-          account.exists = true;
-          return { status: 0, stdout: `VERAX_SVC_SID:${account.sid}\n`, stderr: "" };
-        }
-        if (blob.includes("(Get-LocalUser -Name 'verax-svc').SID.Value")) {
-          return account.exists ? { status: 0, stdout: `${account.sid}\n`, stderr: "" } : { status: 1, stdout: "", stderr: "not found\n" };
-        }
-        const tool = systemToolName(argv2[0] ?? "");
-        if (tool === "whoami" || tool === "powershell") return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
-        if (tool === "net" && argv2[1] === "user" && argv2[2] === "verax-svc") {
-          const was = account.exists;
-          if (argv2[3] === "/delete") account.exists = false;
-          return was ? { status: 0, stdout: "", stderr: "" } : { status: 2, stdout: "", stderr: "not found\n" };
-        }
-        if (tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
-        if (tool === "schtasks" && (argv2.includes("/End") || argv2.includes("/Delete"))) {
-          stop();
-          return { status: 0, stdout: "", stderr: "" };
-        }
-        if (tool === "icacls" && argv2.length === 2) return { status: 0, stdout: winServiceAcl(argv2[1] ?? "", account.sid), stderr: "" };
-        stageRegistryInstall(argv2, winOpts.bodyVersion);
-        return { status: 0, stdout: "", stderr: "" };
-      },
-      io: { stdout: { write: (s: string) => out.push(s) }, stderr: { write: (s: string) => err.push(s) } },
-    });
-    return { code, out: out.join(""), err: err.join(""), asked };
-  };
-  return {
-    root,
-    data,
-    files,
-    state,
-    codeDir,
-    tokenDir,
-    port,
-    panelPort,
-    account,
-    rootAcl,
-    stop,
-    close: async () => {
-      stop();
-      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-    },
-    run,
-  };
-}
-
 describe("protected install panel", { skip: process.platform !== "win32" }, () => {
   it("opens the panel on a new install and writes the two identity files", async () => {
     const on = await windowsInstall();
@@ -623,8 +307,32 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       assert.equal(existsSync(join(on.state, "policy.json")), true);
       // Taken back with everything else: the port that did not answer is not read by the next install.
       assert.equal(readFileSync(join(on.state, "verax.env"), "utf8"), settings);
-      assert.deepEqual(readdirSync(on.state).filter((name) => name.endsWith(".tmp")), []);
+      // A scanner puts its own copy of a removed file there for a moment. What is of the install stays.
+      const unfinished = (): string[] => readdirSync(on.state).filter((name) => /\.tmp$/i.test(name));
+      for (let tries = 0; tries < 50 && unfinished().length > 0; tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.deepEqual(unfinished(), []);
       assert.deepEqual([existsSync(join(on.state, PANEL_IDENTITY_FILE)), existsSync(join(on.tokenDir, PANEL_RECORD_FILE))], [false, false]);
+
+      // A key that another program holds stays there, and is named.
+      const { renameSync: rename, rmSync: remove } = fs;
+      const holds = (step: string, at: string): void => {
+        if (at.endsWith(PANEL_IDENTITY_FILE)) throw Object.assign(new Error(`EBUSY: resource busy or locked, ${step} '${at}'`), { code: "EBUSY" });
+      };
+      Object.assign(fs, {
+        renameSync: (...args: Parameters<typeof rename>) => (holds("rename", String(args[0])), rename(...args)),
+        rmSync: (...args: Parameters<typeof remove>) => (holds("unlink", String(args[0])), remove(...args)),
+      });
+      syncBuiltinESMExports();
+      let held: Awaited<ReturnType<typeof on.run>>;
+      try {
+        held = await on.run(["install", "--force", "--panel-port", String(other)], { healthTimeoutMs: 1_500 });
+      } finally {
+        Object.assign(fs, { renameSync: rename, rmSync: remove });
+        syncBuiltinESMExports();
+      }
+      assert.equal(held.code, 1, held.err);
+      assert.equal(existsSync(join(on.state, PANEL_IDENTITY_FILE)), true);
+      assert.ok(held.err.includes(`rm exit 1: EBUSY: resource busy or locked, rename '${join(on.state, PANEL_IDENTITY_FILE)}'\n`), held.err);
     } finally {
       await on.close();
     }
@@ -705,22 +413,24 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         on.stop();
         for (const dir of [join(on.data, "Verax"), on.codeDir]) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         on.account.exists = false;
-        let n = 0;
         const audit = step.includes("signatures");
-        const failed = await on.run(install, { fails: (command) => n++ === i || (audit && command.includes("signatures")), healthTimeoutMs: 1_500 });
+        const fail = () => {
+          let n = 0;
+          return on.run(install, { fails: (command) => n++ === i || (audit && command.includes("signatures")), healthTimeoutMs: 1_500 });
+        };
+        let failed = await fail();
+        // A scanner's own copy of a file that was just removed can end the install before the step that is meant to fail.
+        for (let tries = 0; tries < 5 && /\.tmp appeared in /i.test(failed.err); tries += 1) {
+          await free(join(on.data, "Verax"));
+          failed = await fail();
+        }
         if (audit) assert.equal(failed.code, 1, failed.err);
         if (failed.code === 0) continue;
-        on.stop();
         // A scanner's own copy of a file that was just removed can be there at that moment.
         if (/ stays: \S+\.tmp /i.test(failed.err)) rmSync(join(on.data, "Verax"), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-        assert.deepEqual([existsSync(join(on.data, "Verax")), on.account.exists], [false, false], `${step}\n${failed.err}`);
+        assert.deepEqual([existsSync(join(on.data, "Verax")), on.account.exists, on.task.there], [false, false, false], `${step}\n${failed.err}`);
         await free(join(on.data, "Verax"));
-        let again = await on.run(install);
-        // A scanner can put its copy of a removed file back a moment after. Nobody types the command that fast.
-        for (let n = 0; n < 5 && /EPERM|EBUSY|\.tmp\b/.test(again.err); n += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          again = await on.run(install);
-        }
+        const again = await typedAgain(on, install);
         if (again.code !== 0) stuck.push(`${step.slice(0, 200)} -> ${again.err}`);
       }
       assert.deepEqual(stuck, []);
@@ -744,12 +454,13 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       on.stop();
       assert.equal(saved, true);
       assert.notEqual(failed.code, 0);
-      const kept = readdirSync(on.data).filter((name) => name.startsWith("Verax-verax.env."));
+      const kept = readdirSync(on.data).filter((name) => name.startsWith("Verax-kept."));
       assert.equal(kept.length, 1, failed.err);
-      assert.equal(readFileSync(join(on.data, kept[0]!), "utf8"), "# mine\n");
-      assert.ok(failed.err.includes(join(on.data, kept[0]!)), failed.err);
+      const at = join(on.data, kept[0]!, "verax.env");
+      assert.equal(readFileSync(at, "utf8"), "# mine\n");
+      assert.ok(failed.err.includes(at), failed.err);
       await free(join(on.data, "Verax"));
-      const again = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      const again = await typedAgain(on, ["install", "--port", String(on.port), "--no-panel"]);
       assert.equal(again.code, 0, again.err);
     } finally {
       await on.close();
@@ -811,10 +522,22 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         },
       });
       assert.equal(refused.code, 78, refused.err);
-      assert.match(refused.err, /install\.json is not from this install and could not be removed\. Remove .+Verax before the next install/);
+      assert.match(refused.err, /install\.json is not from this install and could not be moved away\. Remove .+Verax before the next install/);
       holders.pop()?.kill();
       rmSync(join(on.data, "Verax"), { recursive: true, force: true, maxRetries: 40, retryDelay: 100 });
       await free(join(on.data, "Verax"));
+      // One that nobody holds gets another name, and is somebody's all the same.
+      let put = false;
+      const moved = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+        fails: (command) => {
+          if (!put && command.includes("/setowner")) writeFileSync(theirs, "theirs\n");
+          put ||= command.includes("/setowner");
+          return command.includes("/reset");
+        },
+      });
+      const kept = / is kept as (.+?): it is not from this install$/m.exec(moved.err)?.[1] ?? "";
+      assert.deepEqual([moved.code, existsSync(theirs), readFileSync(kept, "utf8")], [78, false, "theirs\n"], moved.err);
+      rmSync(join(on.data, "Verax"), { recursive: true, force: true, maxRetries: 40, retryDelay: 100 });
       held = false;
       const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
         fails: (command) => {
@@ -863,7 +586,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       const asked: string[] = [];
       const again = await on.run(install, { fails: (command) => (asked.push(command), false) });
       assert.equal(again.code, 78, again.err);
-      assert.match(again.err, /refusing: verax-svc already exists .+ run net user verax-svc \/delete, then the same command/);
+      assert.match(again.err, /refusing: verax-svc already exists, .+ run \S+\\net\.exe user verax-svc \/delete, then the same command/);
       assert.deepEqual(asked.filter((command) => /LocalUser -Name 'verax-svc' -Password|\/delete/.test(command)), []);
       assert.equal(readFileSync(marker, "utf8"), said);
       const gone = await on.run(["uninstall"]);
@@ -873,7 +596,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       on.account.exists = false;
       const then = await on.run(install);
       assert.equal(then.code, 0, then.err);
-      assert.match(readFileSync(marker, "utf8"), /"createdAccount": true[^]+"accountSid": "S-1-5-21-1"/);
+      assert.match(readFileSync(marker, "utf8"), new RegExp(`"createdAccount": true[^]+"accountSid": "${on.account.sid}"`));
       // The record outlives an uninstall, and the account it names does not.
       on.stop();
       const over = await on.run(["uninstall"]);
@@ -888,7 +611,9 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       Object.assign(on.account, { exists: false, sid: "S-1-5-21-3" });
       const anew = await on.run(install);
       assert.equal(anew.code, 0, anew.err);
-      assert.match(readFileSync(marker, "utf8"), /"accountSid": "S-1-5-21-3"/);
+      // An account that is made again has another number, and the record says that one.
+      assert.notEqual(on.account.sid, "S-1-5-21-3");
+      assert.match(readFileSync(marker, "utf8"), new RegExp(`"accountSid": "${on.account.sid}"`));
     } finally {
       await on.close();
     }
@@ -929,7 +654,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
         await free(root);
       }
-      // The root cannot be opened again: then the file goes, and the next install finds none.
+      // The root cannot be opened again: then the file gets another name, and the next install finds none.
       let put = false;
       const shut = await on.run(install, {
         fails: (command) => {
@@ -943,7 +668,10 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       });
       assert.equal(shut.code, 78, shut.err);
       assert.doesNotMatch(shut.err, /could not be removed/);
-      assert.deepEqual(readdirSync(root).filter((name) => !name.endsWith(".tmp")), ["notes.txt"]);
+      const [beside = "", ...others] = readdirSync(root).filter((name) => !name.endsWith(".tmp"));
+      assert.match(beside, /^install\.json\.[0-9a-f]{8}$/);
+      assert.deepEqual([others, readFileSync(join(root, beside), "utf8")], [["notes.txt"], planted]);
+      assert.ok(shut.err.includes(`${marker} is kept as ${join(root, beside)}: it is not from this install\n`), shut.err);
       on.account.exists = true;
       const next = await on.run(install);
       assert.equal(next.code, 78, next.err);
@@ -970,6 +698,49 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
       await free(root);
       const good = await on.run(install);
       assert.equal(good.code, 0, good.err);
+    } finally {
+      await on.close();
+    }
+  });
+
+  it("an install that fails leaves what its task still needs, and names the command for an account that stays", async () => {
+    const on = await windowsInstall();
+    const install = ["install", "--port", String(on.port), "--no-panel"];
+    const marker = join(on.data, "Verax", "install.json");
+    const there = () => [existsSync(marker), on.task.there, on.account.exists, existsSync(on.codeDir), existsSync(on.state)];
+    const failed = (refused: RegExp) => typedAgain(on, install, { fails: (blob) => blob.includes("Start-ScheduledTask") || refused.test(blob) });
+    try {
+      const { code, err } = await failed(/user\nverax-svc\n\/delete$/);
+      assert.deepEqual([code, ...there()], [1, false, false, true, false, false], err);
+      assert.match(err, /^account verax-svc stays\. If it is left from this install, delete it before the next one: .*\\net\.exe user verax-svc \/delete$/m);
+      assert.doesNotMatch(err, /verax uninstall/);
+      const next = await typedAgain(on, install);
+      assert.deepEqual([next.code, /run \S+\\net\.exe user verax-svc \/delete, then the same command/.test(next.err)], [78, true], next.err);
+      on.account.exists = false;
+      for (const refused of [/\/DISABLE$/, /\/Delete\n/]) {
+        const { code, err } = await failed(refused);
+        assert.deepEqual([code, ...there()], [1, true, true, true, true, true], err);
+        assert.ok(err.endsWith("the install is not taken back whole: the service could not be, and the files of this install stay. Run verax uninstall --keep-state, which goes on from there\n"), err);
+        const then = await on.run(["uninstall"]);
+        assert.deepEqual([then.code, ...there().slice(1)], [0, false, false, false, false], then.err);
+      }
+      assert.equal((await on.run(install)).code, 0);
+    } finally {
+      await on.close();
+    }
+  });
+
+  it("a task that was registered though the command for it failed is taken back", async () => {
+    const on = await windowsInstall();
+    try {
+      const failed = await on.run(["install", "--port", String(on.port), "--no-panel"], {
+        fails: (blob) => {
+          if (!blob.includes("Register-ScheduledTask")) return false;
+          Object.assign(on.task, { there: true, enabled: true, runs: false });
+          return true;
+        },
+      });
+      assert.deepEqual([failed.code, on.task.there, on.account.exists, existsSync(on.codeDir)], [1, false, false, false], failed.err);
     } finally {
       await on.close();
     }
@@ -1009,23 +780,94 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
     }
   });
 
+  it("an upgrade that is taken back leaves the state it found, also when the disk could not look at it for a moment", async () => {
+    const on = await windowsInstall();
+    const look = fs.existsSync;
+    try {
+      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      assert.equal(first.code, 0, first.err);
+      const kept = await on.run(["uninstall", "--keep-state"]);
+      assert.equal(kept.code, 0, kept.err);
+      writeFileSync(join(on.state, "decisions.jsonl"), "a row\n");
+      const before = readdirSync(on.state).sort();
+      // The directory is there for the plan. It cannot be looked at from the packages on, and the task does not start.
+      let fetched = false;
+      Object.assign(fs, { existsSync: (at: string) => !(fetched && at === on.state) && look(at) });
+      syncBuiltinESMExports();
+      const upgrade = await on.run(["install", "--force"], {
+        fails: (command) => {
+          fetched ||= command.includes("--prefix");
+          return command.includes("Start-ScheduledTask");
+        },
+      });
+      Object.assign(fs, { existsSync: look });
+      syncBuiltinESMExports();
+      assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
+      assert.equal(existsSync(on.state), true, "the state directory");
+      assert.equal(readFileSync(join(on.state, "decisions.jsonl"), "utf8"), "a row\n");
+      assert.deepEqual(readdirSync(on.state).sort(), before);
+    } finally {
+      Object.assign(fs, { existsSync: look });
+      syncBuiltinESMExports();
+      await on.close();
+    }
+  });
+
+  it("an upgrade that is taken back leaves install.json as it was, and does not write over one that it cannot read", async () => {
+    const on = await windowsInstall();
+    const real = { openSync: fs.openSync, readFileSync: fs.readFileSync };
+    try {
+      const first = await on.run(["install", "--port", String(on.port), "--no-panel"]);
+      assert.equal(first.code, 0, first.err);
+      const kept = await on.run(["uninstall", "--keep-state"]);
+      assert.equal(kept.code, 0, kept.err);
+      const marker = join(on.data, "Verax", "install.json");
+      const before = readFileSync(marker, "utf8");
+      for (const unread of [false, true]) {
+        // The plan has read it. From the packages on it cannot be read, or the task does not start.
+        let fetched = false;
+        for (const name of ["openSync", "readFileSync"] as const) {
+          const call = real[name] as (...args: unknown[]) => unknown;
+          (fs as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+            if (unread && fetched && args[0] === marker) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+            return call(...args);
+          };
+        }
+        syncBuiltinESMExports();
+        const upgrade = await on.run(["install", "--force"], {
+          fails: (command) => {
+            fetched ||= command.includes("--prefix");
+            return command.includes("Start-ScheduledTask");
+          },
+        });
+        Object.assign(fs, real);
+        syncBuiltinESMExports();
+        assert.deepEqual([upgrade.code, fetched], [1, true], upgrade.err);
+        assert.equal(existsSync(marker) && readFileSync(marker, "utf8"), before, unread ? "unread" : "read");
+      }
+    } finally {
+      Object.assign(fs, real);
+      syncBuiltinESMExports();
+      await on.close();
+    }
+  });
+
   it("a first install that was stopped at any step is finished by an uninstall and an install, also after an earlier uninstall", async () => {
     const on = await windowsInstall();
     const install = ["install", "--port", String(on.port), "--no-panel"];
     try {
-      for (const sid of ["S-1-5-21-1", "S-1-5-21-2"]) {
-        if (sid !== "S-1-5-21-1") {
+      for (const before of [false, true]) {
+        if (before) {
           // `install.json` stays, and names the account that went with the uninstall.
           const over = await on.run(["uninstall"]);
           on.stop();
           assert.deepEqual([over.code, on.account.exists], [0, false], over.err);
-          assert.match(readFileSync(join(on.data, "Verax", "install.json"), "utf8"), /"accountSid": "S-1-5-21-1"/);
-          on.account.sid = sid;
+          assert.match(readFileSync(join(on.data, "Verax", "install.json"), "utf8"), new RegExp(`"accountSid": "${on.account.sid}"`));
         }
         const shots = await stops(on, install);
         // While the packages come, the file that says whose account this is already names it.
         const fetching = shots.find(({ step }) => step.includes("--prefix"));
-        assert.match(readFileSync(join(fetching?.at ?? "", "data", "Verax", "install.json"), "utf8"), new RegExp(`"accountSid": "${sid}"`));
+        assert.match(readFileSync(join(fetching?.at ?? "", "data", "Verax", "install.json"), "utf8"), new RegExp(`"accountSid": "${fetching?.account.sid}"`));
         const stuck: string[] = [];
         const byHand: string[] = [];
         let byItself = 0;
@@ -1037,15 +879,20 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
             byItself += 1;
             continue;
           }
-          on.stop();
           if (again.err.includes("If nothing in it is yours, remove it")) {
             // A scanner on this machine puts its own copy of a removed file there for a moment.
             assert.deepEqual(readdirSync(join(on.data, "Verax")).filter((name) => !name.endsWith(".tmp")), [], step);
             byHand.push(step);
             continue;
           }
-          const gone = await on.run(["uninstall"]);
-          on.stop();
+          let gone = await on.run(["uninstall"]);
+          for (let n = 0; n < 5 && gone.err.includes(`${on.codeDir} stays: `); n += 1) {
+            // The same copies, in a directory of the code that has nothing else in it.
+            const names = existsSync(on.codeDir) ? readdirSync(on.codeDir) : [];
+            assert.deepEqual(names.filter((name) => !name.endsWith(".tmp")), [], step);
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            gone = await on.run(["uninstall"]);
+          }
           const then = await on.run(install);
           if (gone.code !== 0 || then.code !== 0) stuck.push(`${step.slice(0, 200)} -> ${again.err} ${gone.err} ${then.err}`);
         }
@@ -1053,7 +900,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         assert.ok(byItself > 5, String(byItself));
         // Only while the empty root is being closed to others.
         assert.ok(byHand.length <= 3, byHand.join("\n"));
-        if (sid !== "S-1-5-21-2") {
+        if (!before) {
           await back(on, { ...shots[0]!, at: "" });
           const good = await on.run(install);
           assert.equal(good.code, 0, good.err);
@@ -1079,7 +926,7 @@ describe("protected install panel", { skip: process.platform !== "win32" }, () =
         const { step } = shot;
         await back(on, shot);
         const whose = (JSON.parse(readFileSync(marker, "utf8")) as { accountSid?: string }).accountSid;
-        assert.equal(whose, "S-1-5-21-1", step);
+        assert.equal(whose, on.account.sid, step);
         const down = await on.run(["uninstall", "--keep-state"]);
         assert.equal(down.code, 0, `${step}: ${down.err}`);
         const up = await on.run(["install", "--force"]);

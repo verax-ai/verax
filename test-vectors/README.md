@@ -247,7 +247,7 @@ passes `--decider`, `--channel` and `--window`, the same ledgers also carry
 show that the 126 ms of `valid-full` is covered: the five 1 ms rows stay
 `single-row-extracts-only`. A condition changes
 neither `ok`, the exit code nor the first failing stage of any vector here;
-the human verdict line names it, as in `VERIFIED (conditional: ...)`.
+the human verdict line names it, as in `VERIFIED (...; conditional: ...)`.
 
 Builds after this change also read checkpoint epochs. Every vector here holds
 one checkpoint at epoch 0, so no result above changes. Where the verified

@@ -1,18 +1,14 @@
 import { randomBytes } from "node:crypto";
 import {
-  appendFileSync,
   closeSync,
-  constants,
   existsSync,
   fchownSync,
-  fstatSync,
   lstatSync,
   openSync,
   readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
-  writeSync,
 } from "node:fs";
 
 /** I/O seam so drain-busy tests can inject rename failures. */
@@ -29,7 +25,9 @@ export const drainNames = {
   randomHex: (): string => randomBytes(8).toString("hex"),
 };
 import { join } from "node:path";
+import { appendLine, openOnlyName } from "./append-line.ts";
 import { writeFileAtomic } from "./atomic-write.ts";
+import { whenLetGo } from "./file-in-use.ts";
 import { appendDurable, FileLedger, LedgerRepeatedMemberError, lookupDecisionByRef, lookupResolvedBy, noteResolution, type LedgerWriter, type ResolutionHit } from "./ledger.ts";
 import { effectDescriptor } from "./hash.ts";
 import { terminalText } from "./policy.ts";
@@ -392,6 +390,9 @@ export function createApprovalBudgetGuard(opts: {
   return async (snap, approvedAtMs) => {
     if (snap.subject !== "spend") return { ok: true };
     const rule = opts.policy.rule(snap.ruleId);
+    // The row's ruleId is not signed. A tool has one rule at most, so the rule
+    // of another tool did not hold this call, and its cap is not this spend's.
+    if (rule?.tool !== undefined && rule.tool !== snap.subject) return { ok: false, reason: "rule-missing" };
     // A missing rule is not an uncapped rule. A rule that exists and names no
     // dailyMaxMinor is the policy's choice to leave that spend uncapped.
     if (rule === null) return { ok: false, reason: "rule-missing" };
@@ -521,6 +522,28 @@ async function withApprovalWrite<T>(ledger: Ledger, fn: (append: ApprovalAppend)
   return withResolutionWrite(ledger, fn);
 }
 
+/**
+ * approvals.jsonl repeats what the ledger holds already. A row that cannot be
+ * written now is written when the call or the approval comes again, so what was
+ * signed did not fail because of it. A payment is not authorized without its
+ * row: there the failure stands. Without the lock nobody goes on.
+ */
+async function noteSigned(
+  approvals: ApprovalsLog,
+  held: { ref: string; subject: string },
+  status: "approved" | "expired",
+  extra?: { allowRef?: string; approvedAtMs?: number },
+): Promise<void> {
+  try {
+    await approvals.updateStatus(held.ref, status, extra);
+  } catch (err) {
+    if (held.subject === "spend" || isLostLockError(err)) throw err;
+    process.stderr.write(
+      `verax: ${terminalText(held.ref)} is ${terminalText(status)}, but approvals.jsonl does not say so yet: ${terminalText(reasonOf(err))}\n`,
+    );
+  }
+}
+
 async function approvalWriteBlocked(opts: {
   ledger: Ledger;
   ref: string;
@@ -540,9 +563,9 @@ async function approvalWriteBlocked(opts: {
     if (snapNow?.status === "pending" && hit) {
       if (hit.kind === "allow") {
         const stamped = (await lookupDecisionByRef(opts.ledger, hit.ref))?.timestampMs ?? opts.now();
-        await opts.approvals.updateStatus(opts.ref, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
+        await noteSigned(opts.approvals, snapNow, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
       } else {
-        await opts.approvals.updateStatus(opts.ref, "expired");
+        await noteSigned(opts.approvals, snapNow, "expired");
       }
     }
     return alreadyResolved(hit?.kind === "allow" ? hit.ref : approvalAllowRef(snapNow));
@@ -646,7 +669,7 @@ async function approvePendingUnlocked(opts: {
         if (existing.decision === "allow") {
           const snapNow = await opts.approvals.get(opts.ref);
           if (snapNow?.status === "pending") {
-            await opts.approvals.updateStatus(opts.ref, "approved", {
+            await noteSigned(opts.approvals, snapNow, "approved", {
               allowRef: commandRef,
               approvedAtMs: existing.timestampMs,
             });
@@ -655,7 +678,7 @@ async function approvePendingUnlocked(opts: {
         }
         if (existing.reasonCode === "expired") {
           const snapNow = await opts.approvals.get(opts.ref);
-          if (snapNow?.status === "pending") await opts.approvals.updateStatus(opts.ref, "expired");
+          if (snapNow?.status === "pending") await noteSigned(opts.approvals, snapNow, "expired");
           return { ok: false, reason: "expired" };
         }
         return { ok: false, reason: existing.reasonCode };
@@ -674,9 +697,9 @@ async function approvePendingUnlocked(opts: {
     if (snap?.status === "pending" && hit) {
       if (hit.kind === "allow") {
         const stamped = (await lookupDecisionByRef(opts.ledger, hit.ref))?.timestampMs ?? opts.now();
-        await opts.approvals.updateStatus(opts.ref, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
+        await noteSigned(opts.approvals, snap, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
       } else {
-        await opts.approvals.updateStatus(opts.ref, "expired");
+        await noteSigned(opts.approvals, snap, "expired");
       }
     }
     return alreadyResolved(hit?.kind === "allow" ? hit.ref : approvalAllowRef(snap));
@@ -703,9 +726,9 @@ async function approvePendingUnlocked(opts: {
       if (snapAfter?.status === "pending" && hit) {
         if (hit.kind === "allow") {
           const stamped = (await lookupDecisionByRef(opts.ledger, hit.ref))?.timestampMs ?? opts.now();
-          await opts.approvals.updateStatus(opts.ref, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
+          await noteSigned(opts.approvals, snapAfter, "approved", { allowRef: hit.ref, approvedAtMs: stamped });
         } else {
-          await opts.approvals.updateStatus(opts.ref, "expired");
+          await noteSigned(opts.approvals, snapAfter, "expired");
         }
       }
       return alreadyResolved(hit?.kind === "allow" ? hit.ref : approvalAllowRef(snapAfter));
@@ -767,7 +790,7 @@ async function approvePendingUnlocked(opts: {
       }),
     );
     noteResolution(opts.ledger, opts.ref, { ref: expireRef, kind: "expired" });
-    await opts.approvals.updateStatus(opts.ref, "expired");
+    await noteSigned(opts.approvals, heldSnap, "expired");
     return { ok: false, reason: "expired" };
   }
   async function expireHeld(atMs: number): Promise<ApproveResult> {
@@ -859,7 +882,8 @@ async function approvePendingUnlocked(opts: {
   const inputs: DecisionInputs = {
     principal: prior?.principal ?? { brain: snap.brain, scopes: [] },
     inputs: prior?.inputs ?? [],
-    approver: approverInputs(opts),
+    // Nobody comes back for a payment: its effect row goes with its allow.
+    approver: { ...approverInputs(opts), ...(defer.subject === "spend" ? {} : { takeUp: "recorded" as const }) },
     ...(signed.inputs?.dataClasses !== undefined ? { dataClasses: signed.inputs.dataClasses } : {}),
     ...(carried ? { model: carried } : {}),
     ...(prior?.session !== undefined ? { session: prior.session } : {}),
@@ -909,7 +933,21 @@ async function approvePendingUnlocked(opts: {
   if (wrote.kind === "done") return wrote.result;
   // The allow is on the ledger. Mark the snapshot approved before the effect
   // row, so a stop during appendEffect still counts this spend.
-  await opts.approvals.updateStatus(opts.ref, "approved", { allowRef, approvedAtMs });
+  const spendEffect = (effectClass: string, resultHash: string): Promise<void> =>
+    opts.ledger.appendEffect(
+      { ref: allowRef, effectHash: wrote.effectHash, effectClass, timestampMs: approvedAtMs, actor: opts.approverId },
+      "self",
+      resultHash,
+    );
+  try {
+    await noteSigned(opts.approvals, snap, "approved", { allowRef, approvedAtMs });
+  } catch (err) {
+    // A payment that the day's sum does not hold is not authorized, and the allow says so.
+    if (snap.subject === "spend") {
+      await spendEffect("spend:halted", wrote.profile.digest({ halted: true })).catch(() => undefined);
+    }
+    throw err;
+  }
   if (snap.subject === "spend") {
     const resultHash = wrote.profile.digest({
       authorized: true,
@@ -919,17 +957,7 @@ async function approvePendingUnlocked(opts: {
       payee: dispatchArgs.payee,
       reference: dispatchArgs.reference,
     });
-    await opts.ledger.appendEffect(
-      {
-        ref: allowRef,
-        effectHash: wrote.effectHash,
-        effectClass: "spend",
-        timestampMs: approvedAtMs,
-        actor: opts.approverId,
-      },
-      "self",
-      resultHash,
-    );
+    await spendEffect("spend", resultHash);
   }
   return { ok: true, allowRef };
 }
@@ -991,40 +1019,36 @@ function assignCommandIds(text: string): { text: string; changed: boolean } {
 
 export function enqueueApprovalCommand(dir: string, cmd: ApprovalCommand): void {
   const file = join(dir, "approval-commands.jsonl");
-  const payload = Buffer.from(`${JSON.stringify(commandWithId(cmd))}\n`, "utf8");
+  const line = JSON.stringify(commandWithId(cmd));
   const dirStat = lstatSync(dir);
   if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
     throw new Error(`refusing: ${dir} is a link`);
   }
-  let existing: ReturnType<typeof lstatSync> | undefined;
-  try {
-    existing = lstatSync(file);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-  }
-  if (existing?.isSymbolicLink()) {
+  if (lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error(`refusing: ${file} is a link`);
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
   const chownToDir = process.platform !== "win32" && uid !== undefined && uid !== dirStat.uid;
-  if (process.platform === "win32") {
-    appendFileSync(file, payload, { mode: 0o600 });
-    return;
-  }
-  const nofollow = constants.O_NOFOLLOW ?? 0;
-  const flags =
-    (existing
-      ? constants.O_WRONLY | constants.O_APPEND
-      : constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL) | nofollow;
-  const fd = openSync(file, flags, 0o600);
+  const taken = `${file} was taken each time it was opened`;
+  let opened = false;
+  const open = (): number => {
+    const fd = process.platform === "win32" ? openSync(file, "a+", 0o600) : openOnlyName(file, taken);
+    try {
+      if (chownToDir) fchownSync(fd, dirStat.uid, dirStat.gid);
+      opened = true;
+      return fd;
+    } catch (err) {
+      closeSync(fd);
+      throw err;
+    }
+  };
+  // The body takes the queue by giving it another name, and may have read it before this line came. The command that
+  // comes twice has one effect: the body knows it by its id.
   try {
-    // A hard link would carry the chown to another file; only a single-link regular file is written.
-    const opened = fstatSync(fd);
-    if (!opened.isFile() || opened.nlink !== 1) throw new Error(`refusing: ${file} is not a single-link file`);
-    if (chownToDir) fchownSync(fd, dirStat.uid, dirStat.gid);
-    writeSync(fd, payload);
-  } finally {
-    closeSync(fd);
+    for (let tries = 0; tries < 20; tries += 1) if (appendLine(file, line, { named: true, open })) return;
+    throw new Error(taken);
+  } catch (err) {
+    throw opened ? new Error(`${reasonOf(err)}; the command may have been written, and be applied`) : err;
   }
 }
 
@@ -1042,8 +1066,11 @@ function pidAlive(pid: number): boolean {
 const PROCESSING_WORK = /^approval-commands\.processing-\d+-\d+(?:-[0-9a-f]{16})?$/;
 const OWNER_DRAIN_WORK = /^approval-commands\.drain-([0-9a-f]{16})-([0-9a-f]{16})$/;
 const LEGACY_DRAIN_WORK = /^approval-commands\.drain-(\d+)-([0-9a-f]{16})$/;
+const UNREADABLE_WORK = /^approval-commands\.unreadable-\d+-[0-9a-f]{16}$/;
 
 const drainingNow = new Set<string>();
+/** The work files that this process could not read. The next start tries them again. */
+const unreadHere = new Set<string>();
 const legacyDrainNamed = new Set<string>();
 
 class DrainLockLost extends Error {
@@ -1111,12 +1138,58 @@ function dropLegacyOwner(file: string): void {
   }
 }
 
+function reasonOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 function noteLegacyLiveDrain(dir: string, name: string): void {
   const key = join(dir, name);
   if (legacyDrainNamed.has(key)) return;
   legacyDrainNamed.add(key);
   process.stderr.write(`verax-drain: left ${terminalText(name)}\n`);
 }
+
+const commandKey = ({ id, ref }: { id?: unknown; ref?: unknown }): string => JSON.stringify([id, ref]);
+
+/**
+ * The commands that had their answer, by id and ref. `verax approve` writes a command once more when the queue was taken
+ * meanwhile. The ledger knows only those that were approved or expired: another that comes again hours later, when what
+ * stopped it is over, would be approved after its giver was told that it was not. One that failed is forgotten when
+ * somebody took it out of its file: whoever queues it then wants it asked again. Throws when it cannot be read what
+ * answers there are.
+ */
+function noteAnswered(known: Asked, donePath: string, poisonPath: string): void {
+  const keysIn = (path: string, commandOf: (row: { line?: unknown }) => unknown): Set<string> => {
+    const keys = new Set<string>();
+    let text = "";
+    try {
+      text = whenLetGo(`read ${path}`, () => readFileSync(path, "utf8"));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    for (const line of text.split("\n")) {
+      try {
+        const cmd = commandOf(JSON.parse(line)) as object;
+        if (commandIdPresent(cmd)) keys.add(commandKey(cmd));
+      } catch {
+        // Half a line, or one that was no command.
+      }
+    }
+    return keys;
+  };
+  const done = keysIn(donePath, (row) => row);
+  const failed = keysIn(poisonPath, ({ line }) => JSON.parse(String(line)));
+  for (const key of known.failed) if (!failed.has(key)) known.all.delete(key);
+  known.failed = failed;
+  for (const key of [...done, ...failed]) known.all.add(key);
+}
+
+/** `all`: answered or not yet, for two calls can empty the queue at the same time. `failed`: as the file of those had them last. */
+type Asked = { all: Set<string>; failed: Set<string> };
+/** The commands that were asked in each ledger. */
+const asked = new WeakMap<FileLedger, Asked>();
+/** The directories whose queue waits, so that stderr says it once. */
+const waiting = new Set<string>();
 
 export async function drainApprovalCommands(
   dir: string,
@@ -1157,6 +1230,7 @@ export async function drainApprovalCommands(
     names = readdirSync(dir)
       .filter((n) => {
         if (PROCESSING_WORK.test(n)) return true;
+        if (UNREADABLE_WORK.test(n)) return !unreadHere.has(join(dir, n));
         const owned = OWNER_DRAIN_WORK.exec(n);
         if (owned) {
           if (owned[1] !== owner) return true;
@@ -1176,8 +1250,19 @@ export async function drainApprovalCommands(
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
     throw err;
   }
+  if (names.length === 0) return;
   const donePath = join(dir, "approval-commands.applied.jsonl");
   const poisonPath = join(dir, "approval-commands.poison.jsonl");
+  const answered = asked.get(ledger) ?? { all: new Set(), failed: new Set() };
+  asked.set(ledger, answered);
+  try {
+    noteAnswered(answered, donePath, poisonPath);
+    waiting.delete(dir);
+  } catch (err) {
+    if (!waiting.has(dir)) process.stderr.write(`verax-drain: the queue waits, the answers given so far cannot be read: ${terminalText(reasonOf(err))}\n`);
+    waiting.add(dir);
+    return;
+  }
   for (const name of names) {
     try {
       requireDrainLock(ledger, dir);
@@ -1222,13 +1307,12 @@ export async function drainApprovalCommands(
           });
         } catch (err) {
           if (err instanceof DrainLockLost) return;
-          const message = err instanceof Error ? err.message : String(err);
-          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(message)}\n`);
+          process.stderr.write(`verax-drain: put-back failed ${terminalText(file)}: ${terminalText(reasonOf(err))}\n`);
         }
       };
       let text: string;
       try {
-        text = readFileSync(file, "utf8");
+        text = whenLetGo(`read ${file}`, () => readFileSync(file, "utf8"));
       } catch (err) {
         let keptAt = file;
         try {
@@ -1245,9 +1329,9 @@ export async function drainApprovalCommands(
           putBack();
           keptAt = existsSync(file) ? file : listed;
         }
-        const message = err instanceof Error ? err.message : String(err);
+        unreadHere.add(keptAt);
         process.stderr.write(
-          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(message)}\n`,
+          `verax-drain: unreadable found=${terminalText(name)} taken=${terminalText(claimed)} kept=${terminalText(keptAt)}: ${terminalText(reasonOf(err))}\n`,
         );
         continue;
       }
@@ -1270,6 +1354,8 @@ export async function drainApprovalCommands(
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i]!;
         if (line === "") continue;
+        let name = `line ${i + 1}`;
+        let key: string | undefined;
         try {
           if (ledgerLineVerdict(line) === "leave-out") {
             throw new LedgerRepeatedMemberError(
@@ -1277,27 +1363,27 @@ export async function drainApprovalCommands(
             );
           }
           const cmd = JSON.parse(line) as ApprovalCommand;
+          if (typeof cmd?.ref === "string") name = cmd.ref;
           requireDrainLock(ledger, dir);
-          const outcome =
-            cmd !== null &&
-            typeof cmd === "object" &&
-            !Array.isArray(cmd) &&
-            commandIdPresent(cmd) &&
-            !commandIdValid((cmd as { id?: unknown }).id)
-              ? ({ ok: false, reason: "command-id-invalid" } as const)
-              : await apply(cmd);
-          requireDrainLock(ledger, dir);
-          const refused =
-            outcome !== undefined &&
-            outcome.ok === false &&
-            (outcome.reason === "hash-mismatch" ||
-              outcome.reason === "unknown-ref" ||
-              outcome.reason === "command-id-invalid" ||
-              outcome.reason === "command-ref-conflict");
-          const recorded = refused ? JSON.stringify({ ...cmd, result: outcome.reason }) : line;
-          appendFileSync(donePath, `${recorded}\n`, { encoding: "utf8", mode: 0o600 });
-          if (refused) {
-            process.stderr.write(`verax-drain: ${terminalText(cmd.ref)} ${terminalText(outcome.reason)}\n`);
+          const id = cmd !== null && typeof cmd === "object" && !Array.isArray(cmd) && commandIdPresent(cmd) ? cmd.id : undefined;
+          if (id !== undefined && answered.all.has(commandKey(cmd))) {
+            process.stderr.write(`verax-drain: ${terminalText(name)} came again; its first answer stands\n`);
+          } else {
+            if (id !== undefined) answered.all.add((key = commandKey(cmd)));
+            const outcome = id !== undefined && !commandIdValid(id) ? ({ ok: false, reason: "command-id-invalid" } as const) : await apply(cmd);
+            requireDrainLock(ledger, dir);
+            // Whoever gave it was told that it is queued. For most reasons nothing else says that it was not approved.
+            const refused = outcome !== undefined && !outcome.ok;
+            const recorded = refused ? JSON.stringify({ ...cmd, result: outcome.reason }) : line;
+            try {
+              appendLine(donePath, recorded);
+            } catch (err) {
+              // The command has had its effect. Kept among the failed ones it would be given once more.
+              process.stderr.write(`verax-drain: ${terminalText(name)} is done, but approval-commands.applied.jsonl could not be written: ${terminalText(reasonOf(err))}\n`);
+            }
+            if (refused) {
+              process.stderr.write(`verax-drain: ${terminalText(cmd.ref)} ${terminalText(outcome.reason)}\n`);
+            }
           }
         } catch (err) {
           if (isLostLockError(err) || !drainHoldsLock(ledger, dir)) {
@@ -1307,16 +1393,16 @@ export async function drainApprovalCommands(
           const error = err instanceof Error ? err.message : String(err);
           try {
             requireDrainLock(ledger, dir);
-            appendFileSync(
-              poisonPath,
-              `${JSON.stringify({ line, error, atMs: Date.now() })}\n`,
-              { encoding: "utf8", mode: 0o600 },
-            );
+            appendLine(poisonPath, JSON.stringify({ line, error, atMs: Date.now() }));
+            if (key !== undefined) answered.failed.add(key);
+            process.stderr.write(`verax-drain: ${terminalText(name)} failed and is kept in approval-commands.poison.jsonl: ${terminalText(reasonOf(err))}\n`);
           } catch (poisonErr) {
             if (isLostLockError(poisonErr) || !drainHoldsLock(ledger, dir)) {
               stopped = true;
               return;
             }
+            // It is asked again once it is taken from there.
+            if (key !== undefined) answered.all.delete(key);
             try {
               requireDrainLock(ledger, dir);
               approvalFs.writeFileAtomic(file, lines.slice(i).join("\n"));

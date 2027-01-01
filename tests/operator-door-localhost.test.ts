@@ -365,7 +365,7 @@ describe("operator door on http://localhost", () => {
     const main = await freePort(port);
     const squatter = await bind(port, V6);
     const err: string[] = [];
-    let ran = 0;
+    const ran: string[] = [];
     try {
       assert.equal(await ipv6LoopbackPortFree(port), false);
       const code = await runInstall(["install", "--port", String(main), "--operator-door", `http://localhost:${port}`], {
@@ -373,15 +373,16 @@ describe("operator door on http://localhost", () => {
         env: { ProgramData: "C:\\ProgramData", ProgramFiles: join(tmpdir(), "no-verax-here"), USERPROFILE: "C:\\Users\\operator" },
         elevated: () => true,
         codeProbe: () => false,
-        exec: () => {
-          ran += 1;
+        exec: (argv: string[]) => {
+          ran.push(argv.join(" "));
           return { status: 0, stdout: "", stderr: "" };
         },
         io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
       } as never);
       assert.notEqual(code, 0);
       assert.match(err.join(""), new RegExp(`^port-busy:${port}$`, "m"));
-      assert.equal(ran, 0);
+      // It asks whether the service of Verax holds the port, and takes no step.
+      assert.deepEqual(ran.filter((line) => !line.includes("GetTask('Verax Body')")), []);
     } finally {
       await release(squatter);
     }

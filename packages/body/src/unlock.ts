@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { lockBeatOf, lockState } from "@verax-ai/proxy";
+import { appendLine, lockBeatOf, lockState, terminalText } from "@verax-ai/proxy";
+import { invokedBy } from "./state-owner.ts";
 
 export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -44,23 +44,12 @@ export function readLockFile(path: string): LockRecord | null {
   }
 }
 
-function operatorName(): string {
-  try {
-    const name = userInfo().username;
-    return name.length > 0 ? name : "unknown";
-  } catch {
-    return "unknown";
-  }
-}
-
 function errnoCode(err: unknown): string {
   return (err as NodeJS.ErrnoException).code ?? "ERR";
 }
 
 function appendUnlockRow(stateDir: string, row: Record<string, unknown>): void {
-  appendFileSync(join(stateDir, "unlocks.jsonl"), `${JSON.stringify(row)}\n`, {
-    encoding: "utf8",
-  });
+  appendLine(join(stateDir, "unlocks.jsonl"), JSON.stringify(row), { mode: 0o666 });
 }
 
 function lockText(path: string): string | null {
@@ -133,13 +122,13 @@ export function runUnlock(
       writeErr(`still-running:${existing.pid}\n`);
       if (state === "quiet") {
         writeErr(
-          `lock-not-beating: pid ${existing.pid} is alive but the lock has not moved; if no body is running, run verax unlock --force\n`,
+          `lock-not-beating: pid ${existing.pid} is alive but the lock has not moved; if no body is running, run verax unlock --force "${terminalText(stateDir)}"\n`,
         );
       }
       return 1;
     }
   }
-  const operator = operatorName();
+  const operator = invokedBy();
   const base = existing
     ? {
         removedPid: existing.pid,

@@ -1,5 +1,5 @@
-export { createProxy, LedgerDenyUnrecorded } from "./proxy.ts";
-export { clearProcessHalted, isProcessHalted, markProcessHalted, persistHaltedSwitch } from "./process-halt.ts";
+export { ARGUMENTS_TOO_DEEP, CALL_UNRECORDABLE, createProxy, LedgerDenyUnrecorded, MAX_NESTING, MAX_TOOL_NAME_BYTES, NotRun, TOOL_NAME_TOO_LONG } from "./proxy.ts";
+export { clearProcessHalted, isProcessHalted, isProxyHalted, makeHaltSwitch, markProcessHalted, nameHaltSwitch, persistHaltedSwitch, switchState } from "./process-halt.ts";
 export { CANONICAL_HASH, effectDescriptor, sha256Canonical } from "./hash.ts";
 export { CLASSIC_PROFILE, fitsProfile, policyHashUnder } from "./signing-profile.ts";
 export type {
@@ -10,15 +10,19 @@ export type {
   DecisionEntry,
   SigningProfile,
 } from "./signing-profile.ts";
+export { isTakeUp } from "./take-up.ts";
 export { samePublicKey, thirdPartyAcceptsKeyType, thirdPartyReceiptRejection } from "./third-party.ts";
 export { loadPolicy, TERMINAL_CONTROL_CLASS, DISPLAY_ESCAPE_CLASS, terminalText, terminalLines } from "./policy.ts";
 export type { PolicyParseOptions } from "./policy.ts";
-export { FileLedger, MemoryLedger, readLedgerTail, lockHolderAlive, lockState, lockBeatOf, assertLedgerOpen } from "./ledger.ts";
+export { appendLine, laterSyncName, makeDir, makeDirs, openOnlyName, syncName, writeSynced } from "./append-line.ts";
+export { laterWhenLetGo, whenLetGo } from "./file-in-use.ts";
+export { appendDurable, FileLedger, isUnsettled, MemoryLedger, readLedgerTail, requireSettled, settleTail, lockHolderAlive, lockState, lockBeatOf, assertLedgerOpen } from "./ledger.ts";
 export { indexCoverage, listPieceFiles } from "./ledger-manifest.ts";
 // One reader for ledger lines, so the body's readers leave out a line with a
 // repeated member name the same way the proxy's do, and count it.
 export {
   ledgerLineVerdict,
+  revokedIdOf,
   readLedgerLines,
   readLines,
   repeatedMemberDocument,

@@ -355,6 +355,41 @@ describe("state logs leave out a repeated member name", () => {
     }
   });
 
+  it("a revoke line that names no token refuses every token, and nothing is recorded as let in again", async () => {
+    const dir = tempDir("revoke-nameless");
+    const file = join(dir, "revoked-jti.jsonl");
+    writeLines(file, [JSON.stringify({ jti: "A" })]);
+    const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
+    let n = 0;
+    const proxy = createProxy({
+      policy: haltPolicy,
+      effectSigner: EFFECT_SIGNER,
+      ledger,
+      now: tickingNow(1_700_000_000_000, 10),
+      nonce: () => `n-${++n}`,
+      inner: async () => ({ content: [{ type: "text" as const, text: "ok" }], isError: false }),
+    });
+    const cap = captureStderr();
+    try {
+      await proxy.syncControlRecords();
+      // The name of the member mistyped, or the token alone: each was meant to take A back.
+      for (const line of ['{"jit":"A"}', '{"Jti":"A"}', '"A"', '["A"]', "5", "null", "{}", '{"jti":["A"]}', '{"jti":""}', '{"jti":null}']) {
+        writeLines(file, [line]);
+        assert.equal(revocationRefusal(dir, "A"), "revocation-unreadable", line);
+        assert.equal(revocationRefusal(dir, "Z"), "revocation-unreadable", line);
+        await proxy.syncControlRecords();
+        assert.deepEqual(await revokeRows(ledger, dir), [{ reason: "token-revoked", jti: "A", action: "revoke" }], line);
+      }
+      assert.equal(cap.lines().filter((line) => line.includes("revoke skipped revoked-jti.jsonl:1")).length, 10);
+      writeFileSync(file, `\n${JSON.stringify({ jti: "A" })}\r\n \n`);
+      assert.equal(revocationRefusal(dir, "A"), "revoked");
+      assert.equal(revocationRefusal(dir, "Z"), null, "an empty line names nobody and hides nobody");
+    } finally {
+      cap.restore();
+      ledger.close();
+    }
+  });
+
   it("taint clear: a repeated session line clears nothing; a later clean line still clears", async () => {
     const dir = tempDir("taint");
     const ledger = new FileLedger(dir, { recordSigner: RECORD_SIGNER });
@@ -508,6 +543,15 @@ describe("state logs leave out a repeated member name", () => {
       const namedJti = jwtJti(named);
       const otherJti = jwtJti(other);
       assert.equal(namedJti !== "" && otherJti !== "" && namedJti !== otherJti, true);
+      for (const line of [`{"jit":"${namedJti}"}`, `["${namedJti}"]`, "null", "{torn"]) {
+        writeFileSync(join(stateDir, "revoked-jti.jsonl"), `${line}\n`);
+        const refused = await fetch(`${origin}/revoke`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${other}` },
+          body: JSON.stringify({ jti: "should-not-write" }),
+        });
+        assert.equal(refused.status, 401, line);
+      }
       writeFileSync(join(stateDir, "revoked-jti.jsonl"), `{"jti":"other","jti":"${namedJti}"}\n`);
       const namedRevoke = await fetch(`${origin}/revoke`, {
         method: "POST",

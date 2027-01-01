@@ -39,6 +39,7 @@ import type { DecisionClaims } from "../packages/proxy/src/signing-profile.ts";
 import { tenantKey } from "../packages/proxy/src/tenant.ts";
 import type { DecisionInputs, Ledger, Principal } from "../packages/proxy/src/types.ts";
 import { EFFECT_SIGNER, RECORD_SIGNER, appendTestRecord, queuedNonce } from "../packages/proxy/tests/helpers.ts";
+import { giveKeys } from "./ledger-keys.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const policyFile = join(root, "packages", "proxy", "policy", "default.json");
@@ -622,6 +623,7 @@ describe("ledger writer repeated member", { concurrency: 1 }, () => {
   it("listen rejects and binds no port", async () => {
     const dir = mkdtempSync(join(tmpdir(), "verax-wrm-listen-"));
     writeFileSync(join(dir, "decisions.jsonl"), '{"ref":"a","ref":"b"}\n');
+    giveKeys(dir);
     const before = ledgerFiles(dir);
     console.log(`snapshot-keys listen ${[...before.keys()].sort().join(",")}`);
     let binds = 0;

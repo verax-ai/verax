@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync, rmSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readFileSync, rmdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { onceLetGo, whenLetGo, writeFileAtomic } from "./atomic-write.ts";
+import { syncName, terminalText, whenLetGo } from "@verax-ai/proxy";
+import { type Changed, onceLetGo, putBackChanged, removeNoted, replaceNoted, stands } from "./atomic-write.ts";
 import { parseEnvLines } from "./env-upgrade.ts";
 import { beginWinOwnerRun, endWinOwnerRun, ensureTokenParent, mkdirLeaf, restrictToOwnerWin32, SystemToolError } from "./install.ts";
 import {
@@ -237,15 +238,6 @@ export async function signLocalAgentToken(key: CryptoKey, kid: string, audience:
     .sign(key);
 }
 
-function pathExists(target: string): boolean {
-  try {
-    lstatSync(target);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function runInitLocal(
   argv: readonly string[],
   io: InitIo = { stdout: process.stdout, stderr: process.stderr },
@@ -276,8 +268,8 @@ async function runInitLocalBody(
     return EX_CONFIG;
   }
   const policyDest = join(stateDir, "policy.json");
-  const policySrc = existsSync(policyDest) ? null : shippedPolicyPath();
-  if (!existsSync(policyDest) && !policySrc) {
+  const policySrc = stands(policyDest) ? null : shippedPolicyPath();
+  if (!stands(policyDest) && !policySrc) {
     io.stderr.write("shipped policy file not found\n");
     return EX_CONFIG;
   }
@@ -296,57 +288,57 @@ async function runInitLocalBody(
   const token = await signLocalAgentToken(key, kid, opts.audience ?? origin, now, parsed.days * 24 * 60 * 60);
 
   const wrote: string[] = [];
-  const createdFiles = new Set<string>();
+  const changed: Changed = new Map();
+  /** The outermost first. */
   const createdDirs: string[] = [];
   /**
-   * What this run made and nothing else. Another setup of the same directory
-   * can run beside it, so a directory goes only when it is empty.
+   * What this run made goes, and what was there before comes back. Another setup of the same directory
+   * can run beside it, so a directory goes only when it is empty. A file that somebody saved or took
+   * away since this run wrote it is not this run's to replace.
    */
   const rollback = (): void => {
-    for (const p of [...createdFiles].reverse()) onceLetGo(() => rmSync(p, { force: true }));
-    for (const dir of [...createdDirs].reverse()) onceLetGo(() => rmdirSync(dir));
-  };
-  const makeDir = (dir: string, existingOk: boolean): void => {
-    const existed = pathExists(dir);
-    mkdirLeaf(dir, 0o700, { existingOk });
-    if (!existed) createdDirs.push(dir);
-  };
-  const grantOwner = opts.noOwnerGrant !== true;
-  const writeNew = (target: string, contents: string, mode = 0o600, before?: () => void): void => {
-    const fresh = !pathExists(target);
-    writeFileAtomic(
-      target,
-      contents,
-      (tmp) => {
-        ownerOnly(tmp, grantOwner);
-      },
-      mode,
-      before,
+    putBackChanged(
+      changed,
+      (file, why) => io.stderr.write(`${terminalText(file)} is not as it was before: ${terminalText(why)}\n`),
+      process.platform === "win32" ? (tmp) => ownerOnly(tmp, grantOwner) : undefined,
     );
-    // Not before it is written: a file that somebody else put there meanwhile is not this run's to take back.
-    if (fresh) createdFiles.add(target);
+    for (const dir of [...createdDirs].reverse()) {
+      const gone = onceLetGo(() => {
+        if (existsSync(dir)) rmdirSync(dir);
+      });
+      if (!gone) io.stderr.write(`${terminalText(dir)} was made by this setup and stays: it is not empty, or in use\n`);
+    }
+  };
+  const makeDir = (dir: string, existingOk: boolean): void => void mkdirLeaf(dir, 0o700, { existingOk }, createdDirs);
+  const grantOwner = opts.noOwnerGrant !== true;
+  const writeNew = (target: string, contents: string, ask?: () => void): void => {
+    replaceNoted(changed, target, contents, 0o600, (tmp) => ownerOnly(tmp, grantOwner), ask);
     wrote.push(target);
+    syncName(target);
   };
   try {
-  if (!pathExists(stateDir)) makeDir(stateDir, false);
+  if (!stands(stateDir)) makeDir(stateDir, false);
   if (process.platform === "win32" && grantOwner) restrictToOwnerWin32(stateDir);
   // --force keeps the existing issuer directory and rewrites what is in it.
   makeDir(issuerDir, parsed.force === true);
   opts.beforeWrite?.();
-  if (opts.beforeSettings) whenLetGo(opts.beforeSettings);
+  if (opts.beforeSettings) whenLetGo(`settings in ${stateDir}`, opts.beforeSettings);
   const keyPath = join(issuerDir, "key.pem");
   const jwksPath = join(issuerDir, "jwks.json");
   const insideToken = join(issuerDir, "agent.token");
   const external = opts.tokenPath !== undefined && resolve(opts.tokenPath) !== resolve(insideToken);
   const tokenPath = external ? resolve(opts.tokenPath!) : insideToken;
-  if (external) ensureTokenParent(dirname(tokenPath), opts.env ?? process.env);
+  if (external) createdDirs.push(...ensureTokenParent(dirname(tokenPath), opts.env ?? process.env));
   const envPath = join(stateDir, "verax.env");
-  writeNew(keyPath, pem, 0o600);
-  writeNew(jwksPath, `${JSON.stringify({ keys: [publicJwk] })}\n`, 0o600);
-  writeNew(tokenPath, token, 0o600);
-  if (external && existsSync(insideToken)) unlinkSync(insideToken);
+  writeNew(keyPath, pem);
+  writeNew(jwksPath, `${JSON.stringify({ keys: [publicJwk] })}\n`);
+  writeNew(tokenPath, token);
+  if (external) {
+    removeNoted(changed, insideToken);
+    syncName(insideToken);
+  }
 
-  if (!existsSync(policyDest) && policySrc) {
+  if (!stands(policyDest) && policySrc) {
     writeNew(policyDest, readFileSync(policySrc, "utf8"));
   }
   const shownToken = opts.displayTokenPath ?? tokenPath;
@@ -365,7 +357,7 @@ async function runInitLocalBody(
       ...(parsed.panelPort === undefined ? [] : [`VERAX_OPERATOR_PANEL_PORT=${parsed.panelPort}`]),
       "",
     ].join("\n");
-  writeNew(envPath, envBody, 0o600, opts.beforeSettings);
+  writeNew(envPath, envBody, opts.beforeSettings);
 
   const connect = connectText(`${origin}/mcp`, slashPath(tokenPath));
   const lines = [
@@ -386,7 +378,7 @@ async function runInitLocalBody(
     connect.json,
     `The token is the content of ${tokenPath}.`,
     "",
-    "A held call is approved on this machine with: verax approve",
+    `A held call is approved on this machine with: verax approve ${shQuoted(slashPath(stateDir))} <ref>`,
     ...(parsed.panelPort === undefined
       ? []
       : [

@@ -127,23 +127,6 @@ function failOpenOnce(match: (path: string, flags: string) => boolean, err: Erro
   };
 }
 
-function failAppendFileSyncOnce(match: (path: string) => boolean, err: Error): () => void {
-  const origAppend = fs.appendFileSync;
-  let armed = true;
-  fs.appendFileSync = ((path: Parameters<typeof origAppend>[0], ...rest: unknown[]) => {
-    if (armed && match(pathKey(path))) {
-      armed = false;
-      throw err;
-    }
-    return (origAppend as (p: typeof path, ...a: unknown[]) => void)(path, ...rest);
-  }) as typeof fs.appendFileSync;
-  syncBuiltinESMExports();
-  return () => {
-    fs.appendFileSync = origAppend;
-    syncBuiltinESMExports();
-  };
-}
-
 function failCloseOnce(match: (path: string, flags: string) => boolean, err: Error): () => void {
   const origOpen = ledgerFs.open.bind(ledgerFs);
   let armed = true;
@@ -212,7 +195,9 @@ describe("memory follows durable ledger appends before later steps can fail", { 
         new Error("index-open-fail"),
       );
       try {
-        await assert.rejects(() => proxy.call(putCall, principal), /index-open-fail/);
+        // The record is safe, so the answer stands. The index line is written before the next one.
+        const late = await proxy.call(putCall, principal);
+        assert.equal(late.content[0]?.type === "text" ? late.content[0].text : "", "denied:expired:exp-1");
       } finally {
         restore();
       }
@@ -254,31 +239,27 @@ describe("memory follows durable ledger appends before later steps can fail", { 
 
       const inp2 = sampleInputs();
       const hash2 = profile.digest(inp2);
-      const restore = failAppendFileSyncOnce(
-        (key) => key.includes("/evidence-copy/") && key.endsWith("/decisions.jsonl"),
+      const restore = failOpenOnce(
+        (key, flags) => flags === "a" && key.includes("/evidence-copy/") && key.endsWith("/decisions.jsonl"),
         new Error("copy-decisions-fail"),
       );
       try {
-        await assert.rejects(
-          () =>
-            ledger.appendDecisionChained(
-              profile,
-              { ref: "d2", inputs: inp2, inputsHash: hash2 },
-              ({ prevRecordHash }) => {
-                const claims = testDecisionClaims({
-                  ref: "d2",
-                  decision: "allow",
-                  reasonCode: "ok",
-                  inputsHash: hash2,
-                  timestampMs: 2_000,
-                });
-                durableHash = decisionRecordHash(
-                  signDecisionRecord({ ...claims, prevRecordHash }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
-                );
-                return claims;
-              },
-            ),
-          /copy-decisions-fail/,
+        await ledger.appendDecisionChained(
+          profile,
+          { ref: "d2", inputs: inp2, inputsHash: hash2 },
+          ({ prevRecordHash }) => {
+            const claims = testDecisionClaims({
+              ref: "d2",
+              decision: "allow",
+              reasonCode: "ok",
+              inputsHash: hash2,
+              timestampMs: 2_000,
+            });
+            durableHash = decisionRecordHash(
+              signDecisionRecord({ ...claims, prevRecordHash }, RECORD_SIGNER.privateKeyPem, RECORD_SIGNER.publicKeyPem),
+            );
+            return claims;
+          },
         );
       } finally {
         restore();
@@ -341,12 +322,12 @@ describe("memory follows durable ledger appends before later steps can fail", { 
           }),
       );
 
-      const restore = failAppendFileSyncOnce(
-        (key) => key.includes("/evidence-copy/") && key.endsWith("/effects.jsonl"),
+      const restore = failOpenOnce(
+        (key, flags) => flags === "a" && key.includes("/evidence-copy/") && key.endsWith("/effects.jsonl"),
         new Error("copy-effects-fail"),
       );
       try {
-        await assert.rejects(() => ledger.appendEffect(sampleEffect("e1", 1_100)), /copy-effects-fail/);
+        await ledger.appendEffect(sampleEffect("e1", 1_100));
       } finally {
         restore();
       }

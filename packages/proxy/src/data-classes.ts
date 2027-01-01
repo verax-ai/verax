@@ -186,14 +186,14 @@ function asDecimalString(value: number | bigint): string {
   return typeof value === "bigint" ? value.toString(10) : value.toString(10);
 }
 
-/** Iterative depth of objects and arrays. Leaves are the depth they sit at. */
-export function argumentDepth(value: unknown): number {
+/** Iterative depth of objects and arrays, read no further than one past `limit`. Leaves are the depth they sit at. */
+export function argumentDepth(value: unknown, limit = MAX_ARGUMENT_DEPTH): number {
   let max = 0;
   const stack: { value: unknown; depth: number }[] = [{ value, depth: 0 }];
   while (stack.length > 0) {
     const frame = stack.pop()!;
     if (frame.depth > max) max = frame.depth;
-    if (frame.depth > MAX_ARGUMENT_DEPTH) return frame.depth;
+    if (frame.depth > limit) return frame.depth;
     const cur = frame.value;
     if (cur === null || typeof cur !== "object") continue;
     const next = frame.depth + 1;

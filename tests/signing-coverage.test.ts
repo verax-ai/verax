@@ -35,7 +35,7 @@ function siteKey(path: string, line: number, column: number): string {
 }
 
 function observation(partial: Partial<Observation> & Pick<Observation, "kind" | "recordType">): Observation {
-  const site = partial.site ?? { path: "packages/proxy/src/signing-profile.ts", line: 125, column: 10, function: "sealDecision" };
+  const site = partial.site ?? { path: "packages/proxy/src/signing-profile.ts", line: 128, column: 18, function: "sealDecision" };
   const owner = partial.owner !== undefined ? partial.owner : site;
   const ownerKind = partial.ownerKind ?? "product";
   const decisionWriter =
@@ -120,7 +120,7 @@ function syntheticFullCoverage(): Observation[] {
       }
     }
   }
-  const toolSite = { path: "packages/proxy/src/signing-profile.ts", line: 125, column: 10, function: "sealDecision" };
+  const toolSite = { path: "packages/proxy/src/signing-profile.ts", line: 128, column: 18, function: "sealDecision" };
   rows.push(
     observation({
       kind: "sign",

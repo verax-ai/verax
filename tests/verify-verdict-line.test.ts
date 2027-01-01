@@ -21,6 +21,8 @@ const golden = join(
 const pinned = { source: "pinned", publicKeyPem: null, note: "pinned in this test" };
 const inLedger = { source: "in-ledger", publicKeyPem: null, note: "carried in this test" };
 const anchored = { line: "anchors: 1 receipt", receipts: 1, verified: 1, checked: true };
+/** A receipt shows that its checkpoint was registered, not that no newer one was. */
+const notAsked = "rollback not checked: the anchor service was not asked for a newer checkpoint";
 /** The golden ledger's self rows carry these conditions whichever trust fields a test sets. */
 const goldenCondition = "conditional: extract-root-is-decider and 4 more";
 
@@ -45,14 +47,15 @@ function complete(r: VerifyResult, fields: Record<string, unknown> = {}): Verify
     anchors: anchored,
     tail: {
       ...r.tail,
-      checkpoint: { receiptCount: r.decisions, chainHeadHash: "head", ledgerHoldsRecord: true },
+      // Its own window counted one record. What it covers is every record up to its head.
+      checkpoint: { covers: r.decisions, receiptCount: 1, chainHeadHash: "head", ledgerHoldsRecord: true },
     },
     ...fields,
   });
 }
 
-function checkpointOf(r: VerifyResult, receiptCount: number | null, holds: boolean | null): unknown {
-  return { ...r.tail, checkpoint: { receiptCount, chainHeadHash: "head", ledgerHoldsRecord: holds } };
+function checkpointOf(r: VerifyResult, covers: number | null, holds: boolean | null): unknown {
+  return { ...r.tail, checkpoint: { covers, receiptCount: 1, chainHeadHash: "head", ledgerHoldsRecord: holds } };
 }
 
 describe("the last line of verify says what the run could show", () => {
@@ -108,8 +111,9 @@ describe("the last line of verify says what the run could show", () => {
   it("a checkpoint with no record count, or no head in the ledger, does not cover the tail", async () => {
     const r = await verifyLedger(golden);
     const unknown = `VERIFIED (tail not covered: the newest checkpoint does not reach a known record; ${goldenCondition})`;
-    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, null, true) })), unknown);
-    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, r.decisions, null) })), unknown);
+    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, null, false) })), unknown);
+    // The newest checkpoint is of an empty window and names no record. One before it reaches the newest record.
+    assert.equal(lastLine(complete(r, { tail: checkpointOf(r, r.decisions, null) })), `VERIFIED (${notAsked}; ${goldenCondition})`);
   });
 
   it("no receipt that verified: rollback is not checked", async () => {
@@ -121,16 +125,16 @@ describe("the last line of verify says what the run could show", () => {
     );
     assert.equal(
       lastLine(complete(r, { anchors: { line: "anchors: unchecked", receipts: 3, verified: 0, checked: false } })),
-      expected,
+      `VERIFIED (rollback not checked: anchor receipts not checked; ${goldenCondition})`,
     );
   });
 
-  it("every key pinned, the tail covered and a receipt verified: VERIFIED, still naming the condition", async () => {
+  it("every key pinned, the tail covered and a receipt verified: rollback is still not checked", async () => {
     const r = await verifyLedger(golden);
-    assert.equal(lastLine(complete(r)), `VERIFIED (${goldenCondition})`);
+    assert.equal(lastLine(complete(r)), `VERIFIED (${notAsked}; ${goldenCondition})`);
   });
 
-  it("without a condition every VERIFIED variant reads as it did, and the plain one is bare", async () => {
+  it("without a condition every VERIFIED variant reads as it did, and none is bare", async () => {
     const r = await verifyLedger(golden);
     const none = { guarantee: "unconditional", conditions: [] };
     assert.equal(lastLine(withFields(r, none)), "VERIFIED (internal consistency only)");
@@ -146,16 +150,16 @@ describe("the last line of verify says what the run could show", () => {
       lastLine(complete(r, { ...none, anchors: { line: "anchors: none", receipts: 0, verified: 0, checked: false } })),
       "VERIFIED (rollback not checked: no anchored checkpoint)",
     );
-    assert.equal(lastLine(complete(r, none)), "VERIFIED");
+    assert.equal(lastLine(complete(r, none)), `VERIFIED (${notAsked})`);
   });
 
   it("one condition is named alone; a repeated code counts once", async () => {
     const r = await verifyLedger(golden);
     const one = { code: "extract-root-same-operator", detail: "a witness under the same operator" };
-    assert.equal(lastLine(complete(r, { conditions: [one] })), "VERIFIED (conditional: extract-root-same-operator)");
+    assert.equal(lastLine(complete(r, { conditions: [one] })), `VERIFIED (${notAsked}; conditional: extract-root-same-operator)`);
     assert.equal(
       lastLine(complete(r, { conditions: [one, { ...one, detail: "a second root" }] })),
-      "VERIFIED (conditional: extract-root-same-operator)",
+      `VERIFIED (${notAsked}; conditional: extract-root-same-operator)`,
     );
   });
 

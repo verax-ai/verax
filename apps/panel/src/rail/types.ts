@@ -9,6 +9,7 @@ export type RailDecision = {
     requestHash?: string | null;
     policyHash: string;
     effectHash: string | null;
+    effectClass?: string | null;
     inputsHash?: string | null;
   };
 };
@@ -16,7 +17,9 @@ export type RailDecision = {
 export type RailInputs = {
   principal: { brain: string; scopes: string[]; iss?: string; tenant?: string; org?: string };
   inputs: { id: string; versionHash: string; validFromMs: number; validUntilMs: number }[];
-  approver?: { id: string; via?: string; resolves?: string };
+  approver?: { id: string; via?: string; resolves?: string; takeUp?: "recorded" };
+  /** On the record that an approval was used: the allow, and the held call it answered. */
+  takeUp?: { allow: string; hold: string };
 };
 
 export type RailEffect = {
