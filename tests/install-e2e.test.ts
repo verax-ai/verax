@@ -350,11 +350,17 @@ class Fake implements Computer {
     this.clock += ms;
     if (this.fault !== "process-stays") this.stay = null;
   }
+  /** The helper joins names with the separator of the computer that runs the test. */
+  private own(path: string): string {
+    return this.platform === "win32" ? path.replaceAll("/", "\\") : path;
+  }
   present(path: string): boolean {
+    path = this.own(path);
     if (this.unread.has("present") || this.unread.has(path)) throw new Error(`${path} was not read`);
     return this.dirs.has(path) || this.files.has(path);
   }
   names(path: string): string[] {
+    path = this.own(path);
     if (this.unread.has("names")) throw new Error("names were not read");
     if (!this.present(path)) throw new Error(`${path} was not read`);
     const prefix = path.endsWith("\\") ? path : `${path}\\`;
@@ -368,6 +374,7 @@ class Fake implements Computer {
     return out.sort();
   }
   digest(path: string): string {
+    path = this.own(path);
     if (this.unread.has("digest") || this.unread.has(`digest:${path}`)) throw new Error(`${path} was not read`);
     const text = this.files.get(path);
     if (text === undefined) throw new Error(`${path} was not read`);

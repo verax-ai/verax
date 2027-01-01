@@ -187,7 +187,7 @@ for (const keep of [false, true]) {
   );
 }
 
-describe("the helper of the Windows job and the product", { concurrency: 3 }, () => {
+describe("the helper of the Windows job and the product", { skip: process.platform !== "win32" && "needs Windows", concurrency: 3 }, () => {
   for (const one of CASES) {
     it(one.name, () =>
       withMachine(

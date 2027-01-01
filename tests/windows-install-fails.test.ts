@@ -1500,7 +1500,7 @@ describe("linux and macos install fails as on the base", () => {
       const on = await machine(platform, node, false);
       try {
         const refused = { status: 1, stdout: "", stderr: "not now\n" };
-        for (const halt of ["useradd", "ask for health"] as const) {
+        for (const halt of [platform === "darwin" ? "-create /Users/" : "useradd", "ask for health"]) {
           on.before((step) => (step.includes(halt) || step === halt ? refused : null));
           const said = await on.run("install", "--port", String(on.port), "--no-panel");
           on.before();
