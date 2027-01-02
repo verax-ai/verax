@@ -25,28 +25,28 @@
     "release:check": "node --experimental-strip-types scripts/release-check.ts"
   },
   "dependencies": {
-    "@cedulon/audit": "0.24.0",
-    "@cedulon/checkpoint": "0.24.0",
-    "@cedulon/core": "0.24.0",
-    "@cedulon/cose": "0.24.0",
-    "@cedulon/effect-extract": "0.24.0",
-    "@cedulon/x402-adapter": "0.24.0",
-    "@simplewebauthn/browser": "^14.0.0",
-    "@simplewebauthn/server": "^14.1.0"
+    "@cedulon/audit": "0.25.0",
+    "@cedulon/checkpoint": "0.25.0",
+    "@cedulon/core": "0.25.0",
+    "@cedulon/cose": "0.25.0",
+    "@cedulon/effect-extract": "0.25.0",
+    "@cedulon/x402-adapter": "0.25.0",
+    "@simplewebauthn/browser": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.1"
   },
   "overrides": {
-    "@cedulon/audit": "0.24.0",
-    "@cedulon/checkpoint": "0.24.0",
-    "@cedulon/core": "0.24.0",
-    "@cedulon/cose": "0.24.0",
-    "@cedulon/effect-extract": "0.24.0",
-    "@cedulon/x402-adapter": "0.24.0"
+    "@cedulon/audit": "0.25.0",
+    "@cedulon/checkpoint": "0.25.0",
+    "@cedulon/core": "0.25.0",
+    "@cedulon/cose": "0.25.0",
+    "@cedulon/effect-extract": "0.25.0",
+    "@cedulon/x402-adapter": "0.25.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
     "typescript": "^5.8.3",
-    "vite": "^8.4.0"
+    "vite": "^8.4.6"
   }
 }
