@@ -29,6 +29,7 @@ import {
   type PlanOp,
   type ToolExec,
 } from "../packages/body/src/install.ts";
+import { hookedUninstall } from "./install-windows.ts";
 import { stageRegistryInstall } from "./install-machine.ts";
 import { runInstall } from "./run-install.ts";
 import { taskScheduler } from "./service-state.ts";
@@ -704,7 +705,7 @@ describe("install hardening c2", () => {
       `${JSON.stringify({ version: "0.3.0", codeDir: join(programFiles, "Verax"), parentModuleDirs: [emptyParent, filledParent], accountSid: "S-1-5-21-9" })}\n`,
     );
     try {
-      const code = await runUninstall(["uninstall"], {
+      const code = await hookedUninstall(["uninstall"], {
         platform: "win32",
         env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
         windowsMachineRoots: { programData, programFiles },
@@ -969,6 +970,7 @@ describe("install hardening c3", () => {
     const err: string[] = [];
     const scripts: string[] = [];
     const touched: string[] = [];
+    let taskOff = false;
     try {
       const code = await runInstall(["install", "--port", String(await freePort())], {
         platform: "win32",
@@ -988,8 +990,11 @@ describe("install hardening c3", () => {
             scripts.push(blob);
             return { status: 1, stdout: "", stderr: "HRESULT 0x800700b7,Register-ScheduledTask\n" };
           }
-          if (blob.includes("Schedule.Service")) return { status: 0, stdout: scripts.length > 0 ? "present\n" : "missing\n", stderr: "" };
-          if (systemToolName(argv[0] ?? "") === "schtasks") touched.push(argv.slice(1).join(" "));
+          if (blob.includes("Schedule.Service")) return { status: 0, stdout: scripts.length > 0 ? (taskOff ? "stopped\n" : "present\n") : "missing\n", stderr: "" };
+          if (systemToolName(argv[0] ?? "") === "schtasks") {
+            touched.push(argv.slice(1).join(" "));
+            if (argv.includes("/DISABLE") || argv.includes("/End")) taskOff = true;
+          }
           if (blob.includes(".Sddl")) {
             const matched = blob.match(/LiteralPath '([^']*)'/);
             const target = (matched?.[1] ?? "").replace(/''/g, "'");
@@ -1011,9 +1016,14 @@ describe("install hardening c3", () => {
       const text = err.join("");
       assert.equal(scripts.length, 1, text);
       assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
-      assert.equal(code, 78, text);
-      assert.deepEqual(touched, [], text);
-      assert.match(text, /refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state/);
+      // From the registration on the install is not taken back: code 1, the two lines to run, and step one stops the task.
+      assert.equal(code, 1, text);
+      assert.equal(text.startsWith("A scheduled task Verax Body is there already.\n"), true, text);
+      assert.equal(text.includes("This install did not get as far as a scheduled task Verax Body of its own, or could not confirm it. If a task of that name is there, it may be stopped and disabled now, and the first line below removes it. Look first whose it is. Is it not of Verax, do not run the lines: rename or move that task, then run the same command again."), true, text);
+      assert.equal(text.includes("It is not taken back."), true, text);
+      assert.equal(text.includes("delete it"), false, text);
+      assert.equal(touched.some((one) => one.includes("/DISABLE")), true, text);
+      assert.equal(touched.some((one) => one.includes("/Delete")), false, text);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -1295,7 +1305,7 @@ describe("install hardening c4", () => {
       marker.createdTask = true;
       writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
       err.length = 0;
-      const removed = await runUninstall(keepState ? ["uninstall", "--keep-state"] : ["uninstall"], {
+      const removed = await hookedUninstall(keepState ? ["uninstall", "--keep-state"] : ["uninstall"], {
         platform: "win32",
         env,
         windowsMachineRoots,
@@ -1303,7 +1313,7 @@ describe("install hardening c4", () => {
         codeProbe: () => false,
         exec,
         io,
-      });
+      }, "S-1-5-21-1");
       assert.equal(removed, 0, err.join(""));
       phase = "second";
       scripts.length = 0;
@@ -1324,8 +1334,11 @@ describe("install hardening c4", () => {
       assert.equal(scripts.length, 1, text);
       assert.doesNotMatch(scripts[0] ?? "", /Register-ScheduledTask\b[^;]*-Force/);
       assert.match(scripts[0] ?? "", /catch\s*\{[^}]*\[string\]\$_\.FullyQualifiedErrorId\);\s*exit\s+1/);
-      assert.equal(second, 78, text);
-      assert.match(text, /refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state/);
+      // From the registration on the install is not taken back: code 1 and the two lines to run.
+      assert.equal(second, 1, text);
+      assert.equal(text.startsWith("A scheduled task Verax Body is there already.\n"), true, text);
+      assert.equal(text.includes("This install did not get as far as a scheduled task Verax Body of its own, or could not confirm it. If a task of that name is there, it may be stopped and disabled now, and the first line below removes it. Look first whose it is. Is it not of Verax, do not run the lines: rename or move that task, then run the same command again."), true, text);
+      assert.equal(text.includes("It is not taken back."), true, text);
     } finally {
       await new Promise<void>((resolve) => health.close(() => resolve()));
       rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
@@ -1421,6 +1434,88 @@ describe("install hardening c7", () => {
     }
   }
 
+  /** A failed install, then an uninstall with the fault that the failed install no longer makes. */
+  async function uninstallAfterFailedInstall(
+    prefix: string,
+    override: (argv: readonly string[], programFiles: string) => ReturnType<ToolExec> | undefined,
+  ): Promise<{ code: number; stderr: string }> {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+    const programData = join(root, "data");
+    const programFiles = join(root, "files");
+    const err: string[] = [];
+    let account = false;
+    let task = false;
+    let uninstalling = false;
+    const exec: ToolExec = (argv, stdin) => {
+      if (uninstalling) {
+        const response = override(argv, programFiles);
+        if (response) return response;
+      }
+      const blob = argv.join("\n");
+      if (!uninstalling && blob.includes("Start-ScheduledTask")) {
+        return { status: 1, stdout: "", stderr: "Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask\n" };
+      }
+      if (stdin && stdin.startsWith("[")) {
+        const files = JSON.parse(stdin) as string[];
+        return { status: 0, stdout: JSON.stringify(Object.fromEntries(files.map((file) => [file, serviceAcl(file)]))), stderr: "" };
+      }
+      if (blob.includes("Schedule.Service")) return { status: 0, stdout: task ? "stopped\n" : "missing\n", stderr: "" };
+      if (blob.includes("Register-ScheduledTask")) {
+        task = true;
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (blob.includes(".Sddl")) {
+        const target = (blob.match(/LiteralPath '([^']*)'/)?.[1] ?? "").replace(/''/g, "'");
+        return { status: 0, stdout: `${serviceAcl(target)}\n`, stderr: "" };
+      }
+      if (blob.includes("New-LocalUser")) account = true;
+      if (blob.includes("New-LocalUser")) return { status: 0, stdout: "VERAX_SVC_SID:S-1-5-21-1\n", stderr: "" };
+      if (blob.includes("foreach ($user in Get-LocalUser)")) return { status: 0, stdout: account ? "S-1-5-21-1\n" : "none\n", stderr: "" };
+      if (blob.includes("Get-LocalUser")) return { status: 0, stdout: "S-1-5-21-1\n", stderr: "" };
+      const tool = systemToolName(argv[0] ?? "");
+      if (tool === "schtasks" && argv.includes("/DISABLE")) return { status: 0, stdout: "", stderr: "" };
+      if (tool === "schtasks" && argv.includes("/End")) return { status: 0, stdout: "", stderr: "" };
+      if (tool === "schtasks" && argv.includes("/Delete")) task = false;
+      if (tool === "net" && argv.includes("/delete")) {
+        account = false;
+        return { status: 0, stdout: "", stderr: "" };
+      }
+      if (tool === "whoami") return { status: 0, stdout: "S-1-5-21-1001\n", stderr: "" };
+      if (tool === "net" || tool === "fsutil") return { status: 1, stdout: "", stderr: "" };
+      stageRegistryInstall(argv, winOpts.bodyVersion);
+      return { status: 0, stdout: "", stderr: "" };
+    };
+    try {
+      mkdirSync(join(root, "home"), { recursive: true });
+      const installed = await runInstall(["install", "--port", String(await freePort())], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        layout: winOpts,
+        moduleDirExists: () => false,
+        exec,
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      });
+      if (installed !== 1) return { code: installed, stderr: err.join("") };
+      err.length = 0;
+      uninstalling = true;
+      const code = await hookedUninstall(["uninstall"], {
+        platform: "win32",
+        env: { ...winEnv, ProgramData: programData, ProgramFiles: programFiles, USERPROFILE: join(root, "home") },
+        windowsMachineRoots: { programData, programFiles },
+        elevated: () => true,
+        codeProbe: () => false,
+        exec,
+        io: { stdout: { write: () => undefined }, stderr: { write: (line: string) => err.push(line) } },
+      }, "S-1-5-21-1");
+      return { code, stderr: err.join("") };
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  }
+
   it("refuses a parent that appeared during creation before changing its owner or grants", { skip: process.platform !== "win32" }, async () => {
     const changes: string[] = [];
     let appeared = false;
@@ -1497,7 +1592,8 @@ describe("install hardening c7", () => {
   it("rolls back a registered task when its start fails", { skip: process.platform !== "win32" }, async () => {
     const result = await failWindowsTaskStart("Access is denied.\nHRESULT 0x80070005,Start-ScheduledTask");
     assert.equal(result.code, 1, result.stderr);
-    assert.equal(result.registered, false);
+    assert.equal(result.stderr.includes("It is not taken back."), true, result.stderr);
+    assert.equal(result.registered, true);
   });
 
   it("takes a task away as an uninstall does, and says so when it could not be stopped", { skip: process.platform !== "win32" }, async () => {
@@ -1510,10 +1606,12 @@ describe("install hardening c7", () => {
         }
         return exec(argv, refused) ?? undefined;
       });
-      // One that could start again stays, and so does what it runs from.
-      assert.deepEqual([result.code, asked, task.there], refused ? [1, ["/DISABLE", "/End"], true] : [1, ["/DISABLE", "/End", "/Delete"], false], result.stderr);
-      const told = [`schtasks exit 1: ERROR: ${refused} was refused.`, "the service still runs, or can be started", "not taken back whole: the service could not be"];
+      // Step one of a failed install stops and disables the task. It does not delete it.
+      assert.deepEqual([result.code, asked, task.there], [1, ["/DISABLE", "/End"], true], result.stderr);
+      assert.equal(result.stderr.includes("It is not taken back."), true, result.stderr);
+      const told = [`schtasks exit 1: ERROR: ${refused} was refused.`, "Stopping the service failed"];
       for (const line of told) assert.equal(result.stderr.includes(line), refused !== undefined, result.stderr);
+      assert.equal(asked.includes("/Delete"), false);
     }
   });
 
@@ -1533,10 +1631,22 @@ describe("install hardening c7", () => {
       }
       return undefined;
     });
-    assert.equal(deletes > 0, true, result.stderr);
-    assert.match(result.stderr, /schtasks exit 1: Access is denied/);
-    assert.match(result.stderr, /scheduled task Verax Body is still registered/);
-    assert.match(result.stderr, /before running verax install again/);
+    assert.equal(deletes, 0, result.stderr);
+    assert.equal(result.stderr.includes("It is not taken back."), true, result.stderr);
+    const gone = await uninstallAfterFailedInstall("verax-c8-task-delete-uninstall-", (argv) => {
+      if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+        deletes += 1;
+        return { status: 1, stdout: "", stderr: "Access is denied.\n" };
+      }
+      if (argv.join("\n").includes("Schedule.Service") && deletes > 0) {
+        return { status: 0, stdout: "present\n", stderr: "" };
+      }
+      return undefined;
+    });
+    assert.equal(deletes > 0, true, gone.stderr);
+    assert.match(gone.stderr, /schtasks exit 1: Access is denied/);
+    assert.match(gone.stderr, /scheduled task Verax Body is still registered/);
+    assert.match(gone.stderr, /before running verax install again/);
   });
 
   it("reports a delete that failed with no error text when the task is still present", { skip: process.platform !== "win32" }, async () => {
@@ -1560,10 +1670,22 @@ describe("install hardening c7", () => {
         }
         return undefined;
       });
-      assert.equal(deletes > 0, true, result.stderr);
-      assert.match(result.stderr, /schtasks exit 1/, `status ${String(failed.status)}`);
-      assert.match(result.stderr, /scheduled task Verax Body is still registered/);
-      assert.match(result.stderr, /schtasks \/Delete/);
+      assert.equal(deletes, 0, result.stderr);
+      assert.equal(result.stderr.includes("It is not taken back."), true, result.stderr);
+      const gone = await uninstallAfterFailedInstall("verax-c9-task-delete-empty-uninstall-", (argv) => {
+        if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+          deletes += 1;
+          return { status: failed.status, stdout: "", stderr: failed.stderr };
+        }
+        if (argv.join("\n").includes("Schedule.Service") && deletes > 0) {
+          return { status: 0, stdout: "present\n", stderr: "" };
+        }
+        return undefined;
+      });
+      assert.equal(deletes > 0, true, gone.stderr);
+      assert.match(gone.stderr, /schtasks exit 1/, `status ${String(failed.status)}`);
+      assert.match(gone.stderr, /scheduled task Verax Body is still registered/);
+      assert.match(gone.stderr, /schtasks \/Delete/);
     }
   });
 
@@ -1588,10 +1710,22 @@ describe("install hardening c7", () => {
         }
         return undefined;
       });
-      assert.equal(deletes > 0, true, result.stderr);
-      assert.match(result.stderr, /could not be confirmed removed/);
-      assert.match(result.stderr, /schtasks \/Query/);
-      assert.doesNotMatch(result.stderr, /still registered/);
+      assert.equal(deletes, 0, result.stderr);
+      assert.equal(result.stderr.includes("It is not taken back."), true, result.stderr);
+      const gone = await uninstallAfterFailedInstall("verax-c9-task-query-uninstall-", (argv) => {
+        if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+          deletes += 1;
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        if (argv.join("\n").includes("Schedule.Service") && deletes > 0) {
+          return { status: query.status, stdout: query.stdout, stderr: "" };
+        }
+        return undefined;
+      });
+      assert.equal(deletes > 0, true, gone.stderr);
+      assert.match(gone.stderr, /could not be confirmed removed/);
+      assert.match(gone.stderr, /schtasks \/Query/);
+      assert.doesNotMatch(gone.stderr, /still registered/);
     }
   });
 
@@ -1611,10 +1745,22 @@ describe("install hardening c7", () => {
       }
       return undefined;
     });
-    assert.equal(deletes > 0, true, result.stderr);
-    assert.match(result.stderr, /schtasks exit 1/);
-    assert.match(result.stderr, /could not be confirmed removed/);
-    assert.doesNotMatch(result.stderr, /still registered/);
+    assert.equal(deletes, 0, result.stderr);
+    assert.equal(result.stderr.includes("It is not taken back."), true, result.stderr);
+    const gone = await uninstallAfterFailedInstall("verax-c9-task-delete-unreadable-uninstall-", (argv) => {
+      if (systemToolName(argv[0] ?? "") === "schtasks" && argv.includes("/Delete")) {
+        deletes += 1;
+        return { status: 1, stdout: "", stderr: "" };
+      }
+      if (argv.join("\n").includes("Schedule.Service") && deletes > 0) {
+        return { status: 1, stdout: "", stderr: "" };
+      }
+      return undefined;
+    });
+    assert.equal(deletes > 0, true, gone.stderr);
+    assert.match(gone.stderr, /schtasks exit 1/);
+    assert.match(gone.stderr, /could not be confirmed removed/);
+    assert.doesNotMatch(gone.stderr, /still registered/);
   });
 
   it("reports a task start error containing already exists without diagnosing a registration conflict", { skip: process.platform !== "win32" }, async () => {

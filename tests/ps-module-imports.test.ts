@@ -1,11 +1,12 @@
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { psQuoted } from "../packages/body/src/connect-text.ts";
 import { LOCAL_ACCOUNT_SIDS_COMMAND } from "../packages/body/src/desktop.ts";
 import { planInstall, systemToolName, windowsPowerShellScripts } from "../packages/body/src/install.ts";
 import { PS_MODULES, psModuleImportLine, type PsModule } from "../packages/body/src/ps-module-imports.ts";
@@ -30,6 +31,7 @@ const CMDLET_MODULE = {
   "Remove-Item": "Microsoft.PowerShell.Management",
   "ConvertTo-SecureString": "Microsoft.PowerShell.Security",
   "Get-Acl": "Microsoft.PowerShell.Security",
+  "Disable-LocalUser": "Microsoft.PowerShell.LocalAccounts",
   "Enable-LocalUser": "Microsoft.PowerShell.LocalAccounts",
   "Get-LocalUser": "Microsoft.PowerShell.LocalAccounts",
   "New-LocalUser": "Microsoft.PowerShell.LocalAccounts",
@@ -91,6 +93,12 @@ const EXPECT_CMDLET: Record<string, string | null> = {
   "scheduled-task-start": "Start-ScheduledTask",
   "parent-module-lock": "New-Object",
   "parent-module-confirm": null,
+  "stop-question": "Get-LocalUser",
+  "stop-record-remove": null,
+  "account-off": "Disable-LocalUser",
+  "account-off-new": "New-LocalUser",
+  "stop-record-write": "Get-LocalUser",
+  "account-enable": "Enable-LocalUser",
   "desktop-local-account-sids": null,
 };
 
@@ -261,5 +269,17 @@ describe("PowerShell module imports", () => {
     // The script of a new call site has to join windowsPowerShellScripts.
     assert.equal(powershellToolCalls(install), 12);
     assert.equal(powershellToolCalls(desktop), 1);
+  });
+});
+
+describe("quoting for PowerShell", () => {
+  it("is done in one place, which knows all five quotes", () => {
+    const src = fileURLToPath(new URL("../packages/body/src/", import.meta.url));
+    const sources = readdirSync(src).filter((name) => name.endsWith(".ts")).map((name) => ({ name, text: readFileSync(join(src, name), "utf8") }));
+    assert.deepEqual(sources.filter(({ text }) => text.includes(`"''"`)).map(({ name }) => name), []);
+    // A path that stands between quotes of the source itself is not quoted at all.
+    assert.deepEqual(sources.filter(({ text }) => /-(?:Literal)?Path '\$\{/.test(text)).map(({ name }) => name), []);
+    assert.ok(sources.some(({ text }) => text.includes("-LiteralPath ${psQuoted(")));
+    assert.equal(psQuoted("a'b\u2018c\u2019d\u201ae\u201bf"), "'a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf'");
   });
 });

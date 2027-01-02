@@ -3,7 +3,7 @@
 
 import { strict as assert } from "node:assert";
 import { createHash, createPrivateKey, sign } from "node:crypto";
-import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -130,9 +130,31 @@ export function standInNode(): string | undefined {
   });
 }
 
+const COMMAND_LOCK = "verax-command-6f0c1be2a94d7358.lock";
+
+/** Whether `file` is the lock of the commands while a command holds it: copying it gives EBUSY. */
+export function heldLock(file: string): boolean {
+  if (file.split(/[\\/]/).at(-1) !== COMMAND_LOCK) return false;
+  if (lstatSync(file, { throwIfNoEntry: false })?.isFile() !== true) return false;
+  const to = mkdtempSync(join(tmpdir(), "verax-lock-copy-"));
+  try {
+    copyFileSync(file, join(to, "copy"));
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EBUSY";
+  } finally {
+    rmSync(to, { recursive: true, force: true });
+  }
+}
+
+/** Every name under `dir`, but for a held lock of the commands. */
+export function namesUnder(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => !heldLock(join(dir, name)));
+}
+
 /** Every name under `dir` with its bytes. */
 export function treeDigest(dir: string): string {
-  const names = readdirSync(dir, { recursive: true, encoding: "utf8" }).sort();
+  const names = namesUnder(dir).sort();
   const hash = createHash("sha256");
   for (const name of names) {
     hash.update(name);

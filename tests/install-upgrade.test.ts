@@ -29,12 +29,14 @@ import {
   planUninstall,
   runInstall,
   runUninstall,
+  type InstallHooks,
   secondNameRefusal,
   successText,
   systemToolName,
   type ExecResult,
 } from "../packages/body/src/install.ts";
 import { ipv6LoopbackPortFree } from "../packages/body/src/loopback.ts";
+import { hookedInstall, hookedUninstall } from "./install-windows.ts";
 import { oddDir } from "./file-steps.ts";
 import {
   getentAnswer,
@@ -336,6 +338,7 @@ async function onWindows(
     const data = join(root, "data");
     const veraxRoot = join(data, "Verax");
     const state = join(veraxRoot, "state");
+    mkdirSync(files, { recursive: true });
     if (left.code !== false) mkdirSync(join(files, "Verax"), { recursive: true });
     if (left.file) {
       writeFileSync(join(files, "Verax", left.file), "{}");
@@ -370,7 +373,7 @@ async function onWindows(
     const before = treeDigest(root);
     const err: string[] = [];
     const calls: string[][] = [];
-    const code = await (argv[0] === "uninstall" ? runUninstall : runInstall)(argv, {
+    const code = await (argv[0] === "uninstall" ? (words: readonly string[], hooks: InstallHooks) => hookedUninstall(words, hooks, "S-1-5-21-1") : hookedInstall)(argv, {
       platform: "win32",
       env: { ...winEnv, ProgramData: data, ProgramFiles: files, USERPROFILE: join(root, "home") },
       windowsMachineRoots: { programData: data, programFiles: files },
@@ -426,9 +429,11 @@ describe("installed service read-only check", { skip: process.platform !== "win3
         `refusing: ${join(said.files, "Verax")} already exists. To upgrade, run verax uninstall --keep-state first`,
         "installed 0.13.1",
         "this command 0.14.0",
+        "--from-tarballs C:\\it's here\\packs is not a directory",
         "To upgrade:",
         '& "$env:ProgramFiles\\verax-cli\\verax.cmd" uninstall --keep-state',
         `& "$env:ProgramFiles\\verax-cli\\verax.cmd" install --force --port 8801 --days 7 --from-tarballs 'C:\\it''s here\\packs' --panel-port ${panel}`,
+        "Save both lines first. Run the first one, and when it asks for it restart Windows and run it again, until it ends without an error. Only then run the second.",
         "The service stops between these two lines.",
         "Records, rules, passkeys, and settings stay.",
         "Agents that use the local token reconnect with the new token.",
@@ -514,7 +519,8 @@ describe("installed service read-only check", { skip: process.platform !== "win3
 
   it("tells the same, a newer and an unreadable installed version apart", async () => {
     const same = await onWindows(["install"], { version: "0.14.0", source: "tarballs" });
-    assert.match(same.text, /upgrade is not needed\nTo reinstall:\n/);
+    assert.match(same.text, /If its install did not end well, or to install it again:\n/);
+    assert.doesNotMatch(same.text, /upgrade is not needed|To reinstall:/);
     assert.match(same.text, /this install was made from tarballs; add --from-tarballs/);
     const newer = await onWindows(["install"], { version: "0.15.0" });
     assert.equal(newer.text, `refusing: ${join(newer.files, "Verax")} already exists\ninstalled 0.15.0\nthis command 0.14.0\n`);
@@ -535,7 +541,7 @@ describe("installed service read-only check", { skip: process.platform !== "win3
     const free = await firstOpenPanelPort([8801, 18788]);
     const door = "VERAX_BIND=127.0.0.1:8801\nVERAX_OPERATOR_DOOR=http://localhost:18788\n";
     const local = await onWindows(["install", "--days", "7"], { version: "0.14.0", env: door });
-    assert.match(local.text, /install --force --days 7\nThe service stops/);
+    assert.match(local.text, /install --force --days 7\nSave both lines first\. Run the first one, and when it asks for it restart Windows and run it again, until it ends without an error\. Only then run the second\.\nThe service stops/);
     assert.match(local.text, new RegExp(`The operator door at localhost stays\\..* the second line is:\n& .* install --force --days 7 --panel-port ${free}\n$`));
     for (const one of [shut, unread, open, local]) assert.deepEqual([one.code, one.same, one.changing], [78, true, []]);
     // Beside the panel no door stands at localhost, and the install takes either away with a flag.
@@ -567,7 +573,7 @@ describe("installed service read-only check", { skip: process.platform !== "win3
       const data = join(root, "data");
       mkdirSync(join(data, "Verax", "state"), { recursive: true });
       writeFileSync(join(data, "Verax", "install.json"), `${JSON.stringify({ version: "0.14.0", codeDir: join(files, "Verax") })}\n`);
-      const code = await runInstall(["install", "--port", "8801"], {
+      const code = await hookedInstall(["install", "--port", "8801"], {
         platform: "win32",
         env: { ...winEnv, ProgramData: data, ProgramFiles: files, USERPROFILE: join(root, "home") },
         windowsMachineRoots: { programData: data, programFiles: files },
@@ -1804,7 +1810,9 @@ for (const platform of ["linux", "darwin"] as const) {
         on.before();
         assert.deepEqual([said.code, on.digest() === was], [78, true], said.err);
         assert.deepEqual(steps.filter((step) => /useradd|userdel|groupdel|systemctl|launchctl|-create|-delete|chown|chmod|--prefix|^(take|place|writeFileSync|renameSync) /.test(step)), []);
-        assert.match(said.err, /uninstall --keep-state\n.*install --force.*\n/);
+        assert.match(said.err, /uninstall --keep-state\n.*install --force.*\nThe service stops between these two lines\.\n/);
+        const [, stands, command] = /\ninstalled (\S+)\nthis command (\S+)\n/.exec(said.err) ?? [];
+        assert.match(said.err, stands === command ? /\nupgrade is not needed\nTo reinstall:\n/ : /\nTo upgrade:\n/);
         return said.err.split("To reinstall:")[0]!;
       };
       try {
@@ -2170,7 +2178,7 @@ describe("windows uninstall", { skip: process.platform !== "win32" }, () => {
       writeFileSync(join(data, "Verax", "install.json"), JSON.stringify({ version: "0.14.0", codeDir: join(files, "Verax"), createdAccount: true, accountSid: "S-1-5-21-7" }));
       const run = async (account: ExecResult, sid: ExecResult, task: ExecResult = { status: 0, stdout: "missing\n", stderr: "" }): Promise<{ code: number; deleted: boolean }> => {
         let deleted = false;
-        const code = await runUninstall(["uninstall"], {
+        const code = await hookedUninstall(["uninstall"], {
           platform: "win32",
           env: { ...winEnv, ProgramData: data, ProgramFiles: files, USERPROFILE: join(root, "home") },
           windowsMachineRoots: { programData: data, programFiles: files },
@@ -2185,7 +2193,7 @@ describe("windows uninstall", { skip: process.platform !== "win32" }, () => {
             return { status: 0, stdout: "", stderr: "" };
           },
           io: { stdout: { write() {} }, stderr: { write() {} } },
-        });
+        }, "S-1-5-21-7");
         return { code, deleted };
       };
       const done = { status: 0, stdout: "", stderr: "" };
@@ -2215,7 +2223,7 @@ describe("windows uninstall", { skip: process.platform !== "win32" }, () => {
           mkdirSync(data);
           const scheduler = taskScheduler({ there: true, enabled: running, runs: running });
           const err: string[] = [];
-          const code = await runUninstall(["uninstall"], {
+          const code = await hookedUninstall(["uninstall"], {
             platform: "win32",
             env: { ...winEnv, ProgramData: data, ProgramFiles: files, USERPROFILE: join(root, "home") },
             windowsMachineRoots: { programData: data, programFiles: files },

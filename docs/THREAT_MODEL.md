@@ -151,16 +151,22 @@ so a 077 umask does not leave it unreadable to the service. A scheduled task
 named `Verax Body` is refused when the code directory does not exist yet and
 the task is already present, marker or no marker. Registration does not pass `-Force`, on a first install or on one that
 follows uninstall, so a task created after the missing check is refused
-by registration itself. If start fails after registration, rollback removes
-the task this install registered. After the delete it asks whether the task
-is still present. When the task remains, rollback reports the delete error
-and the `schtasks /Delete` the operator must run before `verax install` can
-proceed. A later install that still finds the task names that same command.
-When the query cannot be read, rollback does not claim the task is still
-registered: it says the task could not be confirmed removed and names
-`schtasks /Query`. An administrator or root can change the
-ACL, the task, the unit, or
-the launch daemon. An elevated terminal the operator leaves open for the
+by registration itself. A program that the service started can outlive the
+task, with the rights of `verax-svc` on the state directory. So an install over
+a kept state and an uninstall work in that directory only when the account was
+disabled, the task was stopped, and Windows was started again after both.
+Until then a command stops the service, removes nothing of the install and
+ends with 3010. An install that fails from the moment it begins to enable the
+account is not taken back. It ends with 1, stops the service and disables the
+account, or says which of these it could not do, and names the uninstall that
+takes the task away. Unless it had registered the task itself, it says to look
+first whose a task of that name is.
+While the service runs, an install that will be refused reads the settings and
+looks for links in the state directory. After an install that opened the panel,
+the installed CLI reads whether a passkey is in use and, at a terminal, writes a
+pairing code when none is. It looks for a link right before, and a program of
+`verax-svc` that puts one there after that look is not kept out. An administrator
+or root can change the ACL, the task, the unit, or the launch daemon. An elevated terminal the operator leaves open for the
 agent is also outside it.
 
 Outside the model means Verax does not prevent what they do. They can read

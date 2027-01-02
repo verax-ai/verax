@@ -7,6 +7,7 @@ import { createConnection, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { hookedUninstall } from "./install-windows.ts";
 import { desktopAncestorDaclHook, privateTempDir } from "./private-temp.ts";
 import { serviceState } from "./service-state.ts";
 
@@ -286,7 +287,7 @@ describe("attack R20", () => {
       if (process.platform !== "win32") chmodSync(data, 0o700);
       linkDir(join(real, "Verax"), join(data, "Verax"));
       const err: string[] = [];
-      const code = await runUninstall(["uninstall"], {
+      const code = await hookedUninstall(["uninstall"], {
         platform: "win32",
         env: {
           ProgramFiles: files,

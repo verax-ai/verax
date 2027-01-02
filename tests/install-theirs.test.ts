@@ -21,7 +21,7 @@ import {
 import { expandLocalAccountAliases } from "../packages/body/src/desktop.ts";
 import { oddDir, removes } from "./file-steps.ts";
 import { installed, machine, standInNode, type Run } from "./install-machine.ts";
-import { windowsMachine } from "./install-windows.ts";
+import { uninstalled, windowsMachine } from "./install-windows.ts";
 import { freePort } from "./loopback-ports.ts";
 
 type Installed = Awaited<ReturnType<typeof installed>>;
@@ -30,6 +30,9 @@ const REFUSED: ExecResult = { status: 1, stdout: "", stderr: "not now\n" };
 const HEALTH = "ask for health";
 const THEIRS = "theirs\n";
 const BOTH = [["--keep-state"], []];
+const STOPPED = "The service is stopped and its account is disabled since before the last restart.\n";
+/** What a full uninstall leaves that made an account for a state of another program. */
+const madeGone = (state: string): string => `${STOPPED}already absent: scheduled task Verax Body\nalready absent: ${join(dirname(state), "agent-token", "S-1-5-21-1")}\nremoved: account verax-svc\nremoved: registry key HKLM\\SOFTWARE\\Verax\\ServiceStopped\n`;
 
 /** The commands that a refusal names for an account that is left, as a shell takes them. */
 const named = ({ err }: Run): string[][] =>
@@ -1386,20 +1389,20 @@ describe("win32: what is not of Verax", { skip: process.platform !== "win32" && 
       for (const flags of BOTH) {
         const theirs = ["panel.json", "theirs.json"];
         for (const name of theirs) writeFileSync(join(tokens, sid, name), THEIRS);
-        const said = await on.ok("uninstall", ...flags);
+        const said = await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
         assert.deepEqual(readdirSync(join(tokens, sid)).sort(), theirs, said.err);
         for (const name of theirs) assert.equal(readFileSync(join(tokens, sid, name), "utf8"), THEIRS);
         assert.ok(said.err.includes(join(tokens, sid)), said.err);
         assert.ok(!said.out.includes(join(tokens, sid)), said.out);
         await back();
-        const { out } = await on.ok("uninstall", ...flags);
+        const { out } = await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
         assert.equal(existsSync(join(tokens, sid)), false);
         assert.ok(out.includes(`removed: ${join(tokens, sid)}\n`), out);
         await back();
       }
       rmSync(join(on.code, "MANIFEST.sha256"));
       writeFileSync(join(on.code, "node_modules", "theirs.json"), THEIRS);
-      const said = await on.ok("uninstall", "--keep-state");
+      const said = await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
       const beside = readdirSync(dirname(on.code)).filter((name) => name.startsWith(`${basename(on.code)}.`));
       assert.equal(beside.length, 1, said.err);
       assert.equal(readFileSync(join(dirname(on.code), beside[0] ?? "", "node_modules", "theirs.json"), "utf8"), THEIRS);
@@ -1409,23 +1412,27 @@ describe("win32: what is not of Verax", { skip: process.platform !== "win32" && 
     }
   });
 
-  it("an uninstall that is typed while an upgrade waits for the service: nothing of what it took comes back", async () => {
+  it("an uninstall that is typed while an upgrade waits for the service is turned away, and takes everything afterwards", async () => {
     const on = await windowsMachine();
     try {
       const upgrade = ["install", "--force", "--port", String(on.port), "--no-panel"];
       await on.ok(...upgrade);
       on.wait(400);
       for (const flags of BOTH) {
-        await on.ok("uninstall", "--keep-state");
+        await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
         let other: Promise<Run> | undefined;
         on.before((step) => {
-          if (step === HEALTH) other ??= on.run("uninstall", ...flags);
+          if (step === HEALTH) other ??= uninstalled(on, ["uninstall", ...flags]);
           return null;
         });
         const said = await on.run(...upgrade);
         on.before();
-        assert.deepEqual([said.code, (await other)?.code, on.running(), on.registered(), existsSync(on.code)], [1, 0, false, false, false], said.err);
-        assert.equal(existsSync(join(on.state, "verax.env")), flags.length > 0, said.err);
+        const turned = await other;
+        assert.deepEqual([said.code, turned?.code, on.running(), on.registered(), existsSync(on.code)], [0, 75, true, true, true], said.err);
+        assert.match(turned?.err ?? "", /^Another verax install or uninstall is running\. Wait until it has ended\.\nRun: /);
+        await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
+        assert.deepEqual([on.running(), on.registered(), existsSync(on.code)], [false, false, false]);
+        assert.equal(existsSync(join(on.state, "verax.env")), flags.length > 0);
         await on.ok(...upgrade);
       }
     } finally {
@@ -1438,11 +1445,11 @@ describe("win32: what is not of Verax", { skip: process.platform !== "win32" && 
     try {
       await on.ok("install", "--port", String(on.port), "--no-panel");
       on.changes((step) => (/^(rmSync|rmdirSync) .*\/Verax\/state$/.test(step) ? "EBUSY" : undefined));
-      const said = await on.run("uninstall");
+      const said = await uninstalled(on, ["uninstall"]);
       on.changes();
       assert.deepEqual([said.code, readdirSync(on.state)], [1, []], said.err);
       assert.doesNotMatch(said.err, /disk is mounted/);
-      await on.ok("uninstall");
+      await uninstalled(on, ["uninstall"], { as: "ok" });
       assert.equal(existsSync(on.state), false);
     } finally {
       on.close();
@@ -1481,7 +1488,7 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         for (const flags of BOTH) {
           rmSync(join(at, name), { force: true });
           link(join(at, name));
-          const said = await on.ok("uninstall", ...flags);
+          const said = await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
           assert.deepEqual([on.registered(), existsSync(on.code), existsSync(on.state)], [false, false, flags.length > 0], said.err);
           assert.ok(said.err.includes(`${at} stays: ${name} is not from this install`), said.err);
           assert.equal(lstatSync(join(at, name)).isSymbolicLink(), true);
@@ -1494,23 +1501,26 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
     withLinks(async (on, link) => {
       await on.ok("install", "--port", String(on.port), "--no-panel");
       const tokens = join(dirname(on.state), "agent-token");
-      const inside = [on.code, join(on.code, "node_modules"), on.state, join(on.state, "local-issuer")].map((dir) => join(dir, "elsewhere"));
-      for (const at of [...inside, join(tokens, readdirSync(tokens)[0] ?? ""), tokens]) {
+      const inside = [on.code, join(on.code, "node_modules")].map((dir) => join(dir, "elsewhere"));
+      const inState = [on.state, join(on.state, "local-issuer")].map((dir) => join(dir, "elsewhere"));
+      for (const at of [...inside, join(tokens, readdirSync(tokens)[0] ?? ""), tokens, ...inState]) {
         const own = existsSync(at);
         if (own) renameSync(at, `${at}.own`);
         link(at);
+        const later = inState.includes(at);
         for (const flags of BOTH) {
-          const said = await on.run("uninstall", ...flags);
+          const said = await uninstalled(on, ["uninstall", ...flags]);
           assert.equal(said.code, 78, said.err);
           const why = flags.length > 0 && at.startsWith(on.code) ? "is not of the install" : "is a reparse point. Move it, then run the same command";
           assert.ok(said.err.includes(`refusing: ${at} ${why}`) && said.err.endsWith("; nothing was removed\n"), said.err);
-          assert.equal(said.out, "");
+          assert.equal(said.out, later ? STOPPED : "");
+          assert.equal(said.first?.code, at === inState[0] && flags === BOTH[0] ? 3010 : undefined);
         }
-        assert.deepEqual([on.running(), on.registered(), existsSync(join(on.code, "MANIFEST.sha256")), existsSync(join(on.state, "verax.env"))], [true, true, true, true]);
+        assert.deepEqual([on.running(), on.registered(), existsSync(join(on.code, "MANIFEST.sha256")), existsSync(join(on.state, "verax.env"))], [!later, true, true, true]);
         rmdirSync(at);
         if (own) renameSync(`${at}.own`, at);
       }
-      await on.ok("uninstall");
+      await uninstalled(on, ["uninstall"], { as: "ok" });
       assert.deepEqual([existsSync(on.code), existsSync(on.state), existsSync(tokens) && readdirSync(tokens).length > 0], [false, false, false]);
     }));
 
@@ -1524,7 +1534,7 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         assert.equal(existsSync(dir), false);
         link(dir);
       }
-      const said = await on.ok("uninstall");
+      const said = await uninstalled(on, ["uninstall"], { as: "ok" });
       for (const dir of made) {
         assert.equal(lstatSync(dir).isSymbolicLink(), true, said.err);
         assert.ok(said.err.includes(`${dir} stays: it is not from this install\n`), said.err);
@@ -1540,10 +1550,11 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         for (const to of ["", "empty"]) {
           link(at, to);
           for (const flags of BOTH) {
-            const said = await on.run("uninstall", ...flags);
+            const said = await uninstalled(on, ["uninstall", ...flags]);
             // The state is not asked about where it is to stay.
             const met = at === on.code || flags.length === 0;
-            assert.deepEqual([said.code, said.out, lstatSync(at).isSymbolicLink()], [met ? 78 : 0, met ? "" : "nothing to remove\n", true], said.err);
+            const before = at === on.state ? STOPPED : "";
+            assert.deepEqual([said.code, said.out, lstatSync(at).isSymbolicLink()], [met ? 78 : 0, `${before}${met ? "" : "nothing to remove\n"}`, true], said.err);
             assert.equal(said.err.includes(`refusing: ${at} is a reparse point. Move it, then run the same command; nothing was removed\n`), met, said.err);
           }
           rmdirSync(at);
@@ -1563,14 +1574,14 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         }
         return undefined;
       });
-      const said = await on.run("uninstall");
+      const said = await uninstalled(on, ["uninstall"]);
       on.changes();
       // 78 is for a command that has changed nothing.
       assert.equal(said.code, 1, said.err);
       assert.ok(said.err.includes(`${join(on.state, "to\\u202eelsewhere")} is a reparse point. Move it, then run the same command\n`), said.err);
       assert.deepEqual([on.registered(), existsSync(on.code), existsSync(at)], [false, false, true]);
       rmdirSync(at);
-      await on.ok("uninstall");
+      await uninstalled(on, ["uninstall"], { as: "ok" });
       assert.equal(existsSync(on.state), false);
     }));
 
@@ -1584,14 +1595,14 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         link(at);
         const was = [on.registered(), existsSync(on.code)];
         for (const argv of commands) {
-          const said = await on.run(...argv);
+          const said = argv[0] === "uninstall" ? await uninstalled(on, argv) : await on.run(...argv);
           assert.deepEqual([said.code, on.registered(), existsSync(on.code)], [78, ...was], said.err);
           assert.ok(said.err.includes(`refusing: ${at} is a reparse point. Move it, then run the same command`), said.err);
         }
         for (const dir of [at, odd]) rmdirSync(dir);
       };
       await refused(["uninstall"], ["uninstall", "--keep-state"]);
-      await on.ok("uninstall", "--keep-state");
+      await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
       await refused([...install, "--force"]);
       await on.ok(...install, "--force");
     }));
@@ -1605,7 +1616,7 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
       writeFileSync(at, THEIRS);
       const back = on.copy();
       for (const flags of BOTH) {
-        const said = await on.ok("uninstall", ...flags);
+        const said = await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
         assert.equal(readFileSync(at, "utf8"), THEIRS);
         assert.ok(said.err.includes(`${at} stays: it is not from this install\n`), said.err);
         assert.ok(!said.out.includes(at), said.out);
@@ -1632,9 +1643,11 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         });
         const said = await on.run("install", "--port", String(on.port), "--no-panel");
         on.before();
-        assert.notEqual(said.code, 0);
+        // Behind the enabling the install is not taken back, so the way back does not follow the link either.
+        assert.equal(said.code, 1, said.err);
+        assert.equal(said.err.includes("It is not taken back."), true, said.err);
         assert.equal(lstatSync(at).isSymbolicLink(), true, said.err);
-        assert.ok(said.err.includes(`${root} stays: agent-token is not from this install`), said.err);
+        assert.equal(said.err.includes(`${root} stays: agent-token is not from this install`), false, said.err);
         for (const file of ["agent.token", join("S-1-5-21-1", "agent.token")]) assert.equal(existsSync(join(on.root, "elsewhere", file)), true, `${at}: ${file}`);
         rmdirSync(at);
         rmSync(join(on.root, "own"), { recursive: true, force: true });
@@ -1650,8 +1663,8 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
         link(join(dir, "elsewhere"));
       }
       for (const flags of BOTH) {
-        const said = await on.ok("uninstall", ...flags);
-        assert.equal(said.out, "nothing to remove\n", said.err);
+        const said = await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
+        assert.equal(said.out, flags.length > 0 ? `${STOPPED}nothing to remove\n` : madeGone(on.state), said.err);
         assert.ok(said.err.includes(`${on.code} stays: nothing in it says that verax install made it.`), said.err);
         for (const dir of [on.code, on.state]) assert.equal(lstatSync(join(dir, "elsewhere")).isSymbolicLink(), true);
       }
@@ -1661,16 +1674,24 @@ describe("win32: links to somewhere else", { skip: process.platform !== "win32" 
 describe("win32: records and the account", { skip: process.platform !== "win32" && "needs Windows" }, () => {
   it("a first install: a scanner's copy in the new root stops nothing, and a file of somebody's beside the token stays when it fails", async () => {
     const on = await windowsMachine();
+    let scanner: ReturnType<typeof spawn> | undefined;
     try {
       const root = dirname(on.state);
       const flags = ["--port", String(on.port), "--no-panel"];
       const back = on.copy();
       const copy = join(root, "INSTALL.JSON.tmp");
-      let scanner: ReturnType<typeof spawn> | undefined;
+      // It runs before the copy is there: the install waits a second for the copy to go, and a program can take longer to start.
+      const waits = "process.stdout.write('.'); const t = setInterval(() => { if (!fs.existsSync(process.argv[1])) return; clearInterval(t); setTimeout(() => fs.rmSync(process.argv[1]), 200); }, 20)";
+      scanner = spawn(process.execPath, ["-e", waits, copy], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+      const over = once(scanner, "exit").then(() => {
+        throw new Error("the program that plays the scanner ended before it was ready");
+      });
+      await Promise.race([once(scanner.stdout!, "data"), over]);
+      let put = false;
       on.before(() => {
-        if (scanner === undefined && existsSync(root)) {
+        if (!put && existsSync(root)) {
+          put = true;
           writeFileSync(copy, "{");
-          scanner = spawn(process.execPath, ["-e", "setTimeout(() => fs.rmSync(process.argv[1]), 200)", copy], { stdio: "ignore", windowsHide: true });
         }
         return null;
       });
@@ -1678,7 +1699,7 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
       const first = await on.run("install", ...flags);
       on.before();
       assert.equal(first.code, 0, first.err);
-      assert.ok(scanner !== undefined);
+      assert.ok(put);
       if (scanner.exitCode === null) await once(scanner, "exit");
       assert.deepEqual([scanner.exitCode, existsSync(copy)], [0, false]);
       await back();
@@ -1692,10 +1713,12 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
       });
       const failed = await on.run("install", ...flags);
       on.before();
-      assert.notEqual(failed.code, 0);
+      // Behind the enabling the install is not taken back: the file of somebody's stays where it is.
+      assert.equal(failed.code, 1, failed.err);
+      assert.equal(failed.err.includes("It is not taken back."), true, failed.err);
       assert.equal(existsSync(theirs) && readFileSync(theirs, "utf8"), THEIRS, failed.err);
-      assert.ok(failed.err.includes(dirname(theirs)), failed.err);
     } finally {
+      scanner?.kill();
       await on.close();
     }
   });
@@ -1709,8 +1732,8 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
         writeFileSync(file, THEIRS);
       }
       for (const flags of BOTH) {
-        const said = await on.ok("uninstall", ...flags);
-        assert.equal(said.out, "nothing to remove\n", said.err);
+        const said = await uninstalled(on, ["uninstall", ...flags], { as: "ok" });
+        assert.equal(said.out, flags.length > 0 ? `${STOPPED}nothing to remove\n` : madeGone(on.state), said.err);
         assert.ok(said.err.includes(`${on.code} stays: nothing in it says that verax install made it.`), said.err);
         assert.equal(said.err.includes(`${on.state} stays: `), flags.length === 0, said.err);
         for (const file of theirs) assert.equal(readFileSync(file, "utf8"), THEIRS);
@@ -1723,13 +1746,13 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
       for (const at of [on.code, on.state]) rmSync(at, { recursive: true });
       on.takeOut();
       await on.ok("install", ...flags);
-      await on.ok("uninstall");
+      await uninstalled(on, ["uninstall"], { as: "ok" });
       assert.equal(existsSync(join(dirname(on.state), "install.json")), true);
       mkdirSync(dirname(theirs[0] ?? ""), { recursive: true });
       writeFileSync(theirs[0] ?? "", THEIRS);
       mkdirSync(on.state, { recursive: true });
       writeFileSync(theirs[1] ?? "", THEIRS);
-      const said = await on.ok("uninstall");
+      const said = await uninstalled(on, ["uninstall"], { as: "ok" });
       for (const at of theirs) assert.equal(existsSync(at) && readFileSync(at, "utf8"), THEIRS, said.err);
       for (const at of [on.code, on.state]) assert.ok(said.err.includes(`${at} stays: nothing in it says that verax install made it.`), said.err);
     } finally {
@@ -1747,16 +1770,17 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
         rmSync(record);
         // What no install wrote says nothing of the account.
         if (theirs) writeFileSync(record, `${JSON.stringify({ createdAccount: true }, null, 2)}\n`);
-        const said = await on.ok("uninstall");
-        assert.deepEqual([unclaimed(said), on.has().user, existsSync(on.code), existsSync(on.state)], [["account verax-svc"], true, false, false], said.err);
-        assert.deepEqual(unclaimed(await on.ok("uninstall", "--keep-state")), []);
+        const said = await uninstalled(on, ["uninstall"], { as: "ok" });
+        assert.deepEqual([unclaimed(said), on.has().user, existsSync(on.code), existsSync(on.state)], [[], false, false, false], said.err);
+        assert.ok(said.out.includes("removed: account verax-svc\n"), said.out);
+        assert.deepEqual(unclaimed(await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" })), []);
         typeThem(on, said);
         assert.equal(on.has().user, false, said.err);
         await back();
       }
-      const whole = await on.ok("uninstall");
+      const whole = await uninstalled(on, ["uninstall"], { as: "ok" });
       assert.deepEqual([unclaimed(whole), on.has().user], [[], false], whole.err);
-      assert.deepEqual(unclaimed(await on.ok("uninstall")), []);
+      assert.deepEqual(unclaimed(await uninstalled(on, ["uninstall"], { as: "ok" })), []);
     } finally {
       await on.close();
     }
@@ -1774,7 +1798,7 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
       // The service runs on and has its port. That is not what stands in the way.
       assert.ok(refused.err.includes(`the settings were not read: ${on.state} is not a directory of this install`), refused.err);
       assert.doesNotMatch(refused.err, /port-busy/);
-      await on.ok("uninstall", "--keep-state");
+      await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
       await on.ok("install", "--force", ...flags);
     } finally {
       await on.close();
@@ -1793,7 +1817,7 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
         assert.match(refused.err, /^refusing: scheduled task Verax Body is there already\. If it is from an earlier Verax, run verax uninstall --keep-state; /m);
         assert.doesNotMatch(refused.err, /port-busy|schtasks|not created by/);
       }
-      await on.ok("uninstall", "--keep-state");
+      await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
       assert.equal(on.running(), false);
       await on.ok("install", "--force", ...flags);
     } finally {
@@ -1808,7 +1832,7 @@ describe("win32: records and the account", { skip: process.platform !== "win32" 
       await on.ok("install", ...flags.slice(2));
       const tokens = join(dirname(on.state), "agent-token");
       const [sid = ""] = readdirSync(tokens);
-      await on.ok("uninstall", "--keep-state");
+      await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
       const back = on.copy();
       const record = join(tokens, sid, "panel.json");
       mkdirSync(dirname(record), { recursive: true });
@@ -1853,9 +1877,12 @@ describe("win32: a panel record that somebody changed", { skip: process.platform
         const said = await on.run("install", ...flags);
         on.before();
         assert.notEqual(said.code, 0, said.err);
-        const at = keptAs(said, was);
-        assert.deepEqual([was === "", existsSync(was), at === null], [false, false, change === null], said.err);
-        if (at !== null) assert.equal(readFileSync(at, "utf8"), text, said.err);
+        // Behind the enabling the install is not taken back: the record stays where it is, changed or not.
+        assert.equal(said.err.includes("It is not taken back."), true, said.err);
+        assert.equal(was === "", false, said.err);
+        assert.equal(existsSync(was), true, said.err);
+        assert.equal(keptAs(said, was), null, said.err);
+        if (change !== null) assert.equal(readFileSync(was, "utf8"), text, said.err);
         await back();
       }
     } finally {
@@ -1870,14 +1897,16 @@ describe("win32: a question about the account of the service", { skip: process.p
     try {
       const upgrade = ["install", "--force", "--port", String(on.port), "--no-panel"];
       await on.ok("install", ...upgrade.slice(2));
-      await on.ok("uninstall", "--keep-state");
+      await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
       const back = on.copy();
       const silent = /net(\.exe)?"? user verax-svc$|foreach \(\$user in Get-LocalUser\)/i;
       let asked = 0;
-      on.before((step) => (silent.test(step) && (asked += 1) === 1 ? REFUSED : null));
+      // It is asked three times.
+      on.before((step) => (silent.test(step) && (asked += 1) <= 3 ? REFUSED : null));
       const said = await on.run(...upgrade);
       on.before();
       assert.deepEqual([said.code, said.err], [78, "refusing: the account verax-svc could not be read, so it is not known whose it is. Run the same command again\n"]);
+      assert.equal(asked, 3);
       await on.ok(...upgrade);
       await back();
     } finally {
@@ -1896,15 +1925,15 @@ describe("win32: the number of the account that calls", { skip: process.platform
       for (const silent of [1, Infinity]) {
         let asked = 0;
         on.before((step) => (/whoami(\.exe)?"? \/user/i.test(step) && (asked += 1) <= silent ? REFUSED : null));
-        const said = await on.run("uninstall", "--keep-state");
+        const said = await uninstalled(on, ["uninstall", "--keep-state"]);
         on.before();
         assert.ok(asked > 1, said.err);
         assert.deepEqual([said.code, readdirSync(tokens).length, said.err.includes(tokens)], silent === 1 ? [0, 0, false] : [1, 1, true], said.err);
-        const again = await on.ok("uninstall", "--keep-state");
+        const again = await uninstalled(on, ["uninstall", "--keep-state"], { as: "ok" });
         assert.equal(readdirSync(tokens).length, 0, again.err);
         // Where nothing is left of anybody, there is nothing to say.
         on.before((step) => (/whoami(\.exe)?"? \/user/i.test(step) ? REFUSED : null));
-        const none = await on.run("uninstall", "--keep-state");
+        const none = await uninstalled(on, ["uninstall", "--keep-state"]);
         on.before();
         assert.deepEqual([none.code, none.err.includes(tokens)], [0, false], none.err);
         await back();
