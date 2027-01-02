@@ -266,6 +266,7 @@ const KNOWN_PROBLEM_CLASSES: readonly string[] = [
   "approval-taken-up-twice",
   "approvals-malformed",
   "approvals-unreadable",
+  "anchor-regime-mismatch",
   "anchors-not-all-verified",
   "anchors-unreadable",
   "chain breaks at record",

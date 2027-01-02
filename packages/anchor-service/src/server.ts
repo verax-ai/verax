@@ -1,28 +1,38 @@
 /**
- * HTTP service: POST /register with {"capsule_id": "<64 lowercase hex>"} and
- * Authorization: Bearer <token>. Answers with a COSE receipt over an RFC 9162
- * log. The token file maps digests to owner ids; the store never holds a token.
+ * HTTP service: one instance serves one RFC 9162 log. Without an ML-DSA-87
+ * key it serves `POST /register` with `{"capsule_id": "<64 lowercase hex>"}`
+ * over a SHA-256 log; with one it serves `POST /register-sha512` with
+ * `{"capsule_id": "<128 lowercase hex>"}` over a SHA-512 log and answers with
+ * a paired Ed25519 + ML-DSA-87 COSE receipt. The token file maps digests to
+ * owner ids; the store never holds a token.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 
-import { anchorEntryHash } from "@verax-ai/proxy";
+import {
+  anchorEntryHash,
+  anchorEntryHashSha512,
+  mlDsa87Supported,
+  verifySha512ReceiptPair,
+} from "@verax-ai/proxy";
 
 import { bearerToken, ownerForToken } from "./auth.ts";
-import type { ServiceConfig } from "./config.ts";
+import { MLDSA87_RUNTIME_UNSUPPORTED, type ServiceConfig } from "./config.ts";
+import { MerkleLog } from "./merkle.ts";
 import { RateLimiter } from "./rate.ts";
-import { issueReceipt } from "./receipt.ts";
+import { issueReceipt, issueReceiptPair, type IssuedReceiptPair } from "./receipt.ts";
 import {
   openStore,
+  openStoreSha512,
   StoreUnavailableError,
   type OpenStore,
   type OpenStoreOpts,
   type StoreRow,
 } from "./store.ts";
 import { acquireStoreLock, type StoreLock } from "./store-lock.ts";
-import type { MerkleLog } from "./merkle.ts";
 
 const MAX_BODY = 4 * 1024;
 const CAPSULE = /^[0-9a-f]{64}$/;
+const CAPSULE_SHA512 = /^[0-9a-f]{128}$/;
 
 export type AppendRow = (path: string, row: StoreRow) => void;
 
@@ -32,7 +42,19 @@ export type RunningService = {
   config: ServiceConfig;
   url: string;
   publicKeyPem: string;
+  mlDsa87PublicKeyPem?: string;
   close: () => Promise<void>;
+};
+
+type StartOptions = NonNullable<Parameters<typeof startService>[1]>;
+
+type RouteProfile = {
+  readonly path: string;
+  readonly capsulePattern: RegExp;
+  readonly entryHash: (capsuleId: string) => string;
+  readonly openStore: (path: string, opts?: OpenStoreOpts) => OpenStore;
+  readonly answer: (log: MerkleLog, leafIndex: number, entryHash: string) => Record<string, unknown>;
+  readonly mlDsa87PublicKeyPem?: string;
 };
 
 function send(res: ServerResponse, status: number, body?: unknown): void {
@@ -147,21 +169,156 @@ export async function startService(
      * so only `socket.setTimeout` holds the slow-header cut.
      */
     connectionIdleTimeoutMs?: number;
+    /** Test-only: substitute for `issueReceiptPair` during the start-up self-check. */
+    issueStartReceiptPair?: typeof issueReceiptPair;
+    /** Test-only: substitute for `issueReceiptPair` when answering `/register-sha512`. */
+    issueReceiptPair?: typeof issueReceiptPair;
+    /** Test-only: substitute for `createServer`. */
+    createServer?: () => Server;
+    /** Test-only: wraps `store.close()` during shutdown and start rollback. */
+    closeStore?: (close: () => void) => void;
+    /** Test-only: wraps `lock.release()` during shutdown and start rollback. */
+    releaseLock?: (release: () => void) => void;
   },
 ): Promise<RunningService> {
+  const mlDsa87Key = config.mlDsa87Key;
+  if (mlDsa87Key !== undefined) {
+    if (!mlDsa87Supported()) {
+      throw new Error(MLDSA87_RUNTIME_UNSUPPORTED);
+    }
+    const startIssuer = options?.issueStartReceiptPair ?? issueReceiptPair;
+    const probeLog = new MerkleLog("sha512");
+    const probeEntry = Buffer.alloc(64);
+    probeLog.append({ entry: probeEntry, ownerId: "startup-check", atMs: 0 });
+    let issued: IssuedReceiptPair;
+    try {
+      issued = startIssuer(probeLog, 0, {
+        ed25519PrivateKeyPem: config.privateKeyPem,
+        mlDsa87PrivateKeyPem: mlDsa87Key.privateKeyPem,
+      });
+    } catch {
+      throw new Error("signing keys cannot issue a verified SHA-512 receipt pair");
+    }
+    const verified = verifySha512ReceiptPair(
+      { receipt: issued.receipt, pqReceipt: issued.pqReceipt },
+      probeEntry,
+      {
+        ed25519PublicKeyPem: config.publicKeyPem,
+        mlDsa87PublicKeyPem: mlDsa87Key.publicKeyPem,
+      },
+    );
+    if (!verified.ok || verified.treeSize !== 1 || verified.leafIndex !== 0) {
+      throw new Error("signing keys cannot issue a verified SHA-512 receipt pair");
+    }
+  }
+
+  const requestPairIssuer = options?.issueReceiptPair ?? issueReceiptPair;
+  const profile: RouteProfile =
+    mlDsa87Key !== undefined
+      ? {
+          path: "/register-sha512",
+          capsulePattern: CAPSULE_SHA512,
+          entryHash: (capsuleId) => anchorEntryHashSha512(capsuleId),
+          openStore: openStoreSha512,
+          mlDsa87PublicKeyPem: mlDsa87Key.publicKeyPem,
+          answer: (treeLog, leafIndex, entryHash) => {
+            const issued = requestPairIssuer(treeLog, leafIndex, {
+              ed25519PrivateKeyPem: config.privateKeyPem,
+              mlDsa87PrivateKeyPem: mlDsa87Key.privateKeyPem,
+            });
+            return {
+              receipt_b64: issued.receipt.toString("base64"),
+              pq_receipt_b64: issued.pqReceipt.toString("base64"),
+              entry_hash: entryHash,
+              leaf_index: issued.leafIndex,
+              tree_size: issued.treeSize,
+            };
+          },
+        }
+      : {
+          path: "/register",
+          capsulePattern: CAPSULE,
+          entryHash: (capsuleId) => anchorEntryHash(capsuleId, "register"),
+          openStore,
+          answer: (treeLog, leafIndex, entryHash) => {
+            const issued = issueReceipt(treeLog, leafIndex, config.privateKeyPem);
+            return {
+              receipt_b64: issued.receipt.toString("base64"),
+              entry_hash: entryHash,
+              leaf_index: issued.leafIndex,
+              tree_size: issued.treeSize,
+            };
+          },
+        };
+
+  // Made before the lock and the store are taken, so a failure here holds neither.
+  const server = options?.createServer ? options.createServer() : createServer();
   let lock: StoreLock;
   try {
     lock = acquireStoreLock(config.storePath, { lockBeatMs: options?.lockBeatMs });
   } catch (err) {
     throw new Error(err instanceof Error ? err.message : String(err));
   }
+  const releaseLock = (): void => {
+    if (options?.releaseLock) {
+      options.releaseLock(() => lock.release());
+    } else {
+      lock.release();
+    }
+  };
   let store: OpenStore;
   try {
-    store = openStore(config.storePath, options?.openStore);
+    store = profile.openStore(config.storePath, options?.openStore);
   } catch (err) {
-    lock.release();
+    try {
+      releaseLock();
+    } catch {
+      // Keep the store-open error as the reported failure.
+    }
     throw new Error(err instanceof Error ? err.message : String(err));
   }
+  const closeStore = (): void => {
+    if (options?.closeStore) {
+      options.closeStore(() => store.close());
+    } else {
+      store.close();
+    }
+  };
+  try {
+    return await serve({ config, options, profile, server, lock, store, closeStore, releaseLock });
+  } catch (err) {
+    // Whatever stopped the start is reported; each step below is tried.
+    try {
+      if (server.listening) server.close();
+    } catch {
+      // Still close the store and release the lock.
+    }
+    try {
+      closeStore();
+    } catch {
+      // Still release the lock.
+    }
+    try {
+      releaseLock();
+    } catch {
+      // The start error is reported.
+    }
+    throw err;
+  }
+}
+
+/** Serves an open store on `server`. When it throws, `startService` gives everything back. */
+async function serve(held: {
+  config: ServiceConfig;
+  options: StartOptions | undefined;
+  profile: RouteProfile;
+  server: Server;
+  lock: StoreLock;
+  store: OpenStore;
+  closeStore: () => void;
+  releaseLock: () => void;
+}): Promise<RunningService> {
+  const { config, options, profile, server, lock, store, closeStore, releaseLock } = held;
   const log: MerkleLog = store.log;
   const rate = new RateLimiter(config.ratePerMinute);
   const writeRow = options?.appendRow ?? ((_path: string, row: StoreRow) => store.append(row));
@@ -174,7 +331,7 @@ export async function startService(
   const bodyTimeoutMs = options?.bodyTimeoutMs ?? config.requestTimeoutMs;
   const connectionIdleTimeoutMs = options?.connectionIdleTimeoutMs ?? config.headersTimeoutMs;
 
-  const server = createServer((req, res) => {
+  server.on("request", (req, res) => {
     void handle(req, res);
   });
   // headersTimeout must be set for requestTimeout to take effect under Node's
@@ -205,7 +362,7 @@ export async function startService(
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      if (req.method !== "POST" || req.url !== "/register") {
+      if (req.method !== "POST" || req.url !== profile.path) {
         refuseEarly(res, 404, { error: "not-found" });
         return;
       }
@@ -256,7 +413,7 @@ export async function startService(
         return;
       }
       const capsuleId = (parsed as { capsule_id?: unknown }).capsule_id;
-      if (typeof capsuleId !== "string" || !CAPSULE.test(capsuleId)) {
+      if (typeof capsuleId !== "string" || !profile.capsulePattern.test(capsuleId)) {
         send(res, 400, { error: "bad-capsule-id" });
         return;
       }
@@ -273,7 +430,7 @@ export async function startService(
         return;
       }
 
-      const entryHash = anchorEntryHash(capsuleId, "register");
+      const entryHash = profile.entryHash(capsuleId);
       let leafIndex = log.findLeaf(ownerId, entryHash);
       if (leafIndex < 0) {
         const atMs = Date.now();
@@ -313,32 +470,18 @@ export async function startService(
         return;
       }
       rate.record(ownerId);
-      const issued = issueReceipt(log, leafIndex, config.privateKeyPem);
-      send(res, 200, {
-        receipt_b64: issued.receipt.toString("base64"),
-        entry_hash: entryHash,
-        leaf_index: issued.leafIndex,
-        tree_size: issued.treeSize,
-      });
+      send(res, 200, profile.answer(log, leafIndex, entryHash));
     } catch {
       if (!res.headersSent) send(res, 500, { error: "internal" });
     }
   }
 
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(config.port, config.host, () => resolve());
-    });
-  } catch (err) {
-    lock.release();
-    throw err;
-  }
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.port, config.host, () => resolve());
+  });
   const addr = server.address();
-  if (!addr || typeof addr === "string") {
-    lock.release();
-    throw new Error("bind failed");
-  }
+  if (!addr || typeof addr === "string") throw new Error("bind failed");
   const url = `http://${config.host}:${addr.port}`;
 
   return {
@@ -347,16 +490,22 @@ export async function startService(
     config,
     url,
     publicKeyPem: config.publicKeyPem,
+    ...(profile.mlDsa87PublicKeyPem !== undefined ? { mlDsa87PublicKeyPem: profile.mlDsa87PublicKeyPem } : {}),
     close: () =>
       new Promise((resolve, reject) => {
-        server.close((err) => {
+        server.close((serverErr) => {
+          let firstErr: unknown = serverErr;
           try {
-            store.close();
-          } catch {
-            // Still release the lock.
+            closeStore();
+          } catch (err) {
+            if (firstErr === undefined) firstErr = err;
           }
-          lock.release();
-          if (err) reject(err);
+          try {
+            releaseLock();
+          } catch (err) {
+            if (firstErr === undefined) firstErr = err;
+          }
+          if (firstErr !== undefined) reject(firstErr);
           else resolve();
         });
       }),

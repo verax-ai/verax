@@ -130,16 +130,46 @@ export type {
   VerifyInputs,
   VerifyAnchors,
 } from "./verify-ledger.ts";
-export { anchorEntryHash, anchorsPath, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
-export type { AnchorRoute, AnchorRow, DigestAnchorRow, StatementAnchorRow } from "./anchors.ts";
-export { ALG_EDDSA, HASH_SHA256, checkpointStatement, readIssuerChain } from "./signed-statement.ts";
+export { anchorEntryHash, anchorEntryHashSha512, anchorsPath, appendAnchor, isEntryId, readAnchors } from "./anchors.ts";
+export type {
+  AnchorRoute,
+  AnchorRow,
+  DigestAnchorRow,
+  Sha512AnchorRow,
+  Sha512DigestAnchorRow,
+  Sha512StatementAnchorRow,
+  StatementAnchorRow,
+} from "./anchors.ts";
+export {
+  ALG_EDDSA,
+  HASH_SHA256,
+  HASH_SHA512,
+  checkpointStatement,
+  checkpointStatementSha512,
+  readIssuerChain,
+} from "./signed-statement.ts";
 export {
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,
+  RECEIPT_SHA512_PAIR_ACCEPTANCE,
+  RECEIPT_SHA512_PROOF_HASH,
+  VDS_RFC9162_SHA512,
   decodeCborItem,
   decodeSign1,
+  mlDsa87Supported,
   readCcfReceipt,
   verifyCcfReceipt,
   verifyReceipt,
+  verifySha512ReceiptPair,
 } from "./transparency-receipt.ts";
-export type { CcfReceiptCheck, CcfReceiptRead, ReceiptCheck, ReceiptStage } from "./transparency-receipt.ts";
+export type {
+  CcfReceiptCheck,
+  CcfReceiptRead,
+  ReceiptCheck,
+  ReceiptPairCheck,
+  ReceiptPairHalf,
+  ReceiptPairStage,
+  ReceiptStage,
+  Sha512ReceiptPairInput,
+  Sha512ReceiptPairKeys,
+} from "./transparency-receipt.ts";

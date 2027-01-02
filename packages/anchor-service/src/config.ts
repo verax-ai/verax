@@ -5,16 +5,27 @@
 import { createPrivateKey, createPublicKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 
+import { mlDsa87Supported } from "@verax-ai/proxy";
+
 import { loadTokenMap, type TokenMap } from "./auth.ts";
 import { publicKeyPemFromPrivate } from "./receipt.ts";
 import { assertSecretFile, type AssertSecretFileOpts } from "./secret-file.ts";
 
 export const EX_USAGE = 64;
 
+/** Fixed refusal when ML-DSA-87 is configured on a runtime that lacks it. */
+export const MLDSA87_RUNTIME_UNSUPPORTED = "this runtime does not support ML-DSA-87";
+
+export type MlDsa87KeyConfig = {
+  privateKeyPem: string;
+  publicKeyPem: string;
+};
+
 export type ServiceConfig = {
   tokens: TokenMap;
   privateKeyPem: string;
   publicKeyPem: string;
+  mlDsa87Key?: MlDsa87KeyConfig;
   storePath: string;
   host: string;
   port: number;
@@ -55,6 +66,10 @@ function boundedInt(
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts?: LoadConfigOpts): ServiceConfig {
+  // Before any file is read: on a runtime without ML-DSA-87 no key file is the reason.
+  const mlDsa87KeyPath = env.VERAX_ANCHOR_SVC_SIGNING_KEY_MLDSA87?.trim() ?? "";
+  if (mlDsa87KeyPath !== "" && !mlDsa87Supported()) throw new Error(MLDSA87_RUNTIME_UNSUPPORTED);
+
   const tokensPath = env.VERAX_ANCHOR_SVC_TOKENS?.trim() ?? "";
   if (tokensPath === "") throw new Error("VERAX_ANCHOR_SVC_TOKENS is required (JSON file of token digests to owner ids)");
   const tokens = loadTokenMap(tokensPath, opts?.secretFile);
@@ -76,6 +91,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts?: LoadConf
     throw new Error(`signing key is not an Ed25519 private key`);
   }
   const publicKeyPem = publicKeyPemFromPrivate(privateKeyPem);
+
+  let mlDsa87Key: MlDsa87KeyConfig | undefined;
+  if (mlDsa87KeyPath !== "") {
+    assertSecretFile(mlDsa87KeyPath, "ML-DSA-87 signing key", opts?.secretFile);
+    let mlDsa87PrivateKeyPem: string;
+    try {
+      mlDsa87PrivateKeyPem = readFileSync(mlDsa87KeyPath, "utf8");
+    } catch {
+      throw new Error("cannot read ML-DSA-87 signing key");
+    }
+    try {
+      const key = createPrivateKey(mlDsa87PrivateKeyPem);
+      if ((key.asymmetricKeyType as string | undefined) !== "ml-dsa-87") throw new Error("not ml-dsa-87");
+      createPublicKey(key);
+    } catch {
+      throw new Error("ML-DSA-87 signing key is not an ML-DSA-87 private key");
+    }
+    mlDsa87Key = {
+      privateKeyPem: mlDsa87PrivateKeyPem,
+      publicKeyPem: publicKeyPemFromPrivate(mlDsa87PrivateKeyPem),
+    };
+  }
 
   const storePath = env.VERAX_ANCHOR_SVC_STORE?.trim() ?? "";
   if (storePath === "") throw new Error("VERAX_ANCHOR_SVC_STORE is required (append-only JSONL path)");
@@ -129,6 +166,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts?: LoadConf
     tokens,
     privateKeyPem,
     publicKeyPem,
+    ...(mlDsa87Key ? { mlDsa87Key } : {}),
     storePath,
     host,
     port,

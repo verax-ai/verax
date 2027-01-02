@@ -149,7 +149,7 @@ import type { SignedDecisionRecord } from "@cedulon/core";
 import { coseDecodeRefusalHex, coseFromHex, decodeCoseSign1, verifyCoseSign1 } from "@cedulon/cose";
 import { effectExtractShapeRefusal, verifyEffectExtract, type SignedEffectExtract } from "@cedulon/effect-extract";
 
-import { anchorEntryHash, anchorsPath, readAnchors } from "./anchors.ts";
+import { anchorEntryHash, anchorsPath, readAnchorEntries, type AnchorRow } from "./anchors.ts";
 import { withLedgerCut, type LedgerCut } from "./ledger-cut.ts";
 import { ledgerLineVerdict } from "./ledger-lines.ts";
 import { checkpointsPath, readCheckpointFile } from "./checkpoints.ts";
@@ -1841,14 +1841,23 @@ function anchorStatement(
   problems: string[],
   required: AnchorRequirement = null,
 ): VerifyAnchors {
-  const read = readAnchors(dir, { checkLines: true, cut });
+  const read = readAnchorEntries(dir, { checkLines: true, cut });
   if (!read.present) {
     problems.push(...requireAnchoredProblems(checkpoints, new Set(), required));
     return ANCHORS_NONE;
   }
-  problems.push(...read.problems);
-  const receipts = read.rows.length;
-  const services = [...new Set(read.rows.map((r) => r.service))].join(", ");
+  const rows: AnchorRow[] = [];
+  for (const entry of read.entries) {
+    if (entry.kind === "row") {
+      rows.push(entry.row);
+    } else if (entry.kind === "sha512") {
+      problems.push(`anchor-regime-mismatch: anchor line ${entry.line}`);
+    } else {
+      problems.push(entry.problem);
+    }
+  }
+  const receipts = rows.length;
+  const services = [...new Set(rows.map((r) => r.service))].join(", ");
   if (keyPem === "") {
     return {
       line: `anchors: ${receipts} receipt(s) from ${services || "no service"}, not checked: pin the service key with --anchor-key`,
@@ -1861,7 +1870,7 @@ function anchorStatement(
   const anchoredHashes = new Set<string>();
   let verified = 0;
   let reaches: number | null = null;
-  for (const row of read.rows) {
+  for (const row of rows) {
     const short = row.checkpointHash.slice(0, 12);
     const checkpoint = byHash.get(row.checkpointHash);
     if (!checkpoint) {

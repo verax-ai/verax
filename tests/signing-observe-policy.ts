@@ -19,6 +19,7 @@ export const REVIEWED_POLICY: Readonly<Record<string, string>> = {
   "start-row": "signed-starts-when-record-key-present",
   "memory-integrity-incident": "memory-integrity-halt",
   "model-incident": "model-pin",
+  "anchor-receipt-sha512": "anchor-service-sha512-pair",
   "scitt-signed-statement": "scrapi-issuer-chain",
   "anchor-receipt": "anchor-service-or-scrapi",
   "inventory-synthetic-decision": "inventory-self-test",
@@ -46,9 +47,18 @@ export const NOT_COVERED_REASONS: Readonly<Record<string, string>> = {
 
 /**
  * hybrid required is allowed only when this path refuses a classic-only record.
- * The product currently has no such refusal, so the table is empty.
+ * `hybridRefusalPresent` checks only that `needle` appears in `module`; the
+ * proof that `verifySha512ReceiptPair` refuses a classic half without its
+ * ML-DSA half is the test `"refuses a classic half without its ML-DSA half"`
+ * in `tests/anchor-sha512.test.ts`.
  */
-export const HYBRID_REQUIRED_REFUSAL: Readonly<Record<string, { module: string; function: string; needle: string }>> = {};
+export const HYBRID_REQUIRED_REFUSAL: Readonly<Record<string, { module: string; function: string; needle: string }>> = {
+  "anchor-receipt-sha512": {
+    module: "packages/proxy/src/transparency-receipt.ts",
+    function: "verifySha512ReceiptPair",
+    needle: "receipt-not-bytes",
+  },
+};
 
 /**
  * Reviewed cases where one verification digest belongs to two or more record

@@ -8,6 +8,8 @@ import { decodeCbor } from "@cedulon/cose";
 
 import { ML_DSA_MESSAGE_UTF8 } from "../packages/body/src/crypto-ml-dsa-vector.ts";
 import { SPAN_CLASSES } from "../packages/proxy/src/data-classes.ts";
+import { HASH_SHA512 } from "../packages/proxy/src/signed-statement.ts";
+import { VDS_RFC9162_SHA512 } from "../packages/proxy/src/transparency-receipt.ts";
 import type { ObservedSite } from "./signing-observe-site.ts";
 
 export type ClassifyContext = {
@@ -433,12 +435,20 @@ function classifyExtractBody(body: Record<string, unknown>, context: ClassifyCon
   return { recordType: "effect-extract-receipt", how: "bytes", reason: null };
 }
 
-function decodeProtectedHeader(bytes: Uint8Array): { alg: unknown; contentType: unknown; cwt: unknown; vds: unknown; x5chain: unknown } {
+function decodeProtectedHeader(bytes: Uint8Array): {
+  alg: unknown;
+  contentType: unknown;
+  cwt: unknown;
+  payloadHashAlg: unknown;
+  vds: unknown;
+  x5chain: unknown;
+} {
   const decoded = cborValue(Buffer.from(bytes));
   return {
     alg: mapGet(decoded, 1),
     contentType: mapGet(decoded, 3),
     cwt: mapGet(decoded, 15),
+    payloadHashAlg: mapGet(decoded, 258),
     vds: mapGet(decoded, 395),
     x5chain: mapGet(decoded, 33),
   };
@@ -464,7 +474,11 @@ function classifyCosePayload(protectedHeader: Uint8Array, payload: Uint8Array, c
     }
   }
   if (header.vds === 1) return { recordType: "anchor-receipt", how: "bytes", reason: null };
+  if (header.vds === VDS_RFC9162_SHA512) return { recordType: "anchor-receipt-sha512", how: "bytes", reason: null };
   if (payload.length === 32 && (header.x5chain !== undefined || header.cwt !== undefined)) {
+    return { recordType: "scitt-signed-statement", how: "bytes", reason: null };
+  }
+  if (payload.length === 64 && header.payloadHashAlg === HASH_SHA512) {
     return { recordType: "scitt-signed-statement", how: "bytes", reason: null };
   }
   if (payload.length === 32 && header.alg === -8) {

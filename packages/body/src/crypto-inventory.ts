@@ -27,8 +27,11 @@ import {
   ALG_EDDSA,
   CANONICAL_HASH,
   HASH_SHA256,
+  HASH_SHA512,
   RECEIPT_ACCEPTANCE,
   RECEIPT_PROOF_HASH,
+  RECEIPT_SHA512_PAIR_ACCEPTANCE,
+  RECEIPT_SHA512_PROOF_HASH,
   ledgerVerifyAcceptsKeyType,
   signEffectAttestation,
   thirdPartyAcceptsKeyType,
@@ -73,6 +76,7 @@ const COSE_NAME: Record<number, string> = {
   [-8]: "EdDSA",
   [-19]: "Ed25519",
   [-35]: "ES384",
+  [-50]: "ML-DSA-87",
   [-257]: "RS256",
 };
 /** RFC 9864 §4.1.1 registers `Ed448` as the fully-specified JOSE `alg`. `EdDSA` stays the polymorphic name. */
@@ -376,7 +380,7 @@ function versionRow(id: string, component: string, version: string | undefined):
 }
 
 function hashRow(id: string, component: string, role: string, hash: string): CryptoInventoryRow {
-  const algorithm = hash === "sha256" ? "SHA-256" : null;
+  const algorithm = hash === "sha256" ? "SHA-256" : hash === "sha512" ? "SHA-512" : null;
   return row({
     id,
     component,
@@ -564,6 +568,7 @@ function syntheticRows(): CryptoInventoryRow[] {
 function codeRows(): CryptoInventoryRow[] {
   const statementAlg = namedCose(ALG_EDDSA);
   const statementHashRecognized = HASH_SHA256 === -16;
+  const statementSha512HashRecognized = HASH_SHA512 === -44;
   const ledger = acceptedKeyAlgorithm(ledgerVerifyAcceptsKeyType);
   const third = acceptedKeyAlgorithm(thirdPartyAcceptsKeyType);
   const macOk = OPERATOR_DOOR_MAC_HASH === "sha256" && OPERATOR_DOOR_MAC_KEY_BYTES === 32;
@@ -625,12 +630,41 @@ function codeRows(): CryptoInventoryRow[] {
       scope: "code-profile",
       reason: statementHashRecognized ? null : "hash-unrecognized",
     }),
+    row({
+      id: "signed-statement-sha512-hash",
+      component: "signed-statement-sha512",
+      role: "payload-hash",
+      operation: "hash",
+      algorithm: statementSha512HashRecognized ? "SHA-512" : null,
+      identifier: coseIdentifier(HASH_SHA512),
+      class: classForAlgorithm(statementSha512HashRecognized ? "SHA-512" : null),
+      status: "supported",
+      source: "code-constant",
+      scope: "code-profile",
+      reason: statementSha512HashRecognized ? null : "hash-unrecognized",
+    }),
     ...RECEIPT_ACCEPTANCE.map((rule) => {
       const named = namedCose(rule.alg);
       return row({
         id: `receipt-accept.${rule.alg}`,
         component: "transparency-receipt",
         role: "receipt",
+        operation: "verify",
+        algorithm: named.algorithm,
+        identifier: coseIdentifier(rule.alg),
+        class: named.class,
+        status: "supported",
+        source: "code-constant",
+        scope: "code-profile",
+        reason: named.reason === "cose-header-unreadable" ? "cose-alg-unrecognized" : named.reason,
+      });
+    }),
+    ...RECEIPT_SHA512_PAIR_ACCEPTANCE.map((rule) => {
+      const named = namedCose(rule.alg);
+      return row({
+        id: `receipt-sha512-accept.${rule.alg}`,
+        component: "transparency-receipt-sha512",
+        role: "receipt-pair",
         operation: "verify",
         algorithm: named.algorithm,
         identifier: coseIdentifier(rule.alg),
@@ -687,6 +721,10 @@ function codeRows(): CryptoInventoryRow[] {
     hashRow("control-challenge-hash", "control", "challenge", CONTROL_CHALLENGE_HASH),
     hashRow("evidence-bind-hash", "evidence", "canonical-json", CANONICAL_HASH),
     hashRow("merkle-hash", "receipt-proof", "inclusion", RECEIPT_PROOF_HASH),
+    hashRow("merkle-sha512-hash", "receipt-proof-sha512", "inclusion", RECEIPT_SHA512_PROOF_HASH),
+    // The tree lives in the anchor service, which this package does not depend on: a proof and its tree share
+    // one hash, and tests/crypto-inventory.test.ts compares this row with the service's own constant.
+    hashRow("merkle-tree-sha512-hash", "anchor-log-sha512", "tree", RECEIPT_SHA512_PROOF_HASH),
     hashRow("model-pin-hash", "model-pin", "weights-file", WEIGHTS_FILE_HASH),
     hashRow("install-manifest-hash", "install", "manifest-file", INSTALL_MANIFEST_HASH),
     profileRow({

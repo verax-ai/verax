@@ -1,10 +1,12 @@
 /**
- * Append-only JSONL store of log leaves. Each line is
+ * Append-only JSONL store of log leaves. Each SHA-256 line is
  * `{"v":1,"index":N,"prev":"<64 hex>","leaf_hash":"<64 hex>","owner_id":"<id>","at_ms":<number>}`
  * where `prev` is SHA-256 of the previous line (including its newline), or
- * 64 zero hex digits for the first line. On start the file is read back in
- * order; a blank line that is not a torn tail, a repeated (owner_id, leaf_hash),
- * a broken chain, or an old unversioned line refuses to load. A final line with
+ * 64 zero hex digits for the first line. A SHA-512 store uses `v: 2`,
+ * 128-hex `leaf_hash`, and SHA-512 `prev` (128 zero hex digits for the first).
+ * On start the file is read back in order; a blank line that is not a torn
+ * tail, a repeated (owner_id, leaf_hash), a broken chain, an unsupported line
+ * version, or an old unversioned line refuses to load. A final line with
  * no terminating newline is a torn write: it is dropped by writing the kept
  * prefix to a new file in the same directory, fsyncing it, renaming it over
  * the store, and fsyncing the directory (so a crash cannot leave an empty
@@ -30,10 +32,33 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { MerkleLog, type LogLeaf } from "./merkle.ts";
+import { MerkleLog, type LogLeaf, type MerkleHash } from "./merkle.ts";
 
 const HASH = /^[0-9a-f]{64}$/;
 const ZERO_PREV = "0".repeat(64);
+const HASH_SHA512 = /^[0-9a-f]{128}$/;
+const ZERO_PREV_SHA512 = "0".repeat(128);
+
+type StoreSpec = {
+  readonly version: 1 | 2;
+  readonly hash: MerkleHash;
+  readonly hashPattern: RegExp;
+  readonly zeroPrev: string;
+};
+
+const SHA256_STORE: StoreSpec = {
+  version: 1,
+  hash: "sha256",
+  hashPattern: HASH,
+  zeroPrev: ZERO_PREV,
+};
+
+const SHA512_STORE: StoreSpec = {
+  version: 2,
+  hash: "sha512",
+  hashPattern: HASH_SHA512,
+  zeroPrev: ZERO_PREV_SHA512,
+};
 
 /** Thrown when the configured path no longer names the open store descriptor. */
 export class StoreUnavailableError extends Error {
@@ -55,6 +80,14 @@ export type StoredLine = StoreRow & {
   index: number;
   prev: string;
 };
+
+export type StoredLineSha512 = StoreRow & {
+  v: 2;
+  index: number;
+  prev: string;
+};
+
+type AnyStoredLine = StoredLine | StoredLineSha512;
 
 export type OpenStore = {
   path: string;
@@ -117,11 +150,11 @@ export type OpenStoreOpts = {
   platform?: NodeJS.Platform;
 };
 
-function lineDigest(lineWithNewline: string): string {
-  return createHash("sha256").update(lineWithNewline, "utf8").digest("hex");
+function lineDigest(lineWithNewline: string, hash: MerkleHash): string {
+  return createHash(hash).update(lineWithNewline, "utf8").digest("hex");
 }
 
-function encodeLine(row: StoredLine): string {
+function encodeLine(row: AnyStoredLine): string {
   return `${JSON.stringify({
     v: row.v,
     index: row.index,
@@ -132,7 +165,7 @@ function encodeLine(row: StoredLine): string {
   })}\n`;
 }
 
-export function parseStoreLine(line: string, lineNo: number): StoredLine {
+function parseStoreLineFor(line: string, lineNo: number, spec: StoreSpec): AnyStoredLine {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -148,16 +181,16 @@ export function parseStoreLine(line: string, lineNo: number): StoredLine {
       "store is in an old format without line index and prev hash; start a new store file",
     );
   }
-  if (row.v !== 1) {
+  if (row.v !== spec.version) {
     throw new Error(`store line ${lineNo} has an unsupported version`);
   }
   if (typeof row.index !== "number" || !Number.isSafeInteger(row.index) || row.index < 0) {
     throw new Error(`store line ${lineNo} has a bad index`);
   }
-  if (typeof row.prev !== "string" || !HASH.test(row.prev)) {
+  if (typeof row.prev !== "string" || !spec.hashPattern.test(row.prev)) {
     throw new Error(`store line ${lineNo} has a bad prev`);
   }
-  if (typeof row.leaf_hash !== "string" || !HASH.test(row.leaf_hash)) {
+  if (typeof row.leaf_hash !== "string" || !spec.hashPattern.test(row.leaf_hash)) {
     throw new Error(`store line ${lineNo} has a bad leaf_hash`);
   }
   if (typeof row.owner_id !== "string" || row.owner_id === "") {
@@ -169,13 +202,17 @@ export function parseStoreLine(line: string, lineNo: number): StoredLine {
   const keys = Object.keys(row);
   if (keys.length !== 6) throw new Error(`store line ${lineNo} has unexpected fields`);
   return {
-    v: 1,
+    v: spec.version,
     index: row.index,
     prev: row.prev,
     leaf_hash: row.leaf_hash,
     owner_id: row.owner_id,
     at_ms: row.at_ms,
   };
+}
+
+export function parseStoreLine(line: string, lineNo: number): StoredLine {
+  return parseStoreLineFor(line, lineNo, SHA256_STORE) as StoredLine;
 }
 
 /** Path identity checks used before open; tests may call with a fake lstat. */
@@ -325,11 +362,7 @@ function recoverTornTail(
   }
 }
 
-/**
- * Open the store for the life of the process. Creates an empty regular file
- * when missing, fsyncs it and (where the platform allows) its parent directory.
- */
-export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
+function openStoreFor(path: string, spec: StoreSpec, opts?: OpenStoreOpts): OpenStore {
   const lstat = opts?.lstat ?? lstatSync;
   const io: StoreFileOps = opts?.fileOps ?? { writeSync, fsyncSync };
   const recoveryOps = opts?.recoveryOps;
@@ -407,9 +440,9 @@ export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
     text = kept;
   }
 
-  const log = new MerkleLog();
+  const log = new MerkleLog(spec.hash);
   const seenPairs = new Set<string>();
-  let prevDigest = ZERO_PREV;
+  let prevDigest = spec.zeroPrev;
   let nextIndex = 0;
 
   if (text !== "") {
@@ -424,9 +457,9 @@ export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
         closeSync(fd);
         throw new Error(`store line ${i + 1} is blank`);
       }
-      let row: StoredLine;
+      let row: AnyStoredLine;
       try {
-        row = parseStoreLine(raw, i + 1);
+        row = parseStoreLineFor(raw, i + 1, spec);
       } catch (err) {
         closeSync(fd);
         throw err;
@@ -451,7 +484,7 @@ export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
         atMs: row.at_ms,
       };
       log.append(leaf);
-      prevDigest = lineDigest(`${raw}\n`);
+      prevDigest = lineDigest(`${raw}\n`, spec.hash);
       nextIndex += 1;
     }
   }
@@ -483,19 +516,30 @@ export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
     append: (row: StoreRow) => {
       if (closed) throw new Error("store is closed");
       assertPathIdentity();
-      const pair = `${row.owner_id}\0${row.leaf_hash}`;
+      // The row is read once, before it gets its place in the chain.
+      const { leaf_hash, owner_id, at_ms } = row;
+      if (
+        spec.version === 2 &&
+        (typeof leaf_hash !== "string" || typeof owner_id !== "string" || typeof at_ms !== "number")
+      ) {
+        throw new Error("store row needs a string leaf_hash, a string owner_id and a number at_ms");
+      }
+      const pair = `${owner_id}\0${leaf_hash}`;
       if (seenPairs.has(pair)) {
         throw new Error("store refuses a repeated (owner_id, leaf_hash) pair");
       }
-      const stored: StoredLine = {
-        v: 1,
+      const stored: AnyStoredLine = {
+        v: spec.version,
         index: nextIndex,
         prev: prevDigest,
-        leaf_hash: row.leaf_hash,
-        owner_id: row.owner_id,
-        at_ms: row.at_ms,
+        leaf_hash,
+        owner_id,
+        at_ms,
       };
-      const payload = Buffer.from(encodeLine(stored), "utf8");
+      const line = encodeLine(stored);
+      // A SHA-512 store writes no line that it would refuse to read back.
+      if (spec.version === 2) parseStoreLineFor(line.slice(0, -1), nextIndex + 1, spec);
+      const payload = Buffer.from(line, "utf8");
       let offset = 0;
       while (offset < payload.length) {
         const n = io.writeSync(fd, payload, offset, payload.length - offset);
@@ -504,7 +548,7 @@ export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
       }
       io.fsyncSync(fd);
       seenPairs.add(pair);
-      prevDigest = lineDigest(payload.toString("utf8"));
+      prevDigest = lineDigest(payload.toString("utf8"), spec.hash);
       nextIndex += 1;
     },
     assertPathIdentity,
@@ -514,6 +558,24 @@ export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
       closeSync(fd);
     },
   };
+}
+
+/**
+ * Open the SHA-256 store for the life of the process. Creates an empty regular
+ * file when missing, fsyncs it and (where the platform allows) its parent
+ * directory.
+ */
+export function openStore(path: string, opts?: OpenStoreOpts): OpenStore {
+  return openStoreFor(path, SHA256_STORE, opts);
+}
+
+/**
+ * Open the SHA-512 store (`v: 2`, 128-hex leaves, SHA-512 prev chain) for the
+ * life of the process, under the same file, recovery and flush rules as
+ * `openStore`. Its `append` refuses a row it could not read back.
+ */
+export function openStoreSha512(path: string, opts?: OpenStoreOpts): OpenStore {
+  return openStoreFor(path, SHA512_STORE, opts);
 }
 
 /** @deprecated Prefer openStore; kept for tests that inject a one-shot append. */

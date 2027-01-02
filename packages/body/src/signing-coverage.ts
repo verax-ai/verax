@@ -36,7 +36,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/anchor-service/src/receipt.ts",
-        "line": 37,
+        "line": 72,
         "column": 21,
         "function": "issueReceipt"
       }
@@ -52,6 +52,34 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "status": "classic only",
     "reason": null,
     "policy": "anchor-service-or-scrapi"
+  },
+  {
+    "recordType": "anchor-receipt-sha512",
+    "sites": [
+      {
+        "path": "packages/anchor-service/src/receipt.ts",
+        "line": 101,
+        "column": 21,
+        "function": "issueReceiptPair"
+      },
+      {
+        "path": "packages/anchor-service/src/receipt.ts",
+        "line": 111,
+        "column": 23,
+        "function": "issueReceiptPair"
+      }
+    ],
+    "verifiers": [
+      {
+        "module": "packages/proxy/src/transparency-receipt.ts",
+        "function": "verifySha512ReceiptPair"
+      }
+    ],
+    "verifierReason": null,
+    "algorithm": "Ed25519+ML-DSA-87",
+    "status": "hybrid required",
+    "reason": null,
+    "policy": "anchor-service-sha512-pair"
   },
   {
     "recordType": "approval-allow",
@@ -270,7 +298,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/crypto-inventory.ts",
-        "line": 508,
+        "line": 512,
         "column": 24,
         "function": "syntheticRows"
       }
@@ -287,7 +315,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/crypto-inventory.ts",
-        "line": 507,
+        "line": 511,
         "column": 22,
         "function": "syntheticRows"
       }
@@ -501,7 +529,7 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/body/src/crypto-inventory.ts",
-        "line": 314,
+        "line": 318,
         "column": 34,
         "function": "probeSign"
       }
@@ -570,15 +598,15 @@ export const SIGNING_COVERAGE: readonly SigningCoverageRow[] = [
     "sites": [
       {
         "path": "packages/proxy/src/signed-statement.ts",
-        "line": 104,
+        "line": 127,
         "column": 36,
-        "function": "checkpointStatement"
+        "function": "writeCheckpointStatement"
       }
     ],
     "verifiers": [
       {
         "module": "packages/proxy/src/signed-statement.ts",
-        "function": "readCheckpointStatement"
+        "function": "readStatement"
       }
     ],
     "verifierReason": null,
